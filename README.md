@@ -12,7 +12,7 @@ let n = ?p |> int      // n is an int, or the program raises. Never a string to 
 
 That `|> int` runs in two stages. First, naming a type builds a grammar that limits how the model generates its reply. A reply shaped like prose or wrapped in a code fence is ruled out before a single token of it exists. Second, whatever comes back is coerced to the type you named. If it still does not fit, the program raises `PromptOverflow` instead of handing you a string to parse. The glue code you would otherwise write by hand is the language's job.
 
-On this branch, Jade 2.0 compiles model inference into the program itself. A program that dereferences a prompt runs a model the dovata process holds, as Metal kernels on Apple Silicon, and `?p |> int`, `float`, `bool` and `char` read their value out of the reply. The grammar and `?p |> Class` are not compiled yet, and Linux and CUDA come next.
+On this branch, Jade 2.0 compiles model inference into the program itself. A program that dereferences a prompt runs a model the dovata process holds, as Metal kernels on Apple Silicon or as PTX on an NVIDIA GPU under Linux, and `?p |> int`, `float`, `bool` and `char` read their value out of the reply. The grammar and `?p |> Class` are not compiled yet.
 
 Prompts live wherever values live, including inside classes. You dereference them right where you use them.
 

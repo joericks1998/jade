@@ -10,7 +10,6 @@
 //! its GPUs, so the kernels go into the program as Metal source, and Metal
 //! compiles them for the GPU the first time the program runs a prompt.
 
-use inkwell::module::Linkage;
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
 
@@ -20,7 +19,7 @@ use crate::infer::plan::{Addr, KERNELS, MUL_MM, OP_WORDS, threads};
 use crate::mir::Ty;
 
 /// The Metal kernels, compiled when the program first runs a prompt.
-const KERNELS_SOURCE: &str = include_str!("../../infer/kernels.metal");
+pub(super) const KERNELS_SOURCE: &str = include_str!("../../infer/kernels.metal");
 
 /// The size of the record each kernel takes as buffer 5: five tensors of twelve
 /// words, eight floats and eight ints.
@@ -186,27 +185,6 @@ impl<'ctx> Cx<'ctx> {
         f.at(base, f.i64(a.offset))
     }
 
-    /// Purpose: This function returns the op table, a constant array of
-    /// [`OP_WORDS`] words per op.
-    fn op_table(&self) -> PointerValue<'ctx> {
-        if let Some(g) = self.module.get_global("jade.infer.ops") {
-            return g.as_pointer_value();
-        }
-        let vals: Vec<_> = self
-            .plan()
-            .ops
-            .iter()
-            .flat_map(|r| r.iter())
-            .map(|w| self.i64t().const_int(*w as u64, true))
-            .collect();
-        let arr = self.i64t().const_array(&vals);
-        let g = self.module.add_global(arr.get_type(), None, "jade.infer.ops");
-        g.set_initializer(&arr);
-        g.set_constant(true);
-        g.set_linkage(Linkage::Private);
-        g.as_pointer_value()
-    }
-
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)`: run
     /// one forward step over `n` tokens, whose ids are `tokens`, an array of
     /// ints, at positions `pos` onward.
@@ -215,34 +193,8 @@ impl<'ctx> Cx<'ctx> {
         self.support("jade.infer.step", None, &[ptr.into(), i64t.into(), i64t.into()], |f| {
             let cx = f.cx;
             let p = cx.plan().clone();
-            let (i32t, i16t) = (cx.i32t(), cx.ctx.i16_type());
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
-            // The inputs: ids, positions, the cache cell each token writes, and
-            // a mask that lets each token see itself and what came before it.
-            let (tp, pp, kp, vp) = (
-                cx.host_addr(f, p.tokens),
-                cx.host_addr(f, p.positions),
-                cx.host_addr(f, p.k_cells),
-                cx.host_addr(f, p.v_cells),
-            );
-            let mp = cx.host_addr(f, p.mask);
-            f.for_range(f.i64(0), n, |f, k, _| {
-                let id = f.load_i64(f.elem(i64t, tokens, k));
-                f.store(f.elem(i32t, tp, k), f.trunc(id, i32t));
-                let at = f.add(pos, k);
-                f.store(f.elem(i32t, pp, k), f.trunc(at, i32t));
-                f.store(f.elem(i64t, kp, k), at);
-                f.store(f.elem(i64t, vp, k), at);
-                let row = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
-                f.for_range(f.i64(0), f.i64(p.n_ctx), |f, j, _| {
-                    let seen = f.sle(j, at);
-                    // f16 zero, or f16 minus infinity.
-                    let bits = f.select_int(seen, i16t.const_zero(), i16t.const_int(0xFC00, false));
-                    f.store(f.elem(i16t, row, j), bits);
-                });
-            });
-            let oi = cx.host_addr(f, p.out_ids);
-            f.store(oi, f.trunc(f.sub(n, f.i64(1)), i32t));
+            cx.infer_fill_inputs(f, tokens, n, pos);
 
             // One command buffer: every op, in order.
             let queue = f.load_ptr(cx.infer_obj("queue"));

@@ -1,0 +1,778 @@
+//! The NVIDIA GPU: kernels built through LLVM's NVPTX backend, in
+//! `kernels.rs`, and the host code that runs them, here.
+//!
+//! - *`map`* opens NVIDIA's driver, `libcuda.so.1`, with `dlopen`, so a
+//!   program that never runs a model, or runs on a machine without the driver,
+//!   links nothing more. It writes the program's lease in the model's clients
+//!   directory and reads dovata's record again, so either dovata sees the
+//!   lease before it frees the model's VRAM, or the program sees the record
+//!   gone and opens nothing. Then it opens each region with
+//!   `cuIpcOpenMemHandle`, from the handle dovata's record gave at build time,
+//!   on the GPU at the record's PCI bus id, in that GPU's primary context.
+//! - *`setup`* loads the PTX, which the driver compiles for the card, finds
+//!   each kernel, and allocates the page-locked staging buffer the step's
+//!   inputs and the logits cross PCIe through.
+//! - *`step`* copies the inputs up, launches one kernel per op in the plan's
+//!   table, and copies the logits down, which waits for the last kernel.
+//!
+//! The current context is a thread's, and a program's tasks run on threads of
+//! their own, so every entry point makes the model's context current first.
+
+pub(crate) mod kernels;
+#[cfg(test)]
+mod tests;
+
+use inkwell::attributes::{Attribute, AttributeLoc};
+use inkwell::module::Linkage;
+use inkwell::types::{BasicMetadataTypeEnum, FunctionType};
+use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerValue};
+
+use crate::codegen::libcache::shared::Slot;
+use crate::codegen::{Cx, F};
+use crate::infer::plan::{Addr, KERNELS, MUL_MM, OP_WORDS, threads};
+use crate::mir::Ty;
+use kernels::abi;
+
+/// The driver functions a program calls, each looked up once with `dlsym`.
+const DRIVER: &[&str] = &[
+    "cuInit",
+    "cuDeviceGetByPCIBusId",
+    "cuDevicePrimaryCtxRetain",
+    "cuCtxSetCurrent",
+    "cuIpcOpenMemHandle_v2",
+    "cuModuleLoadData",
+    "cuModuleGetFunction",
+    "cuMemAllocHost_v2",
+    "cuMemcpyHtoD_v2",
+    "cuMemcpyDtoH_v2",
+    "cuLaunchKernel",
+    "cuGetErrorString",
+    "cuMemAlloc_v2",
+    "cuStreamCreate",
+    "cuStreamSynchronize",
+    "cuMemcpyHtoDAsync_v2",
+    "cuMemcpyDtoHAsync_v2",
+    "cuStreamBeginCapture_v2",
+    "cuStreamEndCapture",
+    "cuGraphInstantiateWithFlags",
+    "cuGraphLaunch",
+];
+
+/// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
+/// default stream.
+const STREAM_NON_BLOCKING: i64 = 1;
+
+/// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`: capturing the step's stream stops
+/// no other thread from calling the driver.
+const CAPTURE_THREAD_LOCAL: i64 = 1;
+
+/// `CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`, the one flag `cuIpcOpenMemHandle`
+/// takes.
+const LAZY_ENABLE_PEER_ACCESS: i64 = 1;
+
+/// Linux's `RTLD_NOW`.
+const RTLD_NOW: i64 = 2;
+
+/// Linux's open flags: read-only, write-only, create, truncate, close-on-exec.
+const O_RDONLY: i64 = 0;
+const O_WRONLY: i64 = 1;
+const O_CREAT: i64 = 0o100;
+const O_TRUNC: i64 = 0o1000;
+const O_CLOEXEC: i64 = 0o2000000;
+
+/// The most of dovata's record a program reads back to check it.
+const RECORD_BYTES: i64 = 1 << 20;
+
+/// Purpose: This struct holds where each input and the logits sit in the
+/// staging buffer, in bytes.
+struct Stage {
+    tokens: i64,
+    positions: i64,
+    k_cells: i64,
+    v_cells: i64,
+    mask: i64,
+    out_ids: i64,
+    cells: i64,
+    logits: i64,
+    bytes: i64,
+}
+
+impl<'ctx> Cx<'ctx> {
+    /// Purpose: This function lays out the staging buffer: room for a step of
+    /// the plan's most tokens, then the logits.
+    fn cu_stage_layout(&self) -> Stage {
+        let p = self.plan();
+        let n = p.n_tokens;
+        let up = |x: i64| (x + 15) / 16 * 16;
+        let tokens = 0;
+        let positions = up(tokens + n * 4);
+        let k_cells = up(positions + n * 4);
+        let v_cells = up(k_cells + n * 8);
+        let mask = up(v_cells + n * 8);
+        let out_ids = up(mask + n * p.n_ctx * 2);
+        let cells = up(out_ids + 4);
+        let logits = up(cells + 8);
+        let bytes = up(logits + p.n_vocab * 4);
+        Stage { tokens, positions, k_cells, v_cells, mask, out_ids, cells, logits, bytes }
+    }
+
+    /// Purpose: This function returns where the step writes input `a` before
+    /// it copies the inputs up: its place in the staging buffer.
+    pub(super) fn cu_input(&self, f: &F<'_, 'ctx>, a: Addr) -> PointerValue<'ctx> {
+        let p = self.plan();
+        let s = self.cu_stage_layout();
+        let off = [
+            (p.tokens, s.tokens),
+            (p.positions, s.positions),
+            (p.k_cells, s.k_cells),
+            (p.v_cells, s.v_cells),
+            (p.mask, s.mask),
+            (p.out_ids, s.out_ids),
+        ]
+        .iter()
+        .find(|(at, _)| *at == a)
+        .map(|(_, o)| *o)
+        .expect("one of the step's inputs");
+        f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), off)
+    }
+
+    /// Purpose: This function returns where the host reads the logits once a
+    /// step is done.
+    pub(super) fn cu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        let s = self.cu_stage_layout();
+        f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), s.logits)
+    }
+
+    /// Purpose: This function gives a driver function's C signature, from
+    /// `cuda.h`. Handles and device addresses are pointers and `i64`s; every
+    /// function returns a `CUresult`.
+    fn cu_type(&self, name: &str) -> FunctionType<'ctx> {
+        let (i32t, i64t, ptr) = (self.i32t(), self.i64t(), self.ptrt());
+        let ps: Vec<BasicMetadataTypeEnum> = match name {
+            "cuInit" => vec![i32t.into()],
+            "cuDeviceGetByPCIBusId" => vec![ptr.into(), ptr.into()],
+            "cuDevicePrimaryCtxRetain" => vec![ptr.into(), i32t.into()],
+            "cuCtxSetCurrent" => vec![ptr.into()],
+            // The handle, 64 bytes, goes by value: on the stack, as `byval`.
+            "cuIpcOpenMemHandle_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
+            "cuModuleLoadData" => vec![ptr.into(), ptr.into()],
+            "cuModuleGetFunction" => vec![ptr.into(), ptr.into(), ptr.into()],
+            "cuMemAllocHost_v2" => vec![ptr.into(), i64t.into()],
+            "cuMemcpyHtoD_v2" => vec![i64t.into(), ptr.into(), i64t.into()],
+            "cuMemcpyDtoH_v2" => vec![ptr.into(), i64t.into(), i64t.into()],
+            "cuLaunchKernel" => {
+                let mut v: Vec<BasicMetadataTypeEnum> = vec![ptr.into()];
+                v.extend(std::iter::repeat_n(BasicMetadataTypeEnum::from(i32t), 7));
+                v.extend(std::iter::repeat_n(BasicMetadataTypeEnum::from(ptr), 3));
+                v
+            }
+            "cuGetErrorString" => vec![i32t.into(), ptr.into()],
+            "cuMemAlloc_v2" => vec![ptr.into(), i64t.into()],
+            "cuStreamCreate" => vec![ptr.into(), i32t.into()],
+            "cuStreamSynchronize" => vec![ptr.into()],
+            "cuMemcpyHtoDAsync_v2" => vec![i64t.into(), ptr.into(), i64t.into(), ptr.into()],
+            "cuMemcpyDtoHAsync_v2" => vec![ptr.into(), i64t.into(), i64t.into(), ptr.into()],
+            "cuStreamBeginCapture_v2" => vec![ptr.into(), i32t.into()],
+            "cuStreamEndCapture" => vec![ptr.into(), ptr.into()],
+            "cuGraphInstantiateWithFlags" => vec![ptr.into(), ptr.into(), i64t.into()],
+            "cuGraphLaunch" => vec![ptr.into(), ptr.into()],
+            other => panic!("inference calls no driver function named {other}"),
+        };
+        i32t.fn_type(&ps, false)
+    }
+
+    /// Purpose: This function calls a driver function through the pointer
+    /// `dlsym` gave.
+    ///
+    /// Outputs: its `CUresult`, 0 for success.
+    fn cu_call(
+        &self,
+        f: &F<'_, 'ctx>,
+        name: &str,
+        args: &[BasicMetadataValueEnum<'ctx>],
+    ) -> IntValue<'ctx> {
+        let fp = f.load_ptr(self.infer_global(&format!("jade.cu.fn.{name}"), Slot::Ptr));
+        let cs = f.b.build_indirect_call(self.cu_type(name), fp, args, "").expect("positioned");
+        if name == "cuIpcOpenMemHandle_v2" {
+            let kind = Attribute::get_named_enum_kind_id("byval");
+            let ty = self.i8t().array_type(64);
+            let attr = self.ctx.create_type_attribute(kind, inkwell::types::AnyTypeEnum::from(ty));
+            cs.add_attribute(AttributeLoc::Param(1), attr);
+        }
+        match cs.try_as_basic_value() {
+            inkwell::values::ValueKind::Basic(v) => v.into_int_value(),
+            inkwell::values::ValueKind::Instruction(_) => unreachable!("a CUresult"),
+        }
+    }
+
+    /// Purpose: This function calls a driver function and fails, naming it and
+    /// the driver's reason, when it does not succeed.
+    fn cu_check(
+        &self,
+        f: &F<'_, 'ctx>,
+        name: &str,
+        args: &[BasicMetadataValueEnum<'ctx>],
+        what: &str,
+    ) {
+        let r = self.cu_call(f, name, args);
+        f.if_(f.ne(r, f.i32(0)), |f| self.cu_fail(f, what, r));
+    }
+
+    /// Purpose: This function fails with a message and the driver's name for a
+    /// `CUresult`.
+    fn cu_fail(&self, f: &F<'_, 'ctx>, what: &str, code: IntValue<'ctx>) {
+        let text = f.var(self.cstr("no reason given"));
+        self.cu_call(f, "cuGetErrorString", &[code.into(), text.into()]);
+        let c = f.load_ptr(text);
+        let n = f.call_int(self.libc("strlen"), &[c.into()]);
+        let reason = f.call_ptr(self.str_from_fn(), &[c.into(), n.into()]);
+        let msg = f.str_cat(&[self.lit(what), reason]);
+        f.release(&Ty::Str, reason.into());
+        f.fail_str(msg);
+    }
+
+    /// Purpose: This function makes the model's context current on this
+    /// thread.
+    fn cu_current(&self, f: &F<'_, 'ctx>) {
+        let ctx = f.load_ptr(self.infer_global("jade.cu.ctx", Slot::Ptr));
+        self.cu_check(
+            f,
+            "cuCtxSetCurrent",
+            &[ctx.into()],
+            "the GPU's context could not be made current: ",
+        );
+    }
+
+    /// Purpose: This function returns the body of `__infer.map()` on an
+    /// NVIDIA GPU, called with the lock held: the driver, the lease, the record
+    /// read again, and every region opened by its IPC handle.
+    pub(super) fn cu_map_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.infer.map.body", None, &[], |f| {
+            let cx = f.cx;
+            let (i64t, i8t, ptr) = (cx.i64t(), cx.i8t(), cx.ptrt());
+            let plan = cx.plan().clone();
+            let model = &plan.model;
+            let mapped = cx.infer_global("jade.cu.mapped", Slot::Word(0));
+            f.if_(f.ne(f.load_i64(mapped), f.i64(0)), |f| f.ret_void());
+
+            // The driver, once.
+            let lib = cx.infer_global("jade.cu.lib", Slot::Ptr);
+            f.if_(f.is_null(f.load_ptr(lib)), |f| {
+                let h = f.call_ptr(cx.libc("dlopen"), &[cx.cstr("libcuda.so.1").into(), f.i32(RTLD_NOW).into()]);
+                f.fail_if(
+                    f.is_null(h),
+                    &format!(
+                        "dovata holds {model} on an NVIDIA GPU, and NVIDIA's driver library, \
+                         libcuda.so.1, could not be opened"
+                    ),
+                );
+                for name in DRIVER {
+                    let p = f.call_ptr(cx.libc("dlsym"), &[h.into(), cx.cstr(name).into()]);
+                    f.fail_if(
+                        f.is_null(p),
+                        &format!("NVIDIA's driver has no {name}; it is older than CUDA 11, which a program needs"),
+                    );
+                    f.store(cx.infer_global(&format!("jade.cu.fn.{name}"), Slot::Ptr), p);
+                }
+                f.store(lib, h);
+            });
+
+            // The lease: a file named for this process in the model's clients
+            // directory. The directory goes when dovata removes the model, so
+            // a lease that cannot be written means there is nothing to open.
+            let gone = format!(
+                "dovata no longer holds the VRAM this program was built against for {model}; add \
+                 the model to dovata again and build the program again"
+            );
+            let path = f.alloca(i8t.array_type(1024));
+            let pid = f.call_int(cx.libc("getpid"), &[]);
+            let n = f.call_int(
+                cx.libc("snprintf"),
+                &[path.into(), f.i64(1024).into(), cx.cstr("%s/%d").into(), cx.cstr(&plan.clients).into(), pid.into()],
+            );
+            f.fail_if(f.or(f.sle(n, f.i32(0)), f.sge(n, f.i32(1024))), "the model's clients directory has too long a path");
+            let flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+            let fd = f.call_int(cx.objc_fn("open"), &[path.into(), f.i32(flags).into(), f.i32(0o600).into()]);
+            f.fail_if(f.slt(fd, f.i32(0)), &gone);
+            cx.cu_write_start_time(f, fd);
+            f.call(cx.libc("close"), &[fd.into()]);
+
+            // The record, read again now that the lease is there: dovata
+            // removes a model's record before it reads the leases, so a
+            // record that still names every handle means dovata will see this
+            // lease before it frees the memory.
+            let fd = f.call_int(cx.objc_fn("open"), &[cx.cstr(&plan.record).into(), f.i32(O_RDONLY | O_CLOEXEC).into(), f.i32(0).into()]);
+            f.fail_if(f.slt(fd, f.i32(0)), &gone);
+            let buf = f.call_ptr(cx.libc("malloc"), &[f.i64(RECORD_BYTES + 1).into()]);
+            let got = f.var(f.i64(0));
+            f.while_(
+                |f| f.slt(f.load_i64(got), f.i64(RECORD_BYTES)),
+                |f, brk| {
+                    let at = f.load_i64(got);
+                    let r = f.call_int(cx.libc("read"), &[fd.into(), f.at(buf, at).into(), f.sub(f.i64(RECORD_BYTES), at).into()]);
+                    f.if_(f.sle(r, f.i64(0)), |f| f.br(brk));
+                    f.store(got, f.add(at, r));
+                },
+            );
+            f.call(cx.libc("close"), &[fd.into()]);
+            f.store(f.at(buf, f.load_i64(got)), f.i8(0));
+            let strstr = cx.ext("strstr", ptr.fn_type(&[ptr.into(), ptr.into()], false));
+            for r in &plan.regions {
+                let hex: String = r.handle.iter().map(|b| format!("{b:02x}")).collect();
+                let found = f.call_ptr(strstr, &[buf.into(), cx.cstr(&hex).into()]);
+                f.if_(f.is_null(found), |f| {
+                    f.call(cx.libc("free"), &[buf.into()]);
+                    f.fail(&gone);
+                });
+            }
+            f.call(cx.libc("free"), &[buf.into()]);
+
+            // The GPU, by the PCI bus id that names it in every process.
+            let device = plan.regions.first().map_or("", |r| r.device.as_str());
+            cx.cu_check(f, "cuInit", &[f.i32(0).into()], "NVIDIA's driver would not start: ");
+            let dev = f.var(f.i32(0));
+            cx.cu_check(
+                f,
+                "cuDeviceGetByPCIBusId",
+                &[dev.into(), cx.cstr(device).into()],
+                &format!("the GPU at {device}, where dovata holds {model}, is not one this program can reach: "),
+            );
+            let ctx = f.var(f.null());
+            let d = f.load_i32(dev);
+            cx.cu_check(f, "cuDevicePrimaryCtxRetain", &[ctx.into(), d.into()], "the GPU's context could not be made: ");
+            f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
+            cx.cu_current(f);
+
+            // Every region, by the handle dovata made for it.
+            let dptr = f.var(f.i64(0));
+            for (id, r) in plan.regions.iter().enumerate() {
+                let handle = cx.cu_handle(id, &r.handle);
+                cx.cu_check(
+                    f,
+                    "cuIpcOpenMemHandle_v2",
+                    &[dptr.into(), handle.into(), f.i32(LAZY_ENABLE_PEER_ACCESS).into()],
+                    &format!("the VRAM of {model}'s region {id} could not be opened; add the model to dovata again: "),
+                );
+                let p = f.b.build_int_to_ptr(f.load_i64(dptr), ptr, "").expect("positioned");
+                f.store(f.elem(ptr, cx.infer_regions("base"), f.i64(id as i64)), p);
+            }
+            let _ = i64t;
+            f.store(mapped, f.i64(1));
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function writes when this process started into its
+    /// lease, as dovata's own leases hold it: field 22 of `/proc/self/stat`, in
+    /// clock ticks since the machine booted. dovata frees a removed model's
+    /// VRAM once no lease's process runs, and a process id the system gives to
+    /// a later program does not have the same start time, so the lease is not
+    /// taken for it. A lease without one still holds while a process of its id
+    /// runs, so a failure to read the time leaves the file empty.
+    ///
+    /// Inputs:
+    /// - `f`: the function being written.
+    /// - `fd`: the lease, open for writing.
+    fn cu_write_start_time(&self, f: &F<'_, 'ctx>, fd: IntValue<'ctx>) {
+        let (i8t, i32t, i64t, ptr) = (self.i8t(), self.i32t(), self.i64t(), self.ptrt());
+        let buf = f.alloca(i8t.array_type(1024));
+        let stat = f.call_int(
+            self.objc_fn("open"),
+            &[
+                self.cstr("/proc/self/stat").into(),
+                f.i32(O_RDONLY | O_CLOEXEC).into(),
+                f.i32(0).into(),
+            ],
+        );
+        f.if_(f.sge(stat, f.i32(0)), |f| {
+            let n = f.call_int(self.libc("read"), &[stat.into(), buf.into(), f.i64(1023).into()]);
+            f.call(self.libc("close"), &[stat.into()]);
+            f.if_(f.sgt(n, f.i64(0)), |f| {
+                f.store(f.at(buf, n), f.i8(0));
+                // The program's name, the second field, may hold spaces and
+                // parentheses, so the fields are counted from the last `)`:
+                // the start time is the 20th after it.
+                let strrchr = self.ext("strrchr", ptr.fn_type(&[ptr.into(), i32t.into()], false));
+                let close = f.call_ptr(strrchr, &[buf.into(), f.i32(i64::from(b')')).into()]);
+                f.if_(f.not(f.is_null(close)), |f| {
+                    let sscanf = self.ext("sscanf", i32t.fn_type(&[ptr.into(), ptr.into()], true));
+                    let start = f.var(f.i64(0));
+                    let skip = "%*s ".repeat(19);
+                    let got = f.call_int(
+                        sscanf,
+                        &[
+                            f.at_c(close, 1).into(),
+                            self.cstr(&format!("{skip}%llu")).into(),
+                            start.into(),
+                        ],
+                    );
+                    f.if_(f.eq(got, f.i32(1)), |f| {
+                        let text = f.alloca(i8t.array_type(32));
+                        let len = f.call_int(
+                            self.libc("snprintf"),
+                            &[
+                                text.into(),
+                                f.i64(32).into(),
+                                self.cstr("%llu").into(),
+                                f.load_i64(start).into(),
+                            ],
+                        );
+                        let len = f.sext(len, i64t);
+                        f.call(self.libc("write"), &[fd.into(), text.into(), len.into()]);
+                    });
+                });
+            });
+        });
+    }
+
+    /// Purpose: This function returns region `id`'s IPC handle, a constant of
+    /// the program.
+    fn cu_handle(&self, id: usize, bytes: &[u8]) -> PointerValue<'ctx> {
+        let name = format!("jade.cu.handle.{id}");
+        if let Some(g) = self.module.get_global(&name) {
+            return g.as_pointer_value();
+        }
+        let vals: Vec<_> =
+            bytes.iter().map(|b| self.i8t().const_int(u64::from(*b), false)).collect();
+        let arr = self.i8t().const_array(&vals);
+        let g = self.module.add_global(arr.get_type(), None, &name);
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        g.set_alignment(8);
+        g.set_linkage(Linkage::Private);
+        g.as_pointer_value()
+    }
+
+    /// Purpose: This function returns the body of `__infer.setup()` on an
+    /// NVIDIA GPU, called with the lock held: the kernels and the staging
+    /// buffer.
+    pub(super) fn cu_setup_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.infer.setup.body", None, &[], |f| {
+            let cx = f.cx;
+            let ptr = cx.ptrt();
+            f.if_(f.ne(f.load_i64(cx.infer_ready()), f.i64(0)), |f| f.ret_void());
+            f.fail_if(
+                f.eq(f.load_i64(cx.infer_global("jade.cu.mapped", Slot::Word(0))), f.i64(0)),
+                "the model's memory was not opened before setup",
+            );
+            cx.cu_current(f);
+            let ptx = match kernels::ptx() {
+                Ok(t) => t,
+                Err(e) => {
+                    f.fail(&format!("internal compiler error: {e}"));
+                    return;
+                }
+            };
+            let module = f.var(f.null());
+            cx.cu_check(
+                f,
+                "cuModuleLoadData",
+                &[module.into(), cx.cstr(&ptx).into()],
+                "NVIDIA's driver could not load the GPU kernels: ",
+            );
+            let m = f.load_ptr(module);
+            let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
+            let func = f.var(f.null());
+            for (k, name) in KERNELS.iter().enumerate() {
+                cx.cu_check(
+                    f,
+                    "cuModuleGetFunction",
+                    &[func.into(), m.into(), cx.cstr(name).into()],
+                    &format!("the GPU kernel {name} is missing from the loaded kernels: "),
+                );
+                f.store(f.elem(ptr, fns, f.i64(k as i64)), f.load_ptr(func));
+            }
+            let stage = f.var(f.null());
+            let bytes = cx.cu_stage_layout().bytes;
+            cx.cu_check(
+                f,
+                "cuMemAllocHost_v2",
+                &[stage.into(), f.i64(bytes).into()],
+                "page-locked memory for the model's inputs could not be allocated: ",
+            );
+            f.store(cx.infer_global("jade.cu.stage", Slot::Ptr), f.load_ptr(stage));
+            let stream = f.var(f.null());
+            cx.cu_check(
+                f,
+                "cuStreamCreate",
+                &[stream.into(), f.i32(STREAM_NON_BLOCKING).into()],
+                "a stream for the model's steps could not be made: ",
+            );
+            f.store(cx.infer_global("jade.cu.stream", Slot::Ptr), f.load_ptr(stream));
+            // The cache cells in use, on the GPU, where attention reads them.
+            let cells = f.var(f.i64(0));
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[cells.into(), f.i64(256).into()],
+                "VRAM for the step's state could not be allocated: ",
+            );
+            f.store(cx.infer_global("jade.cu.cells", Slot::Word(0)), f.load_i64(cells));
+            f.store(cx.infer_ready(), f.i64(1));
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns a tensor's device address, from its
+    /// region's opened base.
+    fn cu_dev(&self, f: &F<'_, 'ctx>, a: Addr) -> IntValue<'ctx> {
+        let base = f.load_ptr(f.elem(self.ptrt(), self.infer_regions("base"), f.i64(a.region)));
+        let b = f.b.build_ptr_to_int(base, self.i64t(), "").expect("positioned");
+        f.add(b, f.i64(a.offset))
+    }
+
+    /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` on an
+    /// NVIDIA GPU: one forward step over `n` tokens, whose ids are `tokens`,
+    /// an array of ints, at positions `pos` onward.
+    ///
+    /// A step of one token, which is every token of a reply after the first,
+    /// launches the same kernels with the same parameters at every position:
+    /// the position reaches the GPU only through the inputs, and attention
+    /// reads the cells in use from VRAM. So the first such step is captured as
+    /// a CUDA graph, the inputs' copies, every kernel and the logits' copy, and
+    /// every later one replays it with one call, rather than making some 650
+    /// launches. A step of more tokens, reading a prompt, launches each kernel
+    /// itself.
+    pub(super) fn cu_step_fn(&self) -> FunctionValue<'ctx> {
+        let (ptr, i64t) = (self.ptrt(), self.i64t());
+        self.support("jade.infer.step", None, &[ptr.into(), i64t.into(), i64t.into()], |f| {
+            let cx = f.cx;
+            let p = cx.plan().clone();
+            let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
+            cx.cu_current(f);
+            cx.infer_fill_inputs(f, tokens, n, pos);
+            let s = cx.cu_stage_layout();
+            let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
+            // The cache cells that hold tokens once this step writes its own.
+            f.store(f.at_c(stage, s.cells), f.add(pos, n));
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            let graph_at = cx.infer_global("jade.cu.graph", Slot::Ptr);
+            let one = f.eq(n, f.i64(1));
+            let sync = |f: &F<'_, 'ctx>| {
+                cx.cu_check(
+                    f,
+                    "cuStreamSynchronize",
+                    &[stream.into()],
+                    "the GPU could not run the model's step: ",
+                );
+            };
+            f.if_(f.and(one, f.not(f.is_null(f.load_ptr(graph_at)))), |f| {
+                let exec = f.load_ptr(graph_at);
+                cx.cu_check(
+                    f,
+                    "cuGraphLaunch",
+                    &[exec.into(), stream.into()],
+                    "the GPU would not run the model's step: ",
+                );
+                sync(f);
+                f.ret_void();
+            });
+            // A step of one token with no graph yet is captured as it is made.
+            let capturing = f.var(f.i64(0));
+            f.if_(one, |f| {
+                cx.cu_check(
+                    f,
+                    "cuStreamBeginCapture_v2",
+                    &[stream.into(), f.i32(CAPTURE_THREAD_LOCAL).into()],
+                    "the model's step could not be recorded: ",
+                );
+                f.store(capturing, f.i64(1));
+            });
+            // Calls the driver, and on a failure ends a capture under way, so
+            // the stream is usable again, before failing.
+            let checked =
+                |f: &F<'_, 'ctx>, name: &str, args: &[BasicMetadataValueEnum<'ctx>], what: &str| {
+                    let r = cx.cu_call(f, name, args);
+                    f.if_(f.ne(r, f.i32(0)), |f| {
+                        f.if_(f.ne(f.load_i64(capturing), f.i64(0)), |f| {
+                            let g = f.var(f.null());
+                            cx.cu_call(f, "cuStreamEndCapture", &[stream.into(), g.into()]);
+                        });
+                        cx.cu_fail(f, what, r);
+                    });
+                };
+            // The inputs, up: only the rows this step fills.
+            let up = |f: &F<'_, 'ctx>,
+                      dst: IntValue<'ctx>,
+                      src: PointerValue<'ctx>,
+                      bytes: IntValue<'ctx>| {
+                checked(
+                    f,
+                    "cuMemcpyHtoDAsync_v2",
+                    &[dst.into(), src.into(), bytes.into(), stream.into()],
+                    "the model's inputs could not be copied to the GPU: ",
+                );
+            };
+            let input = |f: &F<'_, 'ctx>, a: Addr, bytes: IntValue<'ctx>| {
+                up(f, cx.cu_dev(f, a), cx.cu_input(f, a), bytes)
+            };
+            input(f, p.tokens, f.mul(n, f.i64(4)));
+            input(f, p.positions, f.mul(n, f.i64(4)));
+            input(f, p.k_cells, f.mul(n, f.i64(8)));
+            input(f, p.v_cells, f.mul(n, f.i64(8)));
+            input(f, p.mask, f.mul(n, f.i64(p.n_ctx * 2)));
+            input(f, p.out_ids, f.i64(4));
+            let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
+            up(f, cells, f.at_c(stage, s.cells), f.i64(8));
+
+            // One launch per op, in order, each with its parameters packed
+            // into one buffer.
+            let params = f.alloca(i64t.array_type(abi::WORDS as u32));
+            let size = f.var(f.i64((abi::WORDS * 8) as i64));
+            let extra = f.alloca(ptr.array_type(5));
+            let as_ptr = |f: &F<'_, 'ctx>, v: i64| {
+                f.b.build_int_to_ptr(f.i64(v), ptr, "").expect("positioned")
+            };
+            // CU_LAUNCH_PARAM_BUFFER_POINTER, the buffer, CU_LAUNCH_PARAM_BUFFER_SIZE,
+            // its size, CU_LAUNCH_PARAM_END.
+            f.store(f.at_c(extra, 0), as_ptr(f, 1));
+            f.store(f.at_c(extra, 8), params);
+            f.store(f.at_c(extra, 16), as_ptr(f, 2));
+            f.store(f.at_c(extra, 24), size);
+            f.store(f.at_c(extra, 32), f.null());
+            let table = cx.op_table();
+            let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
+            let word_at = |i: usize| (i * 8) as i64;
+            let i32t = cx.i32t();
+            f.for_range(f.i64(0), f.i64(p.ops.len() as i64), |f, op, _| {
+                let rec = f.elem(i64t, table, f.mul(op, f.i64(OP_WORDS as i64)));
+                let word = |f: &F<'_, 'ctx>, i: i64| f.load_i64(f.elem(i64t, rec, f.i64(i)));
+                for slot in 0..5usize {
+                    let b = 1 + slot as i64 * 12;
+                    // The tensor's device address, or 0 for none.
+                    let region = word(f, b);
+                    let addr = f.var(f.i64(0));
+                    f.if_(f.sge(region, f.i64(0)), |f| {
+                        let base = f.load_ptr(f.elem(ptr, cx.infer_regions("base"), region));
+                        let base = f.b.build_ptr_to_int(base, i64t, "").expect("positioned");
+                        f.store(addr, f.add(base, word(f, b + 1)));
+                    });
+                    f.store(f.at_c(params, word_at(slot)), f.load_i64(addr));
+                    // Its shape, with the real token count where the plan has
+                    // the step's.
+                    let axis = word(f, b + 11);
+                    let t = abi::tensor(slot);
+                    for d in 0..4usize {
+                        let ne = word(f, b + 2 + d as i64);
+                        let ne = f.select_int(f.eq(axis, f.i64(d as i64)), n, ne);
+                        f.store(f.at_c(params, word_at(t + d)), ne);
+                        f.store(f.at_c(params, word_at(t + 4 + d)), word(f, b + 6 + d as i64));
+                    }
+                    f.store(f.at_c(params, word_at(t + 8)), word(f, b + 10));
+                }
+                for k in 0..4usize {
+                    f.store(f.at_c(params, word_at(abi::FLOATS + k)), word(f, 61 + k as i64));
+                }
+                for k in 0..8usize {
+                    f.store(f.at_c(params, word_at(abi::INTS + k)), word(f, 65 + k as i64));
+                }
+                f.store(f.at_c(params, word_at(abi::INTS + 6)), cells);
+                let ne = |f: &F<'_, 'ctx>, slot: usize, d: usize| {
+                    f.load_i64(f.at_c(params, word_at(abi::tensor(slot) + d)))
+                };
+                let all = |f: &F<'_, 'ctx>, slot: usize| {
+                    let a = f.mul(ne(f, slot, 0), ne(f, slot, 1));
+                    f.mul(a, f.mul(ne(f, slot, 2), ne(f, slot, 3)))
+                };
+                let rule = word(f, 73);
+                let count = f.var(all(f, 4));
+                f.if_(f.eq(rule, f.i64(threads::DST_ROWS)), |f| {
+                    f.store(count, f.mul(ne(f, 4, 1), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
+                });
+                f.if_(f.eq(rule, f.i64(threads::SRC1)), |f| f.store(count, all(f, 1)));
+                f.if_(f.eq(rule, f.i64(threads::ATTENTION)), |f| {
+                    f.store(count, f.mul(ne(f, 0, 1), ne(f, 0, 2)));
+                });
+                // A mul_mat over more than one token runs as tiles.
+                let tiled = f.and(f.eq(rule, f.i64(threads::MAT)), f.sgt(ne(f, 4, 1), f.i64(1)));
+                f.if_(tiled, |f| {
+                    let tile = f.i64(threads::TILE);
+                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
+                    let cols = f.sdiv(f.add(ne(f, 4, 1), f.i64(threads::TILE - 1)), tile);
+                    f.store(count, f.mul(f.mul(rows, cols), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
+                });
+                let count = f.load_i64(count);
+                f.store(f.at_c(params, word_at(abi::INTS + 7)), count);
+                // A k_mul_mm tile and an attention head each have a block of
+                // their own; every other op packs its threads into blocks of
+                // BLOCK.
+                let attention = f.eq(rule, f.i64(threads::ATTENTION));
+                let own = f.or(tiled, attention);
+                let threads = f.mul(count, word(f, 74));
+                let blocks = f.select_int(
+                    own,
+                    count,
+                    f.sdiv(f.add(threads, f.i64(kernels::BLOCK - 1)), f.i64(kernels::BLOCK)),
+                );
+                let width = f.select_int(
+                    tiled,
+                    f.i64(kernels::MM_BLOCK),
+                    f.select_int(attention, f.i64(kernels::ATTN_BLOCK), f.i64(kernels::BLOCK)),
+                );
+                let kernel = f.select_int(tiled, f.i64(MUL_MM), word(f, 0));
+                let func = f.load_ptr(f.elem(ptr, fns, kernel));
+                f.if_(f.sgt(count, f.i64(0)), |f| {
+                    let one = f.i32(1);
+                    checked(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            func.into(),
+                            f.trunc(blocks, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.trunc(width, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                        "the GPU would not run a kernel of the model's step: ",
+                    );
+                });
+            });
+            // The logits, down.
+            let src = cx.cu_dev(f, p.logits);
+            checked(
+                f,
+                "cuMemcpyDtoHAsync_v2",
+                &[cx.cu_logits(f).into(), src.into(), f.i64(p.n_vocab * 4).into(), stream.into()],
+                "the model's logits could not be copied from the GPU: ",
+            );
+            // A captured step becomes the graph every later one replays, and
+            // runs now as that graph: capturing ran nothing.
+            f.if_(f.ne(f.load_i64(capturing), f.i64(0)), |f| {
+                let graph = f.var(f.null());
+                f.store(capturing, f.i64(0));
+                cx.cu_check(
+                    f,
+                    "cuStreamEndCapture",
+                    &[stream.into(), graph.into()],
+                    "the model's step could not be recorded: ",
+                );
+                let exec = f.var(f.null());
+                let g = f.load_ptr(graph);
+                cx.cu_check(
+                    f,
+                    "cuGraphInstantiateWithFlags",
+                    &[exec.into(), g.into(), f.i64(0).into()],
+                    "the recorded step could not be prepared to run: ",
+                );
+                let e = f.load_ptr(exec);
+                f.store(graph_at, e);
+                cx.cu_check(
+                    f,
+                    "cuGraphLaunch",
+                    &[e.into(), stream.into()],
+                    "the GPU would not run the model's step: ",
+                );
+            });
+            // Waits for the step, the logits' copy last: a kernel that failed
+            // fails it.
+            sync(f);
+            f.ret_void();
+        })
+    }
+}

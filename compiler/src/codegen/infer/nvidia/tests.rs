@@ -1,0 +1,1020 @@
+//! Each NVIDIA kernel run on this machine's GPU and checked against a
+//! reference computed on the CPU in f64, for every weight type the kernels
+//! read. The reference decodes ggml's blocks from their definitions in
+//! ggml-quants.c, written here independently of `kernels.rs`, so a kernel that
+//! reads a block wrong disagrees with it. Every test skips, saying why, on a
+//! machine without NVIDIA's driver.
+
+use std::ffi::CString;
+use std::sync::Mutex;
+
+use super::kernels::{ATTN_BLOCK, BLOCK, MM_BLOCK, abi, ptx};
+use crate::infer::plan::{KERNELS, block, threads};
+
+type R = i32;
+
+/// Purpose: This struct holds the driver, a context and the loaded kernels.
+struct Gpu {
+    _lib: libloading::Library,
+    module: *mut u8,
+    alloc: unsafe extern "C" fn(*mut u64, usize) -> R,
+    free: unsafe extern "C" fn(u64) -> R,
+    htod: unsafe extern "C" fn(u64, *const u8, usize) -> R,
+    dtoh: unsafe extern "C" fn(*mut u8, u64, usize) -> R,
+    get_fn: unsafe extern "C" fn(*mut *mut u8, *mut u8, *const u8) -> R,
+    launch: unsafe extern "C" fn(
+        *mut u8,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut u8,
+        *mut *mut u8,
+        *mut *mut u8,
+    ) -> R,
+    sync: unsafe extern "C" fn() -> R,
+    attr: unsafe extern "C" fn(*mut i32, i32, *mut u8) -> R,
+    set_current: unsafe extern "C" fn(*mut u8) -> R,
+    ctx: *mut u8,
+}
+
+// SAFETY: the tests take `GPU`'s lock around every use, and make the context
+// current on the thread that holds it.
+unsafe impl Send for Gpu {}
+
+static GPU: Mutex<Option<Option<Gpu>>> = Mutex::new(None);
+
+/// Purpose: This function runs `body` with the GPU, or says why it skips.
+fn with_gpu(body: impl FnOnce(&Gpu)) {
+    let mut g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(open());
+    }
+    match g.as_ref().unwrap() {
+        Some(gpu) => {
+            // SAFETY: the context `open` retained.
+            assert_eq!(unsafe { (gpu.set_current)(gpu.ctx) }, 0);
+            body(gpu)
+        }
+        None => eprintln!("skipped: no NVIDIA GPU and driver on this machine"),
+    }
+}
+
+/// Purpose: This function opens the driver, the first GPU and the kernels.
+fn open() -> Option<Gpu> {
+    // SAFETY: NVIDIA's driver library, called with the signatures cuda.h gives.
+    unsafe {
+        let lib = libloading::Library::new("libcuda.so.1").ok()?;
+        let init: unsafe extern "C" fn(u32) -> R = *lib.get(b"cuInit").ok()?;
+        if init(0) != 0 {
+            return None;
+        }
+        let get: unsafe extern "C" fn(*mut i32, i32) -> R = *lib.get(b"cuDeviceGet").ok()?;
+        let retain: unsafe extern "C" fn(*mut *mut u8, i32) -> R =
+            *lib.get(b"cuDevicePrimaryCtxRetain").ok()?;
+        let set_current: unsafe extern "C" fn(*mut u8) -> R = *lib.get(b"cuCtxSetCurrent").ok()?;
+        let load: unsafe extern "C" fn(*mut *mut u8, *const u8) -> R =
+            *lib.get(b"cuModuleLoadData").ok()?;
+        let mut dev = 0;
+        if get(&mut dev, 0) != 0 {
+            return None;
+        }
+        let mut ctx = std::ptr::null_mut();
+        assert_eq!(retain(&mut ctx, dev), 0);
+        assert_eq!(set_current(ctx), 0);
+        let text = CString::new(ptx().unwrap()).unwrap();
+        let mut module = std::ptr::null_mut();
+        assert_eq!(load(&mut module, text.as_ptr().cast()), 0, "the driver refused the PTX");
+        Some(Gpu {
+            module,
+            alloc: *lib.get(b"cuMemAlloc_v2").ok()?,
+            free: *lib.get(b"cuMemFree_v2").ok()?,
+            htod: *lib.get(b"cuMemcpyHtoD_v2").ok()?,
+            dtoh: *lib.get(b"cuMemcpyDtoH_v2").ok()?,
+            get_fn: *lib.get(b"cuModuleGetFunction").ok()?,
+            launch: *lib.get(b"cuLaunchKernel").ok()?,
+            sync: *lib.get(b"cuCtxSynchronize").ok()?,
+            attr: *lib.get(b"cuFuncGetAttribute").ok()?,
+            set_current,
+            ctx,
+            _lib: lib,
+        })
+    }
+}
+
+/// Purpose: This struct holds one tensor: its bytes on the host, its shape and
+/// strides as ggml gives them, and its type.
+#[derive(Clone)]
+struct T {
+    bytes: Vec<u8>,
+    ne: [i64; 4],
+    nb: [i64; 4],
+    ty: i64,
+}
+
+impl T {
+    /// A contiguous tensor of zeros.
+    fn zeros(ty: i64, ne: [i64; 4]) -> T {
+        let (blk, size) = block(ty).unwrap();
+        let row = ne[0] / blk * size;
+        let nb = [size, row, row * ne[1], row * ne[1] * ne[2]];
+        T { bytes: vec![0; (row * ne[1] * ne[2] * ne[3]) as usize], ne, nb, ty }
+    }
+    /// A contiguous f32 tensor holding `vals`.
+    fn f32s(ne: [i64; 4], vals: &[f32]) -> T {
+        let mut t = T::zeros(0, ne);
+        for (i, v) in vals.iter().enumerate() {
+            t.bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        t
+    }
+    /// A contiguous tensor holding `vals`, rounded to f16 or bf16, or f32.
+    fn floats(ty: i64, ne: [i64; 4], vals: &[f32]) -> T {
+        let mut t = T::zeros(ty, ne);
+        for (i, v) in vals.iter().enumerate() {
+            match ty {
+                0 => t.bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes()),
+                1 => t.bytes[i * 2..i * 2 + 2].copy_from_slice(&f16_bits(*v).to_le_bytes()),
+                30 => t.bytes[i * 2..i * 2 + 2]
+                    .copy_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes()),
+                _ => unreachable!(),
+            }
+        }
+        t
+    }
+    /// A contiguous i32 tensor.
+    fn i32s(ne: [i64; 4], vals: &[i32]) -> T {
+        let mut t = T::zeros(26, ne);
+        for (i, v) in vals.iter().enumerate() {
+            t.bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        t
+    }
+    /// A contiguous i64 tensor.
+    fn i64s(ne: [i64; 4], vals: &[i64]) -> T {
+        let mut t = T::zeros(27, ne);
+        for (i, v) in vals.iter().enumerate() {
+            t.bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        t
+    }
+    /// The f32, f16 or bf16 element at `i`, as f64.
+    fn get(&self, i: [i64; 4]) -> f64 {
+        let off = (0..4).map(|d| i[d] * self.nb[d]).sum::<i64>() as usize;
+        match self.ty {
+            0 => f32::from_le_bytes(self.bytes[off..off + 4].try_into().unwrap()) as f64,
+            1 => f16_val(u16::from_le_bytes(self.bytes[off..off + 2].try_into().unwrap())) as f64,
+            30 => f32::from_bits(
+                (u16::from_le_bytes(self.bytes[off..off + 2].try_into().unwrap()) as u32) << 16,
+            ) as f64,
+            _ => unreachable!(),
+        }
+    }
+    /// Row `(i1, i2, i3)` decoded, as ggml dequantizes it.
+    fn row(&self, i1: i64, i2: i64, i3: i64) -> Vec<f64> {
+        let off = (i1 * self.nb[1] + i2 * self.nb[2] + i3 * self.nb[3]) as usize;
+        let (blk, size) = block(self.ty).unwrap();
+        if blk == 1 {
+            return (0..self.ne[0]).map(|k| self.get([k, i1, i2, i3])).collect();
+        }
+        let mut out = Vec::new();
+        for b in 0..(self.ne[0] / blk) as usize {
+            let start = off + b * size as usize;
+            out.extend(dequant(self.ty, &self.bytes[start..start + size as usize]));
+        }
+        out
+    }
+}
+
+/// Purpose: This function rounds an f32 to f16's bits, to nearest even, for
+/// the normal and zero values the tests use.
+fn f16_bits(v: f32) -> u16 {
+    if v == 0.0 {
+        return 0;
+    }
+    let b = v.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+    assert!(exp < 31, "{v} is too large for an f16");
+    if exp < 1 {
+        // A subnormal: a multiple of 2^-24, rounded to nearest even.
+        let units = v.abs() as f64 / 2f64.powi(-24);
+        let mut q = units.floor();
+        let rest = units - q;
+        if rest > 0.5 || (rest == 0.5 && q % 2.0 == 1.0) {
+            q += 1.0;
+        }
+        return sign | q as u16;
+    }
+    let mant = b & 0x7F_FFFF;
+    let mut h = ((exp as u32) << 10) | (mant >> 13);
+    let rest = mant & 0x1FFF;
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
+/// Purpose: This function reads f16 bits as an f32.
+fn f16_val(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let mant = (h & 0x3FF) as f32;
+    match exp {
+        0 => sign * mant * 2f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        e => sign * (1.0 + mant / 1024.0) * 2f32.powi(e - 15),
+    }
+}
+
+/// Purpose: This function decodes one block of a quantized type, as
+/// ggml-quants.c's `dequantize_row_*` does.
+fn dequant(ty: i64, b: &[u8]) -> Vec<f64> {
+    let h = |o: usize| f16_val(u16::from_le_bytes([b[o], b[o + 1]])) as f64;
+    let scale_min = |j: usize, q: &[u8]| -> (f64, f64) {
+        if j < 4 {
+            ((q[j] & 63) as f64, (q[j + 4] & 63) as f64)
+        } else {
+            (
+                ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)) as f64,
+                ((q[j + 4] >> 4) | ((q[j] >> 6) << 4)) as f64,
+            )
+        }
+    };
+    let mut y = vec![0.0; 256];
+    match ty {
+        8 => return (0..32).map(|i| h(0) * (b[2 + i] as i8) as f64).collect(),
+        2 => {
+            let mut y = vec![0.0; 32];
+            for j in 0..16 {
+                y[j] = h(0) * ((b[2 + j] & 0xF) as f64 - 8.0);
+                y[j + 16] = h(0) * ((b[2 + j] >> 4) as f64 - 8.0);
+            }
+            return y;
+        }
+        12 | 13 => {
+            let (d, min) = (h(0), h(2));
+            let scales = &b[4..16];
+            let (qh, ql) =
+                if ty == 13 { (&b[16..48], &b[48..176]) } else { (&b[0..0], &b[16..144]) };
+            let (mut is, mut u1, mut u2) = (0, 1u8, 2u8);
+            for j in (0..256).step_by(64) {
+                let q = &ql[j / 2..j / 2 + 32];
+                let (sc, m) = scale_min(is, scales);
+                let (d1, m1) = (d * sc, min * m);
+                let (sc, m) = scale_min(is + 1, scales);
+                let (d2, m2) = (d * sc, min * m);
+                for l in 0..32 {
+                    let hi1 = if ty == 13 && qh[l] & u1 != 0 { 16.0 } else { 0.0 };
+                    let hi2 = if ty == 13 && qh[l] & u2 != 0 { 16.0 } else { 0.0 };
+                    y[j + l] = d1 * ((q[l] & 0xF) as f64 + hi1) - m1;
+                    y[j + 32 + l] = d2 * ((q[l] >> 4) as f64 + hi2) - m2;
+                }
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+        14 => {
+            let d = h(208);
+            for n in 0..2 {
+                let ql = &b[n * 64..];
+                let qh = &b[128 + n * 32..];
+                let sc = &b[192 + n * 8..];
+                for l in 0..32 {
+                    let is = l / 16;
+                    let q1 = ((ql[l] & 0xF) | ((qh[l] & 3) << 4)) as i32 - 32;
+                    let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                    let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                    let s = |k: usize| (sc[is + k] as i8) as f64;
+                    y[n * 128 + l] = d * s(0) * q1 as f64;
+                    y[n * 128 + l + 32] = d * s(2) * q2 as f64;
+                    y[n * 128 + l + 64] = d * s(4) * q3 as f64;
+                    y[n * 128 + l + 96] = d * s(6) * q4 as f64;
+                }
+            }
+        }
+        _ => unreachable!("type {ty}"),
+    }
+    y
+}
+
+/// Purpose: This struct makes random numbers, the same ones every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// A float in [-1, 1).
+    fn f(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    }
+    fn floats(&mut self, n: i64) -> Vec<f32> {
+        (0..n).map(|_| self.f()).collect()
+    }
+}
+
+/// Purpose: This function makes a random weight tensor of type `ty`: random
+/// quants, and every block's scales a small normal f16.
+fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
+    if [0, 1, 30].contains(&ty) {
+        let vals = rng.floats(ne.iter().product());
+        return T::floats(ty, ne, &vals);
+    }
+    let mut t = T::zeros(ty, ne);
+    for byte in t.bytes.iter_mut() {
+        *byte = rng.next() as u8;
+    }
+    let (_, size) = block(ty).unwrap();
+    let scales: &[usize] = match ty {
+        8 | 2 => &[0],
+        12 | 13 => &[0, 2],
+        14 => &[208],
+        _ => unreachable!(),
+    };
+    for blk in t.bytes.chunks_mut(size as usize) {
+        for &o in scales {
+            let v = 0.001 + 0.01 * (rng.f().abs());
+            blk[o..o + 2].copy_from_slice(&f16_bits(v).to_le_bytes());
+        }
+    }
+    t
+}
+
+/// Purpose: This function runs one kernel on the GPU and gives back the
+/// destination.
+///
+/// Inputs:
+/// - `kernel`: its name.
+/// - `srcs`: up to four sources, `None` for one the op does not take.
+/// - `dst`: the destination as it starts.
+/// - `floats`, `ints`: the op's parameters; the last two ints are set here.
+/// - `count`: the number of outputs; `per`: threads per output, or 0 for a
+///   `k_mul_mm` tile's block.
+/// - `cells`: the KV cells that hold tokens.
+#[allow(clippy::too_many_arguments)]
+fn run(
+    gpu: &Gpu,
+    kernel: &str,
+    srcs: [Option<&T>; 4],
+    dst: &T,
+    floats: [f32; 8],
+    ints: [i64; 6],
+    count: i64,
+    per: i64,
+    cells: i64,
+) -> T {
+    // SAFETY: device memory allocated, copied and freed here, and a kernel
+    // launched with the parameters its ABI takes.
+    unsafe {
+        let mut words = [0i64; abi::WORDS];
+        let mut bufs = Vec::new();
+        for (slot, t) in srcs.iter().map(|s| s.cloned()).chain([Some(dst.clone())]).enumerate() {
+            let Some(t) = t else { continue };
+            let mut p = 0u64;
+            assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
+            assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
+            bufs.push(p);
+            words[slot] = p as i64;
+            let b = abi::tensor(slot);
+            words[b..b + 4].copy_from_slice(&t.ne);
+            words[b + 4..b + 8].copy_from_slice(&t.nb);
+            words[b + 8] = t.ty;
+        }
+        for k in 0..4 {
+            words[abi::FLOATS + k] =
+                (floats[2 * k].to_bits() as i64) | ((floats[2 * k + 1].to_bits() as i64) << 32);
+        }
+        words[abi::INTS..abi::INTS + 6].copy_from_slice(&ints);
+        let mut at = 0u64;
+        assert_eq!((gpu.alloc)(&mut at, 8), 0);
+        assert_eq!((gpu.htod)(at, cells.to_le_bytes().as_ptr(), 8), 0);
+        bufs.push(at);
+        words[abi::INTS + 6] = at as i64;
+        words[abi::INTS + 7] = count;
+        let name = CString::new(kernel).unwrap();
+        let mut f = std::ptr::null_mut();
+        assert_eq!((gpu.get_fn)(&mut f, gpu.module, name.as_ptr().cast()), 0);
+        let (blocks, width) = match per {
+            0 => (count, MM_BLOCK),
+            -1 => (count, ATTN_BLOCK),
+            _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
+        };
+        let mut size = std::mem::size_of_val(&words);
+        let mut extra: [*mut u8; 5] = [
+            std::ptr::without_provenance_mut::<u8>(1),
+            words.as_mut_ptr().cast(),
+            std::ptr::without_provenance_mut::<u8>(2),
+            (&mut size as *mut usize).cast(),
+            std::ptr::null_mut(),
+        ];
+        let r = (gpu.launch)(
+            f,
+            blocks as u32,
+            1,
+            1,
+            width as u32,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            extra.as_mut_ptr(),
+        );
+        assert_eq!(r, 0, "launching {kernel}");
+        assert_eq!((gpu.sync)(), 0, "running {kernel}");
+        let mut out = dst.clone();
+        assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), words[4] as u64, out.bytes.len()), 0);
+        for p in bufs {
+            (gpu.free)(p);
+        }
+        out
+    }
+}
+
+/// Purpose: This function checks `got` against `want` within `tol`, scaled by
+/// `scale`, naming the first value that is off.
+fn close(what: &str, got: f64, want: f64, tol: f64) {
+    assert!(
+        (got - want).abs() <= tol,
+        "{what}: got {got}, want {want} (off by {}, allowed {tol})",
+        (got - want).abs()
+    );
+}
+
+/// The weight types, and for each a row length it allows.
+const TYPES: &[(i64, &str, i64)] = &[
+    (0, "f32", 80),
+    (1, "f16", 80),
+    (30, "bf16", 80),
+    (8, "q8_0", 96),
+    (2, "q4_0", 96),
+    (12, "q4_K", 512),
+    (13, "q5_K", 512),
+    (14, "q6_K", 512),
+];
+
+/// Purpose: This function checks `mul_mat` of each weight type against the
+/// CPU, for `n` tokens: one runs `k_mul_mat`, more run `k_mul_mm`'s tiles.
+fn check_mul_mat(n: i64) {
+    with_gpu(|gpu| {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for &(ty, name, k) in TYPES {
+            let rows = 70;
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+            let dst = T::zeros(0, [rows, n, 1, 1]);
+            let (kernel, count, per) = if n == 1 {
+                ("k_mul_mat", rows * n, threads::GROUP)
+            } else {
+                let tiles = ((rows + 31) / 32) * ((n + 31) / 32);
+                ("k_mul_mm", tiles, 0)
+            };
+            let out = run(
+                gpu,
+                kernel,
+                [Some(&w), Some(&x), None, None],
+                &dst,
+                [0.0; 8],
+                [0; 6],
+                count,
+                per,
+                0,
+            );
+            for r in 0..rows {
+                let wr = w.row(r, 0, 0);
+                for c in 0..n {
+                    let xr = x.row(c, 0, 0);
+                    let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                    let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                    let tol = mag * 1e-5 + 1e-6;
+                    close(
+                        &format!("{kernel} {name} row {r} token {c}"),
+                        out.get([r, c, 0, 0]),
+                        want,
+                        tol,
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn mul_mat_of_one_token_matches_the_cpu_for_every_weight_type() {
+    check_mul_mat(1);
+}
+
+#[test]
+fn mul_mat_of_many_tokens_matches_the_cpu_for_every_weight_type() {
+    check_mul_mat(45);
+}
+
+#[test]
+fn mul_mat_reads_f16_and_bf16_activations() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(7);
+        for xt in [1, 30] {
+            for n in [1, 3] {
+                let (k, rows) = (256, 33);
+                let w = weights(&mut rng, 12, [k, rows, 1, 1]);
+                let x = T::floats(xt, [k, n, 1, 1], &rng.floats(k * n));
+                let dst = T::zeros(0, [rows, n, 1, 1]);
+                let (kernel, count, per) =
+                    if n == 1 { ("k_mul_mat", rows, 32) } else { ("k_mul_mm", 2, 0) };
+                let out = run(
+                    gpu,
+                    kernel,
+                    [Some(&w), Some(&x), None, None],
+                    &dst,
+                    [0.0; 8],
+                    [0; 6],
+                    count,
+                    per,
+                    0,
+                );
+                for r in 0..rows {
+                    for c in 0..n {
+                        let want: f64 =
+                            w.row(r, 0, 0).iter().zip(x.row(c, 0, 0)).map(|(a, b)| a * b).sum();
+                        close(&format!("{kernel} x type {xt}"), out.get([r, c, 0, 0]), want, 1e-3);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn get_rows_decodes_every_weight_type() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(11);
+        for &(ty, name, k) in TYPES {
+            let table = weights(&mut rng, ty, [k, 9, 1, 1]);
+            let ids = [4, 0, 8, 4];
+            let rows = T::i32s([4, 1, 1, 1], &ids);
+            let dst = T::zeros(0, [k, 4, 1, 1]);
+            let out = run(
+                gpu,
+                "k_get_rows",
+                [Some(&table), Some(&rows), None, None],
+                &dst,
+                [0.0; 8],
+                [0; 6],
+                k * 4,
+                1,
+                0,
+            );
+            for (r, id) in ids.iter().enumerate() {
+                let want = table.row(*id as i64, 0, 0);
+                for (c, v) in want.iter().enumerate() {
+                    close(
+                        &format!("get_rows {name} [{c}, {r}]"),
+                        out.get([c as i64, r as i64, 0, 0]),
+                        *v,
+                        v.abs() * 1e-6 + 1e-7,
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn rms_norm_matches_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(3);
+        let (n, rows) = (1000, 5);
+        let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        let dst = T::zeros(0, [n, rows, 1, 1]);
+        let eps = 1e-6f32;
+        let out = run(
+            gpu,
+            "k_rms_norm",
+            [Some(&x), None, None, None],
+            &dst,
+            [eps, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0; 6],
+            rows,
+            32,
+            0,
+        );
+        for r in 0..rows {
+            let row = x.row(r, 0, 0);
+            let mean = row.iter().map(|v| v * v).sum::<f64>() / n as f64;
+            let scale = 1.0 / (mean + eps as f64).sqrt();
+            for (c, v) in row.iter().enumerate() {
+                close("rms_norm", out.get([c as i64, r, 0, 0]), v * scale, 1e-5);
+            }
+        }
+    });
+}
+
+#[test]
+fn rope_matches_the_cpu_in_both_modes() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(5);
+        // [head dim, heads, tokens]: positions far into a long context.
+        let (d, heads, tokens) = (128i64, 3i64, 4i64);
+        let pos = [0i32, 1, 1000, 4095];
+        let base = 1_000_000f64;
+        for mode in [0i64, 2] {
+            let x = T::f32s([d, heads, tokens, 1], &rng.floats(d * heads * tokens));
+            let p = T::i32s([tokens, 1, 1, 1], &pos);
+            let dst = T::zeros(0, [d, heads, tokens, 1]);
+            let floats = [base as f32, 1.0, 1.0, base.log2() as f32, 0.0, 0.0, 0.0, 0.0];
+            let out = run(
+                gpu,
+                "k_rope",
+                [Some(&x), Some(&p), None, None],
+                &dst,
+                floats,
+                [d, mode, 0, 0, 0, 0],
+                d * heads * tokens,
+                1,
+                0,
+            );
+            for t in 0..tokens {
+                for h in 0..heads {
+                    let row = x.row(h, t, 0);
+                    for pair in 0..d / 2 {
+                        let (a, b) =
+                            if mode == 2 { (pair, pair + d / 2) } else { (2 * pair, 2 * pair + 1) };
+                        let theta =
+                            pos[t as usize] as f64 * base.powf(-2.0 * pair as f64 / d as f64);
+                        let (s, c) = theta.sin_cos();
+                        let (x0, x1) = (row[a as usize], row[b as usize]);
+                        // f32 itself holds theta near 4095 only to about 2^-12.
+                        let tol = 2e-3;
+                        close(
+                            &format!("rope mode {mode} pos {} first", pos[t as usize]),
+                            out.get([a, h, t, 0]),
+                            x0 * c - x1 * s,
+                            tol,
+                        );
+                        close(
+                            &format!("rope mode {mode} pos {} second", pos[t as usize]),
+                            out.get([b, h, t, 0]),
+                            x0 * s + x1 * c,
+                            tol,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn flash_attention_matches_a_softmax_on_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(13);
+        // Grouped heads: four query heads share each of two KV heads.
+        let (d, tokens, heads, kv_heads, cells, used) = (128i64, 3i64, 8i64, 2i64, 64i64, 40i64);
+        let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+        let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+        let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+        // Each token sees the cells up to its own position, 37 + t.
+        let mut mask = vec![f32::NEG_INFINITY; (cells * tokens) as usize];
+        for t in 0..tokens {
+            for j in 0..=(37 + t) {
+                mask[(t * cells + j) as usize] = 0.0;
+            }
+        }
+        let m = T::floats(
+            1,
+            [cells, tokens, 1, 1],
+            &mask.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect::<Vec<_>>(),
+        );
+        // f16 minus infinity, which `floats` cannot round to.
+        let mut m = m;
+        for (i, x) in mask.iter().enumerate() {
+            if !x.is_finite() {
+                m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
+            }
+        }
+        let dst = T::zeros(0, [d, heads, tokens, 1]);
+        let scale = 1.0 / (d as f32).sqrt();
+        let floats = [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let out = run(
+            gpu,
+            "k_flash_attn",
+            [Some(&q), Some(&k), Some(&v), Some(&m)],
+            &dst,
+            floats,
+            [0; 6],
+            tokens * heads,
+            -1,
+            used,
+        );
+        for t in 0..tokens {
+            for h in 0..heads {
+                let hk = h / (heads / kv_heads);
+                let qr = q.row(t, h, 0);
+                let mut s = Vec::new();
+                for j in 0..used {
+                    if !mask[(t * cells + j) as usize].is_finite() {
+                        continue;
+                    }
+                    let kr = k.row(j, hk, 0);
+                    s.push((j, qr.iter().zip(&kr).map(|(a, b)| a * b).sum::<f64>() * scale as f64));
+                }
+                let max = s.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+                let denom: f64 = s.iter().map(|x| (x.1 - max).exp()).sum();
+                for e in 0..d {
+                    let want: f64 = s
+                        .iter()
+                        .map(|(j, x)| (x - max).exp() / denom * v.get([e, *j, hk, 0]))
+                        .sum();
+                    close(
+                        &format!("attention token {t} head {h} value {e}"),
+                        out.get([e, h, t, 0]),
+                        want,
+                        1e-4,
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn the_elementwise_ops_match_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(17);
+        let (n, rows) = (64i64, 6i64);
+        let a = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        let b = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        // A weight row broadcast over every row, as a norm's weight is.
+        let w = T::f32s([n, 1, 1, 1], &rng.floats(n));
+        let dst = T::zeros(0, [n, rows, 1, 1]);
+        let all = n * rows;
+        let mul =
+            run(gpu, "k_mul", [Some(&a), Some(&w), None, None], &dst, [0.0; 8], [0; 6], all, 1, 0);
+        let add =
+            run(gpu, "k_add", [Some(&a), Some(&b), None, None], &dst, [0.0; 8], [0; 6], all, 1, 0);
+        let glu = run(
+            gpu,
+            "k_swiglu",
+            [Some(&a), Some(&b), None, None],
+            &dst,
+            [0.0; 8],
+            [0; 6],
+            all,
+            1,
+            0,
+        );
+        let half = T::zeros(1, [n, rows, 1, 1]);
+        let cpy =
+            run(gpu, "k_cpy", [Some(&a), None, None, None], &half, [0.0; 8], [0; 6], all, 1, 0);
+        for r in 0..rows {
+            for c in 0..n {
+                let (x, y, z) = (a.get([c, r, 0, 0]), b.get([c, r, 0, 0]), w.get([c, 0, 0, 0]));
+                close("mul", mul.get([c, r, 0, 0]), x * z, 1e-6);
+                close("add", add.get([c, r, 0, 0]), x + y, 1e-6);
+                close("swiglu", glu.get([c, r, 0, 0]), x / (1.0 + (-x).exp()) * y, 1e-5);
+                close("cpy to f16", cpy.get([c, r, 0, 0]), f16_val(f16_bits(x as f32)) as f64, 0.0);
+            }
+        }
+        // set_rows: two rows written into a cache of 10 cells, at cells 7 and 2.
+        let cache = T::zeros(1, [n, 10, 1, 1]);
+        let src = T::f32s([n, 2, 1, 1], &rng.floats(n * 2));
+        let at = T::i64s([2, 1, 1, 1], &[7, 2]);
+        let out = run(
+            gpu,
+            "k_set_rows",
+            [Some(&cache), Some(&src), Some(&at), None],
+            &cache,
+            [0.0; 8],
+            [0; 6],
+            n * 2,
+            1,
+            0,
+        );
+        for c in 0..n {
+            close(
+                "set_rows cell 7",
+                out.get([c, 7, 0, 0]),
+                f16_val(f16_bits(src.get([c, 0, 0, 0]) as f32)) as f64,
+                0.0,
+            );
+            close(
+                "set_rows cell 2",
+                out.get([c, 2, 0, 0]),
+                f16_val(f16_bits(src.get([c, 1, 0, 0]) as f32)) as f64,
+                0.0,
+            );
+            close("set_rows cell 0", out.get([c, 0, 0, 0]), 0.0, 0.0);
+        }
+    });
+}
+
+/// Every kernel the plan names is one the tests above reach, so a kernel added
+/// to the plan without a check here is noticed.
+#[test]
+fn every_kernel_is_checked() {
+    let src = include_str!("tests.rs");
+    for name in KERNELS {
+        assert!(src.matches(&format!("\"{name}\"")).count() >= 1, "no check runs {name}");
+    }
+}
+
+/// Purpose: This function times a kernel: the mean of `reps` launches, after
+/// one to warm up, in microseconds.
+#[allow(clippy::too_many_arguments)]
+fn time_kernel(
+    gpu: &Gpu,
+    kernel: &str,
+    srcs: [Option<&T>; 4],
+    dst: &T,
+    count: i64,
+    per: i64,
+    reps: u32,
+) -> f64 {
+    time_kernel_cells(gpu, kernel, srcs, dst, count, per, 0, reps)
+}
+
+/// Purpose: This function times a kernel as [`time_kernel`], with `cells` KV
+/// cells in use.
+#[allow(clippy::too_many_arguments)]
+fn time_kernel_cells(
+    gpu: &Gpu,
+    kernel: &str,
+    srcs: [Option<&T>; 4],
+    dst: &T,
+    count: i64,
+    per: i64,
+    cells: i64,
+    reps: u32,
+) -> f64 {
+    // SAFETY: as `run`, launching the same kernel `reps` times.
+    unsafe {
+        let mut words = [0i64; abi::WORDS];
+        let mut bufs = Vec::new();
+        for (slot, t) in srcs.iter().map(|s| s.cloned()).chain([Some(dst.clone())]).enumerate() {
+            let Some(t) = t else { continue };
+            let mut p = 0u64;
+            assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
+            assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
+            bufs.push(p);
+            words[slot] = p as i64;
+            let b = abi::tensor(slot);
+            words[b..b + 4].copy_from_slice(&t.ne);
+            words[b + 4..b + 8].copy_from_slice(&t.nb);
+            words[b + 8] = t.ty;
+        }
+        let mut at = 0u64;
+        assert_eq!((gpu.alloc)(&mut at, 8), 0);
+        assert_eq!((gpu.htod)(at, cells.to_le_bytes().as_ptr(), 8), 0);
+        bufs.push(at);
+        words[abi::INTS + 6] = at as i64;
+        words[abi::INTS + 7] = count;
+        words[abi::FLOATS] = 0.088f32.to_bits() as i64;
+        let name = CString::new(kernel).unwrap();
+        let mut f = std::ptr::null_mut();
+        assert_eq!((gpu.get_fn)(&mut f, gpu.module, name.as_ptr().cast()), 0);
+        let (blocks, width) = match per {
+            0 => (count, MM_BLOCK),
+            -1 => (count, ATTN_BLOCK),
+            _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
+        };
+        let mut size = std::mem::size_of_val(&words);
+        let mut extra: [*mut u8; 5] = [
+            std::ptr::without_provenance_mut::<u8>(1),
+            words.as_mut_ptr().cast(),
+            std::ptr::without_provenance_mut::<u8>(2),
+            (&mut size as *mut usize).cast(),
+            std::ptr::null_mut(),
+        ];
+        let mut go = || {
+            let r = (gpu.launch)(
+                f,
+                blocks as u32,
+                1,
+                1,
+                width as u32,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                extra.as_mut_ptr(),
+            );
+            assert_eq!(r, 0);
+        };
+        go();
+        assert_eq!((gpu.sync)(), 0);
+        let start = std::time::Instant::now();
+        for _ in 0..reps {
+            go();
+        }
+        assert_eq!((gpu.sync)(), 0);
+        let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
+        for p in bufs {
+            (gpu.free)(p);
+        }
+        us
+    }
+}
+
+/// Times `mul_mat` at Qwen3 0.6B's shapes, one token and a prompt's worth.
+/// Run with `cargo test --release bench_ -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_mul_mat() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(1);
+        let shapes = [
+            (12, 1024, 1024),
+            (12, 1024, 2048),
+            (12, 1024, 3072),
+            (14, 3072, 1024),
+            (14, 1024, 151936),
+        ];
+        let mut total = 0.0;
+        for (ty, k, rows) in shapes {
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let gb = w.bytes.len() as f64 / 1e9;
+            for n in [1i64, 64] {
+                let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+                let dst = T::zeros(0, [rows, n, 1, 1]);
+                let (kernel, count, per) = if n == 1 {
+                    ("k_mul_mat", rows, threads::GROUP)
+                } else {
+                    ("k_mul_mm", ((rows + 31) / 32) * ((n + 31) / 32), 0)
+                };
+                let us = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&w), Some(&x), None, None],
+                    &dst,
+                    count,
+                    per,
+                    50,
+                );
+                if n == 1 {
+                    total += us;
+                }
+                eprintln!(
+                    "{kernel:9} type {ty:2} {k:5} x {rows:6}, {n:3} tokens: {us:9.1} us, {:6.1} GB/s",
+                    gb / (us / 1e6)
+                );
+            }
+        }
+        eprintln!("one of each, one token: {total:.0} us");
+        // What NVIDIA's compiler made of each kernel: CU_FUNC_ATTRIBUTE_NUM_REGS
+        // and CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, which is nonzero when it spills.
+        for name in KERNELS {
+            let c = CString::new(*name).unwrap();
+            let mut f = std::ptr::null_mut();
+            // SAFETY: a kernel of the loaded module, and two attributes cuda.h names.
+            let (regs, local) = unsafe {
+                assert_eq!((gpu.get_fn)(&mut f, gpu.module, c.as_ptr().cast()), 0);
+                let (mut r, mut l) = (0, 0);
+                (gpu.attr)(&mut r, 4, f);
+                (gpu.attr)(&mut l, 3, f);
+                (r, l)
+            };
+            eprintln!("{name:13} {regs:3} registers, {local:5} bytes of local memory");
+        }
+        // Attention for one token at Qwen3 0.6B's shapes, over a cache that
+        // holds 100 and 1000 tokens.
+        let (d, heads, kv_heads, cells) = (128i64, 16i64, 8i64, 4096i64);
+        let q = T::f32s([d, 1, heads, 1], &rng.floats(d * heads));
+        let kc =
+            T::floats(1, [d, cells, kv_heads, 1], &vec![0.01; (d * cells * kv_heads) as usize]);
+        let m = T::zeros(1, [cells, 1, 1, 1]);
+        let dst = T::zeros(0, [d, heads, 1, 1]);
+        for used in [100i64, 1000] {
+            let us = {
+                // SAFETY: as `time_kernel`, with the cells in use set.
+                let t = |c| {
+                    time_kernel_cells(
+                        gpu,
+                        "k_flash_attn",
+                        [Some(&q), Some(&kc), Some(&kc), Some(&m)],
+                        &dst,
+                        heads,
+                        -1,
+                        c,
+                        20,
+                    )
+                };
+                t(used)
+            };
+            eprintln!("k_flash_attn, one token, {used:4} cells: {us:7.1} us");
+        }
+        // The floor: a launch of the smallest kernel.
+        let a = T::f32s([32, 1, 1, 1], &[0.0; 32]);
+        let us = time_kernel(gpu, "k_add", [Some(&a), Some(&a), None, None], &a, 32, 1, 1000);
+        eprintln!("a launch of a trivial kernel: {us:.1} us");
+    });
+}

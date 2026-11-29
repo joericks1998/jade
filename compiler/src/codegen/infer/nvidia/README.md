@@ -1,0 +1,67 @@
+# `src/codegen/infer/nvidia/`: running a model on an NVIDIA GPU
+
+## What this subtree is
+
+This directory is the NVIDIA half of [`../`](../README.md): the kernels a program runs a model's forward step with, and the host code that opens the VRAM dovata holds and launches them. It answers the same questions `metal.rs` and `map.rs` answer on a Mac: open the model's memory, set up the GPU, run a step, and say where the logits are.
+
+```
+kernels.rs  every kernel, written as LLVM IR from Rust, optimized, and written out as PTX
+mod.rs      the driver, the lease, the VRAM opened by IPC handle, setup, and the step
+tests.rs    each kernel run on this machine's GPU and checked against the CPU
+```
+
+## Why it is built this way
+
+*The kernels go through LLVM, not CUDA C.* LLVM 18, which jade already links, has the NVPTX backend built in, so `kernels.rs` builds the kernels into a module of their own, runs LLVM's `default<O3>` pipeline over it for an `sm_86` target machine, and has the backend write PTX. A program carries that text and loads it with `cuModuleLoadData`; NVIDIA's driver compiles it for the card. So a program needs only the driver, never the CUDA toolkit, and `jade build --emit kernels` prints exactly what the program runs. `design/v2-gpu-targets.md`, decision 1, weighs this against NVRTC.
+
+*The math is `kernels.metal`'s.* Every kernel computes what its Metal twin does, op for op, so a token is the same on both GPUs up to the order a sum is added in. Where a Metal kernel loops over 32 values with `#pragma unroll`, the loop runs in Rust here, and the IR already holds the 32 copies.
+
+*`sm_86` and PTX 7.1.* Compute capability 8.6 is the RTX 3090's, and the driver compiles 8.6 PTX for any newer card, such as the RTX 2000 Ada's 8.9. PTX 7.1 is the first version that knows `sm_86`, and driver r455 and later read it.
+
+*Every kernel takes the same parameters, all eight-byte words.* The five tensors' device addresses, each tensor's shape, strides and type, then the op's floats and ints: `kernels::abi`. The step packs them into one buffer and passes it with `CU_LAUNCH_PARAM_BUFFER_POINTER`, so a kernel's parameters are registers, never a struct in memory.
+
+*A program opens the driver with `dlopen`.* It looks up each driver function once, so a program that never runs a model links nothing more, and one on a machine without the driver says so.
+
+*The lease comes before the handles.* dovata cannot free VRAM another process has open, since CUDA leaves that undefined, so `map` writes a lease in the model's clients directory, holding when the process started, then reads dovata's record again and checks it still names every handle the program was built with. dovata removes a record before it reads the leases, so either dovata sees the lease and keeps the memory, or the program sees the handles gone and opens nothing. A program built against a model dovata has since added again is refused with a message to build it again.
+
+*The inputs and logits cross PCIe once a step,* through one page-locked staging buffer: the ids, positions, cache cells and the mask's rows up, the logits down.
+
+*A step of one token replays a CUDA graph.* Every token of a reply after the first launches the same kernels with the same parameters: the position reaches the GPU only through the inputs, and attention reads the cache cells in use from VRAM rather than from a parameter. So the first such step is captured as a graph, the copies and some 650 launches for Qwen3 0.6B, and every later one is one `cuGraphLaunch`.
+
+## How the kernels are tuned
+
+What made a token fast, in the order it mattered, measured on an RTX 3090 with Qwen3 0.6B at Q4_K_M:
+
+| change | ms a token |
+|---|---|
+| a straight port of `kernels.metal` | 14 |
+| `mul_mat` reads quants 16 or 2 bytes at a time and turns them into floats without the GPU's int-to-float conversion; index math in 32 bits | 11.3 |
+| attention splits each head's cache cells among 16 warps, which then merge their softmaxes | 3.7 |
+| a step of one token replays a CUDA graph | 3.2 |
+
+- *Reading blocks whole.* A q4_K or q5_K block is 144 or 176 bytes, a multiple of 16, so in a row that starts on 16 bytes its quants load 16 bytes at a time. q8_0, q4_0 and q6_K blocks are even but not multiples of 16, so every other q6_K row starts 8 bytes off 16; theirs load two bytes at a time. `K::row_ok` checks a row's start, and a kernel reads a row that fails it one value at a time.
+- *Small integers as floats.* A quant's bits are put under 2^23's exponent and 2^23 taken away, an `or` and an add, where the GPU's conversion instruction runs at a quarter of the rate.
+- *32-bit division.* A 64-bit division is a long software routine on the GPU. Every count and index of the models these kernels run fits in 31 bits.
+- *Attention.* One warp per query head and token left a step of one token with 16 warps on the whole GPU, each walking the whole cache: 168 microseconds a layer at 100 cells, 1.6 milliseconds at 1,000. A block of 16 warps per head, each taking every 16th cell, takes 9.5 and 59.
+
+## Who uses it
+
+*Used by:* `../mod.rs`, which picks this directory's functions when the plan's GPU is `Gpu::Nvidia`, and `../../mod.rs`'s `kernels`, for `--emit kernels`.
+
+*Depends on:* `crate::infer::plan` for the op table and the kernel numbers, and at run time on NVIDIA's driver, `libcuda.so.1`, and the VRAM dovata holds.
+
+## What it does not do yet
+
+- *Tensor cores.* `k_mul_mm`, `mul_mat` over a prompt's tokens, multiplies 32 by 32 tiles in f32 on the CUDA cores, two warps a block, at 8 to 23 GB/s in `bench_mul_mat`: reading a prompt is the slowest part of a short reply.
+- *Fused ops.* A token runs some 650 kernels, most of them small: an rms_norm and the multiply after it, a rope, a copy. Fusing them would take most of what is left of a token's 3.2 ms.
+- *Picking the token on the GPU.* The step brings back all 151,936 logits, 593 KiB, and the host finds the largest.
+- *AMD.* `design/v2-gpu-targets.md`, decision 8.
+
+## Building and testing
+
+```sh
+cargo test nvidia::                                            # PTX built and loaded; every kernel checked on the GPU
+cargo test --release bench_mul_mat -- --ignored --nocapture    # kernel timings, registers and spills
+```
+
+The GPU tests skip, saying why, on a machine without NVIDIA's driver. `tests.rs` decodes every block type from ggml's definitions on its own, so a kernel that reads a block wrong disagrees with it.

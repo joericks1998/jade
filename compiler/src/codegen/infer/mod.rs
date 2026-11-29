@@ -1,20 +1,25 @@
 //! The backend half of inference: what `src/infer/prelude.jde` asks of
 //! `__infer`, written into the program from the model's plan.
 //!
-//! Four files, one job each:
+//! Four files and a directory, one job each:
 //!
 //! - *`tables.rs`*: the tokenizer's pieces, merges and added tokens, as string
 //!   constants, and the Unicode classes its splitter asks about.
 //! - *`map.rs`*: `map` opens each region of the model's memory by the name
 //!   dovata's record gave at build time and maps it.
-//! - *`metal.rs`*: `setup` builds a Metal device, compiles `kernels.metal` and
-//!   makes a pipeline per kernel; `step` runs one forward step as one command
-//!   buffer.
+//! - *`metal.rs`*: on Apple's GPU, `setup` builds a Metal device, compiles
+//!   `kernels.metal` and makes a pipeline per kernel; `step` runs one forward
+//!   step as one command buffer.
+//! - *`nvidia/`*: on an NVIDIA GPU, `map` opens the VRAM dovata holds by IPC
+//!   handle under a lease, `setup` loads the kernels, PTX that LLVM's NVPTX
+//!   backend wrote, and `step` launches them through CUDA's driver API.
 //! - *`next.rs`*: `next` gives one token of a reply per call. The prelude
 //!   calls it until a stop token or the limit, so a pipe can hand each piece
 //!   on as it comes.
 //!
-//! This file answers each `__infer` operation and holds what the four share.
+//! This file answers each `__infer` operation, picks the GPU's functions from
+//! the plan, and holds what the rest share: the input filling and the op
+//! table among them.
 //!
 //! One lock covers the model's memory and the GPU, so two tasks dereferencing
 //! prompts take turns: the KV cache holds one conversation at a time. Every
@@ -23,22 +28,33 @@
 //! the program's own code there; a conversation whose tokens another prompt
 //! displaced reads them back in at its next token.
 //!
-//! macOS on Apple Silicon only, for now; `build::compile` refuses a program that
-//! runs a model anywhere else before this directory is reached.
+//! Apple Silicon Macs and NVIDIA GPUs on x86-64 Linux only, for now;
+//! `build::model_plan` refuses a program that runs a model anywhere else
+//! before this directory is reached.
 
 mod map;
 mod metal;
 mod next;
+mod nvidia;
 mod tables;
 
 use inkwell::module::Linkage;
 use inkwell::types::{BasicTypeEnum, FunctionType};
-use inkwell::values::{BasicValueEnum, FunctionValue, PointerValue};
+use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 use super::{Cx, F};
 use crate::codegen::libcache::shared::{Slot, State};
-use crate::infer::plan::InferPlan;
+use crate::infer::plan::{Addr, Gpu, InferPlan};
 use crate::mir::{InferFn, Ty};
+
+/// Purpose: This function gives the kernels a program carries for a GPU, as
+/// text: the PTX for NVIDIA, the Metal source for Apple.
+pub(super) fn kernels_text(gpu: Gpu) -> Result<String, String> {
+    match gpu {
+        Gpu::Nvidia => nvidia::kernels::ptx(),
+        Gpu::Apple => Ok(metal::KERNELS_SOURCE.to_string()),
+    }
+}
 
 /// How many tokens a reply runs to unless `set_max_tokens` says otherwise.
 const DEFAULT_MAX_TOKENS: i64 = 256;
@@ -114,7 +130,11 @@ impl<'ctx> Cx<'ctx> {
             ),
             InferFn::Map => {
                 let fun = self.infer_locked_fn("map", None, &[], |f, _| {
-                    f.call(f.cx.infer_map_fn(), &[]);
+                    let body = match f.cx.plan().gpu {
+                        Gpu::Apple => f.cx.infer_map_fn(),
+                        Gpu::Nvidia => f.cx.cu_map_fn(),
+                    };
+                    f.call(body, &[]);
                     f.ret_void();
                 });
                 f.call(fun, &[]);
@@ -122,9 +142,16 @@ impl<'ctx> Cx<'ctx> {
             }
             InferFn::Setup => {
                 let fun = self.infer_locked_fn("setup", None, &[], |f, _| {
-                    let pool = f.call_ptr(f.cx.objc_fn("objc_autoreleasePoolPush"), &[]);
-                    f.call(f.cx.infer_setup_fn(), &[]);
-                    f.call(f.cx.objc_fn("objc_autoreleasePoolPop"), &[pool.into()]);
+                    match f.cx.plan().gpu {
+                        Gpu::Apple => {
+                            let pool = f.call_ptr(f.cx.objc_fn("objc_autoreleasePoolPush"), &[]);
+                            f.call(f.cx.infer_setup_fn(), &[]);
+                            f.call(f.cx.objc_fn("objc_autoreleasePoolPop"), &[pool.into()]);
+                        }
+                        Gpu::Nvidia => {
+                            f.call(f.cx.cu_setup_fn(), &[]);
+                        }
+                    }
                     f.ret_void();
                 });
                 f.call(fun, args);
@@ -151,6 +178,101 @@ impl<'ctx> Cx<'ctx> {
             }
         };
         (v, t)
+    }
+
+    /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` for
+    /// the plan's GPU: one forward step over `n` tokens at positions `pos`
+    /// onward, which leaves the logits where [`Cx::gpu_logits`] reads them.
+    fn gpu_step_fn(&self) -> FunctionValue<'ctx> {
+        match self.plan().gpu {
+            Gpu::Apple => self.infer_step_fn(),
+            Gpu::Nvidia => self.cu_step_fn(),
+        }
+    }
+
+    /// Purpose: This function returns where the step writes input `a` on the
+    /// host: the model's memory itself on Apple's GPU, which shares it with the
+    /// CPU, and a staging buffer the step copies up on NVIDIA's.
+    fn gpu_input(&self, f: &F<'_, 'ctx>, a: Addr) -> PointerValue<'ctx> {
+        match self.plan().gpu {
+            Gpu::Apple => self.host_addr(f, a),
+            Gpu::Nvidia => self.cu_input(f, a),
+        }
+    }
+
+    /// Purpose: This function returns where the host reads the last step's
+    /// logits.
+    fn gpu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        match self.plan().gpu {
+            Gpu::Apple => self.host_addr(f, self.plan().logits),
+            Gpu::Nvidia => self.cu_logits(f),
+        }
+    }
+
+    /// Purpose: This function fills a step's inputs, on every GPU: the ids,
+    /// the positions, the cache cell each token writes, a mask that lets each
+    /// token see itself and what came before it, and the row whose logits come
+    /// back.
+    ///
+    /// Inputs:
+    /// - `f`: the step being written.
+    /// - `tokens`: the ids, an array of ints.
+    /// - `n`: how many.
+    /// - `pos`: the first one's position.
+    fn infer_fill_inputs(
+        &self,
+        f: &F<'_, 'ctx>,
+        tokens: PointerValue<'ctx>,
+        n: IntValue<'ctx>,
+        pos: IntValue<'ctx>,
+    ) {
+        let p = self.plan().clone();
+        let (i64t, i32t, i16t) = (self.i64t(), self.i32t(), self.ctx.i16_type());
+        let (tp, pp, kp, vp) = (
+            self.gpu_input(f, p.tokens),
+            self.gpu_input(f, p.positions),
+            self.gpu_input(f, p.k_cells),
+            self.gpu_input(f, p.v_cells),
+        );
+        let mp = self.gpu_input(f, p.mask);
+        f.for_range(f.i64(0), n, |f, k, _| {
+            let id = f.load_i64(f.elem(i64t, tokens, k));
+            f.store(f.elem(i32t, tp, k), f.trunc(id, i32t));
+            let at = f.add(pos, k);
+            f.store(f.elem(i32t, pp, k), f.trunc(at, i32t));
+            f.store(f.elem(i64t, kp, k), at);
+            f.store(f.elem(i64t, vp, k), at);
+            let row = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
+            f.for_range(f.i64(0), f.i64(p.n_ctx), |f, j, _| {
+                let seen = f.sle(j, at);
+                // f16 zero, or f16 minus infinity.
+                let bits = f.select_int(seen, i16t.const_zero(), i16t.const_int(0xFC00, false));
+                f.store(f.elem(i16t, row, j), bits);
+            });
+        });
+        let oi = self.gpu_input(f, p.out_ids);
+        f.store(oi, f.trunc(f.sub(n, f.i64(1)), i32t));
+    }
+
+    /// Purpose: This function returns the op table, a constant array of
+    /// [`OP_WORDS`] words per op.
+    fn op_table(&self) -> PointerValue<'ctx> {
+        if let Some(g) = self.module.get_global("jade.infer.ops") {
+            return g.as_pointer_value();
+        }
+        let vals: Vec<_> = self
+            .plan()
+            .ops
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(|w| self.i64t().const_int(*w as u64, true))
+            .collect();
+        let arr = self.i64t().const_array(&vals);
+        let g = self.module.add_global(arr.get_type(), None, "jade.infer.ops");
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        g.set_linkage(Linkage::Private);
+        g.as_pointer_value()
     }
 
     /// Purpose: This function gives the plan of the model the program runs.

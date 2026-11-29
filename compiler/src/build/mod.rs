@@ -45,6 +45,9 @@ pub enum Emit {
     Mir,
     /// The assembly LLVM writes for this machine, optimized as a binary is.
     Asm,
+    /// The GPU kernels a program that runs a model carries: PTX for an
+    /// NVIDIA GPU, optimized, or the Metal source on a Mac.
+    Kernels,
 }
 
 /// What `compile` produces besides the artifact.
@@ -146,8 +149,8 @@ pub fn would_build(program: &Program, source_path: Option<&Path>) -> Result<(), 
 /// - `emit`: what to produce.
 /// - `lib_cache`: where compiled std library instances are kept and reused,
 ///   `crate::codegen::default_lib_cache()` for `jade build`; `None` compiles
-///   the library with the program every time. `--emit ir`, `--emit mir` and
-///   `--emit asm` never use it.
+///   the library with the program every time. `--emit ir`, `--emit mir`,
+///   `--emit asm` and `--emit kernels` never use it.
 ///
 /// Outputs: the IR, MIR or assembly text when asked for it, or the first
 /// error.
@@ -167,6 +170,7 @@ pub fn compile(
         Emit::Mir => Ok(CompileOutcome { text: Some(mir.to_string()) }),
         Emit::Ir => Ok(CompileOutcome { text: Some(crate::codegen::ir(&mir)?) }),
         Emit::Asm => Ok(CompileOutcome { text: Some(crate::codegen::asm(&mir)?) }),
+        Emit::Kernels => Ok(CompileOutcome { text: Some(crate::codegen::kernels(&mir)?) }),
         Emit::Binary => {
             binary(&mir, output_path, lib_cache)?;
             Ok(CompileOutcome { text: None })
@@ -221,9 +225,12 @@ pub fn binary(
 /// Outputs: the plan, or a message: the machine cannot run a model yet, dovata
 /// is not running, or its plan describes what the kernels cannot run.
 fn model_plan(source_path: Option<&Path>) -> Result<crate::infer::plan::InferPlan, String> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    use crate::infer::plan::Gpu;
+    let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let linux = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    if !apple && !linux {
         return Err("this program dereferences a prompt, and prompts compile for Apple \
-                    Silicon Macs only so far; Linux and CUDA come next"
+                    Silicon Macs and for NVIDIA GPUs on x86-64 Linux only so far"
             .to_string());
     }
     let name = source_path
@@ -232,7 +239,19 @@ fn model_plan(source_path: Option<&Path>) -> Result<crate::infer::plan::InferPla
         .and_then(|root| crate::project::load_project(&root).ok())
         .and_then(|m| m.model)
         .and_then(|m| m.name);
-    crate::infer::plan::from_dovata(name.as_deref())
+    let plan = crate::infer::plan::from_dovata(name.as_deref())?;
+    match plan.gpu {
+        Gpu::Apple if !apple => Err(format!(
+            "dovata holds {} in host memory, and on Linux a program runs a model on an NVIDIA \
+             GPU only; add it to dovata without --cpu to hold it in VRAM",
+            plan.model
+        )),
+        Gpu::Nvidia if !linux => Err(format!(
+            "dovata holds {} in VRAM on an NVIDIA GPU, which a program runs on Linux only",
+            plan.model
+        )),
+        _ => Ok(plan),
+    }
 }
 
 /// Compile `program` to `out`.

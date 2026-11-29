@@ -16,7 +16,7 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let p = cx.plan().clone();
             let f32t = cx.ctx.f32_type();
-            let logits = cx.host_addr(f, p.logits);
+            let logits = cx.gpu_logits(f);
             let best = f.var(f32t.const_float(f64::NEG_INFINITY));
             let at = f.var(f.i64(0));
             f.for_range(f.i64(0), f.i64(p.n_vocab), |f, i, _| {
@@ -80,7 +80,7 @@ impl<'ctx> Cx<'ctx> {
                     let left = f.sub(n, at);
                     let cnt = f.select_int(f.sgt(left, f.i64(p.n_tokens)), f.i64(p.n_tokens), left);
                     let first = f.elem(i64t, data, at);
-                    f.call(cx.infer_step_fn(), &[first.into(), cnt.into(), at.into()]);
+                    f.call(cx.gpu_step_fn(), &[first.into(), cnt.into(), at.into()]);
                     f.if_(f.err_pending(), |f| f.ret(f.i64(0)));
                     f.store(pos, f.add(at, cnt));
                 },

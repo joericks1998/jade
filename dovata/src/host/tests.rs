@@ -163,7 +163,9 @@ fn the_process_starts_empty_and_a_program_maps_a_model_added_to_it()
     // program compiled against `dovata plan` maps it.
     let gguf = crate::load::Model::open(&r.model).unwrap();
     let layout = crate::layout::for_model(&gguf, None).unwrap();
-    let target = crate::machine::current().unwrap().target(false);
+    // On an NVIDIA machine the process holds the fixture in host memory, as `opts`
+    // asks, so the plan to compare with is the CPU's.
+    let target = crate::machine::current().unwrap().target(opts("x").cpu);
     let definition = std::fs::read_to_string(r.model.with_file_name("tokenizer.json")).unwrap();
     let tokenizer = crate::tokenize::describe(&gguf, definition).unwrap();
     let direct = crate::memplan::plan(&gguf, &layout, &opts("x").step, &target, Some(&tokenizer)).unwrap();

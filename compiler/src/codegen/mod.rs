@@ -675,6 +675,25 @@ pub fn asm(prog: &mir::Program) -> Result<String, String> {
     Ok(String::from_utf8_lossy(text.as_slice()).into_owned())
 }
 
+/// Purpose: This function gives the GPU kernels a program that runs a model
+/// carries, for `--emit kernels`: PTX on an NVIDIA GPU, which LLVM's NVPTX
+/// backend wrote after the `default<O3>` pipeline and NVIDIA's driver compiles
+/// for the card when the program loads it; and the Metal source on a Mac, the
+/// most Apple's GPU shows.
+///
+/// Inputs:
+/// - `prog`: the program, with its model's plan.
+///
+/// Outputs: the kernels' text, or why there is none.
+pub fn kernels(prog: &mir::Program) -> Result<String, String> {
+    match &prog.infer {
+        None => Err("this program dereferences no prompt, so it runs no model and carries no GPU \
+                     kernels"
+            .to_string()),
+        Some(plan) => infer::kernels_text(plan.gpu),
+    }
+}
+
 /// Purpose: This struct holds the object files one build wrote, for the
 /// linker.
 #[derive(Debug)]
