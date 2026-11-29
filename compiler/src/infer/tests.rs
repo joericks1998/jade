@@ -15,13 +15,19 @@ use std::process::Command;
 /// Outputs: the model file dovata holds, or `None` after printing why the
 /// checks are skipped.
 fn model_file() -> Option<PathBuf> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        eprintln!("skipped: inference runs on Apple Silicon only so far");
+    let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let nvidia = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    if !apple && !nvidia {
+        eprintln!(
+            "skipped: inference runs on Apple Silicon and on NVIDIA GPUs on Linux only so far"
+        );
         return None;
     }
     for tool in ["llama-tokenize", "llama-simple"] {
         if Command::new(tool).arg("--help").output().is_err() {
-            eprintln!("skipped: {tool} is not installed (brew install llama.cpp)");
+            eprintln!(
+                "skipped: {tool} is not installed (brew install llama.cpp, or a build of llama.cpp on PATH)"
+            );
             return None;
         }
     }

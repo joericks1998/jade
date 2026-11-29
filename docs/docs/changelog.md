@@ -4,6 +4,15 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.15
+
+*A program runs its model on an NVIDIA GPU.* On x86-64 Linux, a program that dereferences a prompt runs a model dovata 3.2.3 holds in VRAM. Tried on an RTX 3090 with Qwen3 0.6B and SmolLM2 360M.
+
+- *The kernels are PTX, built by jade.* LLVM's NVPTX backend writes every kernel after LLVM's `default<O3>` pipeline, for compute capability 8.6, and NVIDIA's driver compiles it for the card when the program loads it. A program needs the driver, not the CUDA toolkit.
+- *`jade build --emit kernels`* prints the kernels a program carries: PTX on NVIDIA, the Metal source on a Mac. The [CLI page](cli#reading-the-gpu-kernels) shows an example.
+- *A program holds a lease on the VRAM it opens,* with its start time, and reads dovata's record again before it opens a handle, so dovata never frees memory under it. A program built against a model dovata has since added again stops and says to build it again.
+- *About 3.2 ms a token* for Qwen3 0.6B at Q4_K_M on an RTX 3090: attention splits each head's cache among 16 warps, and every token after the first replays one CUDA graph rather than some 650 launches.
+
 ## v2.0.14
 
 *jade reads dovata's records of a model held in VRAM.* dovata 3.2.3, its release beside this one, holds a model in an NVIDIA GPU's memory, and its record names each region by an IPC handle rather than a shared memory name. A program that dereferences a prompt still runs on Apple's GPU only, so building one against a model in VRAM stops with a message that says so and suggests adding the model with `--cpu`. Use jade 2.0.14 with dovata 3.2.3; the record's format changed, and each refuses the other's older one.

@@ -336,9 +336,11 @@ its files were read once, to copy the weights in.
 - *What happens to a program holding VRAM when dovata exits,* by SIGTERM or a crash, is
   not in NVIDIA's documentation. A stop request waits for such programs; a test on an
   NVIDIA machine should find out what the driver does.
-- *Leases from compiled Jade programs.* A program the compiler builds writes `<pid>`
-  with no start time, and only on a Mac so far; its NVIDIA support code is to write a
-  lease and read the record again the way `map` does.
+- *Removing a compiled Jade program's lease.* A program the compiler builds writes
+  `<pid>`: with no start time on a Mac, where the lease only lists it in `status`, and
+  with its start time on an NVIDIA GPU, where it writes the lease and reads the record
+  again the way `map` does before it opens a handle. Neither removes the file when it
+  exits, so `status` lists the program as exited until the model is removed.
 - *The program's own CUDA context.* Each program that opens VRAM makes a context on the
   GPU, which takes VRAM of its own; dovata leaves nothing aside for it yet. `map` makes
   the GPU's primary context current on the calling thread and leaves it so, and a

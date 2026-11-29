@@ -105,6 +105,22 @@ pub struct RegionOpen {
     pub file_bytes: i64,
     pub modified_sec: i64,
     pub modified_nsec: i64,
+    /// For VRAM on an NVIDIA GPU: the GPU's PCI bus id, and the 64-byte IPC
+    /// handle dovata made for the region, which the program opens with
+    /// `cuIpcOpenMemHandle`. Empty for host memory.
+    pub device: String,
+    pub handle: Vec<u8>,
+}
+
+/// Purpose: This enum names the GPU a program runs its model on, read from
+/// where dovata holds the model's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gpu {
+    /// Apple's GPU, over shared memory and the model's files, through Metal.
+    Apple,
+    /// An NVIDIA GPU, over VRAM dovata shares by IPC handle, through CUDA's
+    /// driver API.
+    Nvidia,
 }
 
 /// Purpose: This struct holds everything about a model the backend writes into
@@ -113,6 +129,12 @@ pub struct RegionOpen {
 pub struct InferPlan {
     /// The model's name in the dovata process.
     pub model: String,
+    /// The GPU the model's memory is on, and so the kernels the program runs.
+    pub gpu: Gpu,
+    /// dovata's record of the model, which a program on an NVIDIA GPU reads
+    /// again after writing its lease, to see that dovata still holds the VRAM
+    /// it was built against.
+    pub record: String,
     /// Every region the program maps, in id order. The shared memory names
     /// include the plan's table hash, so a program compiled against another
     /// plan finds no memory to map rather than memory its offsets do not fit.
@@ -264,6 +286,20 @@ fn int(params: &BTreeMap<String, Param>, key: &str) -> i64 {
     }
 }
 
+/// Purpose: This function reads an IPC handle from the 128 hex digits dovata
+/// writes.
+///
+/// Inputs:
+/// - `text`: the digits.
+///
+/// Outputs: the handle's 64 bytes, or `None` for anything else.
+fn hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() != 128 || !text.is_ascii() {
+        return None;
+    }
+    (0..64).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
 /// Purpose: This function says where each region of a model's memory is, from
 /// dovata's record of it.
 ///
@@ -302,6 +338,8 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     file_bytes: f.bytes as i64,
                     modified_sec: f.modified_sec,
                     modified_nsec: f.modified_nsec,
+                    device: String::new(),
+                    handle: Vec::new(),
                 }
             }
             Open::Shared { name } => RegionOpen {
@@ -313,17 +351,27 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 file_bytes: 0,
                 modified_sec: 0,
                 modified_nsec: 0,
+                device: String::new(),
+                handle: Vec::new(),
             },
-            // dovata holds the model on an NVIDIA GPU, and the kernels for one come
-            // later, per design/v2-gpu-targets.md.
-            Open::Vram { .. } => {
-                return Err(format!(
-                    "dovata holds {} in VRAM on an NVIDIA GPU, and jade runs models on Apple's \
-                     GPU only so far; add the model to dovata with --cpu to hold it in host \
-                     memory",
-                    held.name
-                ));
-            }
+            // VRAM dovata shares by IPC handle, which the program opens itself.
+            Open::Vram { device, handle } => RegionOpen {
+                name: format!("VRAM region {i} on the GPU at {device}"),
+                shared: false,
+                offset: r.offset as i64,
+                bytes: r.bytes as i64,
+                writable: r.writable,
+                file_bytes: 0,
+                modified_sec: 0,
+                modified_nsec: 0,
+                device: device.clone(),
+                handle: hex(handle).ok_or_else(|| {
+                    format!(
+                        "region {i} of {} carries no IPC handle dovata wrote; {again}",
+                        held.name
+                    )
+                })?,
+            },
         };
         out.push(open);
     }
@@ -355,6 +403,25 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let entries: HashMap<&str, &AddressEntry> =
         plan.entries.iter().map(|e| (e.tensor.as_str(), e)).collect();
     let regions = regions(held, plan).map_err(fail)?;
+    let vram = regions.iter().filter(|r| !r.handle.is_empty()).count();
+    let gpu = match vram {
+        0 => Gpu::Apple,
+        n if n == regions.len() => Gpu::Nvidia,
+        _ => {
+            return Err(fail(
+                "dovata holds part of it in VRAM and part in host memory, and a program runs a \
+                 model on one GPU's memory; add it to dovata again"
+                    .into(),
+            ));
+        }
+    };
+    // The record sits beside the clients directory, as dovata's run directory lays
+    // them out: models/<name>/model and models/<name>/clients.
+    let record = clients
+        .parent()
+        .map(|d| d.join("model"))
+        .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
+        .ok_or_else(|| fail(format!("{} is not a path a program can carry", clients.display())))?;
     let clients = clients
         .to_str()
         .filter(|t| !t.contains('\0'))
@@ -460,6 +527,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                 f[0] = p("freq_base") as f32;
                 f[1] = p("freq_scale") as f32;
                 f[2] = p("attn_factor") as f32;
+                // The NVIDIA kernel raises the base to a power with the GPU's
+                // `ex2`, so it takes the base's logarithm, worked out here in
+                // double precision. Metal reads `pow` and ignores it.
+                f[3] = p("freq_base").log2() as f32;
                 ints[0] = int(params, "n_dims");
                 ints[1] = int(params, "mode");
                 if ints[1] != 0 && ints[1] != 2 {
@@ -543,6 +614,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let tok = read_tokenizer(model, plan)?;
     Ok(InferPlan {
         model: model.to_string(),
+        gpu,
+        record,
         regions,
         clients,
         n_tokens,

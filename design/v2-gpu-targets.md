@@ -1,6 +1,11 @@
 # One folder per GPU
 
-Status: proposed 2026-11-15, for review. Nothing here is built. Joe asked for Apple,
+Status: proposed 2026-11-15. Steps 2 to 4 of the order of the work are built, and
+NVIDIA runs: dovata 3.2.3 holds a model in VRAM, and the compiler's `codegen/infer/nvidia/`
+builds the kernels through NVPTX, opens the VRAM under a lease and runs the step, tested
+on the RTX 3090 with Qwen3 0.6B and SmolLM2 360M. The split of step 1 is not done:
+`metal.rs` and `map.rs` stay where they are, `nvidia/` sits beside them, and `mod.rs`
+picks between them by the plan's `gpu`. Joe asked for Apple,
 NVIDIA and AMD GPUs to each get their own folder and their own implementation, and for a
 design first. The product machine has an RTX 2000 Ada, 16 GB, and the demo and test
 machine an RTX 3090, 24 GB, both on Linux; there is no AMD machine yet. The decisions

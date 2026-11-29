@@ -56,6 +56,7 @@ Every module the file `use`s is compiled into the same artifact, so a program ca
 | `--emit ir` | Print the LLVM IR, before optimization, to stdout instead of producing a binary. |
 | `--emit mir` | Print MIR, the typed middle layer the compiler lowers to LLVM, to stdout instead of producing a binary. |
 | `--emit asm` | Print the assembly for the machine `jade` runs on to stdout instead of producing a binary. |
+| `--emit kernels` | Print the GPU kernels a program that dereferences a prompt carries to stdout instead of producing a binary: PTX on an NVIDIA GPU, and the Metal source on a Mac. |
 
 ### Reading the assembly
 
@@ -85,6 +86,22 @@ jade build fib.jde --emit asm | grep -A12 'fib(int)":'
 ```
 
 A function the optimizer inlined has no label of its own; its code is inside its caller. The output holds the whole program in one module, the standard library included, as `--emit ir` does. A normal build keeps the library's larger functions in their own cached objects, so a library function inlined here can be a call in the binary.
+
+### Reading the GPU kernels
+
+A program that dereferences a prompt carries the kernels its model runs on the GPU, and `--emit kernels` prints them. On an NVIDIA GPU they are PTX, NVIDIA's virtual instruction set: LLVM optimizes them and writes them for compute capability 8.6, and NVIDIA's driver compiles them for the card the program runs on. The program needs only the driver, not the CUDA toolkit. On a Mac they are the Metal source, which Metal compiles when the program runs, since Apple publishes no instruction set for its GPUs.
+
+```bash
+jade build app.jde --emit kernels | grep '.entry'
+```
+
+```
+.visible .entry k_get_rows(
+.visible .entry k_rms_norm(
+...
+```
+
+The kernels are the same for every program, so a program that dereferences no prompt has none, and `--emit kernels` says so. Building it still needs the dovata process running and holding a model, since the model's memory decides which GPU's kernels the program carries.
 
 :::note
 Code generation and linking are part of the `jade` binary. Building the toolchain from source needs LLVM 18 installed, found through `LLVM_SYS_180_PREFIX`. Running a released binary needs nothing.
