@@ -44,6 +44,7 @@ jade build program.jde
 jade build program.jde --output mybin
 jade build program.jde --emit ir
 jade build program.jde --emit asm > program.s
+jade build program.jde -e kernels
 ```
 
 Every module the file `use`s is compiled into the same artifact, so a program can span as many files as you like. A Jade package is shared as source rather than built on its own; see [Packages](packages#jade-source-packages).
@@ -53,10 +54,10 @@ Every module the file `use`s is compiled into the same artifact, so a program ca
 | Flag | Description |
 |------|-------------|
 | `-o`, `--output <PATH>` | Output binary path. Defaults to the input filename without extension. |
-| `--emit ir` | Print the LLVM IR, before optimization, to stdout instead of producing a binary. |
-| `--emit mir` | Print MIR, the typed middle layer the compiler lowers to LLVM, to stdout instead of producing a binary. |
-| `--emit asm` | Print the assembly for the machine `jade` runs on to stdout instead of producing a binary. |
-| `--emit kernels` | Print the GPU kernels a program that dereferences a prompt carries to stdout instead of producing a binary: PTX on an NVIDIA GPU, and the Metal source on a Mac. |
+| `-e`, `--emit ir` | Print the LLVM IR, before optimization, to stdout instead of producing a binary. |
+| `-e`, `--emit mir` | Print MIR, the typed middle layer the compiler lowers to LLVM, to stdout instead of producing a binary. |
+| `-e`, `--emit asm` | Print the assembly for the machine `jade` runs on to stdout instead of producing a binary. |
+| `-e`, `--emit kernels` | Print the GPU kernels a program that dereferences a prompt carries to stdout instead of producing a binary: PTX on an NVIDIA GPU, and the Metal source on a Mac. |
 
 ### Reading the assembly
 

@@ -4,6 +4,10 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.16
+
+*`-e` is short for `--emit`.* `jade build app.jde -e kernels`, `-e ir`, `-e mir` and `-e asm` print what `--emit` does.
+
 ## v2.0.15
 
 *A program runs its model on an NVIDIA GPU.* On x86-64 Linux, a program that dereferences a prompt runs a model dovata 3.2.3 holds in VRAM. Tried on an RTX 3090 with Qwen3 0.6B and SmolLM2 360M.

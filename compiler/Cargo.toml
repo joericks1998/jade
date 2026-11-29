@@ -1,6 +1,6 @@
 [package]
 name = "jade"
-version = "2.0.15"
+version = "2.0.16"
 edition = "2024"
 description = "A language for LLMs"
 license = "MIT"
