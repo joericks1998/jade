@@ -466,10 +466,15 @@ fn process_file(
                     load_library(reg, lib)?;
                     // A program reaches the public functions; another library
                     // module reaches the private ones too.
-                    let from_library = self_id.is_some_and(|id| crate::stdlib::by_id(id).is_some());
+                    // The inference prelude raises `dovata::kv`'s signals through
+                    // its private functions, as a library module would.
+                    let from_library = self_id.is_some_and(|id| {
+                        crate::stdlib::by_id(id).is_some()
+                            || id == crate::infer::rewrite::PRELUDE_ID
+                    });
                     let names = match reg.library_values.get(&lib.id()) {
                         Some(all) if from_library => all.clone(),
-                        _ => lib.public_fns().iter().cloned().collect(),
+                        _ => lib.public_names().iter().cloned().collect(),
                     };
                     aliases.insert(lib.name.to_string(), (lib.id(), names, HashSet::new()));
                     continue;
@@ -518,7 +523,7 @@ fn process_file(
                         if !lib.has_fn(n) {
                             return Err(ResolveError::Program(
                                 JadeError::UnknownPackageFn {
-                                    package: format!("std::{}", lib.name),
+                                    package: format!("{}::{}", lib.root, lib.name),
                                     name: n.clone(),
                                     available: lib.public_fns().to_vec(),
                                     span,

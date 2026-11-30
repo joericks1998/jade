@@ -175,8 +175,11 @@ dovata plan <model> [--quant TYPE] [--allow-requantize] [--layout FILE] [--token
 
 The model is a GGUF file, or a Hugging Face link to a repo or to one file in it. The
 machine is this one, as `dovata machine target` shows it, unless `--target` and
-`--memory` describe another. The step defaults to llama.cpp's: a KV cache of 4096
-tokens in f16, 512 tokens per step, and logits for one of them.
+`--memory` describe another. The step defaults to 512 tokens per step, logits for one
+of them, and an f16 KV cache as long as the model was trained for, its
+`<arch>.context_length`, or as long as fits when that does not: on CUDA, the VRAM the
+weights leave. `--ctx N` caps it below that, and a note says when the cache is shorter
+than asked for.
 
 ```text
 $ dovata plan https://huggingface.co/unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M

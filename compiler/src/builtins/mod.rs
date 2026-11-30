@@ -152,7 +152,7 @@ pub fn std_functions(global_name: &str) -> Option<(String, Vec<String>)> {
         ));
     }
     let lib = crate::stdlib::by_name(global_name)?;
-    Some((format!("std::{}", lib.name), lib.public_fns().to_vec()))
+    Some((format!("{}::{}", lib.root, lib.name), lib.public_names().to_vec()))
 }
 
 /// Every global a program has without an import.

@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::gguf::write::Writer;
 use crate::gguf::Value;
 use crate::layout::BindOptions;
+use super::Holds;
 use crate::load::KvType;
 use crate::memplan::{Role, Source};
 use crate::target::{RegionKind, Target};
@@ -153,7 +154,12 @@ fn the_process_starts_empty_and_a_program_maps_a_model_added_to_it()
     assert!(m.files[0].resident_bytes > 0, "the model was read into memory: {:?}", m.files[0]);
     assert!(m.regions.iter().any(|x| x.kind == RegionKind::Mmap) && m.allocated().count() >= 1, "{:?}", m.regions);
     for a in m.allocated() {
-        assert_eq!(a.resident_bytes, a.bytes, "an allocated region is touched while loading: {a:?}");
+        if a.holds.iter().all(|h| matches!(h, Holds::KvCache | Holds::State)) {
+            // The cache takes memory as a conversation fills it, not when it is loaded.
+            assert_eq!(a.resident_bytes, 0, "the KV cache is not touched while loading: {a:?}");
+        } else {
+            assert_eq!(a.resident_bytes, a.bytes, "an allocated region is touched while loading: {a:?}");
+        }
     }
     assert!(m.clients.is_empty());
 

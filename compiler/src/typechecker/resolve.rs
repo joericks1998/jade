@@ -147,6 +147,15 @@ impl Names {
             library: false,
         };
         builtins::register_core_names(&mut names);
+        // The built-in classes a program builds or catches by name without
+        // declaring them. `RuntimeError` is only ever raised by the runtime.
+        names.struct_defs.insert(
+            "ContextFull".into(),
+            ["held", "capacity", "reason", "partial"]
+                .iter()
+                .map(|f| StructFieldDef::Required((*f).into()))
+                .collect(),
+        );
         names
     }
 
@@ -1304,7 +1313,7 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
                 && ctx.imported_packages.contains(name)
                 && let Some((package, available)) = builtins::std_functions(name)
                 && !available.contains(&field)
-                && !(ctx.library && field.starts_with('_'))
+                && !(field.starts_with('_') && (ctx.library || package.starts_with("dovata::")))
             {
                 return Err(JadeError::UnknownPackageFn { package, name: field, available, span });
             }

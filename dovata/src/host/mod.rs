@@ -101,8 +101,9 @@ pub struct AddOptions {
     /// [`crate::tokenize::find`] does: beside the model file, in its Hub repo, or in its
     /// base model's repo.
     pub tokenizer: Option<PathBuf>,
-    /// The step to plan for. The default is `dovata plan`'s: a KV cache of 4096 tokens
-    /// in f16, 512 tokens per step, and logits for one of them.
+    /// The step to plan for. The default is `dovata plan`'s: a KV cache as long as the
+    /// model was trained for, or as fits (`n_ctx` 0), in f16, 512 tokens per step, and
+    /// logits for one of them.
     pub step: BindOptions,
     /// Plan for the CPU even when the machine has a GPU.
     pub cpu: bool,
@@ -126,7 +127,7 @@ impl Default for AddOptions {
             fetch: FetchOptions::default(),
             layout: None,
             tokenizer: None,
-            step: BindOptions { n_ctx: 4096, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
+            step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
             cpu: false,
             vram_only: false,
         }

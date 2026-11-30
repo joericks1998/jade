@@ -33,7 +33,8 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function returns the body of `__infer.next(ids,
     /// conversation, prompt_len)`, called with the lock held: the token after
-    /// `ids`, greedily, or -1 at a stop token or when the context is full.
+    /// `ids`, greedily, -1 at a stop token, or -2 when `ids` no longer fits in
+    /// the cache, before anything of it runs; the prelude raises `ContextFull`.
     ///
     /// The model's memory holds one conversation at a time, the first
     /// `jade.infer.kv_len` tokens of `jade.infer.kv_owner`'s. When `ids`
@@ -55,15 +56,8 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.eq(f.load_i64(cx.infer_ready()), f.i64(0)), |f| {
                 f.fail("the model was not set up before a prompt ran");
             });
-            f.if_(f.sge(n, f.i64(p.n_ctx)), |f| {
-                f.if_(f.sle(n, prompt_len), |f| {
-                    f.fail(
-                        "the prompt is longer than the model's context; dovata plans the \
-                         context's length",
-                    );
-                });
-                f.ret(f.i64(-1));
-            });
+            let _ = prompt_len;
+            f.if_(f.sgt(n, f.i64(p.n_ctx)), |f| f.ret(f.i64(-2)));
             // Where this conversation's tokens stop matching what the model
             // holds. The memory is marked as holding nothing until the rest are
             // in, so a raise part way leaves no conversation half read.

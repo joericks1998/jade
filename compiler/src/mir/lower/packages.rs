@@ -77,6 +77,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                     "setup" => (InferFn::Setup, Ty::Nil),
                     "next" => (InferFn::Next, Ty::Int),
                     "conversation" => (InferFn::Conversation, Ty::Int),
+                    "kv" => (InferFn::Kv, Ty::Int),
                     other => {
                         return Err(internal(
                             format!("an unknown __infer function '{other}'"),

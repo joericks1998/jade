@@ -46,7 +46,8 @@ machine (default: this machine, as `dovata machine target` shows it):
                        that does not fit, rather than putting the rest in RAM
 
 step:
-  --ctx N              KV cache length in tokens, default 4096
+  --ctx N              the most tokens the KV cache may hold. By default the model's
+                       trained context length; either way the cache is as long as fits
   --tokens N           tokens in one step, default 512
   --outputs N          tokens whose logits a step returns, default 1
   --kv TYPE            K and V cache type: f32, f16, bf16, q8_0, q5_1, q5_0, q4_1 or
@@ -143,7 +144,7 @@ pub(crate) fn parse(
         page: None,
         ram: None,
         vram_only: false,
-        step: BindOptions { n_ctx: 4096, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
+        step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
     };
     let mut model = None;
@@ -263,7 +264,7 @@ fn run(
         None => None,
     };
     let layout = layout::for_model(&model, caller).map_err(|e| Fail::Run(e.to_string()))?;
-    let plan = dovata::memplan::plan(&model, &layout, &o.step, &target, Some(&tokenizer)).map_err(|e| Fail::Run(e.to_string()))?;
+    let plan = dovata::memplan::plan_to_fit(&model, &layout, &o.step, &target, Some(&tokenizer)).map_err(|e| Fail::Run(e.to_string()))?;
     if o.json {
         out(&format!("{}\n", json(&plan)));
     } else {
@@ -634,7 +635,7 @@ mod tests {
     {
         let o = p("m.gguf").unwrap();
         assert_eq!(o.model, "m.gguf");
-        assert_eq!((o.step.n_ctx, o.step.n_tokens, o.step.n_outputs), (4096, 512, 1));
+        assert_eq!((o.step.n_ctx, o.step.n_tokens, o.step.n_outputs), (0, 512, 1));
         assert_eq!((o.step.kv_k, o.step.kv_v), (KvType::F16, KvType::F16));
         assert_eq!((o.kind, o.memory, o.quant, o.json), (None, None, None, false));
     }

@@ -68,6 +68,10 @@ enum Alloc {
         _fd: OwnedFd,
         /// The object, mapped read-write.
         map: Map,
+        /// Whether it holds only the KV cache and recurrent state, which take memory
+        /// as a conversation fills them: such a region is not touched at load, and
+        /// counts against the machine only as it is used.
+        grows: bool,
     },
     /// VRAM, freed when the model is dropped.
     Vram {
@@ -809,7 +813,7 @@ fn plan(
             *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE));
         }
     }
-    let plan = crate::memplan::plan(&model, &layout, &spec.step, &target, Some(&tokenizer)).map_err(|e| bad(&e))?;
+    let plan = crate::memplan::plan_to_fit(&model, &layout, &spec.step, &target, Some(&tokenizer)).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
         name: meta.name().map(str::to_owned),
@@ -944,7 +948,11 @@ impl Held {
                         }
                     };
                     match Map::new(fd.as_fd(), 0, len as usize, true) {
-                        Ok(map) => Some(Alloc::Shared { name, _fd: fd, map }),
+                        Ok(map) => {
+                            let held = holds(plan, r.id);
+                            let grows = !held.is_empty() && held.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
+                            Some(Alloc::Shared { name, _fd: fd, map, grows })
+                        }
                         Err(e) => {
                             memory::unlink_shared(&name);
                             held.unlink();
@@ -976,7 +984,8 @@ impl Held {
     }
 
     /// Purpose: This function gives the bytes the model counts against the machine:
-    /// every part file it maps, and every allocation.
+    /// every part file it maps, and every allocation but the KV cache in shared memory,
+    /// which counts only as a conversation fills it.
     ///
     /// Inputs: none.
     ///
@@ -984,7 +993,7 @@ impl Held {
     fn bytes(&self) -> u64
     {
         let files = if self.maps_files { self.parts.iter().map(|p| p.record.bytes).sum::<u64>() } else { 0 };
-        files + self.allocs.iter().flatten().map(Alloc::len).sum::<u64>()
+        files + self.allocs.iter().flatten().filter(|a| !matches!(a, Alloc::Shared { grows: true, .. })).map(Alloc::len).sum::<u64>()
     }
 
     /// Purpose: This function says whether any of the model's memory is VRAM.
@@ -1043,7 +1052,10 @@ impl Held {
             w
         };
         for (id, a) in self.allocs.iter().enumerate() {
-            if let Some(Alloc::Shared { map, .. }) = a {
+            if let Some(Alloc::Shared { map, grows, .. }) = a {
+                if *grows {
+                    continue;
+                }
                 let weights = weights_in(id);
                 if weights.is_empty() {
                     map.touch(&mut progress);

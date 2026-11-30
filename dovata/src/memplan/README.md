@@ -20,6 +20,14 @@ let step = BindOptions { n_ctx: 32768, n_tokens: 512, n_outputs: 1, kv_k: KvType
 let plan = dovata::memplan::plan(&model, &layout, &step, &Target::apple(unified, max_buffer))?;
 ```
 
+`memplan::plan_to_fit` is what `dovata plan` and the dovata process call: the KV cache's
+capacity is the model's trained length, `<arch>.context_length`, or `n_ctx` when that is
+not 0, and when that does not fit, the longest multiple of 256 cells that does, found by
+planning again. On CUDA the cache may not push weights out of VRAM: it gets the VRAM the
+weights leave. The dovata process does not touch a region that holds only the KV cache
+when it loads a model, and does not count it against the machine, so a cache takes memory
+as a conversation fills it. `design/dovata-kv-cache.md` has the design.
+
 The plan also carries the step itself: every op in run order, its inputs and outputs
 named as in the address table, and its parameters. The compiler generates one kernel per
 op from that list and finds each tensor it names in the table.

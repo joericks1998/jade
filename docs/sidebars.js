@@ -27,7 +27,7 @@ const sidebars = {
       type: 'category',
       label: 'Guides',
       collapsed: false,
-      items: ['llm', 'stdlib', 'cli'],
+      items: ['llm', 'stdlib', 'dovata', 'cli'],
     },
     { type: 'doc', id: 'changelog', label: 'Changelog' },
   ],

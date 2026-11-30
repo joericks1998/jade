@@ -59,6 +59,9 @@ pub(super) fn kernels_text(gpu: Gpu) -> Result<String, String> {
 /// How many tokens a reply runs to unless `set_max_tokens` says otherwise.
 const DEFAULT_MAX_TOKENS: i64 = 256;
 
+/// The most slides one handler can ask for before the prelude applies them.
+const KV_SLIDES: i64 = 32;
+
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function performs one of the prelude's operations.
     ///
@@ -83,7 +86,7 @@ impl<'ctx> Cx<'ctx> {
             }
             InferFn::Ready => Ty::Bool,
             InferFn::Map | InferFn::Setup => Ty::Nil,
-            InferFn::Next | InferFn::Conversation => Ty::Int,
+            InferFn::Next | InferFn::Conversation | InferFn::Kv => Ty::Int,
         };
         // The reply's length is the one setting a program without a model has.
         let limit = self.infer_global("jade.infer.max_tokens", Slot::Word(0));
@@ -111,9 +114,10 @@ impl<'ctx> Cx<'ctx> {
         let v = match m {
             InferFn::Data => f.callv(self.infer_data_fn(), args),
             InferFn::Config => {
-                let split = self.plan().split;
+                let (split, n_ctx) = (self.plan().split, self.plan().n_ctx);
                 let k = args[0].into_int_value();
-                f.select_int(f.eq(k, f.i64(0)), f.i64(split), f.i64(0)).into()
+                let v = f.select_int(f.eq(k, f.i64(1)), f.i64(n_ctx), f.i64(0));
+                f.select_int(f.eq(k, f.i64(0)), f.i64(split), v).into()
             }
             InferFn::CharClass => f.callv(self.infer_char_class_fn(), args),
             InferFn::Taint => f.callv(self.infer_taint_fn(), args),
@@ -163,6 +167,57 @@ impl<'ctx> Cx<'ctx> {
                 let fun = self.infer_locked_fn("next", Some(i64t), &[ptr, i64t, i64t], |f, ps| {
                     let r = f.call_int(f.cx.infer_next_fn(), ps);
                     f.ret(r);
+                });
+                f.callv(fun, args)
+            }
+            InferFn::Kv => {
+                let i64t = self.i64t().into();
+                let fun = self.infer_locked_fn("kv", Some(i64t), &[i64t, i64t, i64t], |f, ps| {
+                    let (op, a, b) =
+                        (ps[0].into_int_value(), ps[1].into_int_value(), ps[2].into_int_value());
+                    let owner = f.cx.infer_global("jade.infer.kv_owner", Slot::Word(0));
+                    let held = f.cx.infer_global("jade.infer.kv_len", Slot::Word(0));
+                    let n_ctx = f.cx.plan().n_ctx;
+                    // The slides handlers asked for and the prelude has not applied
+                    // yet, keep then drop, kept here rather than in a Jade global so
+                    // a reply, which async functions call, writes no global.
+                    let count = f.cx.infer_global("jade.infer.slides.n", Slot::Word(0));
+                    let words =
+                        f.cx.infer_global("jade.infer.slides", Slot::Words(KV_SLIDES as u32 * 2));
+                    let n = f.load_i64(count);
+                    f.if_(f.eq(op, f.i64(3)), |f| {
+                        f.if_(f.sge(n, f.i64(KV_SLIDES * 2)), |f| {
+                            f.fail(&format!(
+                                "a handler asked for more than {KV_SLIDES} slides at once"
+                            ));
+                        });
+                        f.store(f.elem(f.cx.i64t(), words, n), a);
+                        f.store(f.elem(f.cx.i64t(), words, f.add(n, f.i64(1))), b);
+                        f.store(count, f.add(n, f.i64(2)));
+                        f.ret(b);
+                    });
+                    f.if_(f.eq(op, f.i64(4)), |f| f.ret(n));
+                    f.if_(f.eq(op, f.i64(5)), |f| {
+                        let ok = f.and(f.sge(a, f.i64(0)), f.slt(a, n));
+                        f.ret(f.select_int(
+                            ok,
+                            f.load_i64(f.elem(f.cx.i64t(), words, f.select_int(ok, a, f.i64(0)))),
+                            f.i64(0),
+                        ));
+                    });
+                    f.if_(f.eq(op, f.i64(6)), |f| {
+                        f.store(count, f.i64(0));
+                        f.ret(f.i64(0));
+                    });
+                    // Emptying it marks it as holding no conversation, so the next
+                    // step reads its prompt from the start.
+                    f.if_(f.eq(op, f.i64(2)), |f| {
+                        f.store(owner, f.i64(0));
+                        f.store(held, f.i64(0));
+                    });
+                    let held_now =
+                        f.select_int(f.eq(f.load_i64(owner), f.i64(0)), f.i64(0), f.load_i64(held));
+                    f.ret(f.select_int(f.eq(op, f.i64(1)), f.i64(n_ctx), held_now));
                 });
                 f.callv(fun, args)
             }
@@ -242,8 +297,10 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.elem(i32t, pp, k), f.trunc(at, i32t));
             f.store(f.elem(i64t, kp, k), at);
             f.store(f.elem(i64t, vp, k), at);
+            // Attention reads only the cells in use once this step has written
+            // its own, so only those are filled.
             let row = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
-            f.for_range(f.i64(0), f.i64(p.n_ctx), |f, j, _| {
+            f.for_range(f.i64(0), f.add(pos, n), |f, j, _| {
                 let seen = f.sle(j, at);
                 // f16 zero, or f16 minus infinity.
                 let bits = f.select_int(seen, i16t.const_zero(), i16t.const_int(0xFC00, false));
