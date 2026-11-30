@@ -74,6 +74,9 @@ pub struct Spec {
     /// rather than putting the weights that do not fit in host memory.
     #[serde(default)]
     pub vram_only: bool,
+    /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
+    #[serde(default)]
+    pub vram: Option<u64>,
 }
 
 /// Purpose: This struct holds the options for starting the dovata process from code.
@@ -110,6 +113,8 @@ pub struct AddOptions {
     /// On an NVIDIA GPU, keep every weight in VRAM and refuse a model that does not fit.
     /// By default the weights that do not fit go in host memory.
     pub vram_only: bool,
+    /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
+    pub vram: Option<u64>,
 }
 
 impl Default for AddOptions {
@@ -130,6 +135,7 @@ impl Default for AddOptions {
             step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
             cpu: false,
             vram_only: false,
+            vram: None,
         }
     }
 }
@@ -1094,7 +1100,7 @@ pub fn spec(
         Some(t) => absolute(t)?,
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only })
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram })
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1261,7 +1267,7 @@ pub fn holds(
         return vec![Holds::Weights];
     }
     let mut out = Vec::new();
-    for e in plan.entries.iter().filter(|e| e.region == region) {
+    for e in plan.entries.iter().filter(|e| e.region == region || e.spill.is_some_and(|s| s.region == region)) {
         let h = match e.role {
             Role::Weight => Holds::Weights,
             Role::Kv => Holds::KvCache,
@@ -1415,6 +1421,7 @@ mod pure_tests {
             step: BindOptions { n_ctx: 8192, n_tokens: 64, n_outputs: 1, kv_k: KvType::Q8_0, kv_v: KvType::BF16 },
             cpu: true,
             vram_only: false,
+            vram: None,
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

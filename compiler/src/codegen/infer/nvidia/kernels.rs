@@ -813,6 +813,66 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         args.extend(i.iter().map(|v| BasicMetadataValueEnum::from(*v)));
         self.callf(f, &args)
     }
+    fn fabs(&self, v: FloatValue<'ctx>) -> FloatValue<'ctx> {
+        let f = self.intrinsic("llvm.fabs.f32", self.f32t().fn_type(&[self.f32t().into()], false));
+        self.callf(f, &[v.into()])
+    }
+    fn fmin(&self, a: FloatValue<'ctx>, b: FloatValue<'ctx>) -> FloatValue<'ctx> {
+        let t = self.f32t();
+        let f = self.intrinsic("llvm.minnum.f32", t.fn_type(&[t.into(), t.into()], false));
+        self.callf(f, &[a.into(), b.into()])
+    }
+    /// The nearest integer to `v`, halves away from zero, as C's `roundf`.
+    fn round_to_int(&self, v: FloatValue<'ctx>) -> IntValue<'ctx> {
+        let t = self.f32t();
+        let f = self.intrinsic("llvm.round.f32", t.fn_type(&[t.into()], false));
+        let r = self.callf(f, &[v.into()]);
+        self.b.build_float_to_signed_int(r, self.i32t(), "").unwrap()
+    }
+    /// Writes `v` as an f16 at `p`, which is 2-byte aligned.
+    fn store_half(&self, p: PointerValue<'ctx>, v: FloatValue<'ctx>) {
+        let h = self.b.build_float_trunc(v, self.ctx.f16_type(), "").unwrap();
+        self.b.build_store(p, h).unwrap().set_alignment(2).unwrap();
+    }
+    fn ne_i(&self, a: IntValue<'ctx>, b: IntValue<'ctx>) -> IntValue<'ctx> {
+        self.b.build_int_compare(IntPredicate::NE, a, b, "").unwrap()
+    }
+    /// Purpose: This function finds cell `cell` of a KV cache tensor that may
+    /// spill: row `cell` from `head` while `cell < split`, or no split is
+    /// given (0), else row `cell - split` from `spill_head`, its cells in host
+    /// memory, which ints 1 to 4 of the op carry.
+    fn cell_at(
+        &self,
+        head: PointerValue<'ctx>,
+        spill_head: PointerValue<'ctx>,
+        split: IntValue<'ctx>,
+        cell: IntValue<'ctx>,
+        nb1: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let past = self.land(self.lt(self.c(0), split), self.ge(cell, split));
+        let at = self.at(head, self.mul(cell, nb1));
+        let over = self.at(spill_head, self.mul(self.sub(cell, split), nb1));
+        self.b.build_select(past, over, at, "").unwrap().into_pointer_value()
+    }
+    /// Purpose: This function gives int `i` of the op, a device address, as a
+    /// pointer, offset by `off` bytes.
+    fn iptr(&self, i: usize, off: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let p = self
+            .b
+            .build_int_to_ptr(self.iparam(i), self.ctx.ptr_type(AddressSpace::from(GLOBAL)), "")
+            .unwrap();
+        self.at(p, off)
+    }
+    /// Writes element `(i0, i1, i2, i3)` of a tensor laid out as the
+    /// destination is, from `base`.
+    fn store_at(&self, base: PointerValue<'ctx>, i: [IntValue<'ctx>; 4], v: FloatValue<'ctx>) {
+        let f = self.m.get_function("store_elem").expect("defined first");
+        let mut args: Vec<BasicMetadataValueEnum> = vec![base.into(), self.ty(4).into()];
+        args.extend((0..4).map(|d| BasicMetadataValueEnum::from(self.nb(4, d))));
+        args.extend(i.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+        args.push(v.into());
+        self.call(f, &args);
+    }
     /// Writes element `(i0, i1, i2, i3)` of the destination.
     fn store_t(&self, i: [IntValue<'ctx>; 4], v: FloatValue<'ctx>) {
         let f = self.m.get_function("store_elem").expect("defined first");
@@ -2103,6 +2163,9 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
     let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
     let (k_nb1, v_nb1) = (k.nb(1, 1), k.nb(2, 1));
+    let split = k.iparam(0);
+    let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
+    let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
     let neg = f64::NEG_INFINITY;
     // Each of the thread's two tokens' running softmax, and its output: for
     // each 8 values of the head, values 2 tg and 2 tg + 1 of rows g and g + 8.
@@ -2131,8 +2194,8 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             let kv = k.var(half8.const_zero().into());
             let vv = k.var(half8.const_zero().into());
             k.if_(ok, |k| {
-                let kp = k.at(k_head, k.add(k.mul(cell, k_nb1), k.mul(e8, k.c(16))));
-                let vp = k.at(v_head, k.add(k.mul(cell, v_nb1), k.mul(e8, k.c(16))));
+                let kp = k.at(k.cell_at(k_head, k_spill, split, cell, k_nb1), k.mul(e8, k.c(16)));
+                let vp = k.at(k.cell_at(v_head, v_spill, split, cell, v_nb1), k.mul(e8, k.c(16)));
                 k.b.build_store(kv, k.load(half8, kp, 16)).unwrap();
                 k.b.build_store(vv, k.load(half8, vp, 16)).unwrap();
             });
@@ -2456,8 +2519,88 @@ fn k_set_rows<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.if_(k.ge(g, k.count()), |k| k.ret());
     let i = k.unflatten(g, 1);
     let r = k.index_t(2, i[1], i[2]);
-    let v = k.load_t(1, i);
-    k.store_t([i[0], r, i[2], i[3]], v);
+    // A cache that spills: rows from int 0 on are in host memory, from int 1.
+    let split = k.iparam(0);
+    let past = k.land(k.lt(k.c(0), split), k.ge(r, split));
+    let ty = k.ty(4);
+    let quant = k.lor(k.eq(ty, k.c(T_Q8_0)), k.eq(ty, k.c(T_Q4_0)));
+    k.if_else(
+        quant,
+        |k| {
+            // A quantized cache: the thread of each 32 values' first one writes
+            // their block, as ggml's quantize_row_q8_0 and _q4_0 do.
+            k.if_(k.ne_i(k.urem(i[0], k.c(32)), k.c(0)), |k| k.ret());
+            let row_off = k.add(
+                k.mul(k.sub(r, k.sel_i(past, split, k.c(0))), k.nb(4, 1)),
+                k.add(k.mul(i[2], k.nb(4, 2)), k.mul(i[3], k.nb(4, 3))),
+            );
+            let base =
+                k.b.build_select(past, k.iptr(1, k.c(0)), k.tp(4), "")
+                    .unwrap()
+                    .into_pointer_value();
+            let row = k.at(base, row_off);
+            let vals: Vec<FloatValue> =
+                (0..32).map(|l| k.load_t(1, [k.add(i[0], k.c(l)), i[1], i[2], i[3]])).collect();
+            k.if_else(
+                k.eq(ty, k.c(T_Q8_0)),
+                |k| {
+                    let blk = k.at(row, k.mul(k.udiv(i[0], k.c(32)), k.c(34)));
+                    let mut amax = k.cf(0.0);
+                    for v in &vals {
+                        amax = k.fmax(amax, k.fabs(*v));
+                    }
+                    let d = k.fdiv(amax, k.cf(127.0));
+                    let id = k.sel_f(
+                        k.fcmp(FloatPredicate::OGT, d, k.cf(0.0)),
+                        k.fdiv(k.cf(1.0), d),
+                        k.cf(0.0),
+                    );
+                    k.store_half(blk, d);
+                    for (l, v) in vals.iter().enumerate() {
+                        let q = k.round_to_int(k.fmul(*v, id));
+                        let b = k.b.build_int_truncate(q, k.i8t(), "").unwrap();
+                        k.b.build_store(k.at(blk, k.c(2 + l as i64)), b).unwrap();
+                    }
+                },
+                |k| {
+                    let blk = k.at(row, k.mul(k.udiv(i[0], k.c(32)), k.c(18)));
+                    // The value farthest from zero, sign kept.
+                    let mut amax = k.cf(0.0);
+                    let mut max = k.cf(0.0);
+                    for v in &vals {
+                        let bigger = k.fcmp(FloatPredicate::OGT, k.fabs(*v), amax);
+                        amax = k.sel_f(bigger, k.fabs(*v), amax);
+                        max = k.sel_f(bigger, *v, max);
+                    }
+                    let d = k.fdiv(max, k.cf(-8.0));
+                    let id = k.sel_f(
+                        k.fcmp(FloatPredicate::ONE, d, k.cf(0.0)),
+                        k.fdiv(k.cf(1.0), d),
+                        k.cf(0.0),
+                    );
+                    k.store_half(blk, d);
+                    let q = |k: &K<'_, 'ctx>, v: FloatValue<'ctx>| {
+                        let x = k.fadd(k.fmul(v, id), k.cf(8.5));
+                        let x = k.fmin(k.fmax(x, k.cf(0.0)), k.cf(15.0));
+                        k.b.build_float_to_unsigned_int(x, k.i32t(), "").unwrap()
+                    };
+                    for j in 0..16usize {
+                        let byte = k.or(q(k, vals[j]), k.shl(q(k, vals[j + 16]), k.c32(4)));
+                        let b = k.b.build_int_truncate(byte, k.i8t(), "").unwrap();
+                        k.b.build_store(k.at(blk, k.c(2 + j as i64)), b).unwrap();
+                    }
+                },
+            );
+        },
+        |k| {
+            let v = k.load_t(1, i);
+            k.if_else(
+                past,
+                |k| k.store_at(k.iptr(1, k.c(0)), [i[0], k.sub(r, split), i[2], i[3]], v),
+                |k| k.store_t([i[0], r, i[2], i[3]], v),
+            );
+        },
+    );
     k.finish();
 }
 
@@ -2540,6 +2683,10 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     // then one stride further on.
     let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
     let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
+    // A cache that spills: cells from int 0 on are in host memory.
+    let split = k.iparam(0);
+    let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
+    let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
     let m_row = k.at(k.tp(3), k.mul(t, k.nb(3, 1)));
     let (k_nb0, k_nb1, v_nb0, v_nb1, m_nb0) =
         (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1), k.nb(3, 0));
@@ -2558,7 +2705,7 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     ) -> FloatValue<'ctx>| {
         let mk = k.float_at(m_row, m_nb0, mt, j);
         k.if_(k.fcmp(FloatPredicate::OGT, mk, k.cf(f64::NEG_INFINITY)), |k| {
-            let k_cell = k.at(k_head, k.mul(j, k_nb1));
+            let k_cell = k.cell_at(k_head, k_spill, split, j, k_nb1);
             let s = k.var_f(0.0);
             for (m, q) in qv.iter().enumerate() {
                 let e = elem(m as i64);
@@ -2570,7 +2717,7 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             let old_scale = k.exp(k.fsub(old, next));
             let wgt = k.exp(k.fsub(s, next));
             k.set(denom, k.fma(k.get_f(denom), old_scale, wgt));
-            let v_cell = k.at(v_head, k.mul(j, v_nb1));
+            let v_cell = k.cell_at(v_head, v_spill, split, j, v_nb1);
             for (m, a) in acc.iter().enumerate() {
                 let e = elem(m as i64);
                 k.if_(k.lt(e, dv), |k| {
@@ -2601,7 +2748,7 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         |k| {
             k.for_(warp, n_kv, step, |k, j| {
                 cell(k, j, &|k, is_k, at, e| {
-                    if is_k { k.float_at(at, k_nb0, kt, e) } else { k.float_at(at, v_nb0, vt, e) }
+                    if is_k { k.elem_at(at, k_nb0, kt, e) } else { k.elem_at(at, v_nb0, vt, e) }
                 });
             });
         },
@@ -2716,6 +2863,9 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let (kt, vt, mt) = (k.ty(1), k.ty(2), k.ty(3));
     let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
     let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
+    let split = k.iparam(0);
+    let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
+    let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
     let m_row = k.at(k.tp(3), k.mul(k.sel_i(live, t, k.c(0)), k.nb(3, 1)));
     let (k_nb0, k_nb1, v_nb0, v_nb1, m_nb0) =
         (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1), k.nb(3, 0));
@@ -2769,10 +2919,13 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     let cell = k.add(c0, j);
                     let at = k.add(k.mul(j, row_bytes), k.mul(e8, k.c(32)));
                     let ok = k.lt(cell, n_kv);
-                    for (src, nb1, dst) in [(k_head, k_nb1, sk), (v_head, v_nb1, sv)] {
+                    for (src, over, nb1, dst) in
+                        [(k_head, k_spill, k_nb1, sk), (v_head, v_spill, v_nb1, sv)]
+                    {
                         let vals = k.var(half8.const_zero().into());
                         k.if_(ok, |k| {
-                            let p = k.at(src, k.add(k.mul(cell, nb1), k.mul(e8, k.c(16))));
+                            let p =
+                                k.at(k.cell_at(src, over, split, cell, nb1), k.mul(e8, k.c(16)));
                             k.b.build_store(vals, k.load(half8, p, 16)).unwrap();
                         });
                         let v = k.load(half8, vals, 16).into_vector_value();
@@ -2793,8 +2946,14 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     let cell = k.add(c0, j);
                     let (kv, vv) = (k.var_f(0.0), k.var_f(0.0));
                     k.if_(k.lt(cell, n_kv), |k| {
-                        k.set(kv, k.float_at(k.at(k_head, k.mul(cell, k_nb1)), k_nb0, kt, e));
-                        k.set(vv, k.float_at(k.at(v_head, k.mul(cell, v_nb1)), v_nb0, vt, e));
+                        k.set(
+                            kv,
+                            k.elem_at(k.cell_at(k_head, k_spill, split, cell, k_nb1), k_nb0, kt, e),
+                        );
+                        k.set(
+                            vv,
+                            k.elem_at(k.cell_at(v_head, v_spill, split, cell, v_nb1), v_nb0, vt, e),
+                        );
                     });
                     let at = k.add(k.mul(j, row_bytes), k.mul(e, four));
                     k.st_f(sk, at, k.get_f(kv));

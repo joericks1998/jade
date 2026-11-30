@@ -108,6 +108,12 @@ impl<'ctx> Cx<'ctx> {
                 },
             );
             let from = f.load_i64(from);
+            // A cache spilled to host memory gets memory for the cells this call
+            // fills first; none is `kv.MEMORY`, raised by the prelude.
+            if p.gpu == crate::infer::plan::Gpu::Nvidia && p.spill.is_some() {
+                let rc = f.call_int(cx.cu_commit_fn(), &[n.into()]);
+                f.if_(f.ne(rc, f.i64(0)), |f| f.ret(rc));
+            }
             f.store(owner, f.i64(0));
             // The ids of the cells this call fills.
             f.for_range(from, n, |f, i, _| {

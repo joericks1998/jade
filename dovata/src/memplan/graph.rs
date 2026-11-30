@@ -102,7 +102,8 @@ pub fn trained_ctx(
 /// to a cap. The cache's capacity is the model's trained length, or `opts.n_ctx` when that
 /// is not 0; when that does not fit, it is the longest multiple of 256 cells that does,
 /// and the plan's notes say so. On CUDA, a cache that fits only by pushing weights out of
-/// VRAM does not fit: the KV cache gets the VRAM the weights leave.
+/// VRAM does not fit: the KV cache gets the VRAM the weights leave, and with host memory
+/// its cells past that go there.
 ///
 /// Inputs:
 /// - `model`: the opened GGUF model.
@@ -129,7 +130,15 @@ pub fn plan_to_fit(
     let n_tokens = opts.n_tokens.min(cap);
     let opts = &BindOptions { n_tokens, n_outputs: opts.n_outputs.min(n_tokens), ..*opts };
     let at = |n: u32| plan(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer);
-    let host = |p: &Plan| p.totals.allocated.get("host").copied().unwrap_or(0);
+    // Weights in host memory: a longer cache may not push more of them there. Its own
+    // cells past the VRAM it is given go to host memory instead.
+    let host = |p: &Plan| -> u64 {
+        p.entries
+            .iter()
+            .filter(|e| e.role == super::address::Role::Weight && p.regions[usize::from(e.region)].kind == crate::target::RegionKind::Host)
+            .map(|e| e.bytes)
+            .sum()
+    };
     let floor = opts.n_tokens.max(1).min(cap);
     let shortest = at(floor)?;
     let spilled = host(&shortest);
@@ -454,8 +463,23 @@ mod tests {
         let weights = plan(&model, &layout, &BindOptions { n_ctx: 8, ..o }, &Target::cuda(1 << 40, 0), None).unwrap();
         let vram = weights.totals.allocated["vram"] + (kv(512) - kv(8));
         let c = plan_to_fit(&model, &layout, &o, &Target::cuda(vram, 1 << 40), None).unwrap();
-        assert!(!c.totals.allocated.contains_key("host"), "no weight left VRAM for the cache: {:?}", c.totals);
-        assert!((256..=512).contains(&n_ctx(&c)), "{}", n_ctx(&c));
+        let host_weights = c.entries.iter().filter(|e| e.role == Role::Weight && c.regions[usize::from(e.region)].kind == crate::target::RegionKind::Host).count();
+        assert_eq!(host_weights, 0, "no weight left VRAM for the cache: {:?}", c.totals);
+        c.check(&model).unwrap();
+        // Without host memory the cache shortens to what VRAM holds beside them.
+        let vram_only = plan_to_fit(&model, &layout, &o, &Target::cuda(vram, 0), None).unwrap();
+        assert!((256..=512).contains(&n_ctx(&vram_only)), "{}", n_ctx(&vram_only));
+        assert!(!vram_only.totals.allocated.contains_key("host"));
+
+        // With room for the scratch but not the whole cache, it keeps its length and
+        // its cells past what VRAM holds go to host memory.
+        let full = plan(&model, &layout, &BindOptions { n_ctx: 4096, ..o }, &Target::cuda(1 << 40, 0), None).unwrap();
+        let half_cache = (kv(4096) - kv(8)) / 2;
+        let spilled = plan_to_fit(&model, &layout, &o, &Target::cuda(full.totals.allocated["vram"] - half_cache, 1 << 40), None).unwrap();
+        assert_eq!(n_ctx(&spilled), 4096);
+        let sp = spilled.entries.iter().find_map(|e| e.spill).expect("the cache spills");
+        assert!(sp.cells > 0 && sp.cells < 4096, "{sp:?}");
+        spilled.check(&model).unwrap();
 
         let none = plan_to_fit(&model, &layout, &o, &Target::cpu(1024), None);
         assert!(none.is_err(), "too small for even one step's cache");

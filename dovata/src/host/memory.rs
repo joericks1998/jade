@@ -218,11 +218,14 @@ pub(crate) fn page_size() -> usize
 /// Inputs:
 /// - `name`: its name, such as `/dovata.1f2e3d4c5b6a7980.2`.
 /// - `len`: its size in bytes.
+/// - `commit`: take every page now, on Linux. An object whose pages the program
+///   commits itself, as it fills them, leaves them.
 ///
 /// Outputs: the object's file descriptor, or the system's error.
 pub(crate) fn create_shared(
     name: &str,
     len: u64,
+    commit: bool,
 ) -> io::Result<OwnedFd>
 {
     unlink_shared(name);
@@ -239,7 +242,7 @@ pub(crate) fn create_shared(
     // allowed, and the first write past it would end dovata with SIGBUS; taking every page
     // now refuses the model instead.
     #[cfg(target_os = "linux")]
-    {
+    if commit {
         // SAFETY: `fd` is a valid descriptor that this function owns. posix_fallocate
         // returns the error rather than setting errno.
         let rc = unsafe { libc::posix_fallocate(fd.as_raw_fd(), 0, size) };

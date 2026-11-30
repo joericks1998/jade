@@ -296,11 +296,11 @@ fn a_second_process_is_refused_and_a_killed_ones_memory_is_cleared()
     std::fs::create_dir_all(state::model_dir(&dir.path, "left")).unwrap();
     std::fs::write(state::record_path(&dir.path, "left"), record).unwrap();
     for n in &names {
-        drop(memory::create_shared(n, 4096).unwrap());
+        drop(memory::create_shared(n, 4096, true).unwrap());
     }
     // A record this dovata cannot read whole still gives its names.
     let junk = format!("/dovata.{:016x}.9", std::process::id());
-    drop(memory::create_shared(&junk, 4096).unwrap());
+    drop(memory::create_shared(&junk, 4096, true).unwrap());
     std::fs::create_dir_all(state::model_dir(&dir.path, "junk")).unwrap();
     let odd = format!(r#"{{"format":99,"regions":[{{"open":{{"kind":"shared","name":"{junk}"}}}}]}}"#);
     std::fs::write(state::record_path(&dir.path, "junk"), odd).unwrap();
@@ -366,7 +366,7 @@ fn shared_memory_open_to_others_is_not_dovatas()
 {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     let mine = format!("/dovata.{:016x}.7", u64::from(std::process::id()) << 8);
-    let fd = memory::create_shared(&mine, 4096).unwrap();
+    let fd = memory::create_shared(&mine, 4096, true).unwrap();
     assert!(memory::private_to_me(fd.as_fd()).unwrap(), "dovata's own memory is this user's alone");
     memory::unlink_shared(&mine);
 

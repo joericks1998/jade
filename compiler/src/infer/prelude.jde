@@ -457,18 +457,19 @@ fn pin_prefix() {
 }
 
 // Purpose: This function handles a conversation that no longer fits in the
-// model's KV cache. Inference has stopped; the handler the program installed
-// with `dovata::kv` for `kv.FULL` decides what happens next. When it returns
+// model's KV cache, `signal` being `kv.FULL`, or whose cache could not get
+// memory to grow, `kv.MEMORY`. Inference has stopped; the handler the program
+// installed with `dovata::kv` for the signal decides what happens next. When it returns
 // `kv.RESUME` after `kv.slide`, the dropped tokens leave `ids` in place and
 // the cache slides with them where it can: the kept cells move down and their
 // keys turn back, so the next step carries on from where it stopped. Where it
 // cannot, the cache is emptied and the next step reads what is left from the
 // start. This returns the prompt's new length. Otherwise, by default, it raises
 // `ContextFull` with the reply so far. See design/dovata-kv-cache.md.
-fn context_full(ids, prompt_len, out) {
+fn context_full(ids, prompt_len, out, signal) {
     let capacity = __infer.kv(1, 0, 0)
     let partial = __infer.taint(decode(out))
-    let disposition = kv._raise(kv.FULL, len(ids), capacity, partial)
+    let disposition = kv._raise(signal, len(ids), capacity, partial)
     let slides = kv._take_slides()
     let p = prompt_len
     let moved = true
@@ -510,17 +511,27 @@ fn context_full(ids, prompt_len, out) {
                 ids.push(t)
             }
         }
-        if (len(ids) <= capacity) {
+        // Room is made when the conversation now fits, or, for memory, when a
+        // slide shortened it.
+        let room = len(ids) <= capacity
+        if (signal == kv.MEMORY) {
+            room = room and len(slides) > 0
+        }
+        if (room) {
             if (!moved) {
                 __infer.kv(2, 0, 0)
             }
             return p
         }
     }
+    let reason = "capacity"
+    if (signal == kv.MEMORY) {
+        reason = "memory"
+    }
     raise ContextFull {
         held: len(ids),
         capacity: capacity,
-        reason: "capacity",
+        reason: reason,
         partial: partial,
     }
 }
@@ -537,7 +548,11 @@ fn reply(text) {
     while (len(out) < limit) {
         let next = __infer.next(ids, conversation, prompt_len)
         if (next == -2) {
-            prompt_len = context_full(ids, prompt_len, out)
+            prompt_len = context_full(ids, prompt_len, out, kv.FULL)
+            continue
+        }
+        if (next == -3) {
+            prompt_len = context_full(ids, prompt_len, out, kv.MEMORY)
             continue
         }
         if (next < 0) {
@@ -565,7 +580,11 @@ fn reply_pieces(text) {
     while (made < limit) {
         let next = __infer.next(ids, conversation, prompt_len)
         if (next == -2) {
-            prompt_len = context_full(ids, prompt_len, out)
+            prompt_len = context_full(ids, prompt_len, out, kv.FULL)
+            continue
+        }
+        if (next == -3) {
+            prompt_len = context_full(ids, prompt_len, out, kv.MEMORY)
             continue
         }
         if (next < 0) {

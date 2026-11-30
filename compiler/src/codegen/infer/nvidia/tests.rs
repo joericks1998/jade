@@ -349,6 +349,12 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     t
 }
 
+thread_local! {
+    /// Buffers the next `run` copies to the GPU and passes as int `i` of the op,
+    /// each its device address.
+    static EXTRA: std::cell::RefCell<Vec<(usize, T)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Purpose: This function runs one kernel on the GPU and gives back the
 /// destination.
 ///
@@ -394,6 +400,14 @@ fn run(
                 (floats[2 * k].to_bits() as i64) | ((floats[2 * k + 1].to_bits() as i64) << 32);
         }
         words[abi::INTS..abi::INTS + 6].copy_from_slice(&ints);
+        // Buffers a test hands over as ints, such as a spilled cache's cells.
+        for (i, t) in EXTRA.with(|e| std::mem::take(&mut *e.borrow_mut())) {
+            let mut p = 0u64;
+            assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
+            assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
+            bufs.push(p);
+            words[abi::INTS + i] = p as i64;
+        }
         let mut at = 0u64;
         assert_eq!((gpu.alloc)(&mut at, 8), 0);
         assert_eq!((gpu.htod)(at, cells.to_le_bytes().as_ptr(), 8), 0);
@@ -939,6 +953,206 @@ fn tiled_flash_attention_matches_a_softmax_on_the_cpu() {
                                 out.get([e, h, t, 0]),
                                 want,
                                 tol,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Every attention kernel reads a cache that spills: cells from the split on
+/// in a second buffer, whose address ints 1 and 2 carry, as host memory's
+/// would be. The output matches the same cache in one buffer.
+#[test]
+fn attention_reads_a_cache_that_spills() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(37);
+        let (d, tokens, heads, kv_heads, cells, used, split) =
+            (128i64, 70i64, 8i64, 2i64, 128i64, 110i64, 50i64);
+        let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+        let kv = |rng: &mut Rng| rng.floats(d * cells * kv_heads);
+        let (kf, vf) = (kv(&mut rng), kv(&mut rng));
+        // A cache laid out as dovata lays one out, a row of every head per cell,
+        // cut at `split`: the first cells, and the rest in a buffer of their own.
+        let part = |f: &[f32], from: i64, n: i64| {
+            let mut v = Vec::new();
+            for h in 0..kv_heads {
+                for c in from..from + n {
+                    let at = ((h * cells + c) * d) as usize;
+                    v.extend_from_slice(&f[at..at + d as usize]);
+                }
+            }
+            let mut t = T::floats(1, [d, n, kv_heads, 1], &v);
+            // Cell-major, as the cache is: heads within a row.
+            let row = d * kv_heads * 2;
+            t.nb = [2, row, d * 2, row * n];
+            let mut bytes = vec![0u8; (row * n) as usize];
+            for h in 0..kv_heads {
+                for c in 0..n {
+                    for e in 0..d {
+                        let src = (((h * n + c) * d + e) * 2) as usize;
+                        let dst = (c * row + h * d * 2 + e * 2) as usize;
+                        bytes[dst..dst + 2].copy_from_slice(&t.bytes[src..src + 2]);
+                    }
+                }
+            }
+            t.bytes = bytes;
+            t
+        };
+        let mut m = T::zeros(1, [cells, tokens, 1, 1]);
+        for t in 0..tokens {
+            for j in 0..cells {
+                if j > 39 + t {
+                    let i = (t * cells + j) as usize;
+                    m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
+                }
+            }
+        }
+        let dst = T::zeros(0, [d, heads, tokens, 1]);
+        let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for (kernel, count, per) in [
+            ("k_flash_attn_tile", heads * 3, -2),
+            ("k_flash_attn_tc", heads * 2, -4),
+            ("k_flash_attn", heads * tokens, -1),
+        ] {
+            let one = run(
+                gpu,
+                kernel,
+                [Some(&q), Some(&part(&kf, 0, cells)), Some(&part(&vf, 0, cells)), Some(&m)],
+                &dst,
+                fl,
+                [0; 6],
+                count,
+                per,
+                used,
+            );
+            EXTRA.with(|e| {
+                e.borrow_mut().extend([
+                    (1, part(&kf, split, cells - split)),
+                    (2, part(&vf, split, cells - split)),
+                ])
+            });
+            // The view of a cache that spills still spans every cell; its own
+            // buffer holds only those before the split.
+            let first = |f: &[f32]| {
+                let mut t = part(f, 0, split);
+                t.ne[1] = cells;
+                t
+            };
+            let two = run(
+                gpu,
+                kernel,
+                [Some(&q), Some(&first(&kf)), Some(&first(&vf)), Some(&m)],
+                &dst,
+                fl,
+                [split, 0, 0, 0, 0, 0],
+                count,
+                per,
+                used,
+            );
+            for i in 0..(d * heads * tokens) {
+                let at = [i % d, (i / d) % heads, i / (d * heads), 0];
+                close(&format!("{kernel} split value {at:?}"), two.get(at), one.get(at), 1e-6);
+            }
+        }
+    });
+}
+
+/// A q8_0 or q4_0 cache: `set_rows` quantizes each row a step writes, block
+/// by block as ggml does, and the attention kernels read it back through the
+/// same blocks, matching a softmax on the CPU over the decoded values.
+#[test]
+fn a_quantized_cache_is_written_and_attended() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(41);
+        let (d, kv_heads, cells, tokens, heads) = (128i64, 2i64, 40i64, 3i64, 4i64);
+        let row = d * kv_heads;
+        for (ty, step) in [(8i64, 1.0 / 127.0), (2, 1.0 / 8.0)] {
+            // Write every cell with set_rows, from f32 rows, in reverse order.
+            let write = |rng: &mut Rng| {
+                let src = T::f32s([row, cells, 1, 1], &rng.floats(row * cells));
+                let idx: Vec<i64> = (0..cells).rev().collect();
+                let ids = T::i64s([cells, 1, 1, 1], &idx);
+                let dst = T::zeros(ty, [row, cells, 1, 1]);
+                let out = run(
+                    gpu,
+                    "k_set_rows",
+                    [Some(&dst), Some(&src), Some(&ids), None],
+                    &dst,
+                    [0.0; 8],
+                    [0; 6],
+                    row * cells,
+                    1,
+                    0,
+                );
+                for c in 0..cells {
+                    let (got, want) = (out.row(cells - 1 - c, 0, 0), src.row(c, 0, 0));
+                    let amax = want.iter().fold(0f64, |m, x| m.max(x.abs()));
+                    for (g, w) in got.iter().zip(&want) {
+                        close(&format!("set_rows type {ty} cell {c}"), *g, *w, amax * step + 1e-6);
+                    }
+                }
+                out
+            };
+            let (k, v) = (write(&mut rng), write(&mut rng));
+            // The cache as attention reads it: [D, cells, KV heads], a row per cell.
+            let view = |t: &T| {
+                let mut t = t.clone();
+                let block = if ty == 8 { 34 } else { 18 };
+                let head = d / 32 * block;
+                t.ne = [d, cells, kv_heads, 1];
+                t.nb = [block, head * kv_heads, head, head * kv_heads * cells];
+                t
+            };
+            let (kq, vq) = (view(&k), view(&v));
+            let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+            let m = T::zeros(1, [cells, tokens, 1, 1]);
+            let dst = T::zeros(0, [d, heads, tokens, 1]);
+            let scale = 1.0 / (d as f32).sqrt();
+            let fl = [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            for (kernel, count, per) in
+                [("k_flash_attn_tile", heads, -2), ("k_flash_attn", heads * tokens, -1)]
+            {
+                let out = run(
+                    gpu,
+                    kernel,
+                    [Some(&q), Some(&kq), Some(&vq), Some(&m)],
+                    &dst,
+                    fl,
+                    [0; 6],
+                    count,
+                    per,
+                    cells,
+                );
+                for t in 0..tokens {
+                    for h in 0..heads {
+                        let hk = h / (heads / kv_heads);
+                        let qr = q.row(t, h, 0);
+                        let kr = |c: i64| {
+                            k.row(c, 0, 0)[(hk * d) as usize..((hk + 1) * d) as usize].to_vec()
+                        };
+                        let vr = |c: i64| {
+                            v.row(c, 0, 0)[(hk * d) as usize..((hk + 1) * d) as usize].to_vec()
+                        };
+                        let s: Vec<f64> = (0..cells)
+                            .map(|c| {
+                                qr.iter().zip(&kr(c)).map(|(a, b)| a * b).sum::<f64>()
+                                    * scale as f64
+                            })
+                            .collect();
+                        let max = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let den: f64 = s.iter().map(|x| (x - max).exp()).sum();
+                        for e in 0..d {
+                            let want: f64 = (0..cells)
+                                .map(|c| (s[c as usize] - max).exp() / den * vr(c)[e as usize])
+                                .sum();
+                            close(
+                                &format!("{kernel} type {ty} token {t} head {h} value {e}"),
+                                out.get([e, h, t, 0]),
+                                want,
+                                1e-4,
                             );
                         }
                     }

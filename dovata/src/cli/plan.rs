@@ -44,6 +44,8 @@ machine (default: this machine, as `dovata machine target` shows it):
                        not fit in VRAM may go in; default this machine's RAM
   --vram-only          on an NVIDIA GPU, keep every weight in VRAM and refuse a model
                        that does not fit, rather than putting the rest in RAM
+  --vram SIZE          on an NVIDIA GPU, the most VRAM the model may use, such as 8G;
+                       the weights and KV cache that do not fit go in RAM
 
 step:
   --ctx N              the most tokens the KV cache may hold. By default the model's
@@ -97,6 +99,8 @@ pub(crate) struct Opts {
     ram: Option<u64>,
     /// `--vram-only`.
     pub(crate) vram_only: bool,
+    /// `--vram`.
+    pub(crate) vram: Option<u64>,
     /// `--ctx`, `--tokens`, `--outputs`, `--kv`, `--kv-k` and `--kv-v`.
     pub(crate) step: BindOptions,
     /// `--json`.
@@ -144,6 +148,7 @@ pub(crate) fn parse(
         page: None,
         ram: None,
         vram_only: false,
+        vram: None,
         step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
     };
@@ -187,6 +192,7 @@ pub(crate) fn parse(
             "--kv-v" => o.step.kv_v = kv(value()?)?,
             "--json" => (o.json, takes_value) = (true, false),
             "--vram-only" => (o.vram_only, takes_value) = (true, false),
+            "--vram" => o.vram = Some(parse_size(value()?)?),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
             f if f.starts_with("--") => return Err(format!("unknown option {f:?}")),
             m => {
@@ -338,9 +344,12 @@ fn target(
 ) -> Result<Target, String>
 {
     let mut t = described(o)?;
-    if let Target::Cuda { ram_bytes, .. } = &mut t {
+    if let Target::Cuda { vram_bytes, ram_bytes } = &mut t {
         if o.vram_only {
             *ram_bytes = 0;
+        }
+        if let Some(cap) = o.vram {
+            *vram_bytes = (*vram_bytes).min(cap);
         }
     }
     Ok(t)
@@ -598,7 +607,7 @@ fn holds(
         return format!("weights, part {} from byte {file_start}", part + 1);
     }
     let mut what: Vec<&str> = Vec::new();
-    for e in plan.entries.iter().filter(|e| e.region == r.id) {
+    for e in plan.entries.iter().filter(|e| e.region == r.id || e.spill.is_some_and(|s| s.region == r.id)) {
         let w = match e.role {
             Role::Weight => "weights",
             Role::Kv => "KV cache",

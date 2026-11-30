@@ -20,6 +20,11 @@ let step = BindOptions { n_ctx: 32768, n_tokens: 512, n_outputs: 1, kv_k: KvType
 let plan = dovata::memplan::plan(&model, &layout, &step, &Target::apple(unified, max_buffer))?;
 ```
 
+On CUDA with host memory, weights keep VRAM first and the KV cache takes what they leave:
+each cache tensor's first `cells` cells there, the same number for all, and its later ones
+in one host region, page-aligned per tensor, which `AddressEntry::spill` names. A view of
+such a tensor spans both parts, so `Plan::check` lets it run past its own region.
+
 `memplan::plan_to_fit` is what `dovata plan` and the dovata process call: the KV cache's
 capacity is the model's trained length, `<arch>.context_length`, or `n_ctx` when that is
 not 0, and when that does not fit, the longest multiple of 256 cells that does, found by

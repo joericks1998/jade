@@ -555,8 +555,9 @@ pub enum InferFn {
     /// `() -> nil`: build the GPU buffers and kernels over the mapped regions.
     Setup,
     /// `(ids: [int], conversation: int, prompt_len: int) -> int`: the token
-    /// the model picks after `ids`, greedily, -1 at a stop token, or -2 when
-    /// `ids` no longer fits in the KV cache. `ids` is the prompt's tokens and then the reply's
+    /// the model picks after `ids`, greedily, -1 at a stop token, -2 when
+    /// `ids` no longer fits in the KV cache, or -3 when the cache could not get
+    /// host memory to grow into. `ids` is the prompt's tokens and then the reply's
     /// so far; only the ones the model has not seen yet go through it.
     Next,
     /// `() -> int`: a new conversation's id, which `Next` takes.

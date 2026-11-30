@@ -809,6 +809,9 @@ fn plan(
         if spec.vram_only {
             *ram_bytes = 0;
         }
+        if let Some(cap) = spec.vram {
+            *vram_bytes = (*vram_bytes).min(cap);
+        }
         if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
             *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE));
         }
@@ -939,7 +942,12 @@ impl Held {
                     let name = state::shared_name(dir, name, &plan.table_hash, r.id);
                     let io = |e: io::Error| HostError::Io(format!("shared memory {name} of {len} bytes for region {}: {e}", r.id));
                     // A failure removes the names made so far, this one included.
-                    let made = memory::create_shared(&name, len);
+                    // The KV cache an NVIDIA GPU spills to host memory takes memory
+                    // as a conversation reaches it: the program commits it a piece
+                    // at a time.
+                    let what = holds(plan, r.id);
+                    let grows = !what.is_empty() && what.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
+                    let made = memory::create_shared(&name, len, !(grows && matches!(plan.target, Target::Cuda { .. })));
                     let fd = match made {
                         Ok(fd) => fd,
                         Err(e) => {
@@ -948,11 +956,7 @@ impl Held {
                         }
                     };
                     match Map::new(fd.as_fd(), 0, len as usize, true) {
-                        Ok(map) => {
-                            let held = holds(plan, r.id);
-                            let grows = !held.is_empty() && held.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
-                            Some(Alloc::Shared { name, _fd: fd, map, grows })
-                        }
+                        Ok(map) => Some(Alloc::Shared { name, _fd: fd, map, grows }),
                         Err(e) => {
                             memory::unlink_shared(&name);
                             held.unlink();

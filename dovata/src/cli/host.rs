@@ -42,6 +42,7 @@ options:
   --cpu         hold the model for the CPU, even when this machine has a GPU
   --vram-only   on an NVIDIA GPU, keep every weight in VRAM and refuse a model that
                 does not fit; by default the weights that do not fit go in RAM
+  --vram SIZE   on an NVIDIA GPU, the most VRAM the model may use, such as 8G
   --json        print the model's status as JSON once it is loaded
 
 The model and step options of `dovata plan` apply too: --quant, --allow-requantize,
@@ -173,7 +174,7 @@ pub(crate) fn add(
     let parts = got.parts.clone();
     let gguf = dovata::load::Model::from_parts(&parts).map_err(|e| Fail::Run(format!("{}: {e}", parts[0].display())))?;
     let tokenizer = plan::tokenizer_file(&o.plan, &got, &gguf)?;
-    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, ..AddOptions::default() };
+    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, ..AddOptions::default() };
     let spec = host::spec(&parts, &opts).map_err(fail)?;
     eprintln!("dovata: adding {} as {}", parts[0].display(), spec.name);
     let m = p.add_parts(&parts, &AddOptions { name: Some(spec.name), ..opts }).map_err(fail)?;
