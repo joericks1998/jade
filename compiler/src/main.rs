@@ -49,7 +49,7 @@ enum Commands {
         /// Print LLVM IR (`ir`), the typed middle layer (`mir`), this
         /// machine's assembly (`asm`), or the GPU kernels a program that runs a
         /// model carries (`kernels`: PTX on NVIDIA) instead of compiling a binary
-        #[arg(long = "emit", value_name = "FORMAT")]
+        #[arg(short, long = "emit", value_name = "FORMAT")]
         emit: Option<String>,
         /// Removed in Jade 2.0: a Jade package is shared as source
         #[arg(long, hide = true)]
