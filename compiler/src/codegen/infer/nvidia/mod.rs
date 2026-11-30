@@ -410,7 +410,10 @@ impl<'ctx> Cx<'ctx> {
         let model = &self.plan().model;
         let name = self.cstr(&r.name);
         let flags = if r.writable { O_RDWR } else { O_RDONLY };
-        let fd = f.call_int(self.objc_fn("shm_open"), &[name.into(), f.i32(flags | O_CLOEXEC).into(), f.i32(0).into()]);
+        let fd = f.call_int(
+            self.objc_fn("shm_open"),
+            &[name.into(), f.i32(flags | O_CLOEXEC).into(), f.i32(0).into()],
+        );
         f.fail_if(
             f.slt(fd, f.i32(0)),
             &format!(
@@ -449,12 +452,20 @@ impl<'ctx> Cx<'ctx> {
         let prot = if r.writable { 3 } else { 1 };
         let p = f.call_ptr(
             self.objc_fn("mmap"),
-            &[f.null().into(), len.into(), f.i32(prot).into(), f.i32(1).into(), fd.into(), start.into()],
+            &[
+                f.null().into(),
+                len.into(),
+                f.i32(prot).into(),
+                f.i32(1).into(),
+                fd.into(),
+                start.into(),
+            ],
         );
         f.call(self.libc("close"), &[fd.into()]);
         let failed = f.eq(f.b.build_ptr_to_int(p, i64t, "").expect("positioned"), f.i64(-1));
         f.fail_if(failed, &format!("could not map the model's memory ({})", r.name));
-        let register = HOST_REGISTER_DEVICEMAP | if r.writable { 0 } else { HOST_REGISTER_READ_ONLY };
+        let register =
+            HOST_REGISTER_DEVICEMAP | if r.writable { 0 } else { HOST_REGISTER_READ_ONLY };
         self.cu_check(
             f,
             "cuMemHostRegister_v2",
@@ -471,7 +482,8 @@ impl<'ctx> Cx<'ctx> {
             &[dptr.into(), p.into(), f.i32(0).into()],
             &format!("the GPU has no address for {model}'s weights in host memory: "),
         );
-        let base = f.b.build_int_to_ptr(f.add(f.load_i64(dptr), delta), ptr, "").expect("positioned");
+        let base =
+            f.b.build_int_to_ptr(f.add(f.load_i64(dptr), delta), ptr, "").expect("positioned");
         f.store(f.elem(ptr, self.infer_regions("base"), f.i64(id as i64)), base);
     }
 

@@ -599,7 +599,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             }
             "flash_attn_ext" => {
                 if p("max_bias") != 0.0 || p("logit_softcap") != 0.0 {
-                    return Err(fail("its attention uses ALiBi or a soft cap, which the kernels do not run yet".into()));
+                    return Err(fail(
+                        "its attention uses ALiBi or a soft cap, which the kernels do not run yet"
+                            .into(),
+                    ));
                 }
                 if rec[1 + 2 * 12 + 2] > 256 {
                     return Err(fail("its attention heads are wider than 256".into()));

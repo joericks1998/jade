@@ -1490,11 +1490,8 @@ fn k_argsort<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let rank = k.var(k.c(0).into());
         k.for_(k.c(0), n, k.c(1), |k, i| {
             let u = k.load_t(0, [i, i1, i2, i3]);
-            let first = k.sel_i(
-                desc,
-                k.fcmp(FloatPredicate::OGT, u, v),
-                k.fcmp(FloatPredicate::OLT, u, v),
-            );
+            let first =
+                k.sel_i(desc, k.fcmp(FloatPredicate::OGT, u, v), k.fcmp(FloatPredicate::OLT, u, v));
             let tie = k.land(k.fcmp(FloatPredicate::OEQ, u, v), k.lt(i, j));
             let before = k.lor(first, tie);
             let one = k.b.build_int_z_extend(before, k.i64t(), "").unwrap();
