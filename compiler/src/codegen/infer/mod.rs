@@ -173,7 +173,8 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Kv => {
                 let i64t = self.i64t().into();
                 let fun = self.infer_locked_fn("kv", Some(i64t), &[i64t, i64t, i64t], |f, ps| {
-                    let (op, a, b) = (ps[0].into_int_value(), ps[1].into_int_value(), ps[2].into_int_value());
+                    let (op, a, b) =
+                        (ps[0].into_int_value(), ps[1].into_int_value(), ps[2].into_int_value());
                     let owner = f.cx.infer_global("jade.infer.kv_owner", Slot::Word(0));
                     let held = f.cx.infer_global("jade.infer.kv_len", Slot::Word(0));
                     let n_ctx = f.cx.plan().n_ctx;
@@ -181,11 +182,14 @@ impl<'ctx> Cx<'ctx> {
                     // yet, keep then drop, kept here rather than in a Jade global so
                     // a reply, which async functions call, writes no global.
                     let count = f.cx.infer_global("jade.infer.slides.n", Slot::Word(0));
-                    let words = f.cx.infer_global("jade.infer.slides", Slot::Words(KV_SLIDES as u32 * 2));
+                    let words =
+                        f.cx.infer_global("jade.infer.slides", Slot::Words(KV_SLIDES as u32 * 2));
                     let n = f.load_i64(count);
                     f.if_(f.eq(op, f.i64(3)), |f| {
                         f.if_(f.sge(n, f.i64(KV_SLIDES * 2)), |f| {
-                            f.fail(&format!("a handler asked for more than {KV_SLIDES} slides at once"));
+                            f.fail(&format!(
+                                "a handler asked for more than {KV_SLIDES} slides at once"
+                            ));
                         });
                         f.store(f.elem(f.cx.i64t(), words, n), a);
                         f.store(f.elem(f.cx.i64t(), words, f.add(n, f.i64(1))), b);
@@ -195,7 +199,11 @@ impl<'ctx> Cx<'ctx> {
                     f.if_(f.eq(op, f.i64(4)), |f| f.ret(n));
                     f.if_(f.eq(op, f.i64(5)), |f| {
                         let ok = f.and(f.sge(a, f.i64(0)), f.slt(a, n));
-                        f.ret(f.select_int(ok, f.load_i64(f.elem(f.cx.i64t(), words, f.select_int(ok, a, f.i64(0)))), f.i64(0)));
+                        f.ret(f.select_int(
+                            ok,
+                            f.load_i64(f.elem(f.cx.i64t(), words, f.select_int(ok, a, f.i64(0)))),
+                            f.i64(0),
+                        ));
                     });
                     f.if_(f.eq(op, f.i64(6)), |f| {
                         f.store(count, f.i64(0));
@@ -207,7 +215,8 @@ impl<'ctx> Cx<'ctx> {
                         f.store(owner, f.i64(0));
                         f.store(held, f.i64(0));
                     });
-                    let held_now = f.select_int(f.eq(f.load_i64(owner), f.i64(0)), f.i64(0), f.load_i64(held));
+                    let held_now =
+                        f.select_int(f.eq(f.load_i64(owner), f.i64(0)), f.i64(0), f.load_i64(held));
                     f.ret(f.select_int(f.eq(op, f.i64(1)), f.i64(n_ctx), held_now));
                 });
                 f.callv(fun, args)

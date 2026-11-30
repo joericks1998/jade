@@ -25,7 +25,12 @@ fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
         // design/dovata-kv-cache.md.
         (
             "ContextFull",
-            vec![("held", Ty::Int), ("capacity", Ty::Int), ("reason", Ty::Str), ("partial", Ty::Str)],
+            vec![
+                ("held", Ty::Int),
+                ("capacity", Ty::Int),
+                ("reason", Ty::Str),
+                ("partial", Ty::Str),
+            ],
         ),
     ]
 }
