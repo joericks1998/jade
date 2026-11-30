@@ -881,8 +881,17 @@ fn the_routing_ops_match_the_cpu() {
         // sum_rows, clamp and div, as the router normalizes its top weights.
         let (u, t) = (8i64, 6i64);
         let w = T::f32s([u, t, 1, 1], &rng.floats(u * t));
-        let sums =
-            run(gpu, "k_sum_rows", [Some(&w), None, None, None], &T::zeros(0, [1, t, 1, 1]), [0.0; 8], [0; 6], t, threads::GROUP, 0);
+        let sums = run(
+            gpu,
+            "k_sum_rows",
+            [Some(&w), None, None, None],
+            &T::zeros(0, [1, t, 1, 1]),
+            [0.0; 8],
+            [0; 6],
+            t,
+            threads::GROUP,
+            0,
+        );
         for r in 0..t {
             let want: f64 = (0..u).map(|c| w.get([c, r, 0, 0])).sum();
             close(&format!("sum_rows row {r}"), sums.get([0, r, 0, 0]), want, 1e-5);
@@ -899,8 +908,17 @@ fn the_routing_ops_match_the_cpu() {
             1,
             0,
         );
-        let quot =
-            run(gpu, "k_div", [Some(&w), Some(&sums), None, None], &T::zeros(0, [u, t, 1, 1]), [0.0; 8], [0; 6], all, 1, 0);
+        let quot = run(
+            gpu,
+            "k_div",
+            [Some(&w), Some(&sums), None, None],
+            &T::zeros(0, [u, t, 1, 1]),
+            [0.0; 8],
+            [0; 6],
+            all,
+            1,
+            0,
+        );
         for r in 0..t {
             for c in 0..u {
                 let x = w.get([c, r, 0, 0]);
