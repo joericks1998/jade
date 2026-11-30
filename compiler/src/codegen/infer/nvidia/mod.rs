@@ -9,6 +9,9 @@
 //!   gone and opens nothing. Then it opens each region with
 //!   `cuIpcOpenMemHandle`, from the handle dovata's record gave at build time,
 //!   on the GPU at the record's PCI bus id, in that GPU's primary context.
+//!   The weights that did not fit in VRAM are in a shared memory object
+//!   instead: it maps that with `shm_open` and `mmap`, and registers the
+//!   mapping with `cuMemHostRegister` so the kernels read it over PCIe.
 //! - *`setup`* loads the PTX, which the driver compiles for the card, finds
 //!   each kernel, and allocates the page-locked staging buffer the step's
 //!   inputs and the logits cross PCIe through.
@@ -29,7 +32,7 @@ use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerVa
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, OP_WORDS, threads};
+use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, OP_WORDS, threads};
 use crate::mir::Ty;
 use kernels::abi;
 
@@ -56,6 +59,8 @@ const DRIVER: &[&str] = &[
     "cuStreamEndCapture",
     "cuGraphInstantiateWithFlags",
     "cuGraphLaunch",
+    "cuMemHostRegister_v2",
+    "cuMemHostGetDevicePointer_v2",
 ];
 
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
@@ -73,12 +78,32 @@ const LAZY_ENABLE_PEER_ACCESS: i64 = 1;
 /// Linux's `RTLD_NOW`.
 const RTLD_NOW: i64 = 2;
 
-/// Linux's open flags: read-only, write-only, create, truncate, close-on-exec.
+/// `CU_MEMHOSTREGISTER_DEVICEMAP` and `CU_MEMHOSTREGISTER_READ_ONLY`: host
+/// memory registered with the driver gets a device address, and the GPU only
+/// reads it.
+const HOST_REGISTER_DEVICEMAP: i64 = 0x02;
+const HOST_REGISTER_READ_ONLY: i64 = 0x08;
+
+/// Where Linux's `struct stat` keeps a file's mode, its owner and its size,
+/// which differ between x86-64 and aarch64.
+const STAT_MODE: i64 = if cfg!(target_arch = "aarch64") { 16 } else { 24 };
+const STAT_UID: i64 = if cfg!(target_arch = "aarch64") { 24 } else { 28 };
+const STAT_SIZE: i64 = 48;
+
+/// Linux's open flags: read-only, write-only, read-write, create, truncate,
+/// close-on-exec.
 const O_RDONLY: i64 = 0;
 const O_WRONLY: i64 = 1;
+const O_RDWR: i64 = 2;
 const O_CREAT: i64 = 0o100;
 const O_TRUNC: i64 = 0o1000;
 const O_CLOEXEC: i64 = 0o2000000;
+
+/// Purpose: This function formats a byte count in GiB with one decimal, for a
+/// message.
+fn gib_text(bytes: i64) -> String {
+    format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
+}
 
 /// The most of dovata's record a program reads back to check it.
 const RECORD_BYTES: i64 = 1 << 20;
@@ -176,6 +201,8 @@ impl<'ctx> Cx<'ctx> {
             "cuStreamEndCapture" => vec![ptr.into(), ptr.into()],
             "cuGraphInstantiateWithFlags" => vec![ptr.into(), ptr.into(), i64t.into()],
             "cuGraphLaunch" => vec![ptr.into(), ptr.into()],
+            "cuMemHostRegister_v2" => vec![ptr.into(), i64t.into(), i32t.into()],
+            "cuMemHostGetDevicePointer_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
             other => panic!("inference calls no driver function named {other}"),
         };
         i32t.fn_type(&ps, false)
@@ -245,7 +272,9 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function returns the body of `__infer.map()` on an
     /// NVIDIA GPU, called with the lock held: the driver, the lease, the record
-    /// read again, and every region opened by its IPC handle.
+    /// read again, every VRAM region opened by its IPC handle, and the shared
+    /// memory holding the weights that did not fit in VRAM mapped and
+    /// registered with the driver.
     pub(super) fn cu_map_fn(&self) -> FunctionValue<'ctx> {
         self.support("jade.infer.map.body", None, &[], |f| {
             let cx = f.cx;
@@ -317,7 +346,7 @@ impl<'ctx> Cx<'ctx> {
             f.call(cx.libc("close"), &[fd.into()]);
             f.store(f.at(buf, f.load_i64(got)), f.i8(0));
             let strstr = cx.ext("strstr", ptr.fn_type(&[ptr.into(), ptr.into()], false));
-            for r in &plan.regions {
+            for r in plan.regions.iter().filter(|r| !r.handle.is_empty()) {
                 let hex: String = r.handle.iter().map(|b| format!("{b:02x}")).collect();
                 let found = f.call_ptr(strstr, &[buf.into(), cx.cstr(&hex).into()]);
                 f.if_(f.is_null(found), |f| {
@@ -328,7 +357,7 @@ impl<'ctx> Cx<'ctx> {
             f.call(cx.libc("free"), &[buf.into()]);
 
             // The GPU, by the PCI bus id that names it in every process.
-            let device = plan.regions.first().map_or("", |r| r.device.as_str());
+            let device = plan.regions.iter().find(|r| !r.handle.is_empty()).map_or("", |r| r.device.as_str());
             cx.cu_check(f, "cuInit", &[f.i32(0).into()], "NVIDIA's driver would not start: ");
             let dev = f.var(f.i32(0));
             cx.cu_check(
@@ -343,9 +372,14 @@ impl<'ctx> Cx<'ctx> {
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
 
-            // Every region, by the handle dovata made for it.
+            // Every region, by the handle dovata made for it, or by the name
+            // of its shared memory.
             let dptr = f.var(f.i64(0));
             for (id, r) in plan.regions.iter().enumerate() {
+                if r.handle.is_empty() {
+                    cx.cu_map_host(f, id, r);
+                    continue;
+                }
                 let handle = cx.cu_handle(id, &r.handle);
                 cx.cu_check(
                     f,
@@ -360,6 +394,97 @@ impl<'ctx> Cx<'ctx> {
             f.store(mapped, f.i64(1));
             f.ret_void();
         })
+    }
+
+    /// Purpose: This function maps one region of shared memory dovata holds
+    /// weights in, those that did not fit in VRAM, and registers it with the
+    /// driver, so a kernel reads it at the device address stored as the
+    /// region's base.
+    ///
+    /// Inputs:
+    /// - `f`: the function being written, with the model's context current.
+    /// - `id`: the region's id.
+    /// - `r`: where the region is.
+    fn cu_map_host(&self, f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen) {
+        let (i64t, ptr) = (self.i64t(), self.ptrt());
+        let model = &self.plan().model;
+        let name = self.cstr(&r.name);
+        let flags = if r.writable { O_RDWR } else { O_RDONLY };
+        let fd = f.call_int(
+            self.objc_fn("shm_open"),
+            &[name.into(), f.i32(flags | O_CLOEXEC).into(), f.i32(0).into()],
+        );
+        f.fail_if(
+            f.slt(fd, f.i32(0)),
+            &format!(
+                "dovata does not hold the memory this program was built for ({}): add the model \
+                 {model} to dovata again and build the program again",
+                r.name
+            ),
+        );
+        // Names are shared by every user of the machine, so another user could
+        // have made one before dovata did: the object must be this user's, open
+        // to no one else, and as large as the region.
+        let st = f.alloca(i64t.array_type(32));
+        let stat_ok = f.call_int(self.objc_fn("fstat"), &[fd.into(), st.into()]);
+        let me = f.call_int(self.objc_fn("geteuid"), &[]);
+        let owner = f.load_i32(f.at_c(st, STAT_UID));
+        let others = f.and(f.load_i32(f.at_c(st, STAT_MODE)), f.i32(0o077));
+        let theirs = f.or(f.ne(owner, me), f.ne(others, f.i32(0)));
+        let short = f.slt(f.load_i64(f.at_c(st, STAT_SIZE)), f.i64(r.offset + r.bytes));
+        f.if_(f.or(f.ne(stat_ok, f.i32(0)), f.or(short, theirs)), |f| {
+            f.call(self.libc("close"), &[fd.into()]);
+            f.fail(&format!(
+                "dovata's memory for {model} ({}) is not the size this program was built for, or \
+                 does not belong to this user alone; add the model to dovata again and build the \
+                 program again",
+                r.name
+            ));
+        });
+        // A mapping starts on a page; the region's base is as far past that as
+        // its offset is past a page.
+        let page = f.sext(f.call_int(self.objc_fn("getpagesize"), &[]), i64t);
+        let offset = f.i64(r.offset);
+        let start = f.sub(offset, f.srem(offset, page));
+        let delta = f.sub(offset, start);
+        let len = f.add(delta, f.i64(r.bytes.max(1)));
+        let len = f.mul(f.sdiv(f.add(len, f.sub(page, f.i64(1))), page), page);
+        let prot = if r.writable { 3 } else { 1 };
+        let p = f.call_ptr(
+            self.objc_fn("mmap"),
+            &[
+                f.null().into(),
+                len.into(),
+                f.i32(prot).into(),
+                f.i32(1).into(),
+                fd.into(),
+                start.into(),
+            ],
+        );
+        f.call(self.libc("close"), &[fd.into()]);
+        let failed = f.eq(f.b.build_ptr_to_int(p, i64t, "").expect("positioned"), f.i64(-1));
+        f.fail_if(failed, &format!("could not map the model's memory ({})", r.name));
+        let register =
+            HOST_REGISTER_DEVICEMAP | if r.writable { 0 } else { HOST_REGISTER_READ_ONLY };
+        self.cu_check(
+            f,
+            "cuMemHostRegister_v2",
+            &[p.into(), len.into(), f.i32(register).into()],
+            &format!(
+                "the {} of {model}'s weights in host memory could not be made readable by the GPU: ",
+                gib_text(r.bytes)
+            ),
+        );
+        let dptr = f.var(f.i64(0));
+        self.cu_check(
+            f,
+            "cuMemHostGetDevicePointer_v2",
+            &[dptr.into(), p.into(), f.i32(0).into()],
+            &format!("the GPU has no address for {model}'s weights in host memory: "),
+        );
+        let base =
+            f.b.build_int_to_ptr(f.add(f.load_i64(dptr), delta), ptr, "").expect("positioned");
+        f.store(f.elem(ptr, self.infer_regions("base"), f.i64(id as i64)), base);
     }
 
     /// Purpose: This function writes when this process started into its
@@ -691,12 +816,27 @@ impl<'ctx> Cx<'ctx> {
                     let cols = f.sdiv(f.add(ne(f, 4, 1), f.i64(threads::TILE - 1)), tile);
                     f.store(count, f.mul(f.mul(rows, cols), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
                 });
+                // A mul_mat_id over more than one token runs as one tile of rows
+                // per expert.
+                let tiled_id =
+                    f.and(f.eq(rule, f.i64(threads::MAT_ID)), f.sgt(ne(f, 4, 2), f.i64(1)));
+                f.if_(tiled_id, |f| {
+                    let tile = f.i64(threads::TILE);
+                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
+                    f.store(count, f.mul(rows, ne(f, 0, 2)));
+                });
                 let count = f.load_i64(count);
                 f.store(f.at_c(params, word_at(abi::INTS + 7)), count);
-                // A k_mul_mm tile and an attention head each have a block of
-                // their own; every other op packs its threads into blocks of
+                // A k_mul_mm or k_mul_mm_id tile and an attention head each have
+                // a block of their own; every other op packs its threads into blocks of
                 // BLOCK.
                 let attention = f.eq(rule, f.i64(threads::ATTENTION));
+                let kernel = f.select_int(
+                    tiled,
+                    f.i64(MUL_MM),
+                    f.select_int(tiled_id, f.i64(MUL_MM_ID), word(f, 0)),
+                );
+                let tiled = f.or(tiled, tiled_id);
                 let own = f.or(tiled, attention);
                 let threads = f.mul(count, word(f, 74));
                 let blocks = f.select_int(
@@ -709,7 +849,6 @@ impl<'ctx> Cx<'ctx> {
                     f.i64(kernels::MM_BLOCK),
                     f.select_int(attention, f.i64(kernels::ATTN_BLOCK), f.i64(kernels::BLOCK)),
                 );
-                let kernel = f.select_int(tiled, f.i64(MUL_MM), word(f, 0));
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);

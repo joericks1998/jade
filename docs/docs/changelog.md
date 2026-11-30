@@ -4,6 +4,20 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.17
+
+*A model larger than the GPU runs on it.* With dovata 3.2.4, a model whose weights do not all fit in VRAM keeps its KV cache, scratch and as many weights as fit there, and the program maps the rest from host memory and registers it with NVIDIA's driver, so the kernels read those weights over PCIe. They run more slowly than weights in VRAM, in proportion to how many there are.
+
+- *Mixture-of-experts models run on both GPUs.* The router's `soft_max`, `argsort`, `sum_rows`, `clamp` and `div`, and `mul_mat_id`, have Metal and NVIDIA kernels. A step of one token reads only the experts it picked; a step of many gathers each expert's tokens 32 at a time and multiplies them as a tile, so an expert no token picked is never read.
+
+## dovata v3.2.4
+
+*dovata uses all the memory it finds.* On a machine with an NVIDIA GPU, a model too large for VRAM is no longer refused: the weights that do not fit go in host memory, in a shared memory object read in from the model's file, read-only to programs. dovata plans for the VRAM free when the model is added, less 1 GiB for the program's own use. The plan's notes say how much went to host memory, and `dovata machine info` and `target` show the RAM beside the VRAM.
+
+- *`--vram-only`* on `dovata add` and `dovata plan` keeps every weight in VRAM and refuses a model that does not fit, as before.
+- *`dovata plan --target cuda --memory SIZE`* describing another machine takes `--ram SIZE` for its host memory, this machine's RAM by default.
+- A CUDA target now carries `ram_bytes`, so CUDA plans have new table hashes: add the model again and build its programs again.
+
 ## v2.0.16
 
 *`-e` is short for `--emit`.* `jade build app.jde -e kernels`, `-e ir`, `-e mir` and `-e asm` print what `--emit` does.

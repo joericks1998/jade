@@ -43,11 +43,22 @@ pub const KERNELS: &[&str] = &[
     "k_swiglu",
     "k_flash_attn",
     "k_mul_mm",
+    "k_soft_max",
+    "k_argsort",
+    "k_sum_rows",
+    "k_clamp",
+    "k_div",
+    "k_mul_mat_id",
+    "k_mul_mm_id",
 ];
 
 /// The kernel a `mul_mat` runs in a step of more than one token, by its place
 /// in [`KERNELS`]. No op record names it; the step picks it.
 pub const MUL_MM: i64 = 10;
+
+/// The kernel a `mul_mat_id` runs in a step of more than one token, by its
+/// place in [`KERNELS`]. No op record names it; the step picks it.
+pub const MUL_MM_ID: i64 = 17;
 
 /// How many threads an op runs, by what it computes one of. The number is
 /// word 73 of its record.
@@ -65,6 +76,11 @@ pub mod threads {
     /// instead, with one per tile of [`TILE`] rows by [`TILE`] tokens, and
     /// [`TILE_THREADS`] threads each.
     pub const MAT: i64 = 4;
+    /// For `mul_mat_id`: one per value of the destination, as [`DST`], in a
+    /// step of one token. In a step of more, the step runs
+    /// [`super::MUL_MM_ID`] instead, with one per expert and tile of [`TILE`]
+    /// rows, and [`TILE_THREADS`] threads each.
+    pub const MAT_ID: i64 = 5;
     /// The rows of weights and the tokens in one `k_mul_mm` tile. `TILE` in
     /// `kernels.metal` is the same number.
     pub const TILE: i64 = 32;
@@ -403,17 +419,19 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let entries: HashMap<&str, &AddressEntry> =
         plan.entries.iter().map(|e| (e.tensor.as_str(), e)).collect();
     let regions = regions(held, plan).map_err(fail)?;
-    let vram = regions.iter().filter(|r| !r.handle.is_empty()).count();
-    let gpu = match vram {
-        0 => Gpu::Apple,
-        n if n == regions.len() => Gpu::Nvidia,
-        _ => {
-            return Err(fail(
-                "dovata holds part of it in VRAM and part in host memory, and a program runs a \
-                 model on one GPU's memory; add it to dovata again"
-                    .into(),
-            ));
-        }
+    // On an NVIDIA GPU, the weights that do not fit in VRAM are in shared memory, which
+    // the program maps and lets the GPU read; a part file it would map is not.
+    let vram = regions.iter().any(|r| !r.handle.is_empty());
+    let gpu = if !vram {
+        Gpu::Apple
+    } else if regions.iter().all(|r| !r.handle.is_empty() || r.shared) {
+        Gpu::Nvidia
+    } else {
+        return Err(fail(
+            "dovata holds part of it in VRAM and part in a model file, and a GPU reads a model \
+             from VRAM and host memory only; add it to dovata again"
+                .into(),
+        ));
     };
     // The record sits beside the clients directory, as dovata's run directory lays
     // them out: models/<name>/model and models/<name>/clients.
@@ -481,9 +499,15 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             "set_rows" => (7, threads::SRC1, 1),
             "swiglu" => (8, threads::DST, 1),
             "flash_attn_ext" => (9, threads::ATTENTION, threads::GROUP),
+            "soft_max" => (11, threads::DST_ROWS, threads::GROUP),
+            "argsort" => (12, threads::DST_ROWS, threads::GROUP),
+            "sum_rows" => (13, threads::DST_ROWS, threads::GROUP),
+            "clamp" => (14, threads::DST, 1),
+            "div" => (15, threads::DST, 1),
+            "mul_mat_id" => (16, threads::MAT_ID, threads::GROUP),
             other => {
                 return Err(fail(format!(
-                    "its step uses the op `{other}`, which the Metal kernels do not run yet"
+                    "its step uses the op `{other}`, which the kernels do not run yet"
                 )));
             }
         };
@@ -518,10 +542,43 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     rec[1 + 12 + 10]
                 )));
             }
+            "mul_mat_id" if ![0, 1, 30].contains(&rec[1 + 12 + 10]) => {
+                return Err(fail(format!(
+                    "its mul_mat_id {output} multiplies by {}, of ggml type {}, and the kernels \
+                     multiply experts by f32, f16 or bf16 values only",
+                    inputs.get(1).unwrap_or(&""),
+                    rec[1 + 12 + 10]
+                )));
+            }
+            "mul_mat_id" if rec[1 + 2 * 12 + 10] != 26 => {
+                return Err(fail(format!(
+                    "its mul_mat_id {output} picks experts by {}, which is not i32",
+                    inputs.get(2).unwrap_or(&"")
+                )));
+            }
+            "soft_max" => {
+                if inputs.len() > 1 || p("max_bias") != 0.0 {
+                    return Err(fail(format!(
+                        "its soft_max {output} takes a mask or ALiBi, which the kernels do not \
+                         run yet"
+                    )));
+                }
+                f[0] = p("scale") as f32;
+            }
+            "argsort" => {
+                if rec[1 + 4 * 12 + 10] != 26 {
+                    return Err(fail(format!("its argsort {output} does not write i32")));
+                }
+                ints[0] = int(params, "order");
+            }
+            "clamp" => {
+                f[0] = p("min") as f32;
+                f[1] = p("max") as f32;
+            }
             "rope" => {
                 if p("ext_factor") != 0.0 {
                     return Err(fail(
-                        "its rope uses YaRN scaling, which the Metal kernels do not run yet".into(),
+                        "its rope uses YaRN scaling, which the kernels do not run yet".into(),
                     ));
                 }
                 f[0] = p("freq_base") as f32;
@@ -542,7 +599,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             }
             "flash_attn_ext" => {
                 if p("max_bias") != 0.0 || p("logit_softcap") != 0.0 {
-                    return Err(fail("its attention uses ALiBi or a soft cap, which the Metal kernels do not run yet".into()));
+                    return Err(fail(
+                        "its attention uses ALiBi or a soft cap, which the kernels do not run yet"
+                            .into(),
+                    ));
                 }
                 if rec[1 + 2 * 12 + 2] > 256 {
                     return Err(fail("its attention heads are wider than 256".into()));

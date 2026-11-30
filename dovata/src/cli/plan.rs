@@ -40,6 +40,10 @@ machine (default: this machine, as `dovata machine target` shows it):
                        machine; it needs --target
   --max-buffer SIZE    the largest GPU buffer; needed with --target apple --memory
   --page SIZE          the page size with --memory, default 16K for apple and 4K for cpu
+  --ram SIZE           with --target cuda --memory, the host memory the weights that do
+                       not fit in VRAM may go in; default this machine's RAM
+  --vram-only          on an NVIDIA GPU, keep every weight in VRAM and refuse a model
+                       that does not fit, rather than putting the rest in RAM
 
 step:
   --ctx N              KV cache length in tokens, default 4096
@@ -88,6 +92,10 @@ pub(crate) struct Opts {
     max_buffer: Option<u64>,
     /// `--page`.
     page: Option<u64>,
+    /// `--ram`.
+    ram: Option<u64>,
+    /// `--vram-only`.
+    pub(crate) vram_only: bool,
     /// `--ctx`, `--tokens`, `--outputs`, `--kv`, `--kv-k` and `--kv-v`.
     pub(crate) step: BindOptions,
     /// `--json`.
@@ -133,6 +141,8 @@ pub(crate) fn parse(
         memory: None,
         max_buffer: None,
         page: None,
+        ram: None,
+        vram_only: false,
         step: BindOptions { n_ctx: 4096, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
     };
@@ -164,6 +174,7 @@ pub(crate) fn parse(
             "--memory" => o.memory = Some(parse_size(value()?)?),
             "--max-buffer" => o.max_buffer = Some(parse_size(value()?)?),
             "--page" => o.page = Some(parse_size(value()?).and_then(|p| page(p, flag))?),
+            "--ram" => o.ram = Some(parse_size(value()?)?),
             "--ctx" => o.step.n_ctx = count(value()?)?,
             "--tokens" => o.step.n_tokens = count(value()?)?,
             "--outputs" => o.step.n_outputs = count(value()?)?,
@@ -174,6 +185,7 @@ pub(crate) fn parse(
             "--kv-k" => o.step.kv_k = kv(value()?)?,
             "--kv-v" => o.step.kv_v = kv(value()?)?,
             "--json" => (o.json, takes_value) = (true, false),
+            "--vram-only" => (o.vram_only, takes_value) = (true, false),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
             f if f.starts_with("--") => return Err(format!("unknown option {f:?}")),
             m => {
@@ -191,6 +203,12 @@ pub(crate) fn parse(
     }
     if o.memory.is_none() && (o.max_buffer.is_some() || o.page.is_some()) {
         return Err("--max-buffer and --page describe another machine, so they need --memory".into());
+    }
+    if o.vram_only && (o.ram.is_some() || matches!(o.kind, Some(Kind::Apple | Kind::Cpu))) {
+        return Err("--vram-only keeps a model in an NVIDIA GPU's VRAM, so it takes no --ram, --target apple or --target cpu".into());
+    }
+    if o.ram.is_some() && (o.memory.is_none() || o.kind != Some(Kind::Cuda)) {
+        return Err("--ram describes another machine's host memory for an NVIDIA GPU, so it needs --target cuda --memory".into());
     }
     if o.memory.is_some() && o.kind.is_none() {
         return Err("--memory describes another machine, so it needs --target apple, cpu or cuda".into());
@@ -318,6 +336,26 @@ fn target(
     o: &Opts,
 ) -> Result<Target, String>
 {
+    let mut t = described(o)?;
+    if let Target::Cuda { ram_bytes, .. } = &mut t {
+        if o.vram_only {
+            *ram_bytes = 0;
+        }
+    }
+    Ok(t)
+}
+
+/// Purpose: This function builds the target machine from the command line, or reads this
+/// machine when the command line describes none, before `--vram-only`.
+///
+/// Inputs:
+/// - `o`: the command line's options.
+///
+/// Outputs: the [`Target`], or a message saying why it cannot be built.
+fn described(
+    o: &Opts,
+) -> Result<Target, String>
+{
     if let (Some(memory), Some(kind)) = (o.memory, o.kind) {
         return Ok(match kind {
             Kind::Apple => Target::Apple {
@@ -326,7 +364,13 @@ fn target(
                 page_bytes: o.page.unwrap_or(16 << 10),
             },
             Kind::Cpu => Target::Cpu { ram_bytes: memory, page_bytes: o.page.unwrap_or(4 << 10) },
-            Kind::Cuda => Target::Cuda { vram_bytes: memory },
+            Kind::Cuda => {
+                let ram = match o.ram {
+                    Some(r) => r,
+                    None => dovata::machine::current().map(|m| m.memory_bytes).map_err(|e| format!("{e}. Give the machine's RAM with --ram"))?,
+                };
+                Target::Cuda { vram_bytes: memory, ram_bytes: ram }
+            }
         });
     }
     let m = dovata::machine::current().map_err(|e| format!("{e}. Describe the machine with --target and --memory instead"))?;
@@ -338,7 +382,7 @@ fn target(
             _ => Err("this machine has no Metal GPU; describe a Mac with --target apple --memory SIZE --max-buffer SIZE".into()),
         },
         Some(Kind::Cuda) => match m.nvidia.first() {
-            Some(gpu) => Ok(Target::Cuda { vram_bytes: gpu.memory_total_bytes }),
+            Some(gpu) => Ok(Target::Cuda { vram_bytes: gpu.memory_total_bytes, ram_bytes: m.memory_bytes }),
             None => Err("this machine has no NVIDIA GPU; describe one with --target cuda --memory SIZE".into()),
         },
     }
@@ -610,6 +654,10 @@ mod tests {
         assert_eq!(t, Target::Apple { unified_bytes: 64 << 30, max_buffer_bytes: 48 << 30, page_bytes: 16384 });
         let cpu = p("m.gguf --target cpu --memory 128G --page 64K").unwrap();
         assert_eq!(target(&cpu).unwrap(), Target::Cpu { ram_bytes: 128 << 30, page_bytes: 65536 });
+        let cuda = p("m.gguf --target cuda --memory 24G --ram 64G").unwrap();
+        assert_eq!(target(&cuda).unwrap(), Target::Cuda { vram_bytes: 24 << 30, ram_bytes: 64 << 30 });
+        let only = p("m.gguf --target cuda --memory 24G --vram-only").unwrap();
+        assert_eq!(target(&only).unwrap(), Target::Cuda { vram_bytes: 24 << 30, ram_bytes: 0 });
     }
 
     #[test]
@@ -628,6 +676,10 @@ mod tests {
             "m.gguf --tokens 4 --outputs 8",
             "m.gguf --kv q2_k",
             "m.gguf --page 3K --memory 1G --target cpu",
+            "m.gguf --ram 64G",
+            "m.gguf --target cpu --memory 1G --ram 1G",
+            "m.gguf --target cuda --memory 1G --ram 1G --vram-only",
+            "m.gguf --target cpu --vram-only",
             "m.gguf --frobnicate",
         ] {
             assert!(p(bad).is_err(), "{bad:?} should be refused");

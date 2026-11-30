@@ -195,7 +195,10 @@ pub(crate) fn target_text(
         Target::Apple { unified_bytes, max_buffer_bytes, .. } => {
             format!("apple target, {}, buffers up to {}", size(*unified_bytes), size(*max_buffer_bytes))
         }
-        Target::Cuda { vram_bytes } => format!("cuda target, {} of VRAM on GPU 0", size(*vram_bytes)),
+        Target::Cuda { vram_bytes, ram_bytes: 0 } => format!("cuda target, {} of VRAM on GPU 0", size(*vram_bytes)),
+        Target::Cuda { vram_bytes, ram_bytes } => {
+            format!("cuda target, {} of VRAM on GPU 0, {} of RAM for weights that do not fit", size(*vram_bytes), size(*ram_bytes))
+        }
         Target::Cpu { ram_bytes, .. } => format!("cpu target, {}", size(*ram_bytes)),
     }
 }

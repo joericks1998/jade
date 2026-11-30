@@ -204,8 +204,9 @@ impl Machine {
     /// - `cpu_only`: describe the CPU even when the machine has a GPU.
     ///
     /// Outputs: an Apple target on a Mac with Metal, using Metal's working set and buffer
-    /// limits; else a CUDA target for the first NVIDIA GPU, using its total VRAM; else a
-    /// CPU target with all physical memory.
+    /// limits; else a CUDA target for the first NVIDIA GPU, using its total VRAM, with all
+    /// physical memory for the weights that do not fit in it; else a CPU target with all
+    /// physical memory.
     pub fn target(
         &self,
         cpu_only: bool,
@@ -220,7 +221,7 @@ impl Machine {
                 };
             }
             if let Some(gpu) = self.nvidia.first() {
-                return Target::Cuda { vram_bytes: gpu.memory_total_bytes };
+                return Target::Cuda { vram_bytes: gpu.memory_total_bytes, ram_bytes: self.memory_bytes };
             }
         }
         Target::Cpu { ram_bytes: self.memory_bytes, page_bytes: self.page_bytes }
@@ -603,7 +604,7 @@ mod tests {
         assert_eq!(m.target(true), Target::Cpu { ram_bytes: 24 * GIB, page_bytes: 16384 });
         m.metal = None;
         m.nvidia = parse_nvidia_smi(include_str!("testdata/nvidia-smi.csv")).unwrap();
-        assert_eq!(m.target(false), Target::Cuda { vram_bytes: 24_564 << 20 }, "the first GPU only");
+        assert_eq!(m.target(false), Target::Cuda { vram_bytes: 24_564 << 20, ram_bytes: 24 * GIB }, "the first GPU only");
     }
 
     #[test]

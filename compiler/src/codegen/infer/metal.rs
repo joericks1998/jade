@@ -15,7 +15,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Poi
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, OP_WORDS, threads};
+use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, OP_WORDS, threads};
 use crate::mir::Ty;
 
 /// The Metal kernels, compiled when the program first runs a prompt.
@@ -258,12 +258,26 @@ impl<'ctx> Cx<'ctx> {
                     let cols = f.sdiv(f.add(ne(f, 4, 1), f.i64(threads::TILE - 1)), tile);
                     f.store(count, f.mul(f.mul(rows, cols), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
                 });
+                // A mul_mat_id over more than one token runs as one tile of rows
+                // per expert.
+                let tiled_id =
+                    f.and(f.eq(rule, f.i64(threads::MAT_ID)), f.sgt(ne(f, 4, 2), f.i64(1)));
+                f.if_(tiled_id, |f| {
+                    let tile = f.i64(threads::TILE);
+                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
+                    f.store(count, f.mul(rows, ne(f, 0, 2)));
+                });
                 let count = f.load_i64(count);
                 f.store(f.at_c(args, 512 + 7 * 8), count);
+                let kernel = f.select_int(
+                    tiled,
+                    f.i64(MUL_MM),
+                    f.select_int(tiled_id, f.i64(MUL_MM_ID), word(f, 0)),
+                );
+                let tiled = f.or(tiled, tiled_id);
                 let per_item = f.select_int(tiled, f.i64(threads::TILE_THREADS), word(f, 74));
                 let threads = f.mul(count, per_item);
 
-                let kernel = f.select_int(tiled, f.i64(MUL_MM), word(f, 0));
                 let pipe = f.load_ptr(f.elem(cx.ptrt(), pipes, kernel));
                 cx.send(f, None, enc, "setComputePipelineState:", &[pipe.into()]);
                 for slot in 0..5i64 {
