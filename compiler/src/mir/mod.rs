@@ -564,7 +564,11 @@ pub enum InferFn {
     /// `(op: int, a: int, b: int) -> int`: the KV cache, for `dovata::kv`: op
     /// 0 gives the tokens it holds, 1 its capacity, and 2 empties it; 3 asks
     /// for a slide that keeps `a` tokens and drops `b`, 4 gives how many words
-    /// the slides asked for take, 5 gives word `a` of them, and 6 forgets them.
+    /// the slides asked for take, 5 gives word `a` of them, and 6 forgets them;
+    /// 7 slides the cache in place, keeping `a` cells and dropping `b`, and
+    /// gives 1, or 0 when it cannot and the prelude must empty it; 8 pins the
+    /// first `a` cells and gives what is pinned, and 9 gives what is pinned
+    /// and still held. Emptying it, op 2, keeps the pinned cells.
     Kv,
     /// `() -> int`: the most tokens a reply runs to, `max_tokens()`.
     MaxTokens,

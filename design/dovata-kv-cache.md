@@ -1,7 +1,7 @@
 # dovata: a KV cache that grows, overflows to RAM, and keeps the right cells in VRAM
 
-Status: phase 1 built in jade 2.0.18 and dovata 3.2.5, except that `kv.slide` reads
-the kept tokens again rather than shifting the cache on the GPU (see below); phases 2
+Status: phase 1 built in jade 2.0.18 and dovata 3.2.5. `kv.slide` shifts the cache in
+place on NVIDIA since jade 2.0.19, and reads the kept tokens again on Apple; phases 2
 and 3 proposed. Phases 1 and 2 are
 lossless; phase 3 trades a bounded error for speed and is off by default. It builds on
 the weight spill of dovata 3.2.4 and fits under [`dovata-vram-cache.md`](dovata-vram-cache.md),
@@ -143,13 +143,15 @@ answer = ?chat
   configuration.
 
 `kv.slide` drops tokens from the conversation, and the model forgets them, so its
-answers change; the handler that calls it is where a program says it accepts that. As
-built, the prelude drops them from the conversation and empties the cache, so the next
-step reads what is left from the start: exact for the shortened text, at the cost of
-reading up to a capacity's worth of tokens once per slide. llama.cpp's context shift
-(`n_keep`, `n_discard`) avoids that read: the kept cells move down and their keys are
-rotated back by the distance they moved. It needs one kernel per GPU, a RoPE shift over
-the kept cells, and one copy per layer, and is the next step for `kv.slide`.
+answers change; the handler that calls it is where a program says it accepts that. On
+NVIDIA the cache shifts in place, as llama.cpp's context shift (`n_keep`, `n_discard`)
+does: the kept cells move down, in device copies no longer than the drop so none overlaps
+where it lands, and `k_rope` turns their keys back by the distance they moved, reading one
+position at stride 0. The later tokens keep what they read from the dropped ones. That
+covers llama, qwen2, qwen3 and qwen3moe with an f16, bf16 or f32 cache. Elsewhere the
+prelude drops the tokens and empties the cache, so the next step reads what is left from
+the start: exact for the shortened text, at the cost of reading up to a capacity's worth
+of tokens once per slide. Apple's in-place shift is still to come.
 
 ## Phase 2: a ceiling in VRAM, RAM past it
 
@@ -251,6 +253,16 @@ id predicts beyond sinks and special tokens is a question data answers: before p
 log each cell's attention mass over real prompts on the 3090, and measure how well token
 id, recency and past mass each predict the next step's mass. The placement score keeps
 whichever signals earn their place.
+
+### Prefixes the compiler plans (built in 2.0.19)
+
+The cache keeps the token ids it holds, and a dereference whose prompt starts with them
+keeps those cells, as far as they are pure, and reads only the rest. The compiler finds
+the text every prompt of the program starts with, from string literals, the literal start
+of an f-string and the left side of a `+`, and compiles it into the program; the program
+reads it into the cache when it sets the model up and pins it, so `kv.slide` never drops
+it and `kv.clear` keeps it. Reuse is always decided by comparing ids, so a wrong guess
+about a prefix costs only the reuse, never a wrong answer.
 
 ## What changes
 

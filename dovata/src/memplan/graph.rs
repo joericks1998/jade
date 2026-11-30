@@ -124,6 +124,10 @@ pub fn plan_to_fit(
 {
     let trained = trained_ctx(model);
     let cap = if opts.n_ctx == 0 { trained } else { opts.n_ctx };
+    // A cache shorter than a step shortens the step: a step writes at most a cache's
+    // worth of tokens.
+    let n_tokens = opts.n_tokens.min(cap);
+    let opts = &BindOptions { n_tokens, n_outputs: opts.n_outputs.min(n_tokens), ..*opts };
     let at = |n: u32| plan(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer);
     let host = |p: &Plan| p.totals.allocated.get("host").copied().unwrap_or(0);
     let floor = opts.n_tokens.max(1).min(cap);
@@ -431,6 +435,9 @@ mod tests {
         assert!(roomy.notes.is_empty(), "{:?}", roomy.notes);
         let capped = plan_to_fit(&model, &layout, &BindOptions { n_ctx: 1000, ..o }, &Target::cpu(1 << 40), None).unwrap();
         assert_eq!(n_ctx(&capped), 1000, "--ctx is a cap, kept exactly when it fits");
+        let short = plan_to_fit(&model, &layout, &BindOptions { n_ctx: 4, ..o }, &Target::cpu(1 << 40), None).unwrap();
+        let step = short.step.as_ref().unwrap().options;
+        assert_eq!((step.n_ctx, step.n_tokens), (4, 4), "a cache shorter than a step shortens the step");
 
         // A machine whose memory holds only part of the cache gets the longest that fits.
         let kv = |n: u32| {

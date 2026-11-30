@@ -430,14 +430,40 @@ fn ensure_model() {
     }
     __infer.map()
     __infer.setup()
+    pin_prefix()
+}
+
+// Purpose: This function reads the text every prompt of the program starts
+// with, which the compiler found and wrote as `pinned_text` below, into the KV
+// cache, and pins it there: every later prompt that starts with it reads only
+// what follows, `kv.slide` never drops it, and `kv.clear` keeps it. Its last
+// token is left out, since the text that follows it in a prompt may join it
+// into another token.
+fn pin_prefix() {
+    let text = pinned_text()
+    if (len(text) == 0) {
+        return nil
+    }
+    let ids = encode(text)
+    if (len(ids) < 2) {
+        return nil
+    }
+    ids.pop()
+    if (len(ids) >= __infer.kv(1, 0, 0)) {
+        return nil
+    }
+    __infer.next(ids, __infer.conversation(), len(ids))
+    __infer.kv(8, len(ids), 0)
 }
 
 // Purpose: This function handles a conversation that no longer fits in the
 // model's KV cache. Inference has stopped; the handler the program installed
 // with `dovata::kv` for `kv.FULL` decides what happens next. When it returns
 // `kv.RESUME` after `kv.slide`, the dropped tokens leave `ids` in place and
-// the cache is emptied, so the next step reads what is left from the start,
-// and this returns the prompt's new length. Otherwise, by default, it raises
+// the cache slides with them where it can: the kept cells move down and their
+// keys turn back, so the next step carries on from where it stopped. Where it
+// cannot, the cache is emptied and the next step reads what is left from the
+// start. This returns the prompt's new length. Otherwise, by default, it raises
 // `ContextFull` with the reply so far. See design/dovata-kv-cache.md.
 fn context_full(ids, prompt_len, out) {
     let capacity = __infer.kv(1, 0, 0)
@@ -445,10 +471,16 @@ fn context_full(ids, prompt_len, out) {
     let disposition = kv._raise(kv.FULL, len(ids), capacity, partial)
     let slides = kv._take_slides()
     let p = prompt_len
+    let moved = true
     if (disposition == kv.RESUME) {
         let at = 0
+        // The pinned prefix is never dropped.
+        let pinned = __infer.kv(9, 0, 0)
         while (at + 1 < len(slides)) {
             let keep = slides[at]
+            if (keep < pinned) {
+                keep = pinned
+            }
             let drop = slides[at + 1]
             at = at + 2
             let kept = []
@@ -468,6 +500,9 @@ fn context_full(ids, prompt_len, out) {
                 }
             }
             p = p - from_prompt
+            if (moved) {
+                moved = __infer.kv(7, keep, drop) == 1
+            }
             while (len(ids) > 0) {
                 ids.pop()
             }
@@ -476,7 +511,9 @@ fn context_full(ids, prompt_len, out) {
             }
         }
         if (len(ids) <= capacity) {
-            __infer.kv(2, 0, 0)
+            if (!moved) {
+                __infer.kv(2, 0, 0)
+            }
             return p
         }
     }

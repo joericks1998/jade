@@ -37,11 +37,18 @@ impl<'ctx> Cx<'ctx> {
     /// the cache, before anything of it runs; the prelude raises `ContextFull`.
     ///
     /// The model's memory holds one conversation at a time, the first
-    /// `jade.infer.kv_len` tokens of `jade.infer.kv_owner`'s. When `ids`
-    /// belongs to that conversation, only the tokens after those go through,
-    /// usually the one token the last call gave. When another prompt ran in
-    /// between, all of `ids` goes through again from the start, as many tokens
-    /// a step as the plan allows.
+    /// `jade.infer.kv_len` tokens of `jade.infer.kv_owner`'s, whose ids it
+    /// keeps in `jade.infer.kv_ids`. When `ids` belongs to that conversation,
+    /// only the tokens after those go through, usually the one token the last
+    /// call gave. When `ids` starts another conversation, the cells whose ids
+    /// match its first ones are kept, as far as they are pure, and only the
+    /// rest goes through, as many tokens a step as the plan allows: a chat's
+    /// next turn, which repeats the conversation so far, reads only what is
+    /// new, and so does every prompt after the prefix the compiler pinned. A
+    /// cell is pure when it was worked out from exactly the ids before it, as
+    /// a cell `kv.slide` moved in place is not; `jade.infer.kv_pure` counts
+    /// the pure cells. At least the last token always goes through, so the
+    /// step leaves its logits.
     pub(super) fn infer_next_fn(&self) -> FunctionValue<'ctx> {
         let (ptr, i64t) = (self.ptrt(), self.i64t());
         let params = [ptr.into(), i64t.into(), i64t.into()];
@@ -61,11 +68,51 @@ impl<'ctx> Cx<'ctx> {
             // Where this conversation's tokens stop matching what the model
             // holds. The memory is marked as holding nothing until the rest are
             // in, so a raise part way leaves no conversation half read.
+            let kv_ids = cx.infer_global("jade.infer.kv_ids", Slot::Words(p.n_ctx as u32));
+            let pure = cx.infer_global("jade.infer.kv_pure", Slot::Word(0));
+            let pinned = cx.infer_global("jade.infer.kv_pinned", Slot::Word(0));
+            let data = f.load_ptr(f.at_c(ids, ARR_DATA));
             let same = f.eq(f.load_i64(owner), conv);
             let kept = f.load_i64(held);
-            let from = f.select_int(f.and(same, f.slt(kept, n)), kept, f.i64(0));
+            let from = f.var(f.i64(0));
+            f.if_else(
+                f.and(same, f.slt(kept, n)),
+                |f| f.store(from, kept),
+                |f| {
+                    // Another conversation: the pure cells whose ids match, but
+                    // never the last token, whose logits the step must leave.
+                    let valid = f.ne(f.load_i64(owner), f.i64(0));
+                    let lim = f.select_int(f.slt(kept, f.load_i64(pure)), kept, f.load_i64(pure));
+                    let lim = f.select_int(f.slt(lim, f.sub(n, f.i64(1))), lim, f.sub(n, f.i64(1)));
+                    let lim = f.select_int(valid, lim, f.i64(0));
+                    let i = f.var(f.i64(0));
+                    f.while_(
+                        |f| {
+                            let at = f.load_i64(i);
+                            let more = f.slt(at, lim);
+                            // The match goes on while the ids agree.
+                            let a =
+                                f.load_i64(f.elem(i64t, data, f.select_int(more, at, f.i64(0))));
+                            let b =
+                                f.load_i64(f.elem(i64t, kv_ids, f.select_int(more, at, f.i64(0))));
+                            f.and(more, f.eq(a, b))
+                        },
+                        |f, _| f.store(i, f.add(f.load_i64(i), f.i64(1))),
+                    );
+                    let common = f.load_i64(i);
+                    f.store(from, common);
+                    // A conversation that does not start with the pinned prefix
+                    // overwrites it.
+                    f.if_(f.slt(common, f.load_i64(pinned)), |f| f.store(pinned, f.i64(0)));
+                    f.store(pure, common);
+                },
+            );
+            let from = f.load_i64(from);
             f.store(owner, f.i64(0));
-            let data = f.load_ptr(f.at_c(ids, ARR_DATA));
+            // The ids of the cells this call fills.
+            f.for_range(from, n, |f, i, _| {
+                f.store(f.elem(i64t, kv_ids, i), f.load_i64(f.elem(i64t, data, i)));
+            });
             let pos = f.var(from);
             f.while_(
                 |f| f.slt(f.load_i64(pos), n),
@@ -80,6 +127,9 @@ impl<'ctx> Cx<'ctx> {
                 },
             );
             f.store(owner, conv);
+            // Cells worked out here from pure ones are pure; cells added after
+            // a slide in place are not.
+            f.if_(f.sge(f.load_i64(pure), from), |f| f.store(pure, n));
             f.store(held, n);
             let next = f.call_int(cx.infer_argmax_fn(), &[]);
             let mut stop = f.bool(false);

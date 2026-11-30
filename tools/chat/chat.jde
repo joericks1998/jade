@@ -1,0 +1,214 @@
+// A chat REPL over the model dovata holds, for trying the model and its KV
+// cache by hand. It keeps the conversation, renders it with the ChatML
+// template Qwen and SmolLM2 use, streams each reply as the model writes it,
+// and shows what happens when the conversation outgrows the cache.
+//
+//   dovata start
+//   dovata add <model.gguf> --tokenizer <tokenizer.json> [--ctx N]
+//   jade build tools/chat/chat.jde -o chat && ./chat
+//
+// Type /help for the commands.
+
+use dovata::kv
+use std::time
+
+// What a full cache does: "compact" drops the oldest exchange and asks again,
+// "slide" lets dovata::kv slide the window inside the reply, "stop" just
+// reports `ContextFull`.
+let mode = "compact"
+// Whether Qwen3 thinks before it answers; off appends /no_think.
+let think = false
+let system = ""
+
+// The conversation so far, one role and one text per turn.
+let roles = ["user"]
+let texts = [""]
+roles.pop()
+texts.pop()
+
+// Counters for /stats.
+let slides = 0
+let compactions = 0
+let last_ms = 0
+let last_chars = 0
+let reply = ""
+
+// Purpose: This function is the handler for kv.FULL: in "slide" mode it keeps
+// the first 4 tokens, drops the oldest half of the rest, and carries on.
+fn on_full(sig) {
+    if (mode == "slide") {
+        slides = slides + 1
+        kv.slide(4, sig.held / 2)
+        return kv.RESUME
+    }
+    return kv.STOP
+}
+
+// Purpose: This function renders the conversation as ChatML, ending where
+// the assistant's next turn starts.
+fn render() {
+    let out = ""
+    if (system != "") {
+        out = out + "<|im_start|>system\n" + system + "<|im_end|>\n"
+    }
+    let i = 0
+    while (i < len(texts)) {
+        out = out + "<|im_start|>" + roles[i] + "\n" + texts[i] + "<|im_end|>\n"
+        i = i + 1
+    }
+    return out + "<|im_start|>assistant\n"
+}
+
+// Purpose: This function prints one piece of the reply as it arrives and
+// keeps it.
+fn show(piece) {
+    reply = reply + piece
+    write(piece)
+}
+
+// Purpose: This function drops what Qwen3 thought before it answered, which
+// the next turn does not need.
+fn answer_only(text) {
+    let parts = text.split("</think>")
+    return parts[len(parts) - 1].trim()
+}
+
+// Purpose: This function drops the oldest exchange, a user turn and the
+// reply after it. It gives false when there is nothing older to drop.
+fn drop_oldest() {
+    if (len(texts) < 3) {
+        return false
+    }
+    let r = ["user"]
+    let t = [""]
+    r.pop()
+    t.pop()
+    let i = 2
+    while (i < len(texts)) {
+        r.push(roles[i])
+        t.push(texts[i])
+        i = i + 1
+    }
+    roles = r
+    texts = t
+    return true
+}
+
+// Purpose: This function asks the model for the next reply, streaming it,
+// and handles a full cache the way the mode says.
+fn ask() {
+    let tries = 0
+    while (true) {
+        reply = ""
+        prompt p = render()
+        let t0 = time.now_ms()
+        try {
+            ?p |> show
+            last_ms = time.now_ms() - t0
+            last_chars = len(reply)
+            write("\n")
+            roles.push("assistant")
+            texts.push(answer_only(reply))
+            return nil
+        } catch ContextFull e {
+            write("\n")
+            print(f"[context full: needed {e.held} tokens, the cache holds {e.capacity}]")
+            if (mode != "compact") {
+                return nil
+            }
+            // The user's new turn stays; the oldest exchange goes.
+            if (!drop_oldest()) {
+                print("[nothing older to drop: the last message alone does not fit; /clear or a shorter message]")
+                roles.pop()
+                texts.pop()
+                return nil
+            }
+            compactions = compactions + 1
+            tries = tries + 1
+            print(f"[dropped the oldest exchange; asking again with {len(texts)} turns]")
+        }
+    }
+}
+
+fn help() {
+    print("commands:")
+    print("  /help              this list")
+    print("  /quit              leave")
+    print("  /clear             forget the conversation and empty the KV cache")
+    print("  /mode M            what a full cache does: compact, slide or stop (now: " + mode + ")")
+    print("  /think on|off      let Qwen3 think before answering (now: " + toString(think) + ")")
+    print("  /max N             the most tokens a reply runs to (now: " + toString(max_tokens()) + ")")
+    print("  /system TEXT       set the system prompt, empty to clear it")
+    print("  /history           show the conversation")
+    print("  /stats             the KV cache and the last reply")
+}
+
+fn stats() {
+    print(f"  kv cache    {kv.held()} of {kv.capacity()} tokens held")
+    print(f"  turns       {len(texts)}")
+    print(f"  mode        {mode}, {slides} slides, {compactions} compactions")
+    if (last_ms > 0) {
+        print(f"  last reply  {last_chars} chars in {last_ms} ms")
+    }
+}
+
+kv.handle(kv.FULL, on_full)
+print(f"chat over the model dovata holds: a KV cache of {kv.capacity()} tokens. /help for commands.")
+
+let running = true
+while (running) {
+    let line = input("> ")
+    if (line == "") {
+        continue
+    }
+    let words = line.trim().split(" ")
+    let cmd = words[0]
+    if (cmd == "/quit" or cmd == "/exit") {
+        running = false
+    } elif (cmd == "/help") {
+        help()
+    } elif (cmd == "/clear") {
+        let r = ["user"]
+        let t = [""]
+        r.pop()
+        t.pop()
+        roles = r
+        texts = t
+        kv.clear()
+        print("[cleared]")
+    } elif (cmd == "/mode") {
+        if (len(words) > 1 and (words[1] == "compact" or words[1] == "slide" or words[1] == "stop")) {
+            mode = words[1]
+        }
+        print("[mode: " + mode + "]")
+    } elif (cmd == "/think") {
+        think = len(words) > 1 and words[1] == "on"
+        print("[think: " + toString(think) + "]")
+    } elif (cmd == "/max") {
+        if (len(words) > 1) {
+            set_max_tokens(toInt(words[1]))
+        }
+        print("[max tokens: " + toString(max_tokens()) + "]")
+    } elif (cmd == "/system") {
+        system = line.trim().replace("/system", "").trim()
+        print("[system: " + system + "]")
+    } elif (cmd == "/history") {
+        let i = 0
+        while (i < len(texts)) {
+            print(f"{roles[i]}: {texts[i]}")
+            i = i + 1
+        }
+    } elif (cmd == "/stats") {
+        stats()
+    } elif (cmd.starts_with("/")) {
+        print("[unknown command " + cmd + "; /help lists them]")
+    } else {
+        let text = line
+        if (!think) {
+            text = text + " /no_think"
+        }
+        roles.push("user")
+        texts.push(text)
+        ask()
+    }
+}

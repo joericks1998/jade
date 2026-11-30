@@ -16,6 +16,12 @@ A model reads a conversation, the prompt and then the reply it writes, through i
 
 When a conversation needs more cells than the cache has, inference stops at once, wherever it is: before a prompt that does not fit runs, or in the middle of a reply. What happens next is the program's decision. `dovata::kv` works the way Unix signals do in C: the cache raises a signal, and a handler the program installed, as `signal(2)` installs one, says what happens next.
 
+### What a prompt reads again, and what stays
+
+The cache keeps the token ids it holds. A dereference whose prompt starts with ids the cache already holds keeps those cells and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn.
+
+The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins it: `kv.pinned()` says how many tokens, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs; it just overwrites it. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
+
 ### With no handler: `ContextFull`
 
 By default, as a signal's default action ends a C program, the dereference raises `ContextFull`, a class every program has, like `RuntimeError`:
@@ -71,15 +77,16 @@ A handler that returns `kv.RESUME` without making room, such as one that calls n
 | `kv.FULL` | The signal raised when the cache cannot hold the conversation |
 | `kv.MEMORY` | The signal raised when the cache cannot get memory to grow. Reserved: it is raised once the cache can spill to RAM |
 | `kv.RESUME`, `kv.STOP` | What a handler returns |
-| `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, so the rest fits. Returns `drop` |
+| `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, or after the pinned tokens when there are more, so the rest fits. Returns `drop` |
 | `kv.held()` | The tokens the cache holds now |
+| `kv.pinned()` | The tokens pinned at the start of the cache: the text every prompt starts with, which a slide never drops |
 | `kv.capacity()` | The most tokens the cache can hold |
-| `kv.clear()` | Empty the cache; the next dereference reads its whole prompt again |
+| `kv.clear()` | Empty the cache but for the pinned tokens; the next dereference reads its prompt again from there |
 
 ### Sliding the window
 
 `kv.slide(keep, drop)` keeps a conversation going past the cache's capacity. The first `keep` tokens stay, since every later token attends to them; the `drop` tokens after them go; the rest move up. The model forgets what was dropped, so its answer changes. That is why a slide only happens in a handler the program wrote: the program is where that trade is accepted.
 
-The model reads what is left again from the start after a slide, so a slide costs about one prompt's worth of reading. Dropping half the window at a time, as `sig.held / 2` does, pays that once per half a window.
+On an NVIDIA GPU the cache slides in place: the kept cells move down and their keys are turned back by the distance they moved, so the reply carries on at once, for llama, Qwen2 and Qwen3 models with an f16, bf16 or f32 cache. Their later tokens still carry what they read from the dropped ones, as llama.cpp's context shift does. Elsewhere, and for other models, the model reads what is left again from the start, which costs about one prompt's worth of reading, and those tokens are read as if the dropped ones had never been there. Dropping half the window at a time, as `sig.held / 2` does, pays either cost once per half a window.
 
 `dovata::kv` names only what a program may use. Its functions starting with `_` belong to the inference prelude, and a program that calls one is refused.

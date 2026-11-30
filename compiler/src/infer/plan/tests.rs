@@ -404,3 +404,58 @@ fn a_program_cannot_raise_a_kv_signal_itself() {
     tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
     assert!(crate::typechecker::infer::check_program(&tree).is_err());
 }
+
+/// A view of the KV cache has cells, not tokens, even when the cache is
+/// exactly as long as a step: its record names no token axis, so the program
+/// never shrinks it to the step's count. Attention read only that many cells
+/// when it did, and the model wrote nonsense.
+#[test]
+fn a_view_of_the_cache_has_no_token_axis_when_the_cache_is_a_step_long() {
+    let p = plan(
+        json!([{"op": "get_rows", "inputs": ["k_view", "inp_tokens"], "outputs": ["inpL"], "params": {}}]),
+        vec![
+            json!({"tensor": "cache_k_l0", "role": {"kind": "kv"}, "ggml_type": 0, "dims": [4, 8], "region": 1, "offset": 0}),
+            json!({"tensor": "k_view", "role": {"kind": "view", "of": "cache_k_l0", "byte_offset": 0, "nb": [4, 16, 128, 128]},
+                   "ggml_type": 0, "dims": [4, 8], "region": 1, "offset": 0}),
+        ],
+    );
+    let r = read_test(&p).unwrap();
+    assert_eq!(r.n_tokens, 8, "the cache's 8 cells are a step's 8 tokens");
+    assert_eq!(r.ops[0][1 + 11], -1, "the view of the cache names no token axis");
+    assert_eq!(r.ops[0][1 + 4 * 12 + 11], 1, "the destination still does");
+}
+
+/// A llama cache of one row of roped keys per cell can slide in place: the
+/// plan finds each layer's K and V, and K's rope, with its attention factor
+/// taken out. Another architecture, or a quantized cache, reads the rest
+/// again instead.
+#[test]
+fn a_plain_cache_can_slide_in_place() {
+    let rope = json!({"op": "rope", "inputs": ["k_cur", "inp_pos"], "outputs": ["k_roped"],
+        "params": {"freq_base": 1000000.0, "freq_scale": 1.0, "attn_factor": 2.0, "ext_factor": 0.0, "n_dims": 4, "mode": 2}});
+    let cache = |ty: i64| {
+        vec![
+            json!({"tensor": "cache_k_l0", "role": {"kind": "kv"}, "ggml_type": ty, "dims": [8, 16], "region": 1, "offset": 0}),
+            json!({"tensor": "cache_v_l0", "role": {"kind": "kv"}, "ggml_type": 1, "dims": [8, 16], "region": 1, "offset": 256}),
+            json!({"tensor": "k_cur", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 512}),
+            json!({"tensor": "k_roped", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 768}),
+        ]
+    };
+    let r = read_test(&plan(json!([rope.clone()]), cache(1))).unwrap();
+    let s = r.shift.expect("a llama cache can slide");
+    assert_eq!((s.head_dim, s.n_head_kv, s.n_dims, s.mode), (4, 2, 4, 2));
+    assert_eq!(s.layers.len(), 1);
+    assert_eq!((s.layers[0].k_row, s.layers[0].v_row, s.layers[0].k_type), (16, 16, 1));
+    assert_eq!(s.layers[0].v, Addr { region: 1, offset: 256 });
+    assert_eq!(
+        (s.floats[1] & 0xffff_ffff) as u32,
+        1.0f32.to_bits(),
+        "the attention factor is not applied again"
+    );
+
+    let mut other = plan(json!([rope]), cache(8));
+    assert!(read_test(&other).unwrap().shift.is_none(), "a q8_0 cache does not slide in place");
+    other = plan(json!([]), cache(1));
+    other.step.as_mut().unwrap().arch = "deepseek2".into();
+    assert!(read_test(&other).unwrap().shift.is_none(), "nor does a compressed one");
+}

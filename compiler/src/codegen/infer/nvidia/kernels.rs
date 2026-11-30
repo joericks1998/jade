@@ -147,6 +147,10 @@ fn build() -> Result<String, String> {
             other => return Err(format!("internal compiler error: no NVIDIA kernel {other}")),
         }
     }
+    // NVIDIA's alone, so not in KERNELS, which Metal's library answers too.
+    k_flash_attn_tile(&ctx, &m);
+    k_mul_mm_tc(&ctx, &m);
+    k_flash_attn_tc(&ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
     m.run_passes(PIPELINE, &tm, PassBuilderOptions::create())
         .map_err(|e| format!("optimizing the NVIDIA kernels: {e}"))?;
@@ -1787,6 +1791,475 @@ fn k_mul_mm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.finish();
 }
 
+/// The rows of weights and the tokens one block of [`k_mul_mm_tc`] multiplies,
+/// and its threads.
+pub const TC_TILE: i64 = 64;
+pub const TC_THREADS: i64 = 128;
+/// A tile's rows in shared memory are this many f16 values apart: 32 for K
+/// and 8 more, so a row starts on 16 bytes and the eight rows a fragment load
+/// reads start in eight different groups of banks.
+const TC_ROW: i64 = 40;
+
+/// Purpose: This function defines `k_mul_mm_tc`, `mul_mat` for a step of many
+/// tokens on the tensor cores: `k_mul_mm`'s op, as cuBLAS computes a prompt's
+/// matmuls, in f16 with f32 sums. One block of four warps per tile of
+/// [`TC_TILE`] rows of src0 by [`TC_TILE`] columns of src1. For every 32
+/// values of K, threads 0 to 63 each decode one row of weights, of any type
+/// `k_mul_mm` reads, and threads 64 to 127 each read one column, into shared
+/// memory as f16; then each warp multiplies its 32 by 32 quarter of the tile
+/// with `mma.sync.m16n8k16`, two by four of them per 16 values of K.
+fn k_mul_mm_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let h16 = ctx.f16_type();
+    let sa = shared_array(m, h16, TC_TILE * TC_ROW, "tc_a");
+    let sb = shared_array(m, h16, TC_TILE * TC_ROW, "tc_b");
+    let k = K::kernel(ctx, m, "k_mul_mm_tc");
+    let item = k.block_id();
+    k.if_(k.ge(item, k.count()), |k| k.ret());
+    let tid = k.tid();
+    let warp = k.udiv(tid, k.c(32));
+    let lane = k.lane();
+    let rows = k.ne(4, 0);
+    let n = k.ne(4, 1);
+    let tile = k.c(TC_TILE);
+    let row_tiles = k.udiv(k.add(rows, k.c(TC_TILE - 1)), tile);
+    let col_tiles = k.udiv(k.add(n, k.c(TC_TILE - 1)), tile);
+    let r0 = k.mul(k.urem(item, row_tiles), tile);
+    let rest = k.udiv(item, row_tiles);
+    let c0 = k.mul(k.urem(rest, col_tiles), tile);
+    let rest = k.udiv(rest, col_tiles);
+    let i2 = k.urem(rest, k.ne(4, 2));
+    let i3 = k.udiv(rest, k.ne(4, 2));
+    let b2 = k.udiv(i2, k.udiv(k.ne(4, 2), k.ne(0, 2)));
+    let b3 = k.udiv(i3, k.udiv(k.ne(4, 3), k.ne(0, 3)));
+    // Threads 0 to 63 load a row of weights, 64 to 127 a column of src1.
+    let is_w = k.lt(tid, tile);
+    let idx = k.urem(tid, tile);
+    let mine = k.add(k.sel_i(is_w, r0, c0), idx);
+    let have = k.lt(mine, k.sel_i(is_w, rows, n));
+    let w = k.at(
+        k.tp(0),
+        k.add(k.mul(mine, k.nb(0, 1)), k.add(k.mul(b2, k.nb(0, 2)), k.mul(b3, k.nb(0, 3)))),
+    );
+    let x = k.at(
+        k.tp(1),
+        k.add(k.mul(mine, k.nb(1, 1)), k.add(k.mul(i2, k.nb(1, 2)), k.mul(i3, k.nb(1, 3)))),
+    );
+    let k_n = k.ne(0, 0);
+    let (wt, xt, wnb, xnb) = (k.ty(0), k.ty(1), k.nb(0, 0), k.nb(1, 0));
+    let row_b = TC_ROW * 2;
+    let my_row = k.mul(idx, k.c(row_b));
+    // The warp's quarter: rows wm to wm + 31, columns wn to wn + 31.
+    let wm = k.mul(k.and(warp, k.c(1)), k.c(32));
+    let wn = k.mul(k.lshr(warp, k.c(1)), k.c(32));
+    let g = k.lshr(lane, k.c(2));
+    let tg = k.and(lane, k.c(3));
+    let acc: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
+    let half2 = h16.vec_type(2);
+    let half8 = h16.vec_type(8);
+    let f32t = k.f32t();
+    let mma_ty = ctx.struct_type(&[f32t.into(); 4], false).fn_type(
+        &[
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            f32t.into(),
+            f32t.into(),
+            f32t.into(),
+            f32t.into(),
+        ],
+        false,
+    );
+    let mma = k.intrinsic("llvm.nvvm.mma.m16n8k16.row.col.f32.f32", mma_ty);
+    // Two f16 values of a shared tile: row `row`, from value `kk` of K.
+    let ld2 =
+        |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, row: IntValue<'ctx>, kk: IntValue<'ctx>| {
+            let off = k.add(k.mul(row, k.c(row_b)), k.mul(kk, k.c(2)));
+            k.load(half2, k.at(base, off), 4)
+        };
+    k.for_(k.c(0), k_n, k.c(32), |k, k0| {
+        let len = k.min(k.sub(k_n, k0), k.c(32));
+        let vals: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
+        k.if_(have, |k| {
+            k.if_else(
+                is_w,
+                |k| {
+                    k.if_else(
+                        k.row_ok(w, wt),
+                        |k| {
+                            for (v, d) in vals.iter().zip(k.decode32(w, wt, wnb, k0, len)) {
+                                k.set(*v, d);
+                            }
+                        },
+                        |k| {
+                            for (l, v) in vals.iter().enumerate() {
+                                let at = k.add(k0, k.c(l as i64));
+                                k.if_(k.lt(k.c(l as i64), len), |k| {
+                                    k.set(*v, k.elem_at(w, wnb, wt, at))
+                                });
+                            }
+                        },
+                    );
+                },
+                |k| {
+                    for (v, d) in vals.iter().zip(k.load32(x, xnb, xt, k0, len)) {
+                        k.set(*v, d);
+                    }
+                },
+            );
+        });
+        // This thread's 32 values, as f16, eight to a 16-byte store.
+        let base = k.b.build_select(is_w, sa, sb, "").unwrap().into_pointer_value();
+        for q in 0..4i64 {
+            let mut v = half8.get_undef();
+            for x in 0..8 {
+                let f = k.get_f(vals[(q * 8 + x) as usize]);
+                let h = k.b.build_float_trunc(f, h16, "").unwrap();
+                v = k.b.build_insert_element(v, h, k.c32(x), "").unwrap();
+            }
+            let st = k.b.build_store(k.at(base, k.add(my_row, k.c(q * 16))), v).unwrap();
+            st.set_alignment(16).unwrap();
+        }
+        k.barrier();
+        for kk in [0i64, 16] {
+            let lo = k.add(k.c(kk), k.mul(tg, k.c(2)));
+            let hi = k.add(lo, k.c(8));
+            let a: Vec<[BasicValueEnum; 4]> = (0..2i64)
+                .map(|mt| {
+                    let r = k.add(k.add(wm, k.c(mt * 16)), g);
+                    let r8 = k.add(r, k.c(8));
+                    [ld2(k, sa, r, lo), ld2(k, sa, r8, lo), ld2(k, sa, r, hi), ld2(k, sa, r8, hi)]
+                })
+                .collect();
+            for nt in 0..4i64 {
+                let c = k.add(k.add(wn, k.c(nt * 8)), g);
+                let b = [ld2(k, sb, c, lo), ld2(k, sb, c, hi)];
+                for mt in 0..2usize {
+                    let cs = &acc[(mt * 4 + nt as usize) * 4..][..4];
+                    let mut args: Vec<BasicMetadataValueEnum> =
+                        a[mt].iter().map(|v| (*v).into()).collect();
+                    args.extend(b.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+                    args.extend(cs.iter().map(|p| BasicMetadataValueEnum::from(k.get_f(*p))));
+                    let r = k.b.build_call(mma, &args, "").unwrap();
+                    let r = match r.try_as_basic_value() {
+                        inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
+                        inkwell::values::ValueKind::Instruction(_) => {
+                            unreachable!("mma returns four floats")
+                        }
+                    };
+                    for (x, p) in cs.iter().enumerate() {
+                        let v =
+                            k.b.build_extract_value(r, x as u32, "").unwrap().into_float_value();
+                        k.set(*p, v);
+                    }
+                }
+            }
+        }
+        k.barrier();
+    });
+    // Each sum's place: rows g and g + 8 of a 16-row tile, columns 2 tg and
+    // 2 tg + 1 of an 8-column one.
+    for mt in 0..2i64 {
+        for nt in 0..4i64 {
+            for x in 0..4i64 {
+                let r = k.add(k.add(r0, k.add(wm, k.c(mt * 16 + (x / 2) * 8))), g);
+                let c = k.add(k.add(c0, k.add(wn, k.c(nt * 8 + x % 2))), k.mul(tg, k.c(2)));
+                let v = k.get_f(acc[((mt * 4 + nt) * 4 + x) as usize]);
+                k.if_(k.land(k.lt(r, rows), k.lt(c, n)), |k| k.store_t([r, c, i2, i3], v));
+            }
+        }
+    }
+    k.finish();
+}
+
+/// The query tokens one block of [`k_flash_attn_tc`] attends for, sixteen to
+/// each of its four warps, and the cache cells it reads at a time.
+pub const FAT_TOKENS: i64 = 64;
+pub const FAT_THREADS: i64 = 128;
+const FAT_CELLS: i64 = 64;
+/// Its shared rows: a cell's keys, 128 values and 8 more, and a value's 64
+/// cells and 8 more, in f16, so rows start on 16 bytes in different banks.
+const FAT_K_ROW: i64 = 136;
+const FAT_V_ROW: i64 = 72;
+
+/// Purpose: This function defines `k_flash_attn_tc`, flash_attn_ext for a step
+/// of many tokens on the tensor cores, the way FlashAttention-2 computes it.
+/// One block of four warps per query head and [`FAT_TOKENS`] tokens; each warp
+/// owns sixteen of them, their queries scaled and held as f16 fragments in
+/// registers. For every [`FAT_CELLS`] cells the block loads their keys into
+/// shared memory and their values turned on their side, so each value's cells
+/// sit together; then each warp works out its sixteen tokens' scores with
+/// `mma.sync.m16n8k16`, moves each token's running softmax on by them in
+/// registers, and multiplies the weights by the values with `mma.sync` again,
+/// the scores' fragments read as the weights' without going through shared
+/// memory. For an f16 cache packed along each cell, its rows on 16 bytes, and
+/// heads a multiple of 16 values wide, at most 128, keys and values alike;
+/// [`k_flash_attn_tile`] runs any other.
+fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let h16 = ctx.f16_type();
+    let sk = shared_array(m, h16, FAT_CELLS * FAT_K_ROW, "fatc_k");
+    let svt = shared_array(m, h16, FA_MAX_HEAD * FAT_V_ROW, "fatc_v");
+    let k = K::kernel(ctx, m, "k_flash_attn_tc");
+    let item = k.block_id();
+    k.if_(k.ge(item, k.count()), |k| k.ret());
+    let tid = k.tid();
+    let warp = k.udiv(tid, k.c(32));
+    let lane = k.lane();
+    let g = k.lshr(lane, k.c(2));
+    let tg = k.and(lane, k.c(3));
+    let tokens = k.ne(0, 1);
+    let tiles = k.udiv(k.add(tokens, k.c(FAT_TOKENS - 1)), k.c(FAT_TOKENS));
+    let h = k.udiv(item, tiles);
+    let t0 = k.add(k.mul(k.urem(item, tiles), k.c(FAT_TOKENS)), k.mul(warp, k.c(16)));
+    // This thread's two tokens: rows g and g + 8 of its warp's sixteen.
+    let ta = k.add(t0, g);
+    let tb = k.add(ta, k.c(8));
+    let (live_a, live_b) = (k.lt(ta, tokens), k.lt(tb, tokens));
+    let d = k.ne(0, 0);
+    let cells_at =
+        k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
+    let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
+    let n_kv = k.min(k.ne(1, 1), cells);
+    let hkv = k.udiv(h, k.udiv(k.ne(0, 2), k.ne(1, 2)));
+    let scale = k.fparam(0);
+    let half2 = h16.vec_type(2);
+    let half8 = h16.vec_type(8);
+    let f32t = k.f32t();
+    let pack =
+        |k: &K<'_, 'ctx>, a: FloatValue<'ctx>, b: FloatValue<'ctx>| -> BasicValueEnum<'ctx> {
+            let v = half2.get_undef();
+            let v = k
+                .b
+                .build_insert_element(v, k.b.build_float_trunc(a, h16, "").unwrap(), k.c32(0), "")
+                .unwrap();
+            k.b.build_insert_element(v, k.b.build_float_trunc(b, h16, "").unwrap(), k.c32(1), "")
+                .unwrap()
+                .into()
+        };
+    // The warp's queries, scaled, as A fragments: for each 16 values of the
+    // head, rows g and g + 8, values 2 tg and 2 tg + 1, and 8 on from those.
+    let ksteps = (FA_MAX_HEAD / 16) as usize;
+    let qval = |k: &K<'_, 'ctx>, t: IntValue<'ctx>, live: IntValue<'ctx>, e: IntValue<'ctx>| {
+        let v = k.var_f(0.0);
+        k.if_(k.land(live, k.lt(e, d)), |k| {
+            k.set(v, k.fmul(k.load_t(0, [e, t, h, k.c(0)]), scale))
+        });
+        k.get_f(v)
+    };
+    let mut qf: Vec<[BasicValueEnum; 4]> = Vec::new();
+    for ks in 0..ksteps as i64 {
+        let e0 = k.add(k.c(ks * 16), k.mul(tg, k.c(2)));
+        let e1 = k.add(e0, k.c(1));
+        let e8 = k.add(e0, k.c(8));
+        let e9 = k.add(e0, k.c(9));
+        qf.push([
+            pack(&k, qval(&k, ta, live_a, e0), qval(&k, ta, live_a, e1)),
+            pack(&k, qval(&k, tb, live_b, e0), qval(&k, tb, live_b, e1)),
+            pack(&k, qval(&k, ta, live_a, e8), qval(&k, ta, live_a, e9)),
+            pack(&k, qval(&k, tb, live_b, e8), qval(&k, tb, live_b, e9)),
+        ]);
+    }
+    let mma_ty = ctx.struct_type(&[f32t.into(); 4], false).fn_type(
+        &[
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            half2.into(),
+            f32t.into(),
+            f32t.into(),
+            f32t.into(),
+            f32t.into(),
+        ],
+        false,
+    );
+    let mma = k.intrinsic("llvm.nvvm.mma.m16n8k16.row.col.f32.f32", mma_ty);
+    let call_mma = |k: &K<'_, 'ctx>,
+                    a: &[BasicValueEnum<'ctx>; 4],
+                    b: [BasicValueEnum<'ctx>; 2],
+                    c: [FloatValue<'ctx>; 4]|
+     -> [FloatValue<'ctx>; 4] {
+        let mut args: Vec<BasicMetadataValueEnum> = a.iter().map(|v| (*v).into()).collect();
+        args.extend(b.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+        args.extend(c.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+        let r = k.b.build_call(mma, &args, "").unwrap();
+        let r = match r.try_as_basic_value() {
+            inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
+            inkwell::values::ValueKind::Instruction(_) => unreachable!("mma returns four floats"),
+        };
+        [0, 1, 2, 3].map(|x| k.b.build_extract_value(r, x, "").unwrap().into_float_value())
+    };
+    let ld2 = |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, off: IntValue<'ctx>| {
+        k.load(half2, k.at(base, off), 4)
+    };
+    let (mt, mnb0) = (k.ty(3), k.nb(3, 0));
+    let m_a = k.at(k.tp(3), k.mul(k.sel_i(live_a, ta, k.c(0)), k.nb(3, 1)));
+    let m_b = k.at(k.tp(3), k.mul(k.sel_i(live_b, tb, k.c(0)), k.nb(3, 1)));
+    let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
+    let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
+    let (k_nb1, v_nb1) = (k.nb(1, 1), k.nb(2, 1));
+    let neg = f64::NEG_INFINITY;
+    // Each of the thread's two tokens' running softmax, and its output: for
+    // each 8 values of the head, values 2 tg and 2 tg + 1 of rows g and g + 8.
+    let (max_a, max_b, sum_a, sum_b) = (k.var_f(neg), k.var_f(neg), k.var_f(0.0), k.var_f(0.0));
+    let dtiles = (FA_MAX_HEAD / 8) as usize;
+    let o: Vec<[PointerValue; 4]> = (0..dtiles).map(|_| [0; 4].map(|_| k.var_f(0.0))).collect();
+    let (i32t, f32t2) = (k.i32t(), k.f32t());
+    let shfl_ty = f32t2.fn_type(&[i32t.into(), f32t2.into(), i32t.into(), i32t.into()], false);
+    let shfl = k.intrinsic("llvm.nvvm.shfl.sync.bfly.f32", shfl_ty);
+    let quad = |k: &K<'_, 'ctx>, v: FloatValue<'ctx>, max: bool| {
+        let mut v = v;
+        for s in [1, 2] {
+            let o = k.callf(shfl, &[k.c32(-1).into(), v.into(), k.c32(s).into(), k.c32(31).into()]);
+            v = if max { k.fmax(v, o) } else { k.fadd(v, o) };
+        }
+        v
+    };
+    let eighths = k.udiv(d, k.c(8));
+    k.for_(k.c(0), n_kv, k.c(FAT_CELLS), |k, c0| {
+        k.barrier();
+        // Keys as they are, values turned: eight f16 values at a time.
+        k.for_(tid, k.mul(k.c(FAT_CELLS), eighths), k.c(FAT_THREADS), |k, i| {
+            let (j, e8) = (k.udiv(i, eighths), k.urem(i, eighths));
+            let cell = k.add(c0, j);
+            let ok = k.lt(cell, n_kv);
+            let kv = k.var(half8.const_zero().into());
+            let vv = k.var(half8.const_zero().into());
+            k.if_(ok, |k| {
+                let kp = k.at(k_head, k.add(k.mul(cell, k_nb1), k.mul(e8, k.c(16))));
+                let vp = k.at(v_head, k.add(k.mul(cell, v_nb1), k.mul(e8, k.c(16))));
+                k.b.build_store(kv, k.load(half8, kp, 16)).unwrap();
+                k.b.build_store(vv, k.load(half8, vp, 16)).unwrap();
+            });
+            let st =
+                k.b.build_store(
+                    k.at(sk, k.add(k.mul(j, k.c(FAT_K_ROW * 2)), k.mul(e8, k.c(16)))),
+                    k.load(half8, kv, 16),
+                )
+                .unwrap();
+            st.set_alignment(16).unwrap();
+            let v = k.load(half8, vv, 16).into_vector_value();
+            for x in 0..8 {
+                let e = k.add(k.mul(e8, k.c(8)), k.c(x));
+                let hv = k.b.build_extract_element(v, k.c32(x), "").unwrap();
+                let st =
+                    k.b.build_store(
+                        k.at(svt, k.add(k.mul(e, k.c(FAT_V_ROW * 2)), k.mul(j, k.c(2)))),
+                        hv,
+                    )
+                    .unwrap();
+                st.set_alignment(2).unwrap();
+            }
+        });
+        k.barrier();
+        // Scores: sixteen tokens by 64 cells, eight tiles of eight cells.
+        let ntiles = (FAT_CELLS / 8) as usize;
+        let mut sc: Vec<[FloatValue; 4]> = Vec::new();
+        for nt in 0..ntiles as i64 {
+            let mut c = [k.cf(0.0); 4];
+            let cell_row = k.mul(k.add(k.c(nt * 8), g), k.c(FAT_K_ROW * 2));
+            for (ks, a) in qf.iter().enumerate() {
+                let e0 = k.add(k.c(ks as i64 * 16), k.mul(tg, k.c(2)));
+                let live_k = k.lt(k.c(ks as i64 * 16), d);
+                let b = [
+                    ld2(k, sk, k.add(cell_row, k.mul(e0, k.c(2)))),
+                    ld2(k, sk, k.add(cell_row, k.mul(k.add(e0, k.c(8)), k.c(2)))),
+                ];
+                let next = call_mma(k, a, b, c);
+                c = [0, 1, 2, 3].map(|x| k.sel_f(live_k, next[x], c[x]));
+            }
+            // Each score's mask: token a or b, cell 2 tg or 2 tg + 1 of the tile.
+            for x in 0..4usize {
+                let cell = k.add(k.add(c0, k.c(nt * 8 + (x % 2) as i64)), k.mul(tg, k.c(2)));
+                let (row, live) = if x < 2 { (m_a, live_a) } else { (m_b, live_b) };
+                let s = k.var_f(neg);
+                k.if_(k.land(live, k.lt(cell, n_kv)), |k| {
+                    k.set(s, k.fadd(c[x], k.float_at(row, mnb0, mt, cell)))
+                });
+                c[x] = k.get_f(s);
+            }
+            sc.push(c);
+        }
+        // Each token's running softmax, moved on by its 64 scores.
+        let mut weights: Vec<[FloatValue; 4]> = sc.clone();
+        for (tok, (mx, sm)) in [(0usize, (max_a, sum_a)), (2usize, (max_b, sum_b))] {
+            let mut top = k.cf(neg);
+            for c in &sc {
+                top = k.fmax(top, k.fmax(c[tok], c[tok + 1]));
+            }
+            let top = quad(k, top, true);
+            let old = k.get_f(mx);
+            let next = k.fmax(old, top);
+            let none = k.fcmp(FloatPredicate::OEQ, next, k.cf(neg));
+            let safe = k.sel_f(none, k.cf(0.0), next);
+            let alpha = k.sel_f(none, k.cf(1.0), k.exp(k.fsub(old, safe)));
+            let mut sum = k.cf(0.0);
+            for w in weights.iter_mut() {
+                for x in [tok, tok + 1] {
+                    let p = k.sel_f(none, k.cf(0.0), k.exp(k.fsub(w[x], safe)));
+                    w[x] = p;
+                    sum = k.fadd(sum, p);
+                }
+            }
+            let sum = quad(k, sum, false);
+            k.set(sm, k.fma(k.get_f(sm), alpha, sum));
+            k.set(mx, next);
+            for od in &o {
+                for x in [tok, tok + 1] {
+                    k.set(od[x], k.fmul(k.get_f(od[x]), alpha));
+                }
+            }
+        }
+        // Weights by values: for each 16 cells, the two score tiles over them
+        // are the A fragment; each 8 values of the head is a B fragment of the
+        // turned values.
+        for kk in 0..(FAT_CELLS / 16) as usize {
+            let (lo, hi) = (&weights[2 * kk], &weights[2 * kk + 1]);
+            let a = [
+                pack(k, lo[0], lo[1]),
+                pack(k, lo[2], lo[3]),
+                pack(k, hi[0], hi[1]),
+                pack(k, hi[2], hi[3]),
+            ];
+            let cell0 = k.add(k.c(kk as i64 * 32), k.mul(tg, k.c(4)));
+            for (nd, od) in o.iter().enumerate() {
+                let e = k.add(k.c(nd as i64 * 8), g);
+                let live_d = k.lt(k.c(nd as i64 * 8), d);
+                let row = k.mul(e, k.c(FAT_V_ROW * 2));
+                k.if_(live_d, |k| {
+                    let b = [
+                        ld2(k, svt, k.add(row, cell0)),
+                        ld2(k, svt, k.add(row, k.add(cell0, k.c(16)))),
+                    ];
+                    let c = od.map(|p| k.get_f(p));
+                    let r = call_mma(k, &a, b, c);
+                    for x in 0..4 {
+                        k.set(od[x], r[x]);
+                    }
+                });
+            }
+        }
+    });
+    // Each output value: token a or b, head value 2 tg or 2 tg + 1 of its tile.
+    for (nd, od) in o.iter().enumerate() {
+        for x in 0..4usize {
+            let e = k.add(k.c(nd as i64 * 8 + (x % 2) as i64), k.mul(tg, k.c(2)));
+            let (t, live, sm) = if x < 2 { (ta, live_a, sum_a) } else { (tb, live_b, sum_b) };
+            k.if_(k.land(live, k.lt(e, d)), |k| {
+                let den = k.get_f(sm);
+                let ok = k.fcmp(FloatPredicate::OGT, den, k.cf(0.0));
+                k.store_t([e, h, t, k.c(0)], k.sel_f(ok, k.fdiv(k.get_f(od[x]), den), k.cf(0.0)));
+            });
+        }
+    }
+    k.finish();
+}
+
 /// Purpose: This function defines `k_mul_mm_id`, `mul_mat_id` for a step of
 /// more than one token, as `k_mul_mat_id` computes it. One block of two warps
 /// per expert and tile of 32 of its rows. The block finds the (expert slot,
@@ -2163,6 +2636,247 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             k.land(k.b.build_not(none, "").unwrap(), k.fcmp(FloatPredicate::OGT, den, k.cf(0.0)));
         let v = k.sel_f(ok, k.fdiv(num, den), k.cf(0.0));
         k.store_t([tid, h, t, k.c(0)], v);
+    });
+    k.finish();
+}
+
+/// The tokens one block of [`k_flash_attn_tile`] attends for, the cache cells
+/// it reads at a time, and its threads: [`FA_LANES`] to a token.
+pub const FA_TOKENS: i64 = 32;
+const FA_CELLS: i64 = 16;
+const FA_LANES: i64 = 8;
+pub const FA_THREADS: i64 = FA_TOKENS * FA_LANES;
+/// The widest head [`k_flash_attn_tile`] takes, which must also be a multiple
+/// of 4; another runs [`k_flash_attn`].
+pub const FA_MAX_HEAD: i64 = 128;
+/// Shared memory rows are this many floats apart: four more than the widest
+/// head, so a row starts on 16 bytes and neighboring rows start in different
+/// banks.
+const FA_ROW: i64 = FA_MAX_HEAD + 4;
+
+/// Purpose: This function defines `k_flash_attn_tile`, flash_attn_ext for a
+/// step of many tokens: the same op as [`k_flash_attn`], tiled the way
+/// FlashAttention is. One block per query head and [`FA_TOKENS`] tokens, of
+/// [`FA_THREADS`] threads, [`FA_LANES`] to a token. The block walks the cache
+/// [`FA_CELLS`] cells at a time: it loads their keys and values into shared
+/// memory once, every thread scores its token against two of the cells, four
+/// values at a time, the threads of a token move its running softmax on by
+/// the tile's scores, and each adds the tile's weighted values into its share
+/// of the token's output, every eighth value, with the tile's weights held in
+/// registers. So each cell is read once per block, not once per query token,
+/// and a cell's score is one thread's dot product, not a warp's shuffle tree.
+/// The query is scaled once, as it is loaded. Heads no wider than
+/// [`FA_MAX_HEAD`] and a multiple of 4, with keys and values of one width.
+fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let shared = |name: &str, n: i64| {
+        let ty = ctx.f32_type().array_type(n as u32);
+        let g = m.add_global(ty, Some(AddressSpace::from(SHARED)), name);
+        g.set_linkage(Linkage::Internal);
+        g.set_initializer(&ty.get_undef());
+        g.set_alignment(16);
+        g.as_pointer_value()
+    };
+    let (sq, sk, sv, sp) = (
+        shared("fat_q", FA_TOKENS * FA_ROW),
+        shared("fat_k", FA_CELLS * FA_ROW),
+        shared("fat_v", FA_CELLS * FA_ROW),
+        shared("fat_p", FA_TOKENS * FA_CELLS),
+    );
+    let k = K::kernel(ctx, m, "k_flash_attn_tile");
+    let item = k.block_id();
+    k.if_(k.ge(item, k.count()), |k| k.ret());
+    let tid = k.tid();
+    let r = k.udiv(tid, k.c(FA_LANES));
+    let ql = k.urem(tid, k.c(FA_LANES));
+    let tokens = k.ne(0, 1);
+    let tiles = k.udiv(k.add(tokens, k.c(FA_TOKENS - 1)), k.c(FA_TOKENS));
+    let h = k.udiv(item, tiles);
+    let t0 = k.mul(k.urem(item, tiles), k.c(FA_TOKENS));
+    let t = k.add(t0, r);
+    let live = k.lt(t, tokens);
+    let d = k.ne(0, 0);
+    let dv = k.ne(2, 0);
+    let cells_at =
+        k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
+    let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
+    let n_kv = k.min(k.ne(1, 1), cells);
+    let hkv = k.udiv(h, k.udiv(k.ne(0, 2), k.ne(1, 2)));
+    let scale = k.fparam(0);
+    let four = k.c(4);
+    let row_bytes = k.c(FA_ROW * 4);
+    // The block's queries, scaled, into shared memory.
+    k.for_(tid, k.mul(k.c(FA_TOKENS), d), k.c(FA_THREADS), |k, i| {
+        let (rr, e) = (k.udiv(i, d), k.urem(i, d));
+        let tt = k.add(t0, rr);
+        let v = k.var_f(0.0);
+        k.if_(k.lt(tt, tokens), |k| k.set(v, k.fmul(k.load_t(0, [e, tt, h, k.c(0)]), scale)));
+        k.st_f(sq, k.add(k.mul(rr, row_bytes), k.mul(e, four)), k.get_f(v));
+    });
+    let (kt, vt, mt) = (k.ty(1), k.ty(2), k.ty(3));
+    let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
+    let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
+    let m_row = k.at(k.tp(3), k.mul(k.sel_i(live, t, k.c(0)), k.nb(3, 1)));
+    let (k_nb0, k_nb1, v_nb0, v_nb1, m_nb0) =
+        (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1), k.nb(3, 0));
+    // An f16 cache packed along each cell, its rows on 16 bytes, as dovata
+    // lays the usual one out, loads eight values at a time.
+    let half8 = ctx.f16_type().vec_type(8);
+    let aligned = |v: IntValue<'ctx>| k.eq(k.urem(v, k.c(16)), k.c(0));
+    let packed = k.land(
+        k.land(
+            k.land(k.eq(kt, k.c(T_F16)), k.eq(vt, k.c(T_F16))),
+            k.land(k.eq(k_nb0, k.c(2)), k.eq(v_nb0, k.c(2))),
+        ),
+        k.land(
+            k.land(k.eq(k.urem(d, k.c(8)), k.c(0)), k.land(aligned(k_nb1), aligned(v_nb1))),
+            k.land(
+                aligned(k.b.build_ptr_to_int(k_head, k.i64t(), "").unwrap()),
+                aligned(k.b.build_ptr_to_int(v_head, k.i64t(), "").unwrap()),
+            ),
+        ),
+    );
+    let neg = f64::NEG_INFINITY;
+    let run_max = k.var_f(neg);
+    let run_sum = k.var_f(0.0);
+    let per = (FA_MAX_HEAD / FA_LANES) as usize;
+    let out: Vec<PointerValue> = (0..per).map(|_| k.var_f(0.0)).collect();
+    // Shuffles between the threads of a token.
+    let (i32t, f32t) = (k.i32t(), k.f32t());
+    let shfl_ty = f32t.fn_type(&[i32t.into(), f32t.into(), i32t.into(), i32t.into()], false);
+    let shfl = k.intrinsic("llvm.nvvm.shfl.sync.bfly.f32", shfl_ty);
+    let lanes = |k: &K<'_, 'ctx>, v: FloatValue<'ctx>, max: bool| {
+        let mut v = v;
+        let mut s = 1;
+        while s < FA_LANES {
+            let o = k.callf(shfl, &[k.c32(-1).into(), v.into(), k.c32(s).into(), k.c32(31).into()]);
+            v = if max { k.fmax(v, o) } else { k.fadd(v, o) };
+            s *= 2;
+        }
+        v
+    };
+    let per_cell = FA_CELLS / FA_LANES;
+    k.for_(k.c(0), n_kv, k.c(FA_CELLS), |k, c0| {
+        // The last tile's values are read before these are overwritten.
+        k.barrier();
+        k.if_else(
+            packed,
+            |k| {
+                // Eight f16 values at a time, in one 16-byte load.
+                let eighths = k.udiv(d, k.c(8));
+                k.for_(tid, k.mul(k.c(FA_CELLS), eighths), k.c(FA_THREADS), |k, i| {
+                    let (j, e8) = (k.udiv(i, eighths), k.urem(i, eighths));
+                    let cell = k.add(c0, j);
+                    let at = k.add(k.mul(j, row_bytes), k.mul(e8, k.c(32)));
+                    let ok = k.lt(cell, n_kv);
+                    for (src, nb1, dst) in [(k_head, k_nb1, sk), (v_head, v_nb1, sv)] {
+                        let vals = k.var(half8.const_zero().into());
+                        k.if_(ok, |k| {
+                            let p = k.at(src, k.add(k.mul(cell, nb1), k.mul(e8, k.c(16))));
+                            k.b.build_store(vals, k.load(half8, p, 16)).unwrap();
+                        });
+                        let v = k.load(half8, vals, 16).into_vector_value();
+                        for x in 0..8 {
+                            let h =
+                                k.b.build_extract_element(v, k.c32(x), "")
+                                    .unwrap()
+                                    .into_float_value();
+                            let f = k.b.build_float_ext(h, k.f32t(), "").unwrap();
+                            k.st_f(dst, k.add(at, k.c(x * 4)), f);
+                        }
+                    }
+                });
+            },
+            |k| {
+                k.for_(tid, k.mul(k.c(FA_CELLS), d), k.c(FA_THREADS), |k, i| {
+                    let (j, e) = (k.udiv(i, d), k.urem(i, d));
+                    let cell = k.add(c0, j);
+                    let (kv, vv) = (k.var_f(0.0), k.var_f(0.0));
+                    k.if_(k.lt(cell, n_kv), |k| {
+                        k.set(kv, k.float_at(k.at(k_head, k.mul(cell, k_nb1)), k_nb0, kt, e));
+                        k.set(vv, k.float_at(k.at(v_head, k.mul(cell, v_nb1)), v_nb0, vt, e));
+                    });
+                    let at = k.add(k.mul(j, row_bytes), k.mul(e, four));
+                    k.st_f(sk, at, k.get_f(kv));
+                    k.st_f(sv, at, k.get_f(vv));
+                });
+            },
+        );
+        k.barrier();
+        // This thread's scores: its token against cells per_cell ql onward,
+        // four values of the head at a time.
+        let qrow = k.mul(r, row_bytes);
+        let cols: Vec<IntValue> =
+            (0..per_cell).map(|c| k.add(k.mul(ql, k.c(per_cell)), k.c(c))).collect();
+        let accs: Vec<PointerValue> = cols.iter().map(|_| k.var_f(0.0)).collect();
+        k.for_(k.c(0), d, four, |k, e| {
+            let off = k.mul(e, four);
+            let qv = k.f4(sq, k.add(qrow, off));
+            for (col, acc) in cols.iter().zip(&accs) {
+                let kv = k.f4(sk, k.add(k.mul(*col, row_bytes), off));
+                let mut a = k.get_f(*acc);
+                for x in 0..4 {
+                    a = k.fma(qv[x], kv[x], a);
+                }
+                k.set(*acc, a);
+            }
+        });
+        let mut sc = Vec::new();
+        for (col, acc) in cols.iter().zip(&accs) {
+            let cell = k.add(c0, *col);
+            let s = k.var_f(neg);
+            k.if_(k.land(live, k.lt(cell, n_kv)), |k| {
+                k.set(s, k.fadd(k.get_f(*acc), k.float_at(m_row, m_nb0, mt, cell)));
+            });
+            sc.push(k.get_f(s));
+        }
+        let mut top = sc[0];
+        for x in &sc[1..] {
+            top = k.fmax(top, *x);
+        }
+        let top = lanes(k, top, true);
+        let old = k.get_f(run_max);
+        let next = k.fmax(old, top);
+        // Nothing seen yet: every weight and the rescale are 0 and 1, not NaN.
+        let none = k.fcmp(FloatPredicate::OEQ, next, k.cf(neg));
+        let safe = k.sel_f(none, k.cf(0.0), next);
+        let alpha = k.sel_f(none, k.cf(1.0), k.exp(k.fsub(old, safe)));
+        let mut sum = k.cf(0.0);
+        for (col, s) in cols.iter().zip(&sc) {
+            let p = k.sel_f(none, k.cf(0.0), k.exp(k.fsub(*s, safe)));
+            sum = k.fadd(sum, p);
+            k.st_f(sp, k.mul(k.add(k.mul(r, k.c(FA_CELLS)), *col), four), p);
+        }
+        let sum = lanes(k, sum, false);
+        k.set(run_sum, k.fma(k.get_f(run_sum), alpha, sum));
+        k.set(run_max, next);
+        k.barrier();
+        // The tile's weights for this token, in registers, then its share of
+        // the token's output, every FA_LANES-th value from ql.
+        let p_row = k.mul(r, k.c(FA_CELLS * 4));
+        let ps: Vec<FloatValue> =
+            (0..FA_CELLS).map(|j| k.f(sp, k.add(p_row, k.c(j * 4)))).collect();
+        for (mi, o) in out.iter().enumerate() {
+            let e = k.add(ql, k.c(FA_LANES * mi as i64));
+            k.if_(k.lt(e, dv), |k| {
+                let mut acc = k.cf(0.0);
+                for (j, p) in ps.iter().enumerate() {
+                    let v = k.f(sv, k.add(k.c(j as i64 * FA_ROW * 4), k.mul(e, four)));
+                    acc = k.fma(*p, v, acc);
+                }
+                k.set(*o, k.fma(k.get_f(*o), alpha, acc));
+            });
+        }
+    });
+    k.if_(live, |k| {
+        let den = k.get_f(run_sum);
+        let ok = k.fcmp(FloatPredicate::OGT, den, k.cf(0.0));
+        for (mi, o) in out.iter().enumerate() {
+            let e = k.add(ql, k.c(FA_LANES * mi as i64));
+            k.if_(k.lt(e, dv), |k| {
+                k.store_t([e, h, t, k.c(0)], k.sel_f(ok, k.fdiv(k.get_f(*o), den), k.cf(0.0)));
+            });
+        }
     });
     k.finish();
 }

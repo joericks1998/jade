@@ -40,15 +40,21 @@ pub const PRELUDE: &str = include_str!("prelude.jde");
 /// Outputs: the program, unchanged when it dereferences no prompt, or a message
 /// when the prelude does not compile, which is a compiler bug.
 pub fn inject(mut stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
-    let mut found = false;
+    let mut found = Seen::default();
     for s in &mut stmts {
         stmt(s, &mut found)?;
     }
-    if !found {
+    if !found.any {
         return Ok(stmts);
     }
+    // The text every prompt starts with, which the prelude reads into the KV
+    // cache once and pins there, as a function of the prelude's own.
+    let source = format!(
+        "{PRELUDE}\n// The text every prompt of this program starts with, which\n// src/infer/rewrite.rs found; the prelude pins it in the KV cache.\nfn pinned_text() {{\n    return \"{}\"\n}}\n",
+        literal(&found.pinned())
+    );
     let mut prelude =
-        crate::mir::imports::namespace_source(PRELUDE, "the inference prelude", PRELUDE_ID)
+        crate::mir::imports::namespace_source(&source, "the inference prelude", PRELUDE_ID)
             .map_err(|e| format!("internal compiler error in the inference prelude: {e}"))?;
     prelude.extend(stmts);
     Ok(prelude)
@@ -62,13 +68,94 @@ pub fn inject(mut stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
 /// Outputs: whether any `?p` appears in it.
 pub fn dereferences(stmts: &[Stmt]) -> bool {
     let mut copy = stmts.to_vec();
-    let mut found = false;
+    let mut found = Seen::default();
     for s in &mut copy {
         if stmt(s, &mut found).is_err() {
-            return found;
+            return found.any;
         }
     }
-    found
+    found.any
+}
+
+/// Purpose: This struct holds what the rewrite saw: whether the program
+/// dereferences a prompt, and the text each prompt it can trace starts with.
+#[derive(Default)]
+struct Seen {
+    /// A dereference was seen.
+    any: bool,
+    /// The fixed text at the start of every prompt the program builds: each
+    /// `prompt` declaration, `prompt` expression and prompt field's default,
+    /// and each dereference of something other than a name, which those
+    /// already cover.
+    starts: Vec<String>,
+}
+
+impl Seen {
+    /// Purpose: This function notes the fixed text a prompt's text starts with.
+    fn prompt(&mut self, body: &Expr) {
+        self.starts.push(fixed_start(body).0);
+    }
+
+    /// Purpose: This function gives the text every prompt the program builds
+    /// starts with: the longest common start of them all, "" when one starts
+    /// with nothing fixed.
+    fn pinned(&self) -> String {
+        let mut it = self.starts.iter();
+        let Some(first) = it.next() else { return String::new() };
+        let mut common: &str = first;
+        for s in it {
+            let n = common.char_indices().zip(s.chars()).take_while(|((_, a), b)| a == b).count();
+            let end = common.char_indices().nth(n).map_or(common.len(), |(i, _)| i);
+            common = &common[..end];
+        }
+        common.to_string()
+    }
+}
+
+/// Purpose: This function works out the text a string expression starts with,
+/// fixed when the program is built: a literal, the literal start of an
+/// f-string, and the left side of a `+`, and its right side too when the left
+/// is all literal.
+///
+/// Outputs: the text, and whether it is the whole expression.
+fn fixed_start(e: &Expr) -> (String, bool) {
+    match &e.kind {
+        ExprKind::Str(s) => (s.clone(), true),
+        ExprKind::PromptLiteral { body } => fixed_start(body),
+        ExprKind::BinOp { left, op: crate::frontend::ast::BinOpKind::Add, right } => {
+            let (l, whole) = fixed_start(left);
+            if !whole {
+                return (l, false);
+            }
+            let (r, whole) = fixed_start(right);
+            (l + &r, whole)
+        }
+        ExprKind::FStr { parts } => {
+            let mut out = String::new();
+            for p in parts {
+                match p {
+                    FStrPart::Literal(t) => out.push_str(t),
+                    FStrPart::Expr(_) => return (out, false),
+                }
+            }
+            (out, true)
+        }
+        _ => (String::new(), false),
+    }
+}
+
+/// Purpose: This function writes text as the body of a Jade string literal,
+/// with the escapes the lexer reads. Text holding another control character
+/// gives "", which pins nothing.
+fn literal(text: &str) -> String {
+    if text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')) {
+        return String::new();
+    }
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
 }
 
 /// Purpose: This function names the prelude function a dereference becomes.
@@ -102,14 +189,17 @@ fn node(kind: ExprKind, span: Span) -> Expr {
 ///
 /// Outputs: `Ok(())`, or an internal error for a pipe the per-file pass did
 /// not flatten.
-fn expr(e: &mut Expr, found: &mut bool) -> Result<(), String> {
+fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
     match &mut e.kind {
         ExprKind::PromptDeref { expr: inner, output_type, grammar_expr, .. } => {
+            if !matches!(inner.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. }) {
+                found.prompt(inner);
+            }
             expr(inner, found)?;
             if let Some(g) = grammar_expr {
                 expr(g, found)?;
             }
-            *found = true;
+            found.any = true;
             if grammar_expr.is_some() {
                 return Ok(());
             }
@@ -168,7 +258,11 @@ fn expr(e: &mut Expr, found: &mut bool) -> Result<(), String> {
                 expr(v, found)?;
             }
         }
-        ExprKind::Await { expr: x } | ExprKind::PromptLiteral { body: x } => expr(x, found)?,
+        ExprKind::Await { expr: x } => expr(x, found)?,
+        ExprKind::PromptLiteral { body: x } => {
+            found.prompt(x);
+            expr(x, found)?
+        }
         // `?p |> f`: the source becomes the prelude's generator of the reply's
         // pieces, so the pipe calls `f` on each as the model writes it.
         ExprKind::Pipe { source, hoisted, body, .. } => {
@@ -179,8 +273,12 @@ fn expr(e: &mut Expr, found: &mut bool) -> Result<(), String> {
                     grammar_expr: None,
                     ..
                 } => {
+                    if !matches!(inner.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. })
+                    {
+                        found.prompt(inner);
+                    }
                     expr(inner, found)?;
-                    *found = true;
+                    found.any = true;
                     let span = source.span;
                     source.kind = ExprKind::Call {
                         callee: Box::new(node(
@@ -239,7 +337,7 @@ fn text_of(prompt: &Expr, span: Span) -> Expr {
 }
 
 /// Purpose: This function rewrites every expression in a block.
-fn block(stmts: &mut [Stmt], found: &mut bool) -> Result<(), String> {
+fn block(stmts: &mut [Stmt], found: &mut Seen) -> Result<(), String> {
     for s in stmts {
         stmt(s, found)?;
     }
@@ -247,15 +345,18 @@ fn block(stmts: &mut [Stmt], found: &mut bool) -> Result<(), String> {
 }
 
 /// Purpose: This function rewrites every expression in one statement.
-fn stmt(s: &mut Stmt, found: &mut bool) -> Result<(), String> {
+fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
     match s {
         Stmt::Let { value, .. }
         | Stmt::Assign { value, .. }
         | Stmt::Yield { value, .. }
         | Stmt::FieldAssign { value, .. }
-        | Stmt::PromptDecl { body: value, .. }
         | Stmt::Raise { value, .. }
         | Stmt::Expr(value) => expr(value, found),
+        Stmt::PromptDecl { body, .. } => {
+            found.prompt(body);
+            expr(body, found)
+        }
         Stmt::Return { value, .. } => match value {
             Some(v) => expr(v, found),
             None => Ok(()),
@@ -300,6 +401,9 @@ fn stmt(s: &mut Stmt, found: &mut bool) -> Result<(), String> {
         // its base lacks the field, so a default is rewritten like any value.
         Stmt::StructDef { fields, .. } => {
             for f in fields {
+                if let StructFieldDef::Prompt { default, .. } = f {
+                    found.prompt(default);
+                }
                 if let StructFieldDef::Let { default, .. }
                 | StructFieldDef::Prompt { default, .. } = f
                 {
@@ -311,5 +415,60 @@ fn stmt(s: &mut Stmt, found: &mut bool) -> Result<(), String> {
         Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Use { .. } | Stmt::FromUse { .. } => {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod pinned_tests {
+    use super::*;
+
+    /// Purpose: This function gives the text the rewrite would pin for a
+    /// program.
+    fn pinned_for(src: &str) -> String {
+        let tokens = crate::frontend::lexer::tokenize(src).unwrap();
+        let program = crate::frontend::parser::parse(tokens).unwrap();
+        let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
+        let mut found = Seen::default();
+        for s in &mut tree.stmts {
+            stmt(s, &mut found).unwrap();
+        }
+        assert!(found.any, "the program dereferences a prompt");
+        found.pinned()
+    }
+
+    #[test]
+    fn the_text_every_prompt_starts_with_is_pinned() {
+        let src = "let notes = \"n\"\n\
+                   prompt a = \"<sys>You are terse.</sys>\\nQ: \" + notes\n\
+                   prompt b = f\"<sys>You are terse.</sys>\\nWhat is {notes}?\"\n\
+                   print(?a)\nprint(?b)\n";
+        assert_eq!(pinned_for(src), "<sys>You are terse.</sys>\n");
+    }
+
+    #[test]
+    fn a_prompt_with_no_fixed_start_pins_nothing() {
+        let src = "fn render() { return \"x\" }\n\
+                   prompt a = \"<sys>You are terse.</sys>\"\n\
+                   prompt b = render()\n\
+                   print(?a)\nprint(?b)\n";
+        assert_eq!(pinned_for(src), "");
+        // A string dereferenced as it is counts as a prompt too.
+        let src = "let x = \"y\"\nprompt a = \"head \" + x\nprint(?a)\nprint(?(x + \"head\"))\n";
+        assert_eq!(pinned_for(src), "");
+    }
+
+    #[test]
+    fn the_pinned_text_is_written_as_a_literal_the_lexer_reads_back() {
+        let text = "a \"quoted\" \\ back\nnew\ttab";
+        let src = format!("let s = \"{}\"\n", literal(text));
+        let tokens = crate::frontend::lexer::tokenize(&src).unwrap();
+        let program = crate::frontend::parser::parse(tokens).unwrap();
+        let Stmt::Let { value, .. } = &program.stmts[0] else { panic!("a let") };
+        assert_eq!(fixed_start(value), (text.to_string(), true));
+        assert_eq!(
+            literal("bell\u{7}"),
+            "",
+            "a control character the lexer cannot read pins nothing"
+        );
     }
 }

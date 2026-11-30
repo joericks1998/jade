@@ -61,6 +61,7 @@ const DRIVER: &[&str] = &[
     "cuGraphLaunch",
     "cuMemHostRegister_v2",
     "cuMemHostGetDevicePointer_v2",
+    "cuMemcpyDtoDAsync_v2",
 ];
 
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
@@ -203,6 +204,7 @@ impl<'ctx> Cx<'ctx> {
             "cuGraphLaunch" => vec![ptr.into(), ptr.into()],
             "cuMemHostRegister_v2" => vec![ptr.into(), i64t.into(), i32t.into()],
             "cuMemHostGetDevicePointer_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
+            "cuMemcpyDtoDAsync_v2" => vec![i64t.into(), i64t.into(), i64t.into(), ptr.into()],
             other => panic!("inference calls no driver function named {other}"),
         };
         i32t.fn_type(&ps, false)
@@ -607,6 +609,29 @@ impl<'ctx> Cx<'ctx> {
                 );
                 f.store(f.elem(ptr, fns, f.i64(k as i64)), f.load_ptr(func));
             }
+            // The tiled attention a step of many tokens runs, NVIDIA's alone.
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_flash_attn_tile").into()],
+                "the GPU kernel k_flash_attn_tile is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.fa_tile", Slot::Ptr), f.load_ptr(func));
+            // The tensor-core matmul a step of many tokens runs, NVIDIA's alone.
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_mul_mm_tc").into()],
+                "the GPU kernel k_mul_mm_tc is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.mm_tc", Slot::Ptr), f.load_ptr(func));
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_flash_attn_tc").into()],
+                "the GPU kernel k_flash_attn_tc is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.fa_tc", Slot::Ptr), f.load_ptr(func));
             let stage = f.var(f.null());
             let bytes = cx.cu_stage_layout().bytes;
             cx.cu_check(
@@ -634,6 +659,142 @@ impl<'ctx> Cx<'ctx> {
             );
             f.store(cx.infer_global("jade.cu.cells", Slot::Word(0)), f.load_i64(cells));
             f.store(cx.infer_ready(), f.i64(1));
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.shift(keep, drop, held)`: it
+    /// slides the KV cache in place, for `kv.slide`. In every layer the cells
+    /// after the first `keep + drop` move down by `drop`, K's and V's alike,
+    /// and the moved keys turn back by `drop` positions with `k_rope`, so they
+    /// read as if their tokens had been there all along. The copies go in
+    /// pieces no longer than `drop` cells, so no piece overlaps the one it
+    /// lands on. Called with the lock held, once the model is set up and the
+    /// cache holds `held >= keep + drop` cells.
+    pub(super) fn cu_shift_fn(&self) -> FunctionValue<'ctx> {
+        let (ptr, i64t, i32t) = (self.ptrt(), self.i64t(), self.i32t());
+        let params = [i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.cu.shift", None, &params, |f| {
+            let cx = f.cx;
+            let shift = cx.plan().shift.clone().expect("a model whose cache can shift");
+            let (keep, drop, held) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            cx.cu_current(f);
+            let moved = f.sub(held, f.add(keep, drop));
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            let fail = |f: &F<'_, 'ctx>, name: &str, args: &[BasicMetadataValueEnum<'ctx>]| {
+                cx.cu_check(f, name, args, "the GPU could not slide the KV cache: ");
+            };
+            // The distance the keys turn, -drop, in VRAM where k_rope reads a
+            // position: every moved cell reads the same one, at stride 0.
+            let s = cx.cu_stage_layout();
+            let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
+            let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
+            let delta_at = f.add(cells, f.i64(64));
+            f.store(f.at_c(stage, s.cells), f.sub(f.i64(0), drop));
+            fail(
+                f,
+                "cuMemcpyHtoD_v2",
+                &[delta_at.into(), f.at_c(stage, s.cells).into(), f.i64(4).into()],
+            );
+            // Moves `moved` rows of `row` bytes from cell keep + drop to cell keep.
+            let move_rows = |f: &F<'_, 'ctx>, base: IntValue<'ctx>, row: i64| {
+                let done = f.var(f.i64(0));
+                f.while_(
+                    |f| f.slt(f.load_i64(done), moved),
+                    |f, _| {
+                        let i = f.load_i64(done);
+                        let left = f.sub(moved, i);
+                        let n = f.select_int(f.slt(left, drop), left, drop);
+                        let dst = f.add(base, f.mul(f.add(keep, i), f.i64(row)));
+                        let src = f.add(base, f.mul(f.add(f.add(keep, drop), i), f.i64(row)));
+                        fail(
+                            f,
+                            "cuMemcpyDtoDAsync_v2",
+                            &[dst.into(), src.into(), f.mul(n, f.i64(row)).into(), stream.into()],
+                        );
+                        f.store(done, f.add(i, n));
+                    },
+                );
+            };
+            let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
+            let rope = KERNELS.iter().position(|k| *k == "k_rope").expect("k_rope is a kernel");
+            let func = f.load_ptr(f.elem(ptr, fns, f.i64(rope as i64)));
+            let buf = f.alloca(i64t.array_type(abi::WORDS as u32));
+            let size = f.var(f.i64((abi::WORDS * 8) as i64));
+            let extra = f.alloca(ptr.array_type(5));
+            let as_ptr = |f: &F<'_, 'ctx>, v: i64| {
+                f.b.build_int_to_ptr(f.i64(v), ptr, "").expect("positioned")
+            };
+            f.store(f.at_c(extra, 0), as_ptr(f, 1));
+            f.store(f.at_c(extra, 8), buf);
+            f.store(f.at_c(extra, 16), as_ptr(f, 2));
+            f.store(f.at_c(extra, 24), size);
+            f.store(f.at_c(extra, 32), f.null());
+            let word = |f: &F<'_, 'ctx>, i: usize, v: IntValue<'ctx>| {
+                f.store(f.at_c(buf, (i * 8) as i64), v)
+            };
+            let (d, h) = (shift.head_dim, shift.n_head_kv);
+            for l in &shift.layers {
+                let k = cx.cu_dev(f, l.k);
+                let v = cx.cu_dev(f, l.v);
+                move_rows(f, k, l.k_row);
+                move_rows(f, v, l.v_row);
+                // K's moved cells, as k_rope reads a step's keys: [D, Hkv, cells].
+                let at = f.add(k, f.mul(keep, f.i64(l.k_row)));
+                let elt = if l.k_type == 0 { 4 } else { 2 };
+                for i in 0..abi::WORDS {
+                    word(f, i, f.i64(0));
+                }
+                word(f, 0, at);
+                word(f, 1, delta_at);
+                word(f, 4, at);
+                for slot in [0usize, 4] {
+                    let t = abi::tensor(slot);
+                    for (j, ne) in [f.i64(d), f.i64(h), moved, f.i64(1)].into_iter().enumerate() {
+                        word(f, t + j, ne);
+                    }
+                    word(f, t + 4, f.i64(elt));
+                    word(f, t + 5, f.i64(d * elt));
+                    word(f, t + 6, f.i64(l.k_row));
+                    word(f, t + 7, f.mul(moved, f.i64(l.k_row)));
+                    word(f, t + 8, f.i64(l.k_type));
+                }
+                let t = abi::tensor(1);
+                for j in 0..4 {
+                    word(f, t + j, if j == 0 { moved } else { f.i64(1) });
+                }
+                word(f, t + 8, f.i64(26));
+                for (j, w) in shift.floats.iter().enumerate() {
+                    word(f, abi::FLOATS + j, f.i64(*w));
+                }
+                word(f, abi::INTS, f.i64(shift.n_dims));
+                word(f, abi::INTS + 1, f.i64(shift.mode));
+                word(f, abi::INTS + 6, cells);
+                let count = f.mul(f.i64(d * h), moved);
+                word(f, abi::INTS + 7, count);
+                let blocks = f.sdiv(f.add(count, f.i64(kernels::BLOCK - 1)), f.i64(kernels::BLOCK));
+                f.if_(f.sgt(count, f.i64(0)), |f| {
+                    let one = f.i32(1);
+                    fail(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            func.into(),
+                            f.trunc(blocks, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(kernels::BLOCK).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                    );
+                });
+            }
+            fail(f, "cuStreamSynchronize", &[stream.into()]);
             f.ret_void();
         })
     }
@@ -808,14 +969,63 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.eq(rule, f.i64(threads::ATTENTION)), |f| {
                     f.store(count, f.mul(ne(f, 0, 1), ne(f, 0, 2)));
                 });
-                // A mul_mat over more than one token runs as tiles.
-                let tiled = f.and(f.eq(rule, f.i64(threads::MAT)), f.sgt(ne(f, 4, 1), f.i64(1)));
-                f.if_(tiled, |f| {
-                    let tile = f.i64(threads::TILE);
-                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
-                    let cols = f.sdiv(f.add(ne(f, 4, 1), f.i64(threads::TILE - 1)), tile);
+                // Attention over more than one token runs tiled, one block per
+                // head and FA_TOKENS tokens, when its heads are narrow enough.
+                let fa_tile = f.and(
+                    f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.sgt(ne(f, 0, 1), f.i64(1))),
+                    f.and(
+                        f.and(
+                            f.sle(ne(f, 0, 0), f.i64(kernels::FA_MAX_HEAD)),
+                            f.eq(f.srem(ne(f, 0, 0), f.i64(4)), f.i64(0)),
+                        ),
+                        f.eq(ne(f, 0, 0), ne(f, 2, 0)),
+                    ),
+                );
+                f.if_(fa_tile, |f| {
+                    let tiles = f.sdiv(
+                        f.add(ne(f, 0, 1), f.i64(kernels::FA_TOKENS - 1)),
+                        f.i64(kernels::FA_TOKENS),
+                    );
+                    f.store(count, f.mul(ne(f, 0, 2), tiles));
+                });
+                // And on the tensor cores, one block per head and FAT_TOKENS
+                // tokens, over the usual cache: f16, packed along each cell, its
+                // rows and heads on 16 bytes, heads a multiple of 16 wide.
+                let on16 =
+                    |f: &F<'_, 'ctx>, v: IntValue<'ctx>| f.eq(f.srem(v, f.i64(16)), f.i64(0));
+                let mut packed = f.eq(f.srem(ne(f, 0, 0), f.i64(16)), f.i64(0));
+                for slot in [1usize, 2] {
+                    let addr = f.load_i64(f.at_c(params, word_at(slot)));
+                    packed = f.and(
+                        packed,
+                        f.and(f.eq(ne(f, slot, 8), f.i64(1)), f.eq(ne(f, slot, 4), f.i64(2))),
+                    );
+                    packed = f.and(
+                        packed,
+                        f.and(
+                            on16(f, ne(f, slot, 5)),
+                            f.and(on16(f, ne(f, slot, 6)), on16(f, addr)),
+                        ),
+                    );
+                }
+                let fa_tc = f.and(fa_tile, packed);
+                f.if_(fa_tc, |f| {
+                    let tiles = f.sdiv(
+                        f.add(ne(f, 0, 1), f.i64(kernels::FAT_TOKENS - 1)),
+                        f.i64(kernels::FAT_TOKENS),
+                    );
+                    f.store(count, f.mul(ne(f, 0, 2), tiles));
+                });
+                // A mul_mat over more than one token runs on the tensor cores,
+                // in tiles of TC_TILE rows by TC_TILE tokens.
+                let tensor = f.and(f.eq(rule, f.i64(threads::MAT)), f.sgt(ne(f, 4, 1), f.i64(1)));
+                f.if_(tensor, |f| {
+                    let tile = f.i64(kernels::TC_TILE);
+                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(kernels::TC_TILE - 1)), tile);
+                    let cols = f.sdiv(f.add(ne(f, 4, 1), f.i64(kernels::TC_TILE - 1)), tile);
                     f.store(count, f.mul(f.mul(rows, cols), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
                 });
+                let tiled = f.bool(false);
                 // A mul_mat_id over more than one token runs as one tile of rows
                 // per expert.
                 let tiled_id =
@@ -830,14 +1040,14 @@ impl<'ctx> Cx<'ctx> {
                 // A k_mul_mm or k_mul_mm_id tile and an attention head each have
                 // a block of their own; every other op packs its threads into blocks of
                 // BLOCK.
-                let attention = f.eq(rule, f.i64(threads::ATTENTION));
+                let attention = f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.not(fa_tile));
                 let kernel = f.select_int(
                     tiled,
                     f.i64(MUL_MM),
                     f.select_int(tiled_id, f.i64(MUL_MM_ID), word(f, 0)),
                 );
                 let tiled = f.or(tiled, tiled_id);
-                let own = f.or(tiled, attention);
+                let own = f.or(f.or(f.or(tiled, attention), fa_tile), tensor);
                 let threads = f.mul(count, word(f, 74));
                 let blocks = f.select_int(
                     own,
@@ -847,9 +1057,36 @@ impl<'ctx> Cx<'ctx> {
                 let width = f.select_int(
                     tiled,
                     f.i64(kernels::MM_BLOCK),
-                    f.select_int(attention, f.i64(kernels::ATTN_BLOCK), f.i64(kernels::BLOCK)),
+                    f.select_int(
+                        attention,
+                        f.i64(kernels::ATTN_BLOCK),
+                        f.select_int(
+                            fa_tile,
+                            f.select_int(
+                                fa_tc,
+                                f.i64(kernels::FAT_THREADS),
+                                f.i64(kernels::FA_THREADS),
+                            ),
+                            f.select_int(tensor, f.i64(kernels::TC_THREADS), f.i64(kernels::BLOCK)),
+                        ),
+                    ),
                 );
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
+                let tile_fn = f.load_ptr(cx.infer_global("jade.cu.fa_tile", Slot::Ptr));
+                let func =
+                    f.b.build_select(fa_tile, tile_fn, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let fa_tc_fn = f.load_ptr(cx.infer_global("jade.cu.fa_tc", Slot::Ptr));
+                let func =
+                    f.b.build_select(fa_tc, fa_tc_fn, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let tc_fn = f.load_ptr(cx.infer_global("jade.cu.mm_tc", Slot::Ptr));
+                let func =
+                    f.b.build_select(tensor, tc_fn, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);
                     checked(

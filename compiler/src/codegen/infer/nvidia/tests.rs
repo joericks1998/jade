@@ -406,6 +406,9 @@ fn run(
         let (blocks, width) = match per {
             0 => (count, MM_BLOCK),
             -1 => (count, ATTN_BLOCK),
+            -2 => (count, super::kernels::FA_THREADS),
+            -3 => (count, super::kernels::TC_THREADS),
+            -4 => (count, super::kernels::FAT_THREADS),
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let mut size = std::mem::size_of_val(&words);
@@ -431,6 +434,30 @@ fn run(
         );
         assert_eq!(r, 0, "launching {kernel}");
         assert_eq!((gpu.sync)(), 0, "running {kernel}");
+        if std::env::var_os("JADE_KERNEL_TIME").is_some() {
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                let r = (gpu.launch)(
+                    f,
+                    blocks as u32,
+                    1,
+                    1,
+                    width as u32,
+                    1,
+                    1,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    extra.as_mut_ptr(),
+                );
+                assert_eq!(r, 0);
+            }
+            assert_eq!((gpu.sync)(), 0);
+            eprintln!(
+                "{kernel}: {:.3} ms a launch, {blocks} blocks of {width}",
+                t.elapsed().as_secs_f64() * 200.0
+            );
+        }
         let mut out = dst.clone();
         assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), words[4] as u64, out.bytes.len()), 0);
         for p in bufs {
@@ -516,6 +543,49 @@ fn mul_mat_of_one_token_matches_the_cpu_for_every_weight_type() {
 #[test]
 fn mul_mat_of_many_tokens_matches_the_cpu_for_every_weight_type() {
     check_mul_mat(45);
+}
+
+/// The tensor-core matmul a step of many tokens runs matches the CPU for
+/// every weight type, with a last tile of rows and of tokens only partly
+/// full, within what rounding both sides to f16 allows.
+#[test]
+fn tensor_core_mul_mat_matches_the_cpu_for_every_weight_type() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(0x51ED_2702);
+        let tile = super::kernels::TC_TILE;
+        for &(ty, name, k) in TYPES {
+            let (rows, n) = (70i64, 90i64);
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+            let dst = T::zeros(0, [rows, n, 1, 1]);
+            let tiles = ((rows + tile - 1) / tile) * ((n + tile - 1) / tile);
+            let out = run(
+                gpu,
+                "k_mul_mm_tc",
+                [Some(&w), Some(&x), None, None],
+                &dst,
+                [0.0; 8],
+                [0; 6],
+                tiles,
+                -3,
+                0,
+            );
+            for r in 0..rows {
+                let wr = w.row(r, 0, 0);
+                for c in 0..n {
+                    let xr = x.row(c, 0, 0);
+                    let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                    let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                    close(
+                        &format!("k_mul_mm_tc {name} row {r} token {c}"),
+                        out.get([r, c, 0, 0]),
+                        want,
+                        mag * 2e-3 + 1e-5,
+                    );
+                }
+            }
+        }
+    });
 }
 
 #[test]
@@ -673,6 +743,59 @@ fn rope_matches_the_cpu_in_both_modes() {
     });
 }
 
+/// `kv.slide` turns cached keys back with `k_rope` itself: one position, -d,
+/// read at stride 0 for every cell. Keys roped at positions p and then turned
+/// by -d must match keys roped at p - d, in f16 as the cache holds them.
+#[test]
+fn rope_turns_cached_keys_back_by_a_shift() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(23);
+        let (d, heads, cells) = (128i64, 2i64, 5i64);
+        let pos = [300i32, 301, 302, 2000, 4095];
+        let shift = 150i32;
+        let base = 1_000_000f64;
+        let floats = [base as f32, 1.0, 1.0, base.log2() as f32, 0.0, 0.0, 0.0, 0.0];
+        for mode in [0i64, 2] {
+            let raw = rng.floats(d * heads * cells);
+            let x = T::floats(1, [d, heads, cells, 1], &raw);
+            let rope = |src: &T, p: &T| {
+                let dst = T::zeros(1, [d, heads, cells, 1]);
+                run(
+                    gpu,
+                    "k_rope",
+                    [Some(src), Some(p), None, None],
+                    &dst,
+                    floats,
+                    [d, mode, 0, 0, 0, 0],
+                    d * heads * cells,
+                    1,
+                    0,
+                )
+            };
+            let cached = rope(&x, &T::i32s([cells, 1, 1, 1], &pos));
+            let mut back = T::i32s([1, 1, 1, 1], &[-shift]);
+            back.ne = [cells, 1, 1, 1];
+            back.nb = [0; 4];
+            let turned = rope(&cached, &back);
+            let moved: Vec<i32> = pos.iter().map(|p| p - shift).collect();
+            let want = rope(&x, &T::i32s([cells, 1, 1, 1], &moved));
+            for c in 0..cells {
+                for h in 0..heads {
+                    for e in 0..d {
+                        // Two f16 roundings against one.
+                        close(
+                            &format!("mode {mode} cell {c} head {h} value {e}"),
+                            turned.get([e, h, c, 0]),
+                            want.get([e, h, c, 0]),
+                            4e-3,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn flash_attention_matches_a_softmax_on_the_cpu() {
     with_gpu(|gpu| {
@@ -740,6 +863,85 @@ fn flash_attention_matches_a_softmax_on_the_cpu() {
                         want,
                         1e-4,
                     );
+                }
+            }
+        }
+    });
+}
+
+/// The tiled attention a step of many tokens runs matches a softmax on the
+/// CPU: grouped heads, a last tile only partly full, tokens that see
+/// different cells, and cells past those in use, for two head widths.
+#[test]
+fn tiled_flash_attention_matches_a_softmax_on_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(29);
+        for d in [128i64, 64] {
+            let (tokens, heads, kv_heads, cells, used) = (70i64, 8i64, 2i64, 128i64, 110i64);
+            let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+            let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            // Token t sees the cells up to 39 + t, past `used` for the last ones.
+            let sees = |t: i64, j: i64| j <= 39 + t;
+            let mut m = T::zeros(1, [cells, tokens, 1, 1]);
+            for t in 0..tokens {
+                for j in 0..cells {
+                    if !sees(t, j) {
+                        let i = (t * cells + j) as usize;
+                        m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
+                    }
+                }
+            }
+            let dst = T::zeros(0, [d, heads, tokens, 1]);
+            let scale = 1.0 / (d as f32).sqrt();
+            for (kernel, per_block, per, tol) in [
+                ("k_flash_attn_tile", super::kernels::FA_TOKENS, -2, 1e-4),
+                ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3),
+            ] {
+                let tiles = (tokens + per_block - 1) / per_block;
+                let out = run(
+                    gpu,
+                    kernel,
+                    [Some(&q), Some(&k), Some(&v), Some(&m)],
+                    &dst,
+                    [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [0; 6],
+                    heads * tiles,
+                    per,
+                    used,
+                );
+                for t in 0..tokens {
+                    for h in 0..heads {
+                        let hk = h / (heads / kv_heads);
+                        let qr = q.row(t, h, 0);
+                        let s: Vec<(i64, f64)> = (0..used)
+                            .filter(|&j| sees(t, j))
+                            .map(|j| {
+                                (
+                                    j,
+                                    qr.iter()
+                                        .zip(&k.row(j, hk, 0))
+                                        .map(|(a, b)| a * b)
+                                        .sum::<f64>()
+                                        * scale as f64,
+                                )
+                            })
+                            .collect();
+                        let max = s.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+                        let denom: f64 = s.iter().map(|x| (x.1 - max).exp()).sum();
+                        for e in 0..d {
+                            let want: f64 = s
+                                .iter()
+                                .map(|(j, x)| (x - max).exp() / denom * v.get([e, *j, hk, 0]))
+                                .sum();
+                            close(
+                                &format!("{kernel} d {d} token {t} head {h} value {e}"),
+                                out.get([e, h, t, 0]),
+                                want,
+                                tol,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1092,6 +1294,9 @@ fn time_kernel_cells(
         let (blocks, width) = match per {
             0 => (count, MM_BLOCK),
             -1 => (count, ATTN_BLOCK),
+            -2 => (count, super::kernels::FA_THREADS),
+            -3 => (count, super::kernels::TC_THREADS),
+            -4 => (count, super::kernels::FAT_THREADS),
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let mut size = std::mem::size_of_val(&words);
@@ -1278,6 +1483,87 @@ fn bench_mul_mat_id() {
                     gb_expert * picked as f64 / (us / 1e6)
                 );
             }
+        }
+    });
+}
+
+/// Times attention and the prompt-step matmul at the sizes a long prompt
+/// reaches. Run with JADE_KERNEL_TIME=1 and --ignored.
+#[test]
+#[ignore]
+fn time_a_long_prompt_step() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(31);
+        let (d, tokens, heads, kv_heads, cells) = (128i64, 512i64, 16i64, 8i64, 8192i64);
+        let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+        let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+        let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+        let m = T::zeros(1, [cells, tokens, 1, 1]);
+        let dst = T::zeros(0, [d, heads, tokens, 1]);
+        let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        run(
+            gpu,
+            "k_flash_attn_tc",
+            [Some(&q), Some(&k), Some(&v), Some(&m)],
+            &dst,
+            fl,
+            [0; 6],
+            heads * (tokens / super::kernels::FAT_TOKENS),
+            -4,
+            cells,
+        );
+        run(
+            gpu,
+            "k_flash_attn_tile",
+            [Some(&q), Some(&k), Some(&v), Some(&m)],
+            &dst,
+            fl,
+            [0; 6],
+            heads * 16,
+            -2,
+            cells,
+        );
+        run(
+            gpu,
+            "k_flash_attn",
+            [Some(&q), Some(&k), Some(&v), Some(&m)],
+            &dst,
+            fl,
+            [0; 6],
+            tokens * heads,
+            -1,
+            cells,
+        );
+        for &(ty, kk, nn) in &[(12i64, 1024i64, 3072i64), (14, 3072, 1024)] {
+            let w = weights(&mut rng, ty, [kk, nn, 1, 1]);
+            let x = T::f32s([kk, tokens, 1, 1], &rng.floats(kk * tokens));
+            let out = T::zeros(0, [nn, tokens, 1, 1]);
+            let tiles = ((nn + threads::TILE - 1) / threads::TILE)
+                * ((tokens + threads::TILE - 1) / threads::TILE);
+            run(
+                gpu,
+                "k_mul_mm",
+                [Some(&w), Some(&x), None, None],
+                &out,
+                [0.0; 8],
+                [0; 6],
+                tiles,
+                0,
+                0,
+            );
+            let tc = super::kernels::TC_TILE;
+            let tiles = ((nn + tc - 1) / tc) * ((tokens + tc - 1) / tc);
+            run(
+                gpu,
+                "k_mul_mm_tc",
+                [Some(&w), Some(&x), None, None],
+                &out,
+                [0.0; 8],
+                [0; 6],
+                tiles,
+                -3,
+                0,
+            );
         }
     });
 }

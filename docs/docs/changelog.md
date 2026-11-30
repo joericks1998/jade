@@ -4,6 +4,20 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.19
+
+*`kv.slide` slides the cache in place on an NVIDIA GPU.* The kept cells move down and their keys turn back by the distance they moved, with the same `rope` kernel a step runs, so a reply carries on at once rather than reading the conversation again. It covers llama, Qwen2 and Qwen3 models with an f16, bf16 or f32 cache; elsewhere a slide reads what is left again, as before.
+
+- *Reading a prompt runs on the tensor cores.* A step of many tokens multiplies its matmuls with `mma.sync`, in f16 with f32 sums, as cuBLAS does, decoding every weight type into shared memory first; and its attention runs the way FlashAttention-2 does, scores and weighted values both with `mma.sync` and the softmax in registers, over an f16 cache. Other caches run a tiled attention on the ordinary cores, which still reads each cell once per 32 tokens rather than once per token. On an RTX 3090, a 512-token matmul of Qwen3 0.6B takes 0.13 ms rather than 0.86, attention for 512 tokens over 8192 cells 1.8 ms rather than 52, and Qwen3 0.6B reads a 6000-token prompt in 1.1 s rather than 13.2 and an 18,000-token one in 7 s rather than more than five minutes.
+- *A prompt reads only what the cache does not already hold.* The cache keeps the token ids it holds, and a dereference whose prompt starts with them reads only the rest: a chat's next turn, which sends the conversation again, reads only the new turn. Asking three questions about the same 12,000-token notes with Qwen3 0.6B takes 2.8 s for the first and about 1 s for each after.
+- *The compiler pins what every prompt starts with.* It finds the text every prompt of a program starts with, such as a system prompt written at the front of each, and compiles it in; the program reads it into the cache once, when it sets the model up, and pins it there. `kv.pinned()` says how many tokens; `kv.slide` never drops them and `kv.clear()` keeps them.
+- *A cache exactly as long as a step works.* With `--ctx 512` and 512-token steps, attention read only part of the cache, since the cells of its view of the cache were taken for the step's tokens, and the model wrote nonsense. A view now grows with the step only if the tensor it views does.
+- *`tools/chat/`* is a chat REPL over the model dovata holds, for trying a model and its KV cache by hand: it streams replies, keeps the conversation, and compacts, slides or stops when the cache fills.
+
+## dovata v3.2.6
+
+*A cache shorter than a step shortens the step.* `dovata add --ctx 256` was refused, since a step of 512 tokens needs 512 cells; now the step runs 256 tokens at a time.
+
 ## v2.0.18
 
 *A conversation that outgrows the KV cache stops, and the program decides what happens.* With dovata 3.2.5 the cache is as long as the model was trained for, or as fits, so a prompt and its reply rarely run out of room; when they do, inference stops at once, before the prompt or in the middle of the reply.

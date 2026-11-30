@@ -178,6 +178,9 @@ impl<'ctx> Cx<'ctx> {
                     let owner = f.cx.infer_global("jade.infer.kv_owner", Slot::Word(0));
                     let held = f.cx.infer_global("jade.infer.kv_len", Slot::Word(0));
                     let n_ctx = f.cx.plan().n_ctx;
+                    let kv_ids = f.cx.infer_global("jade.infer.kv_ids", Slot::Words(n_ctx as u32));
+                    let pure = f.cx.infer_global("jade.infer.kv_pure", Slot::Word(0));
+                    let pinned = f.cx.infer_global("jade.infer.kv_pinned", Slot::Word(0));
                     // The slides handlers asked for and the prelude has not applied
                     // yet, keep then drop, kept here rather than in a Jade global so
                     // a reply, which async functions call, writes no global.
@@ -209,12 +212,68 @@ impl<'ctx> Cx<'ctx> {
                         f.store(count, f.i64(0));
                         f.ret(f.i64(0));
                     });
-                    // Emptying it marks it as holding no conversation, so the next
-                    // step reads its prompt from the start.
-                    f.if_(f.eq(op, f.i64(2)), |f| {
-                        f.store(owner, f.i64(0));
-                        f.store(held, f.i64(0));
+                    // Slide the cache in place: 1 when it moved, 0 when it could
+                    // not, and the prelude reads the rest again instead.
+                    f.if_(f.eq(op, f.i64(7)), |f| {
+                        let can = f.cx.plan().gpu == Gpu::Nvidia && f.cx.plan().shift.is_some();
+                        let kept = f.load_i64(held);
+                        let fits = f.and(
+                            f.ne(f.load_i64(owner), f.i64(0)),
+                            f.and(
+                                f.sge(a, f.i64(0)),
+                                f.and(f.sgt(b, f.i64(0)), f.sge(kept, f.add(a, b))),
+                            ),
+                        );
+                        if can {
+                            f.if_(fits, |f| {
+                                f.call(f.cx.cu_shift_fn(), &[a.into(), b.into(), kept.into()]);
+                                // The ids move with their cells, which are no longer
+                                // pure past the kept ones.
+                                f.for_range(a, f.sub(kept, b), |f, i, _| {
+                                    let src = f.elem(f.cx.i64t(), kv_ids, f.add(i, b));
+                                    f.store(f.elem(f.cx.i64t(), kv_ids, i), f.load_i64(src));
+                                });
+                                let p = f.load_i64(pure);
+                                f.store(pure, f.select_int(f.slt(p, a), p, a));
+                                let pin = f.load_i64(pinned);
+                                f.store(pinned, f.select_int(f.slt(pin, a), pin, a));
+                                f.store(held, f.sub(kept, b));
+                                f.ret(f.i64(1));
+                            });
+                        }
+                        let _ = fits;
+                        f.ret(f.i64(0));
                     });
+                    // The pinned prefix, while the cache still holds it whole.
+                    let pin_now = |f: &crate::codegen::F<'_, 'ctx>| {
+                        let whole = f.and(
+                            f.ne(f.load_i64(owner), f.i64(0)),
+                            f.sge(f.load_i64(pure), f.load_i64(pinned)),
+                        );
+                        f.select_int(whole, f.load_i64(pinned), f.i64(0))
+                    };
+                    // Emptying it keeps only the pinned prefix, marked as held by
+                    // no conversation, so the next step reads its prompt from
+                    // there, or from the start when nothing is pinned.
+                    f.if_(f.eq(op, f.i64(2)), |f| {
+                        let keep = pin_now(f);
+                        f.store(pinned, keep);
+                        f.store(pure, keep);
+                        f.store(held, keep);
+                        f.store(owner, f.select_int(f.sgt(keep, f.i64(0)), f.i64(-1), f.i64(0)));
+                    });
+                    // Pin the first `a` cells, which the prelude has just filled
+                    // with the compiler's prefix; 8 gives what is pinned, 9 what
+                    // is pinned and still held.
+                    f.if_(f.eq(op, f.i64(8)), |f| {
+                        let ok = f.and(
+                            f.ne(f.load_i64(owner), f.i64(0)),
+                            f.and(f.sge(f.load_i64(held), a), f.sge(f.load_i64(pure), a)),
+                        );
+                        f.if_(ok, |f| f.store(pinned, a));
+                        f.ret(f.load_i64(pinned));
+                    });
+                    f.if_(f.eq(op, f.i64(9)), |f| f.ret(pin_now(f)));
                     let held_now =
                         f.select_int(f.eq(f.load_i64(owner), f.i64(0)), f.i64(0), f.load_i64(held));
                     f.ret(f.select_int(f.eq(op, f.i64(1)), f.i64(n_ctx), held_now));
