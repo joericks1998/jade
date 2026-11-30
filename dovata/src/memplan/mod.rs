@@ -6,4 +6,4 @@ pub mod address;
 pub mod graph;
 
 pub use address::{place, AddressEntry, Backing, Plan, PlanError, PlanTensor, Region, Role, Source};
-pub use graph::{plan, plan_graph, Step, StepOp};
+pub use graph::{plan, plan_graph, plan_to_fit, trained_ctx, Step, StepOp, FALLBACK_CTX};

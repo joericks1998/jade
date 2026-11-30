@@ -19,7 +19,15 @@ use crate::frontend::error::Span;
 
 /// The structs every program has without declaring them, with their field types.
 fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
-    vec![("RuntimeError", vec![("message", Ty::Str)])]
+    vec![
+        ("RuntimeError", vec![("message", Ty::Str)]),
+        // Raised when a conversation no longer fits in the model's KV cache; see
+        // design/dovata-kv-cache.md.
+        (
+            "ContextFull",
+            vec![("held", Ty::Int), ("capacity", Ty::Int), ("reason", Ty::Str), ("partial", Ty::Str)],
+        ),
+    ]
 }
 
 /// Purpose: This function registers the built-in structs before the program's own.
@@ -578,6 +586,7 @@ impl<'a> Checker<'a> {
                     "setup" | "map" => (Vec::new(), Ty::Nil),
                     "next" => (vec![Ty::Array(Box::new(Ty::Int)), Ty::Int, Ty::Int], Ty::Int),
                     "conversation" => (Vec::new(), Ty::Int),
+                    "kv" => (vec![Ty::Int, Ty::Int, Ty::Int], Ty::Int),
                     // A prompt's text, from a prompt or a string.
                     "text" => {
                         if !count(1..=1) {

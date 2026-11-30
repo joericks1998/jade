@@ -55,6 +55,9 @@ pub struct StepOp {
 /// - `tokenizer`: the model's tokenizer, from [`crate::tokenize::describe`], which the
 ///   plan carries and its table hash covers. `None` plans without one.
 ///
+/// `opts.n_ctx` of 0 means the model's trained length; see [`plan_to_fit`] for a cache
+/// that shrinks to fit.
+///
 /// Outputs: the [`Plan`] with its step and tokenizer, or a [`PlanError`] saying why the
 /// model cannot be bound or placed.
 pub fn plan(
@@ -65,8 +68,93 @@ pub fn plan(
     tokenizer: Option<&TokenizerPlan>,
 ) -> Result<Plan, PlanError>
 {
-    let graph = layout.bind(model, opts).map_err(PlanError::Layout)?;
+    let opts = BindOptions { n_ctx: if opts.n_ctx == 0 { trained_ctx(model) } else { opts.n_ctx }, ..*opts };
+    let graph = layout.bind(model, &opts).map_err(PlanError::Layout)?;
     plan_graph(model, &graph, target, tokenizer)
+}
+
+/// The cache length a plan falls back to for a model whose GGUF does not give
+/// `<arch>.context_length`.
+pub const FALLBACK_CTX: u32 = 4096;
+
+/// Cache lengths [`plan_to_fit`] tries are multiples of this many cells.
+const CTX_STEP: u32 = 256;
+
+/// Purpose: This function gives the longest cache a model was trained for.
+///
+/// Inputs:
+/// - `model`: the model.
+///
+/// Outputs: `<arch>.context_length`, or [`FALLBACK_CTX`] when the model does not give it.
+pub fn trained_ctx(
+    model: &Model,
+) -> u32
+{
+    model
+        .meta()
+        .u64(&format!("{}.context_length", model.architecture()))
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(FALLBACK_CTX)
+}
+
+/// Purpose: This function plans a model with the longest KV cache that fits the target, up
+/// to a cap. The cache's capacity is the model's trained length, or `opts.n_ctx` when that
+/// is not 0; when that does not fit, it is the longest multiple of 256 cells that does,
+/// and the plan's notes say so. On CUDA, a cache that fits only by pushing weights out of
+/// VRAM does not fit: the KV cache gets the VRAM the weights leave.
+///
+/// Inputs:
+/// - `model`: the opened GGUF model.
+/// - `layout`: the model's layout.
+/// - `opts`: the step's sizes and KV cache types; `n_ctx` is the cap, 0 for the model's
+///   trained length.
+/// - `target`: the machine to plan for.
+/// - `tokenizer`: the model's tokenizer, or `None`.
+///
+/// Outputs: the [`Plan`], or the [`PlanError`] of the shortest cache a step allows,
+/// `n_tokens` cells, when even that does not fit.
+pub fn plan_to_fit(
+    model: &Model,
+    layout: &Layout,
+    opts: &BindOptions,
+    target: &Target,
+    tokenizer: Option<&TokenizerPlan>,
+) -> Result<Plan, PlanError>
+{
+    let trained = trained_ctx(model);
+    let cap = if opts.n_ctx == 0 { trained } else { opts.n_ctx };
+    let at = |n: u32| plan(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer);
+    let host = |p: &Plan| p.totals.allocated.get("host").copied().unwrap_or(0);
+    let floor = opts.n_tokens.max(1).min(cap);
+    let shortest = at(floor)?;
+    let spilled = host(&shortest);
+    let fits = |p: &Plan| !matches!(target, Target::Cuda { .. }) || host(p) <= spilled;
+    if let Ok(p) = at(cap) {
+        if fits(&p) {
+            return Ok(p);
+        }
+    }
+    // The longest multiple of CTX_STEP in (floor, cap) that fits, or the floor.
+    let (mut lo, mut hi) = (floor.div_ceil(CTX_STEP), cap.div_ceil(CTX_STEP));
+    let mut best = shortest;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match at(mid * CTX_STEP) {
+            Ok(p) if fits(&p) => {
+                best = p;
+                lo = mid;
+            }
+            _ => hi = mid,
+        }
+    }
+    let held = best.step.as_ref().map_or(floor, |s| s.options.n_ctx);
+    best.notes.push(format!(
+        "the KV cache holds {held} tokens, not the {cap} asked for, because a longer one does not fit{}",
+        if matches!(target, Target::Cuda { .. }) { " in the VRAM the weights leave" } else { "" }
+    ));
+    best.seal(model)?;
+    Ok(best)
 }
 
 /// Purpose: This function plans an already bound layout on one target.
@@ -329,6 +417,41 @@ mod tests {
         let tied = qwen3moe(&SMALL, F16, true).model();
         let graph = builtin("qwen3moe").unwrap().bind(&tied, &opts(KvType::F16)).unwrap();
         assert!(matches!(plan_graph(&model, &graph, &Target::cpu(1 << 30), None), Err(PlanError::Invariant(_))));
+    }
+
+    #[test]
+    fn the_cache_is_as_long_as_the_model_was_trained_for_unless_it_does_not_fit()
+    {
+        let model = qwen3moe(&SMALL, F16, false).model();
+        let layout = builtin("qwen3moe").unwrap();
+        let o = BindOptions { n_ctx: 0, ..opts(KvType::F16) };
+        let n_ctx = |p: &Plan| p.step.as_ref().unwrap().options.n_ctx;
+        let roomy = plan_to_fit(&model, &layout, &o, &Target::cpu(1 << 40), None).unwrap();
+        assert_eq!(n_ctx(&roomy), 4096, "the model's context_length");
+        assert!(roomy.notes.is_empty(), "{:?}", roomy.notes);
+        let capped = plan_to_fit(&model, &layout, &BindOptions { n_ctx: 1000, ..o }, &Target::cpu(1 << 40), None).unwrap();
+        assert_eq!(n_ctx(&capped), 1000, "--ctx is a cap, kept exactly when it fits");
+
+        // A machine whose memory holds only part of the cache gets the longest that fits.
+        let kv = |n: u32| {
+            let p = plan(&model, &layout, &BindOptions { n_ctx: n, ..o }, &Target::cpu(1 << 40), None).unwrap();
+            p.totals.allocated.values().sum::<u64>()
+        };
+        let tight = Target::cpu(kv(1024) + (kv(1280) - kv(1024)) / 2);
+        let p = plan_to_fit(&model, &layout, &o, &tight, None).unwrap();
+        assert_eq!(n_ctx(&p), 1024);
+        assert!(p.notes.iter().any(|n| n.contains("holds 1024 tokens, not the 4096")), "{:?}", p.notes);
+        p.check(&model).unwrap();
+
+        // On CUDA the cache takes only the VRAM the weights leave.
+        let weights = plan(&model, &layout, &BindOptions { n_ctx: 8, ..o }, &Target::cuda(1 << 40, 0), None).unwrap();
+        let vram = weights.totals.allocated["vram"] + (kv(512) - kv(8));
+        let c = plan_to_fit(&model, &layout, &o, &Target::cuda(vram, 1 << 40), None).unwrap();
+        assert!(!c.totals.allocated.contains_key("host"), "no weight left VRAM for the cache: {:?}", c.totals);
+        assert!((256..=512).contains(&n_ctx(&c)), "{}", n_ctx(&c));
+
+        let none = plan_to_fit(&model, &layout, &o, &Target::cpu(1024), None);
+        assert!(none.is_err(), "too small for even one step's cache");
     }
 
     /// Plans a real model on all three targets when `DOVATA_TEST_HEADER` names a GGUF

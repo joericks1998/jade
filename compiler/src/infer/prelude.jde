@@ -16,6 +16,7 @@
 
 use std::__infer
 use std::bytes
+use dovata::kv
 
 // ── the byte alphabet ───────────────────────────────────────────────────────
 
@@ -431,6 +432,62 @@ fn ensure_model() {
     __infer.setup()
 }
 
+// Purpose: This function handles a conversation that no longer fits in the
+// model's KV cache. Inference has stopped; the handler the program installed
+// with `dovata::kv` for `kv.FULL` decides what happens next. When it returns
+// `kv.RESUME` after `kv.slide`, the dropped tokens leave `ids` in place and
+// the cache is emptied, so the next step reads what is left from the start,
+// and this returns the prompt's new length. Otherwise, by default, it raises
+// `ContextFull` with the reply so far. See design/dovata-kv-cache.md.
+fn context_full(ids, prompt_len, out) {
+    let capacity = __infer.kv(1, 0, 0)
+    let partial = __infer.taint(decode(out))
+    let disposition = kv._raise(kv.FULL, len(ids), capacity, partial)
+    let slides = kv._take_slides()
+    let p = prompt_len
+    if (disposition == kv.RESUME) {
+        let at = 0
+        while (at + 1 < len(slides)) {
+            let keep = slides[at]
+            let drop = slides[at + 1]
+            at = at + 2
+            let kept = []
+            let k = 0
+            while (k < len(ids)) {
+                if (k < keep or k >= keep + drop) {
+                    kept.push(ids[k])
+                }
+                k = k + 1
+            }
+            // The prompt loses what was dropped from it.
+            let from_prompt = 0
+            if (keep < p) {
+                from_prompt = p - keep
+                if (from_prompt > drop) {
+                    from_prompt = drop
+                }
+            }
+            p = p - from_prompt
+            while (len(ids) > 0) {
+                ids.pop()
+            }
+            for t in kept {
+                ids.push(t)
+            }
+        }
+        if (len(ids) <= capacity) {
+            __infer.kv(2, 0, 0)
+            return p
+        }
+    }
+    raise ContextFull {
+        held: len(ids),
+        capacity: capacity,
+        reason: "capacity",
+        partial: partial,
+    }
+}
+
 // Purpose: This function sends a prompt's text to the model and returns its
 // reply, tainted, since the program did not write it.
 fn reply(text) {
@@ -442,6 +499,10 @@ fn reply(text) {
     let out = []
     while (len(out) < limit) {
         let next = __infer.next(ids, conversation, prompt_len)
+        if (next == -2) {
+            prompt_len = context_full(ids, prompt_len, out)
+            continue
+        }
         if (next < 0) {
             break
         }
@@ -463,12 +524,18 @@ fn reply_pieces(text) {
     let limit = max_tokens()
     let made = 0
     let pending = []
+    let out = []
     while (made < limit) {
         let next = __infer.next(ids, conversation, prompt_len)
+        if (next == -2) {
+            prompt_len = context_full(ids, prompt_len, out)
+            continue
+        }
         if (next < 0) {
             break
         }
         ids.push(next)
+        out.push(next)
         made = made + 1
         push_token_bytes(next, pending)
         let piece = utf8_prefix(pending)

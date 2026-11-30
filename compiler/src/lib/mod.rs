@@ -24,9 +24,14 @@ use crate::frontend::ast::Stmt;
 /// inference prelude's, so none of them meet.
 const LIB_BASE: u32 = u32::MAX - 1024;
 
-/// Purpose: This struct describes one std package written in Jade.
+/// Purpose: This struct describes one package written in Jade: a std package,
+/// or a package of the dovata library, which sits beside the std library rather
+/// than in it.
 pub struct Library {
-    /// The name a program writes after `std::`, which is also the name `use`
+    /// The root a program writes before the name: `std`, or `dovata` for the
+    /// dovata library, `src/dovata/`.
+    pub root: &'static str,
+    /// The name a program writes after the root, which is also the name `use`
     /// binds: `path`.
     pub name: &'static str,
     /// The module's source.
@@ -39,15 +44,17 @@ pub struct Library {
 /// Every std package written in Jade. A package's index here gives its
 /// namespace id, so a new one goes at the end.
 static LIBRARIES: &[Library] = &[
-    Library { name: "path", source: include_str!("path.jde"), folds: &["join"] },
-    Library { name: "time", source: include_str!("time.jde"), folds: &[] },
-    Library { name: "math", source: include_str!("math.jde"), folds: &[] },
-    Library { name: "env", source: include_str!("env.jde"), folds: &[] },
-    Library { name: "fs", source: include_str!("fs.jde"), folds: &[] },
-    Library { name: "sh", source: include_str!("sh.jde"), folds: &[] },
-    Library { name: "random", source: include_str!("random.jde"), folds: &[] },
-    Library { name: "http", source: include_str!("http.jde"), folds: &[] },
-    Library { name: "uhttp", source: include_str!("uhttp.jde"), folds: &[] },
+    Library { root: "std", name: "path", source: include_str!("path.jde"), folds: &["join"] },
+    Library { root: "std", name: "time", source: include_str!("time.jde"), folds: &[] },
+    Library { root: "std", name: "math", source: include_str!("math.jde"), folds: &[] },
+    Library { root: "std", name: "env", source: include_str!("env.jde"), folds: &[] },
+    Library { root: "std", name: "fs", source: include_str!("fs.jde"), folds: &[] },
+    Library { root: "std", name: "sh", source: include_str!("sh.jde"), folds: &[] },
+    Library { root: "std", name: "random", source: include_str!("random.jde"), folds: &[] },
+    Library { root: "std", name: "http", source: include_str!("http.jde"), folds: &[] },
+    Library { root: "std", name: "uhttp", source: include_str!("uhttp.jde"), folds: &[] },
+    // The dovata library: the model's memory, as a program sees it.
+    Library { root: "dovata", name: "kv", source: include_str!("../dovata/kv.jde"), folds: &[] },
 ];
 
 /// The hook package's name. Library modules write `use std::__sys`; a program
@@ -65,7 +72,7 @@ impl Library {
     /// Purpose: This function returns the path a `use` names the package by,
     /// as the parser spells it: `std/path`.
     pub fn import_name(&self) -> String {
-        format!("std/{}", self.name)
+        format!("{}/{}", self.root, self.name)
     }
 
     /// Purpose: This function lists the functions a program can call, in the
@@ -77,6 +84,16 @@ impl Library {
     pub fn public_fns(&self) -> &'static [String] {
         static PUBLIC: OnceLock<Vec<Vec<String>>> = OnceLock::new();
         let all = PUBLIC.get_or_init(|| LIBRARIES.iter().map(read_public_fns).collect());
+        let index = (self.id() - LIB_BASE) as usize;
+        all.get(index).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Purpose: This function lists every name a program can reach through the
+    /// package: its public functions, then its public top-level variables, read
+    /// as `kv.FULL`.
+    pub fn public_names(&self) -> &'static [String] {
+        static PUBLIC: OnceLock<Vec<Vec<String>>> = OnceLock::new();
+        let all = PUBLIC.get_or_init(|| LIBRARIES.iter().map(|l| read_public(l, true)).collect());
         let index = (self.id() - LIB_BASE) as usize;
         all.get(index).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -93,7 +110,7 @@ impl Library {
     /// compile, which is a compiler bug.
     pub fn statements(&self) -> Result<Vec<Stmt>, String> {
         let fail = |e: crate::frontend::error::JadeError| {
-            format!("internal compiler error in std::{}: {e}", self.name)
+            format!("internal compiler error in {}::{}: {e}", self.root, self.name)
         };
         let tokens = crate::frontend::lexer::tokenize(self.source).map_err(fail)?;
         let ast = crate::frontend::parser::parse(tokens).map_err(fail)?;
@@ -104,6 +121,12 @@ impl Library {
 
 /// Purpose: This function reads a module's public function names.
 fn read_public_fns(lib: &Library) -> Vec<String> {
+    read_public(lib, false)
+}
+
+/// Purpose: This function reads a module's public names: its functions, and
+/// with `values`, its top-level variables too, such as `dovata::kv`'s `FULL`.
+fn read_public(lib: &Library, values: bool) -> Vec<String> {
     let Ok(tokens) = crate::frontend::lexer::tokenize(lib.source) else { return Vec::new() };
     let Ok(ast) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
     ast.stmts
@@ -112,6 +135,7 @@ fn read_public_fns(lib: &Library) -> Vec<String> {
             Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } if !name.starts_with('_') => {
                 Some(name.clone())
             }
+            Stmt::Let { name, .. } if values && !name.starts_with('_') => Some(name.clone()),
             _ => None,
         })
         .collect()
@@ -124,8 +148,8 @@ fn read_public_fns(lib: &Library) -> Vec<String> {
 ///
 /// Outputs: the package, or `None` when it is not written in Jade.
 pub fn find(import_name: &str) -> Option<&'static Library> {
-    let name = import_name.strip_prefix("std/")?;
-    by_name(name)
+    let (root, name) = import_name.split_once('/')?;
+    by_name(name).filter(|l| l.root == root)
 }
 
 /// Purpose: This function finds a package by the name `use` binds.

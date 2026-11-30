@@ -359,3 +359,48 @@ fn expert_ops_the_kernels_cannot_run_are_refused() {
     .unwrap_err();
     assert!(e.contains("mul_mat_id up") && e.contains("i32"), "{e}");
 }
+
+/// A program that installs a `dovata::kv` handler and catches `ContextFull`
+/// compiles against a plan: the library, the prelude's dispatch through its
+/// private `_raise`, and the runtime's slide buffer, checked by LLVM's
+/// verifier. Nothing runs.
+#[test]
+fn a_kv_handler_compiles_against_a_plan() {
+    let p = plan(
+        json!([{"op": "get_rows", "inputs": ["token_embd.weight", "inp_tokens"], "outputs": ["inpL"], "params": {}}]),
+        Vec::new(),
+    );
+    let plan = read_test(&p).unwrap();
+    let src = "use dovata::kv\n\
+               fn on_full(sig) {\n    kv.slide(4, sig.held / 2)\n    return kv.RESUME\n}\n\
+               kv.handle(kv.FULL, on_full)\n\
+               prompt p = \"hi\"\n\
+               try {\n    print(?p)\n} catch ContextFull e {\n    print(e.partial)\n}\n\
+               print(kv.held() + kv.capacity())\nkv.clear()\n";
+    let tokens = crate::frontend::lexer::tokenize(src).unwrap();
+    let program = crate::frontend::parser::parse(tokens).unwrap();
+    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
+    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
+    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
+    tree.stmts = crate::stdlib::dedupe(crate::infer::rewrite::inject(tree.stmts).unwrap());
+    let typed = crate::typechecker::infer::check_program(&tree).unwrap();
+    let mut mir = crate::mir::lower_program(&tree, &typed).unwrap();
+    mir.infer = Some(plan);
+    let ir = crate::codegen::ir(&mir).unwrap();
+    assert!(ir.contains("jade.infer.kv.locked"), "the cache's operations are in the program");
+    assert!(ir.contains("jade.infer.slides"), "so is the slide buffer");
+}
+
+/// A program cannot reach `dovata::kv`'s private functions, which only the
+/// prelude calls.
+#[test]
+fn a_program_cannot_raise_a_kv_signal_itself() {
+    let src = "use dovata::kv\nprint(kv._raise(kv.FULL, 1, 1, \"\"))\n";
+    let tokens = crate::frontend::lexer::tokenize(src).unwrap();
+    let program = crate::frontend::parser::parse(tokens).unwrap();
+    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
+    // The import pass leaves the private name out of what `kv` reaches, so the
+    // checker refuses it.
+    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
+    assert!(crate::typechecker::infer::check_program(&tree).is_err());
+}

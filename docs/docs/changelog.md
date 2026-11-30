@@ -4,6 +4,18 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.18
+
+*A conversation that outgrows the KV cache stops, and the program decides what happens.* With dovata 3.2.5 the cache is as long as the model was trained for, or as fits, so a prompt and its reply rarely run out of room; when they do, inference stops at once, before the prompt or in the middle of the reply.
+
+- *`ContextFull`* is raised by default, a class every program has, with `held`, `capacity`, `reason` and `partial`, the reply so far. A reply that used to end quietly at a full cache now raises.
+- *`dovata::kv`*, the first package of the [dovata library](dovata), beside the standard library rather than in it, works like Unix signals in C: `kv.handle(kv.FULL, f)` installs a handler, which returns `kv.RESUME` or `kv.STOP`. `kv.slide(keep, drop)` drops tokens after the first `keep` so the conversation fits, and `kv.held()`, `kv.capacity()` and `kv.clear()` read and empty the cache.
+- *A step fills the attention mask only for the cells in use,* not the whole cache, so a long cache costs nothing until a conversation fills it.
+
+## dovata v3.2.5
+
+*The KV cache is as long as the model was trained for.* `dovata add` and `dovata plan` give the cache the model's `context_length`, 40960 tokens for Qwen3, unless `--ctx` caps it, and shorten it to the longest that fits when it does not, with a note saying so. On an NVIDIA GPU the cache gets the VRAM the weights leave, and never pushes weights out to RAM. A region that holds only the KV cache is not touched when a model loads and does not count against the machine, so on a Mac it takes memory as a conversation fills it. CUDA plans have new table hashes: add the model again and build its programs again.
+
 ## v2.0.17
 
 *A model larger than the GPU runs on it.* With dovata 3.2.4, a model whose weights do not all fit in VRAM keeps its KV cache, scratch and as many weights as fit there, and the program maps the rest from host memory and registers it with NVIDIA's driver, so the kernels read those weights over PCIe. They run more slowly than weights in VRAM, in proportion to how many there are.

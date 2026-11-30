@@ -1,0 +1,108 @@
+// dovata::kv: the model's KV cache, the signals it raises when a conversation
+// no longer fits, and the handlers a program installs for them.
+//
+// It is the dovata library, beside the std library rather than part of it,
+// and works the way Unix signals do in C: a program installs a handler for a
+// signal with `kv.handle`, as `signal(2)` does, and the handler says what
+// happens next by what it returns. With no handler, a dereference whose
+// conversation no longer fits raises `ContextFull`, as a signal's default
+// action ends a C program. design/dovata-kv-cache.md has the whole design.
+//
+// The inference prelude, src/infer/prelude.jde, raises the signals: it calls
+// `_raise` when `__infer.next` says the conversation does not fit, and applies
+// the slides a handler asked for.
+
+use std::__infer
+
+// What a handler is given.
+class Signal {
+    // Tokens the conversation needs.
+    @public held
+    // Tokens the cache can hold.
+    @public capacity
+    // The reply so far, "" for a prompt that did not fit.
+    @public partial
+}
+
+// ── signals ─────────────────────────────────────────────────────────────────
+
+// The cache cannot hold the conversation.
+let FULL = 0
+// The cache could not get memory to grow. Raised once the cache spills to RAM;
+// see phase 2 of the design.
+let MEMORY = 1
+
+// ── what a handler returns ──────────────────────────────────────────────────
+
+// Stop the dereference: it raises `ContextFull`.
+let STOP = 0
+// Carry on with the dereference, over the cache as the handler left it.
+let RESUME = 1
+
+// Purpose: This function is every signal's handler until the program
+// installs one: stop.
+fn _stop(sig) {
+    return STOP
+}
+
+let _handlers = [_stop, _stop]
+
+// Purpose: This function installs a handler for a signal, as `signal(2)`
+// does. The handler takes a `Signal` and returns `kv.RESUME` or `kv.STOP`.
+fn handle(signal, handler) {
+    if (signal != FULL and signal != MEMORY) {
+        raise f"kv.handle: {signal} is not a signal; give kv.FULL or kv.MEMORY"
+    }
+    _handlers[signal] = handler
+}
+
+// Purpose: This function gives the tokens the cache holds now.
+fn held() {
+    return __infer.kv(0, 0, 0)
+}
+
+// Purpose: This function gives the most tokens the cache can hold.
+fn capacity() {
+    return __infer.kv(1, 0, 0)
+}
+
+// Purpose: This function empties the cache. The next dereference reads its
+// whole prompt again.
+fn clear() {
+    __infer.kv(2, 0, 0)
+}
+
+// Purpose: This function drops `drop` tokens of the conversation that ran
+// out of room, after its first `keep`, so the rest fits: the first tokens,
+// which every later one attends to, stay, and the oldest after them go. The
+// model forgets what was dropped. Call it from a handler, then return
+// `kv.RESUME`. It returns how many tokens it will drop.
+fn slide(keep, drop) {
+    if (keep < 0 or drop < 1) {
+        raise f"kv.slide: keep ({keep}) must be at least 0 and drop ({drop}) at least 1"
+    }
+    return __infer.kv(3, keep, drop)
+}
+
+// Purpose: This function runs the handler installed for a signal, for the
+// prelude, and gives what it returned.
+fn _raise(signal, held, capacity, partial) {
+    let h = _handlers[signal]
+    return h(Signal { held: held, capacity: capacity, partial: partial })
+}
+
+// Purpose: This function gives the slides handlers asked for since the last
+// call, in order, as keep, drop, keep, drop, and forgets them. The model's
+// runtime keeps them, so a reply writes no global.
+fn _take_slides() {
+    let out = [0]
+    out.pop()
+    let n = __infer.kv(4, 0, 0)
+    let k = 0
+    while (k < n) {
+        out.push(__infer.kv(5, k, 0))
+        k = k + 1
+    }
+    __infer.kv(6, 0, 0)
+    return out
+}

@@ -16,6 +16,8 @@ Each `.jde` file here is a std package written in Jade, embedded in the compiler
 | `http.jde` | `std::http`, and its `HttpResponse` and `HttpBytesResponse` classes | `spawn`, `write_child`, `read_all`, `close`, `wait`, `lossy`, `keys_in_order`, `os_error`, `wrap_add`, `wrap_mul` |
 | `uhttp.jde` | `std::uhttp`, over `http.jde` | `spawn`, `read_chunk`, `kill`, `close`, `wait`, `lossy`, `os_error` |
 
+The same table holds the dovata library's packages, `use dovata::kv`, whose sources are in `src/dovata/`: each entry names its root, `std` or `dovata`, and the two are compiled the same way. `src/dovata/README.md` says what they are for.
+
 The Rust module is `crate::stdlib`, since a module named `lib` beside `lib.rs` would collide with the crate root; `lib.rs` points it at this directory.
 
 ## Why it was built

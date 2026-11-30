@@ -538,7 +538,8 @@ pub enum Op {
 pub enum InferFn {
     /// `(k: int) -> str`: one of the tokenizer's tables, as text.
     Data,
-    /// `(k: int) -> int`: a number from the plan, such as which pre-tokenizer.
+    /// `(k: int) -> int`: a number from the plan: 0 which pre-tokenizer, 1 the
+    /// KV cache's capacity in tokens.
     Config,
     /// `(c: char) -> int`: 1 for a letter, 2 a number, 3 white space, else 0.
     CharClass,
@@ -554,12 +555,17 @@ pub enum InferFn {
     /// `() -> nil`: build the GPU buffers and kernels over the mapped regions.
     Setup,
     /// `(ids: [int], conversation: int, prompt_len: int) -> int`: the token
-    /// the model picks after `ids`, greedily, or -1 at a stop token or when
-    /// the context is full. `ids` is the prompt's tokens and then the reply's
+    /// the model picks after `ids`, greedily, -1 at a stop token, or -2 when
+    /// `ids` no longer fits in the KV cache. `ids` is the prompt's tokens and then the reply's
     /// so far; only the ones the model has not seen yet go through it.
     Next,
     /// `() -> int`: a new conversation's id, which `Next` takes.
     Conversation,
+    /// `(op: int, a: int, b: int) -> int`: the KV cache, for `dovata::kv`: op
+    /// 0 gives the tokens it holds, 1 its capacity, and 2 empties it; 3 asks
+    /// for a slide that keeps `a` tokens and drops `b`, 4 gives how many words
+    /// the slides asked for take, 5 gives word `a` of them, and 6 forgets them.
+    Kv,
     /// `() -> int`: the most tokens a reply runs to, `max_tokens()`.
     MaxTokens,
     /// `(n: int) -> int`: set it, at least 1, and return what it is now.
