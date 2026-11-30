@@ -31,12 +31,17 @@ pub enum Target {
         /// The VM page size: 4 KiB on x86-64, and 4, 16 or 64 KiB on aarch64 Linux.
         page_bytes: u64,
     },
-    /// One NVIDIA GPU. Everything goes in VRAM. A model that does not fit is refused
-    /// for now: placing part of it in host memory, and paging MoE experts, is deferred.
+    /// One NVIDIA GPU. The KV cache, scratch and as many weights as fit go in VRAM;
+    /// the weights that do not fit go in host memory the GPU reads over PCIe, which is
+    /// slower. Paging MoE experts in and out of VRAM is not done.
     Cuda {
         /// VRAM the plan may use, in bytes, after the CUDA context and anything else
         /// on the card.
         vram_bytes: u64,
+        /// Host memory the plan may put weights in when they do not all fit in VRAM.
+        /// 0 keeps everything in VRAM and refuses a model that does not fit.
+        #[serde(default)]
+        ram_bytes: u64,
     },
 }
 
@@ -73,13 +78,15 @@ impl Target {
     ///
     /// Inputs:
     /// - `vram_bytes`: the VRAM the plan may use.
+    /// - `ram_bytes`: the host memory the plan may put weights in, 0 for none.
     ///
     /// Outputs: a [`Target::Cuda`].
     pub fn cuda(
         vram_bytes: u64,
+        ram_bytes: u64,
     ) -> Target
     {
-        Target::Cuda { vram_bytes }
+        Target::Cuda { vram_bytes, ram_bytes }
     }
 
     /// Purpose: This function returns where the compiler runs the ops for this target.
@@ -153,13 +160,15 @@ mod tests {
     {
         assert_eq!(Target::apple(1, 1).site(), ExecSite::Metal);
         assert_eq!(Target::cpu(1).site(), ExecSite::Cpu);
-        assert_eq!(Target::cuda(1).site(), ExecSite::Cuda);
+        assert_eq!(Target::cuda(1, 0).site(), ExecSite::Cuda);
     }
 
     #[test]
     fn targets_serialize_with_their_kind()
     {
-        let json = serde_json::to_string(&Target::cuda(24)).unwrap();
-        assert_eq!(json, r#"{"kind":"cuda","vram_bytes":24}"#);
+        let json = serde_json::to_string(&Target::cuda(24, 48)).unwrap();
+        assert_eq!(json, r#"{"kind":"cuda","vram_bytes":24,"ram_bytes":48}"#);
+        let old: Target = serde_json::from_str(r#"{"kind":"cuda","vram_bytes":24}"#).unwrap();
+        assert_eq!(old, Target::cuda(24, 0), "a target written before host memory has none");
     }
 }

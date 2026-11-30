@@ -174,7 +174,12 @@ last one unmaps it. VRAM stays until no lease holds it, below.
 
 On a machine with an NVIDIA GPU, `dovata machine target` is a CUDA target and the
 planner puts every region in VRAM: the weights in one region, the KV cache and the
-step's scratch in others. `--cpu` holds the model in host memory instead.
+step's scratch in others. The process plans for the VRAM free when the model is added,
+less 1 GiB for the program's own context and kernels, and the weights that do not fit
+go in a shared memory object like any host region, read in from the part files and
+read-only to programs; a program maps it and registers it with `cuMemHostRegister`, so
+the kernels read it over PCIe. `--vram-only` keeps every weight in VRAM and refuses a
+model that does not fit. `--cpu` holds the model in host memory instead.
 
 VRAM cannot be opened by name the way shared memory can. One process reaches another's
 device memory through the driver's IPC handles, so the process:

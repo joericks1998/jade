@@ -70,6 +70,10 @@ pub struct Spec {
     pub step: BindOptions,
     /// Plan for the CPU even when the machine has a GPU.
     pub cpu: bool,
+    /// On an NVIDIA GPU, keep every weight in VRAM and refuse a model that does not fit,
+    /// rather than putting the weights that do not fit in host memory.
+    #[serde(default)]
+    pub vram_only: bool,
 }
 
 /// Purpose: This struct holds the options for starting the dovata process from code.
@@ -102,6 +106,9 @@ pub struct AddOptions {
     pub step: BindOptions,
     /// Plan for the CPU even when the machine has a GPU.
     pub cpu: bool,
+    /// On an NVIDIA GPU, keep every weight in VRAM and refuse a model that does not fit.
+    /// By default the weights that do not fit go in host memory.
+    pub vram_only: bool,
 }
 
 impl Default for AddOptions {
@@ -121,6 +128,7 @@ impl Default for AddOptions {
             tokenizer: None,
             step: BindOptions { n_ctx: 4096, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
             cpu: false,
+            vram_only: false,
         }
     }
 }
@@ -1085,7 +1093,7 @@ pub fn spec(
         Some(t) => absolute(t)?,
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu })
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only })
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1094,7 +1102,7 @@ pub fn spec(
 /// - `target`: the target.
 ///
 /// Outputs: the budget in bytes: Metal's working set on Apple, host memory on the CPU,
-/// VRAM on CUDA.
+/// VRAM and the host memory weights may go in on CUDA.
 pub fn budget(
     target: &Target,
 ) -> u64
@@ -1102,7 +1110,7 @@ pub fn budget(
     match *target {
         Target::Apple { unified_bytes, .. } => unified_bytes,
         Target::Cpu { ram_bytes, .. } => ram_bytes,
-        Target::Cuda { vram_bytes } => vram_bytes,
+        Target::Cuda { vram_bytes, ram_bytes } => vram_bytes.saturating_add(ram_bytes),
     }
 }
 
@@ -1405,6 +1413,7 @@ mod pure_tests {
             tokenizer: PathBuf::from("/m/tokenizer.json"),
             step: BindOptions { n_ctx: 8192, n_tokens: 64, n_outputs: 1, kv_k: KvType::Q8_0, kv_v: KvType::BF16 },
             cpu: true,
+            vram_only: false,
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

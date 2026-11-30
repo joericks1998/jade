@@ -19,14 +19,14 @@ use crate::layout::{self, Layout};
 use crate::load::Model as GgufModel;
 use crate::memplan::{AddressEntry, Backing, Plan, Role, Source};
 use crate::quantize::Ftype;
-use crate::target::RegionKind;
+use crate::target::{RegionKind, Target};
 
 use super::client::{self, LeaseFile};
 use super::cuda::{self, Gpu, Vram};
 use super::memory::{self, Map};
 use super::signal::{Wake, Wakeup};
 use super::state::{self, Op, ProcessRecord, FORMAT};
-use super::{check_name, fits, holds, run_dir, HeldFile, HeldModel, HeldRegion, HostError, ModelInfo, Open, Ready, Spec, State, TokenizerUse};
+use super::{check_name, fits, holds, run_dir, HeldFile, Holds, HeldModel, HeldRegion, HostError, ModelInfo, Open, Ready, Spec, State, TokenizerUse};
 
 /// How long the process waits for a signal before it looks for requests anyway, in case
 /// one was left without a signal.
@@ -41,6 +41,11 @@ const ADDS_WAIT: Duration = Duration::from_secs(10);
 
 /// The page-locked buffer weights are read into on their way to VRAM, in bytes.
 const STAGE_BYTES: usize = 64 << 20;
+
+/// The VRAM a CUDA plan leaves free beside what the GPU has free when the model is
+/// added: room for the CUDA context, kernels and staging buffer of the program that runs
+/// the model.
+const VRAM_RESERVE: u64 = 1 << 30;
 
 /// Purpose: This struct holds one part file of a model, open and mapped whole.
 struct Part {
@@ -416,7 +421,7 @@ fn add(
     // Planning and setting up memory happen outside the lock, so other requests are
     // answered meanwhile. Setting up only reserves memory; loading is what fills it, and
     // it starts once the model is known to fit.
-    let (plan, info) = plan(&spec)?;
+    let (plan, info) = plan(server, &spec)?;
     let held = Held::set_up(server, &spec.name, &spec.parts, &plan)?;
     let total = held.bytes();
     let model = Arc::new(Hosted {
@@ -742,7 +747,12 @@ fn record(
             let (open, offset, writable) = match (r.backing, m.held.allocs.get(usize::from(r.id))) {
                 (Backing::File { part, file_start }, _) => (Open::File { part: usize::from(part) }, file_start, false),
                 (Backing::Alloc, Some(Some(Alloc::Vram { device, handle, .. }))) => (Open::Vram { device: device.clone(), handle: handle.clone() }, 0, true),
-                (Backing::Alloc, _) => (Open::Shared { name: state::shared_name(dir, &m.name, &m.plan.table_hash, r.id) }, 0, true),
+                // Weights in host memory, which only an NVIDIA GPU's plans have, are
+                // read-only to programs like weights in a file.
+                (Backing::Alloc, _) => {
+                    let name = state::shared_name(dir, &m.name, &m.plan.table_hash, r.id);
+                    (Open::Shared { name }, 0, !holds(&m.plan, r.id).contains(&Holds::Weights))
+                }
             };
             HeldRegion { id: r.id, kind: r.kind, holds: holds(&m.plan, r.id), open, offset, bytes: r.bytes, align: r.align, writable }
         })
@@ -768,6 +778,7 @@ fn record(
 ///
 /// Outputs: the plan and the model's description, or a [`HostError`].
 fn plan(
+    server: &Server,
     spec: &Spec,
 ) -> Result<(Plan, ModelInfo), HostError>
 {
@@ -786,7 +797,18 @@ fn plan(
     let definition = std::fs::read_to_string(&spec.tokenizer).map_err(|e| tok(&e))?;
     let tokenizer = crate::tokenize::describe(&model, definition).map_err(|e| tok(&e))?;
     let machine = crate::machine::current().map_err(|e| HostError::Model(format!("cannot read this machine: {e}")))?;
-    let target = machine.target(spec.cpu);
+    let mut target = machine.target(spec.cpu);
+    // On an NVIDIA GPU the plan fills VRAM and puts the weights that do not fit in host
+    // memory, so it is made for the VRAM free now, less room for the program's own use,
+    // rather than all of it: a plan for all of it would be refused when set up.
+    if let Target::Cuda { vram_bytes, ram_bytes } = &mut target {
+        if spec.vram_only {
+            *ram_bytes = 0;
+        }
+        if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
+            *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE));
+        }
+    }
     let plan = crate::memplan::plan(&model, &layout, &spec.step, &target, Some(&tokenizer)).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
@@ -991,7 +1013,8 @@ impl Held {
     }
 
     /// Purpose: This function brings the whole model into memory: every page of every
-    /// part file it maps and of every shared memory region, and every VRAM region zeroed
+    /// part file it maps and of every shared memory region, with the weights the plan
+    /// puts in shared memory read in from the part files, and every VRAM region zeroed
     /// with the weights the plan puts in it copied in from the part files.
     ///
     /// Inputs:
@@ -1013,9 +1036,21 @@ impl Held {
                 p.map.touch(&mut progress);
             }
         }
-        for a in self.allocs.iter().flatten() {
-            if let Alloc::Shared { map, .. } = a {
-                map.touch(&mut progress);
+        let weights_in = |id: usize| {
+            let mut w: Vec<&AddressEntry> =
+                plan.entries.iter().filter(|e| usize::from(e.region) == id && e.role == Role::Weight && matches!(e.source, Source::File { .. })).collect();
+            w.sort_by_key(|e| e.offset);
+            w
+        };
+        for (id, a) in self.allocs.iter().enumerate() {
+            if let Some(Alloc::Shared { map, .. }) = a {
+                let weights = weights_in(id);
+                if weights.is_empty() {
+                    map.touch(&mut progress);
+                } else {
+                    let read = self.read_in(map, &weights, cancelled, &mut progress)?;
+                    progress((map.len() as u64).saturating_sub(read));
+                }
             }
         }
         let mut last = None;
@@ -1024,9 +1059,7 @@ impl Held {
             // Zeroed first, so the KV cache starts empty and the gaps between weights
             // hold no stale bytes.
             mem.zero()?;
-            let mut weights: Vec<&AddressEntry> =
-                plan.entries.iter().filter(|e| usize::from(e.region) == id && e.role == Role::Weight && matches!(e.source, Source::File { .. })).collect();
-            weights.sort_by_key(|e| e.offset);
+            let weights = weights_in(id);
             let copied = if weights.is_empty() { 0 } else { self.copy_in(mem, &weights, cancelled, &mut progress)? };
             progress(mem.len().saturating_sub(copied));
             last = Some(mem);
@@ -1037,6 +1070,51 @@ impl Held {
             mem.synchronize()?;
         }
         Ok(())
+    }
+
+    /// Purpose: This function reads weights from the part files into one shared memory
+    /// region, which an NVIDIA GPU reads them from over PCIe. The object starts zeroed,
+    /// so the gaps between weights need no writing.
+    ///
+    /// Inputs:
+    /// - `map`: the region's mapping, read-write.
+    /// - `weights`: the weights the plan puts in it, by offset.
+    /// - `cancelled`: set when the model is taken out, which stops the reading.
+    /// - `progress`: called with the bytes read since its last call.
+    ///
+    /// Outputs: the bytes read, or a message saying what failed.
+    fn read_in(
+        &self,
+        map: &Map,
+        weights: &[&AddressEntry],
+        cancelled: &AtomicBool,
+        progress: &mut impl FnMut(u64),
+    ) -> Result<u64, String>
+    {
+        let mut read = 0u64;
+        for e in weights {
+            let Source::File { part, file_offset } = e.source else { continue };
+            let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
+            let end = e.offset.checked_add(e.bytes).filter(|end| *end <= map.len() as u64).ok_or_else(|| format!("{} runs past the end of its region", e.tensor))?;
+            let mut at = e.offset;
+            while at < end {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("the model was removed while it loaded".into());
+                }
+                let n = (end - at).min(STAGE_BYTES as u64) as usize;
+                // SAFETY: `at..at + n` lies inside the mapping, checked above, which is
+                // read-write and stays mapped while `self` lives, and only this thread
+                // writes it.
+                let to = unsafe { std::slice::from_raw_parts_mut(map.as_ptr().as_ptr().add(at as usize), n) };
+                p.file
+                    .read_exact_at(to, file_offset + (at - e.offset))
+                    .map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor))?;
+                progress(n as u64);
+                read += n as u64;
+                at += n as u64;
+            }
+        }
+        Ok(read)
     }
 
     /// Purpose: This function copies weights from the part files into one VRAM

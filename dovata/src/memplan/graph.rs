@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn outputs_live_to_the_end_and_inputs_from_the_start()
     {
-        let (_, graph, plan) = small(&Target::cuda(1 << 30));
+        let (_, graph, plan) = small(&Target::cuda(1 << 30, 0));
         let end = u32::try_from(graph.ops.len() - 1).unwrap();
         let out = plan.entry("result_output").unwrap();
         assert_eq!(out.role, Role::Output);
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn views_sit_inside_the_tensor_they_view()
     {
-        let (_, graph, plan) = small(&Target::cuda(1 << 30));
+        let (_, graph, plan) = small(&Target::cuda(1 << 30, 0));
         for t in &graph.tensors {
             if let TensorKind::View { of, byte_offset, .. } = t.kind {
                 let (v, base) = (plan.entry(&t.name).unwrap(), plan.entry(&graph.tensor(of).name).unwrap());
@@ -343,7 +343,7 @@ mod tests {
         let model = Model::open(std::path::Path::new(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
         let layout = for_model(&model, None).unwrap_or_else(|e| panic!("{e}"));
         let o = BindOptions { n_ctx: 32768, n_tokens: 512, n_outputs: 1, kv_k: KvType::Q8_0, kv_v: KvType::Q8_0 };
-        for target in [Target::apple(1 << 40, 1 << 34), Target::cpu(1 << 40), Target::cuda(1 << 40)] {
+        for target in [Target::apple(1 << 40, 1 << 34), Target::cpu(1 << 40), Target::cuda(1 << 40, 1 << 40)] {
             let p = plan(&model, &layout, &o, &target, None).unwrap_or_else(|e| panic!("{path} on {target:?}: {e}"));
             eprintln!("{path} on {:?}: {} regions, {} entries, {:?}", target.site(), p.regions.len(), p.entries.len(), p.totals);
         }

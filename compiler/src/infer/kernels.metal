@@ -563,48 +563,28 @@ kernel void k_mul_mat(device const uchar * s0 [[buffer(0)]], device const uchar 
 // and the values of K it takes at a time.
 constant int TILE = 32;
 
-// mul_mat for a step of more than one token: the same product as `k_mul_mat`,
-// for a whole prompt at once. One threadgroup of 64 threads computes a tile of
-// 32 rows of src0 by 32 columns of src1. For every 32 values of K, SIMD group
-// 0 decodes the tile's weights into threadgroup memory, a row per thread, and
-// SIMD group 1 copies the tile's columns there, a column per thread; then
-// each SIMD group multiplies them as 8 by 8 matrices, on the GPU's matrix
-// hardware: group 0 the tile's first 16 columns, group 1 its last 16. It adds
-// a sum in a different order than `k_mul_mat`, so a token's values can differ
-// in their last bits between a step of one token and a step of many, as they
-// do in llama.cpp.
-kernel void k_mul_mm(device const uchar * s0 [[buffer(0)]], device const uchar * s1 [[buffer(1)]],
-                     device uchar * d [[buffer(4)]], constant Args & a [[buffer(5)]],
-                     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    // The tile's weights as [row][k], then its columns as [column][k]. After
-    // the last product, `sa` holds the tile's results as [row][column].
-    threadgroup float sa[TILE * TILE];
-    threadgroup float sb[TILE * TILE];
-    long item = tg;
-    if (item >= a.i[7]) return;
-    long rows = a.dst.ne[0];
-    long n = a.dst.ne[1];
-    long row_tiles = (rows + TILE - 1) / TILE;
-    long col_tiles = (n + TILE - 1) / TILE;
-    long r0 = (item % row_tiles) * TILE;
-    long rest = item / row_tiles;
-    long c0 = (rest % col_tiles) * TILE;
-    rest /= col_tiles;
-    long i2 = rest % a.dst.ne[2];
-    long i3 = rest / a.dst.ne[2];
-    long b2 = i2 / (a.dst.ne[2] / a.src[0].ne[2]);
-    long b3 = i3 / (a.dst.ne[3] / a.src[0].ne[3]);
-    long k_n = a.src[0].ne[0];
-    int wt = int(a.src[0].type);
-    int xt = int(a.src[1].type);
-    long wnb = a.src[0].nb[0];
-    long xnb = a.src[1].nb[0];
-    // This thread's row of weights, or its column, when the tile has it.
-    long mine = (sg == 0 ? r0 : c0) + lane;
-    bool have = mine < (sg == 0 ? rows : n);
-    device const uchar * w = s0 + mine * a.src[0].nb[1] + b2 * a.src[0].nb[2] + b3 * a.src[0].nb[3];
-    device const uchar * x = s1 + mine * a.src[1].nb[1] + i2 * a.src[1].nb[2] + i3 * a.src[1].nb[3];
+// Purpose: This function multiplies one tile: 32 rows of src0 by 32 columns
+// of src1, over all `k_n` values of K, by a threadgroup of two SIMD groups.
+// For every 32 values of K, SIMD group 0 decodes the tile's weights into
+// threadgroup memory, a row per thread, and SIMD group 1 copies the tile's
+// columns there, a column per thread; then each SIMD group multiplies them as
+// 8 by 8 matrices, on the GPU's matrix hardware: group 0 the tile's first 16
+// columns, group 1 its last 16.
+//
+// Inputs:
+// - `w`, `wt`, `wnb`: SIMD group 0's thread's row of weights, its type and
+//   stride.
+// - `x`, `xt`, `xnb`: SIMD group 1's thread's column, its type and stride.
+// - `have`: whether the tile has the thread's row or column; one it lacks
+//   reads as zeros.
+// - `sg`, `lane`: the thread's SIMD group and place in it.
+// - `k_n`: the length of a row.
+// - `sa`, `sb`: the threadgroup's two tiles, [row][k] and [column][k].
+//
+// Outputs: the tile's results in `sa`, as [row][column], which every thread
+// of the threadgroup sees.
+static void mm_tile(device const uchar * w, int wt, long wnb, device const uchar * x, int xt, long xnb,
+                    bool have, uint sg, uint lane, long k_n, threadgroup float * sa, threadgroup float * sb) {
     simdgroup_float8x8 acc[8];
     for (int i = 0; i < 8; i++) {
         acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
@@ -652,6 +632,41 @@ kernel void k_mul_mm(device const uchar * s0 [[buffer(0)]], device const uchar *
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// mul_mat for a step of more than one token: the same product as `k_mul_mat`,
+// for a whole prompt at once. One threadgroup of 64 threads computes a tile of
+// 32 rows of src0 by 32 columns of src1, as `mm_tile` says. It adds a sum in a
+// different order than `k_mul_mat`, so a token's values can differ in their
+// last bits between a step of one token and a step of many, as they do in
+// llama.cpp.
+kernel void k_mul_mm(device const uchar * s0 [[buffer(0)]], device const uchar * s1 [[buffer(1)]],
+                     device uchar * d [[buffer(4)]], constant Args & a [[buffer(5)]],
+                     uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sa[TILE * TILE];
+    threadgroup float sb[TILE * TILE];
+    long item = tg;
+    if (item >= a.i[7]) return;
+    long rows = a.dst.ne[0];
+    long n = a.dst.ne[1];
+    long row_tiles = (rows + TILE - 1) / TILE;
+    long col_tiles = (n + TILE - 1) / TILE;
+    long r0 = (item % row_tiles) * TILE;
+    long rest = item / row_tiles;
+    long c0 = (rest % col_tiles) * TILE;
+    rest /= col_tiles;
+    long i2 = rest % a.dst.ne[2];
+    long i3 = rest / a.dst.ne[2];
+    long b2 = i2 / (a.dst.ne[2] / a.src[0].ne[2]);
+    long b3 = i3 / (a.dst.ne[3] / a.src[0].ne[3]);
+    // This thread's row of weights, or its column, when the tile has it.
+    long mine = (sg == 0 ? r0 : c0) + lane;
+    bool have = mine < (sg == 0 ? rows : n);
+    device const uchar * w = s0 + mine * a.src[0].nb[1] + b2 * a.src[0].nb[2] + b3 * a.src[0].nb[3];
+    device const uchar * x = s1 + mine * a.src[1].nb[1] + i2 * a.src[1].nb[2] + i3 * a.src[1].nb[3];
+    mm_tile(w, int(a.src[0].type), a.src[0].nb[0], x, int(a.src[1].type), a.src[1].nb[0], have, sg, lane,
+            a.src[0].ne[0], sa, sb);
     // Neighboring threads write neighboring rows, which sit side by side in dst.
     for (uint at = tid; at < uint(TILE * TILE); at += 64) {
         long r = at % TILE;
@@ -659,6 +674,126 @@ kernel void k_mul_mm(device const uchar * s0 [[buffer(0)]], device const uchar *
         if (r0 + r < rows && c0 + c < n) {
             store(d, a.dst, r0 + r, c0 + c, i2, i3, sa[r * TILE + c]);
         }
+    }
+}
+
+// mul_mat_id(as [K, M, E], b [K, B, T], ids [U, T]) → dst [M, U, T], for a
+// step of one token. Output (r, u, t) is the dot product of row r of expert
+// ids[u, t] and column u % B of token t of b: the experts' up and gate
+// projections read the token's one column for every expert it picked, and
+// their down projection reads the column its own expert wrote. One SIMD group
+// per output, as `k_mul_mat`; only the experts a token picked are read.
+kernel void k_mul_mat_id(device const uchar * s0 [[buffer(0)]], device const uchar * s1 [[buffer(1)]],
+                         device const uchar * s2 [[buffer(2)]], device uchar * d [[buffer(4)]],
+                         constant Args & a [[buffer(5)]], uint gid [[thread_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    long out = gid / GROUP;
+    if (out >= a.i[7]) return;
+    long i0, i1, i2, i3;
+    unflatten(out, a.dst.ne, i0, i1, i2, i3);
+    long e = index_at(s2, a.src[2], i1, i2);
+    long k_n = a.src[0].ne[0];
+    device const uchar * w = s0 + i0 * a.src[0].nb[1] + e * a.src[0].nb[2];
+    device const uchar * x = s1 + (i1 % a.src[1].ne[1]) * a.src[1].nb[1] + i2 * a.src[1].nb[2];
+    int wt = int(a.src[0].type);
+    int xt = int(a.src[1].type);
+    long wnb = a.src[0].nb[0];
+    long xnb = a.src[1].nb[0];
+    float sum = 0.0f;
+    for (long k0 = long(lane) * 32; k0 < k_n; k0 += GROUP * 32) {
+        int len = k_n - k0 < 32 ? int(k_n - k0) : 32;
+        sum += dot32(w, wt, wnb, x, xnb, xt, k0, len);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        store(d, a.dst, i0, i1, i2, i3, sum);
+    }
+}
+
+// mul_mat_id for a step of more than one token, as `k_mul_mat_id` computes it.
+// One threadgroup of 64 threads per expert and tile of 32 of its rows. The
+// threadgroup finds the (expert slot, token) pairs that picked its expert, in
+// order, 32 at a time: SIMD group 0 reads 32 ids at a time and keeps the
+// matches, a prefix sum over the group saying where each goes. Each 32 pairs
+// are a tile of columns, multiplied as `mm_tile` says, so each expert's
+// weights are decoded once per 32 tokens that picked it, and an expert no
+// token picked is never read.
+kernel void k_mul_mm_id(device const uchar * s0 [[buffer(0)]], device const uchar * s1 [[buffer(1)]],
+                        device const uchar * s2 [[buffer(2)]], device uchar * d [[buffer(4)]],
+                        constant Args & a [[buffer(5)]],
+                        uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sa[TILE * TILE];
+    threadgroup float sb[TILE * TILE];
+    // The tile's pairs, as u + U * t; then how many there are, and where the
+    // search for the next tile's starts.
+    threadgroup int list[TILE];
+    threadgroup long state[2];
+    long item = tg;
+    if (item >= a.i[7]) return;
+    long rows = a.dst.ne[0];
+    long row_tiles = (rows + TILE - 1) / TILE;
+    long r0 = (item % row_tiles) * TILE;
+    long e = item / row_tiles;
+    long n_used = a.src[2].ne[0];
+    long total = n_used * a.src[2].ne[1];
+    long cursor = 0;
+    while (cursor < total) {
+        if (sg == 0) {
+            long cnt = 0;
+            long cur = cursor;
+            while (cur < total && cnt < TILE) {
+                long p = cur + lane;
+                bool hit = p < total && index_at(s2, a.src[2], p % n_used, p / n_used) == e;
+                long rank = long(simd_prefix_exclusive_sum(hit ? 1u : 0u));
+                long hits = long(simd_sum(hit ? 1u : 0u));
+                long room = TILE - cnt;
+                if (hit && rank < room) {
+                    list[cnt + rank] = int(p);
+                }
+                // Every thread reaches the min, whichever way the tile fills.
+                uint first = simd_min((hit && rank >= room) ? lane : 32u);
+                if (hits <= room) {
+                    cnt += hits;
+                    cur += 32;
+                } else {
+                    // The tile is full: the next search starts at the first
+                    // match it had no room for.
+                    cnt = TILE;
+                    cur += first;
+                }
+            }
+            if (lane == 0) {
+                state[0] = cnt;
+                state[1] = cur < total ? cur : total;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        long cnt = state[0];
+        cursor = state[1];
+        if (cnt > 0) {
+            // SIMD group 0's rows of the expert; group 1's columns, one per pair.
+            long r = r0 + lane;
+            device const uchar * w = s0 + r * a.src[0].nb[1] + e * a.src[0].nb[2];
+            device const uchar * x = s1;
+            bool have = sg == 0 ? r < rows : long(lane) < cnt;
+            if (sg != 0 && have) {
+                long p = list[lane];
+                x = s1 + ((p % n_used) % a.src[1].ne[1]) * a.src[1].nb[1] + (p / n_used) * a.src[1].nb[2];
+            }
+            mm_tile(w, int(a.src[0].type), a.src[0].nb[0], x, int(a.src[1].type), a.src[1].nb[0], have, sg,
+                    lane, a.src[0].ne[0], sa, sb);
+            for (uint at = tid; at < uint(TILE * TILE); at += 64) {
+                long rr = at % TILE;
+                long c = at / TILE;
+                if (r0 + rr < rows && c < cnt) {
+                    long p = list[c];
+                    store(d, a.dst, r0 + rr, p % n_used, p / n_used, 0, sa[rr * TILE + c]);
+                }
+            }
+        }
+        // Every thread is done with the list before SIMD group 0 writes the next.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -736,6 +871,117 @@ kernel void k_swiglu(device const uchar * s0 [[buffer(0)]], device const uchar *
     float g = load(s0, a.src[0], i0, i1, i2, i3);
     float u = load(s1, a.src[1], i0, i1, i2, i3);
     store(d, a.dst, i0, i1, i2, i3, g / (1.0f + exp(-g)) * u);
+}
+
+// div(src0, src1) → dst, src1 broadcast.
+kernel void k_div(device const uchar * s0 [[buffer(0)]], device const uchar * s1 [[buffer(1)]],
+                  device uchar * d [[buffer(4)]], constant Args & a [[buffer(5)]],
+                  uint gid [[thread_position_in_grid]]) {
+    if (long(gid) >= a.i[7]) return;
+    long i0, i1, i2, i3;
+    unflatten(gid, a.dst.ne, i0, i1, i2, i3);
+    float x = load(s0, a.src[0], i0, i1, i2, i3) / broadcast(s1, a.src[1], i0, i1, i2, i3);
+    store(d, a.dst, i0, i1, i2, i3, x);
+}
+
+// clamp(src0) → dst, held between f[0] and f[1], as ggml's
+// MAX(MIN(x, max), min).
+kernel void k_clamp(device const uchar * s0 [[buffer(0)]], device uchar * d [[buffer(4)]],
+                    constant Args & a [[buffer(5)]], uint gid [[thread_position_in_grid]]) {
+    if (long(gid) >= a.i[7]) return;
+    long i0, i1, i2, i3;
+    unflatten(gid, a.dst.ne, i0, i1, i2, i3);
+    float x = load(s0, a.src[0], i0, i1, i2, i3);
+    x = x < a.f[1] ? x : a.f[1];
+    x = x > a.f[0] ? x : a.f[0];
+    store(d, a.dst, i0, i1, i2, i3, x);
+}
+
+// Purpose: This function splits a row number of the destination into its
+// index in each of dimensions 1 to 3.
+static void dst_row(long row, constant Args & a, thread long & i1, thread long & i2, thread long & i3) {
+    i1 = row % a.dst.ne[1];
+    long rest = row / a.dst.ne[1];
+    i2 = rest % a.dst.ne[2];
+    i3 = rest / a.dst.ne[2];
+}
+
+// soft_max(src0) → dst: each row, times the scale f[0], through a softmax.
+// One SIMD group per row, each thread taking every 32nd value: the row's
+// largest value first, then the sum of the exponentials, then each value over
+// it. It writes only in the last pass, so the destination may be the source.
+kernel void k_soft_max(device const uchar * s0 [[buffer(0)]], device uchar * d [[buffer(4)]],
+                       constant Args & a [[buffer(5)]], uint gid [[thread_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    long row = gid / GROUP;
+    if (row >= a.i[7]) return;
+    long i1, i2, i3;
+    dst_row(row, a, i1, i2, i3);
+    long n = a.src[0].ne[0];
+    float scale = a.f[0];
+    float big = -INFINITY;
+    for (long k = lane; k < n; k += GROUP) {
+        big = max(big, load(s0, a.src[0], k, i1, i2, i3) * scale);
+    }
+    big = simd_max(big);
+    float sum = 0.0f;
+    for (long k = lane; k < n; k += GROUP) {
+        sum += exp(load(s0, a.src[0], k, i1, i2, i3) * scale - big);
+    }
+    float inv = 1.0f / simd_sum(sum);
+    for (long k = lane; k < n; k += GROUP) {
+        float x = load(s0, a.src[0], k, i1, i2, i3) * scale;
+        store(d, a.dst, k, i1, i2, i3, exp(x - big) * inv);
+    }
+}
+
+// argsort(src0) → dst: each row's indices, ordered by their values, ascending
+// for i[0] 0 and descending for 1, as i32. One SIMD group per row. Each thread
+// takes every 32nd value and counts the values that come before it, an equal
+// value before it when its index is lower; that count is where its index
+// goes. A router's row is a few hundred experts at most, so the count is
+// short.
+kernel void k_argsort(device const uchar * s0 [[buffer(0)]], device uchar * d [[buffer(4)]],
+                      constant Args & a [[buffer(5)]], uint gid [[thread_position_in_grid]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    long row = gid / GROUP;
+    if (row >= a.i[7]) return;
+    long i1, i2, i3;
+    dst_row(row, a, i1, i2, i3);
+    long n = a.src[0].ne[0];
+    bool desc = a.i[0] == 1;
+    device uchar * base = d + i1 * a.dst.nb[1] + i2 * a.dst.nb[2] + i3 * a.dst.nb[3];
+    for (long j = lane; j < n; j += GROUP) {
+        float v = load(s0, a.src[0], j, i1, i2, i3);
+        long rank = 0;
+        for (long i = 0; i < n; i++) {
+            float u = load(s0, a.src[0], i, i1, i2, i3);
+            bool first = desc ? u > v : u < v;
+            if (first || (u == v && i < j)) {
+                rank++;
+            }
+        }
+        *(device int *)(base + rank * a.dst.nb[0]) = int(j);
+    }
+}
+
+// sum_rows(src0) → dst: dst[0, r] = the sum of row r. One SIMD group per row,
+// each thread taking every 32nd value.
+kernel void k_sum_rows(device const uchar * s0 [[buffer(0)]], device uchar * d [[buffer(4)]],
+                       constant Args & a [[buffer(5)]], uint gid [[thread_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    long row = gid / GROUP;
+    if (row >= a.i[7]) return;
+    long i1, i2, i3;
+    dst_row(row, a, i1, i2, i3);
+    float sum = 0.0f;
+    for (long k = lane; k < a.src[0].ne[0]; k += GROUP) {
+        sum += load(s0, a.src[0], k, i1, i2, i3);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        store(d, a.dst, 0, i1, i2, i3, sum);
+    }
 }
 
 // flash_attn_ext(q [D, T, H, 1], k [D, KV, Hkv, 1], v [Dv, KV, Hkv, 1],

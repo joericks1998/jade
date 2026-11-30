@@ -158,6 +158,27 @@ fn a_plan_becomes_op_records_and_tables() {
 }
 
 #[test]
+fn an_nvidia_gpu_reads_weights_that_do_not_fit_from_host_memory() {
+    let p = plan(json!([]), Vec::new());
+    let vram = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    let mut spilled = held();
+    spilled.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
+    spilled.regions[0].kind = RegionKind::Host;
+    spilled.regions[1].open = vram.clone();
+    spilled.regions[1].kind = RegionKind::Vram;
+    let r = read(&spilled, &p, Path::new("/run/models/m/clients")).unwrap();
+    assert_eq!(r.gpu, Gpu::Nvidia);
+    let host = &r.regions[0];
+    assert!(host.shared && host.handle.is_empty() && !host.writable, "{host:?}");
+    assert_eq!(r.regions[1].device, "0000:01:00.0");
+
+    let mut filed = held();
+    filed.regions[1].open = vram;
+    let e = read(&filed, &p, Path::new("/c")).unwrap_err();
+    assert!(e.contains("model file"), "{e}");
+}
+
+#[test]
 fn a_record_that_disagrees_with_its_plan_is_refused() {
     let p = plan(json!([]), Vec::new());
     let mut other = held();
@@ -267,4 +288,74 @@ fn a_piped_prompt_compiles_against_a_plan() {
     let ir = crate::codegen::ir(&mir).unwrap();
     assert!(ir.contains("jade.infer.next.body"), "the token step is in the program");
     assert!(ir.contains("piped in main"), "the generator's copy for the pipe is in it");
+}
+
+#[test]
+fn the_expert_ops_become_records() {
+    let t = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
+               "region": 1, "offset": offset})
+    };
+    let entries = vec![
+        t("exps", "scratch", 0, json!([4, 2, 3]), 0),
+        t("probs", "scratch", 0, json!([3, 8]), 256),
+        t("order", "scratch", 26, json!([3, 8]), 512),
+        t("ids", "scratch", 26, json!([2, 8]), 768),
+        t("moe_in", "scratch", 0, json!([4, 1, 8]), 1024),
+        t("up", "scratch", 0, json!([2, 2, 8]), 2048),
+    ];
+    let p = plan(
+        json!([{"op": "soft_max", "inputs": ["probs"], "outputs": ["probs"], "params": {"scale": 1.0, "max_bias": 0.0}},
+               {"op": "argsort", "inputs": ["probs"], "outputs": ["order"], "params": {"order": 1}},
+               {"op": "sum_rows", "inputs": ["probs"], "outputs": ["probs"], "params": {}},
+               {"op": "clamp", "inputs": ["probs"], "outputs": ["probs"], "params": {"min": 0.5, "max": f64::MAX}},
+               {"op": "div", "inputs": ["probs", "probs"], "outputs": ["probs"], "params": {}},
+               {"op": "mul_mat_id", "inputs": ["exps", "moe_in", "ids"], "outputs": ["up"], "params": {}}]),
+        entries,
+    );
+    let r = read_test(&p).unwrap();
+    let names: Vec<&str> = r.ops.iter().map(|rec| KERNELS[rec[0] as usize]).collect();
+    assert_eq!(
+        names,
+        ["k_soft_max", "k_argsort", "k_sum_rows", "k_clamp", "k_div", "k_mul_mat_id"]
+    );
+    assert_eq!(r.ops[1][65], 1, "argsort's order rides in int 0");
+    assert_eq!(f32::from_bits((r.ops[3][61] & 0xffff_ffff) as u32), 0.5);
+    let id = &r.ops[5];
+    assert_eq!((id[73], id[74]), (threads::MAT_ID, threads::GROUP));
+    // The ids and the destination count tokens in their outer dimension, so a
+    // step of fewer tokens picks experts for fewer.
+    assert_eq!(id[1 + 2 * 12 + 11], 1);
+    assert_eq!(id[1 + 4 * 12 + 11], 2);
+    assert_eq!(KERNELS[MUL_MM_ID as usize], "k_mul_mm_id");
+}
+
+#[test]
+fn expert_ops_the_kernels_cannot_run_are_refused() {
+    let t = |name: &str, ty: i64, dims: serde_json::Value, offset: i64| {
+        json!({"tensor": name, "role": {"kind": "scratch"}, "ggml_type": ty, "dims": dims,
+               "region": 1, "offset": offset})
+    };
+    let base = || {
+        vec![
+            t("exps", 0, json!([4, 2, 3]), 0),
+            t("probs", 0, json!([3, 8]), 256),
+            t("ids", 26, json!([2, 8]), 768),
+            t("ids64", 27, json!([2, 8]), 768),
+            t("moe_in", 0, json!([4, 1, 8]), 1024),
+            t("up", 0, json!([2, 2, 8]), 2048),
+        ]
+    };
+    let e = read_test(&plan(
+        json!([{"op": "soft_max", "inputs": ["probs", "attn_inp_kq_mask"], "outputs": ["probs"], "params": {}}]),
+        base(),
+    ))
+    .unwrap_err();
+    assert!(e.contains("soft_max probs") && e.contains("mask"), "{e}");
+    let e = read_test(&plan(
+        json!([{"op": "mul_mat_id", "inputs": ["exps", "moe_in", "ids64"], "outputs": ["up"], "params": {}}]),
+        base(),
+    ))
+    .unwrap_err();
+    assert!(e.contains("mul_mat_id up") && e.contains("i32"), "{e}");
 }

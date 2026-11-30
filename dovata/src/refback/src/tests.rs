@@ -196,6 +196,6 @@ fn two_scratch_tensors_alive_together_at_one_offset_fail_sharing()
 #[test]
 fn a_cuda_plan_is_refused_until_cuda_is_covered()
 {
-    let (_f, parts, plan) = planned(Target::cuda(1 << 30));
+    let (_f, parts, plan) = planned(Target::cuda(1 << 30, 0));
     assert!(matches!(run(&parts, &plan), Err(StartError::Unsupported(_))));
 }

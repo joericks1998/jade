@@ -39,6 +39,7 @@ What made a token fast, in the order it mattered, measured on an RTX 3090 with Q
 | attention splits each head's cache cells among 16 warps, which then merge their softmaxes | 3.7 |
 | a step of one token replays a CUDA graph | 3.2 |
 
+- *Mixture of experts.* `k_mul_mat_id` is `k_mul_mat`'s warp-per-output dot product, over the row of the expert the token picked. `k_mul_mm_id` is `k_mul_mm`'s tile, one block per expert and 32 of its rows: warp 0 finds the (slot, token) pairs that picked the block's expert 32 ids at a time, with `vote.ballot.sync` and a count of the set bits below each thread, and each 32 found are a tile of columns. Both share their inner loops with the dense kernels, `K::warp_dot` and `K::mm_tile`.
 - *Reading blocks whole.* A q4_K or q5_K block is 144 or 176 bytes, a multiple of 16, so in a row that starts on 16 bytes its quants load 16 bytes at a time. q8_0, q4_0 and q6_K blocks are even but not multiples of 16, so every other q6_K row starts 8 bytes off 16; theirs load two bytes at a time. `K::row_ok` checks a row's start, and a kernel reads a row that fails it one value at a time.
 - *Small integers as floats.* A quant's bits are put under 2^23's exponent and 2^23 taken away, an `or` and an add, where the GPU's conversion instruction runs at a quarter of the rate.
 - *32-bit division.* A 64-bit division is a long software routine on the GPU. Every count and index of the models these kernels run fits in 31 bits.

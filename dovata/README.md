@@ -64,8 +64,10 @@ The runtime has been removed. dovata now has these parts:
 | [`src/cli/`](src/cli/README.md) | `dovata`, the command line: `dovata start`, `add`, `remove`, `status`, `check` and `kill` run the dovata process and its models, `dovata machine` reports this machine, and `dovata plan` plans a model, downloading or quantizing it first when asked |
 | [`src/refback/`](src/refback/README.md) | `refback`, the test-only reference backend: sets up a plan's memory for real and checks every tensor against the model file. Its own crate, never published. |
 
-Still to come: CUDA in `refback`; placing part of a model in host memory when it does
-not fit in VRAM, which `design/dovata-vram-cache.md` proposes; and the hybrid
+A model too large for VRAM keeps its KV cache, scratch and as many weights as fit there,
+and the GPU reads the other weights from host memory over PCIe. Still to come: CUDA in
+`refback`; paging MoE experts into VRAM, which `design/dovata-vram-cache.md` proposes;
+and the hybrid
 architectures with recurrent state, such as Qwen3.6. The dovata process holds a model in
 VRAM since 3.2.3, written on a Mac and still to be tried on an NVIDIA machine.
 

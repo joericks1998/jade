@@ -238,9 +238,9 @@ pub enum PlanError {
     Layout(LayoutError),
     /// The model does not fit in the memory the target has.
     DoesNotFit { need: u64, have: u64, what: &'static str },
-    /// On CUDA, the model does not fit in VRAM. Placing part of it in host memory is
-    /// deferred.
-    DoesNotFitVram { need: u64, have: u64 },
+    /// On CUDA, what must be in VRAM does not fit there: the KV cache, scratch and,
+    /// when the target gives no host memory (`ram` 0), every weight.
+    DoesNotFitVram { need: u64, have: u64, ram: u64 },
     /// One tensor is larger than a GPU buffer can be.
     TooLargeForBuffer { tensor: String, bytes: u64, limit: u64 },
     /// A weight's size cannot be computed, because its `ggml_type` is unknown or its
@@ -271,11 +271,19 @@ impl fmt::Display for PlanError {
             PlanError::DoesNotFit { need, have, what } => {
                 write!(f, "the model needs {} of {what} and the target has {}", gib(*need), gib(*have))
             }
-            PlanError::DoesNotFitVram { need, have } => write!(
+            PlanError::DoesNotFitVram { need, have, ram: 0 } => write!(
                 f,
-                "the model needs {} of VRAM and the target has {}. Placing part of a model in host \
-                 memory, including MoE expert paging, is not supported yet; it is deferred until \
-                 that design is settled. Use a smaller quantization or a GPU with more memory.",
+                "the model needs {} of VRAM and the target has {}, and gives no host memory to put \
+                 the weights that do not fit in. Give the target host memory, or use a smaller \
+                 quantization or a GPU with more memory.",
+                gib(*need),
+                gib(*have)
+            ),
+            PlanError::DoesNotFitVram { need, have, .. } => write!(
+                f,
+                "the KV cache and scratch need {} of VRAM and the target has {}. Weights that do not \
+                 fit go in host memory, but these must be in VRAM: use a shorter context, fewer \
+                 tokens a step, or a GPU with more memory.",
                 gib(*need),
                 gib(*have)
             ),
@@ -386,18 +394,48 @@ pub fn place(
         }
     } else {
         // CUDA: copy every weight into one VRAM region, in file order so the startup
-        // copy reads each file front to back.
+        // copy reads each file front to back. When they do not all fit beside the KV
+        // cache and scratch, the ones that do not go in one host region the GPU reads
+        // over PCIe.
         let align = RegionKind::Vram.alloc_align();
-        let mut at = 0u64;
-        let id = next_id(&regions)?;
         let mut ordered: Vec<_> = weights.iter().collect();
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
-        for (t, b) in ordered {
-            at = align_up(at, align);
-            entries.push(weight_entry(t, *b, id, at, align));
-            at += b;
+        let packed = |list: &[&(crate::load::TensorRef<'_>, u64)]| list.iter().fold(0u64, |at, (_, b)| align_up(at, align) + b);
+        let (vram_bytes, ram_bytes) = match *target {
+            Target::Cuda { vram_bytes, ram_bytes } => (vram_bytes, ram_bytes),
+            _ => unreachable!("only CUDA copies weights"),
+        };
+        let rest = cuda_state_bytes(others, align);
+        let mut host = Vec::new();
+        if ram_bytes > 0 && packed(&ordered) + rest > vram_bytes {
+            // The token embedding goes first when the output has its own weight: a step
+            // reads only its tokens' rows of it. The rest keep file order, and VRAM takes
+            // them until the next does not fit.
+            let has_output = ordered.iter().any(|(t, _)| t.info.name == "output.weight");
+            let (embd, mut keep): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|(t, _)| has_output && t.info.name == "token_embd.weight");
+            keep.extend(embd);
+            let room = vram_bytes.saturating_sub(rest);
+            let mut fit = 0;
+            while fit < keep.len() && packed(&keep[..=fit]) <= room {
+                fit += 1;
+            }
+            host = keep.split_off(fit);
+            host.sort_by_key(|(t, _)| (t.part, t.file_offset));
+            ordered = keep;
         }
-        regions.push(Region { id, kind: RegionKind::Vram, backing: Backing::Alloc, bytes: at, align });
+        for (kind, list) in [(RegionKind::Vram, &ordered), (RegionKind::Host, &host)] {
+            if kind == RegionKind::Host && list.is_empty() {
+                continue;
+            }
+            let id = next_id(&regions)?;
+            let mut at = 0u64;
+            for (t, b) in list.iter() {
+                at = align_up(at, align);
+                entries.push(weight_entry(t, *b, id, at, align));
+                at += b;
+            }
+            regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align });
+        }
     }
 
     // ── Everything else ──────────────────────────────────────────────────────────
@@ -538,9 +576,22 @@ pub fn place(
                 ));
             }
         }
-        Target::Cuda { vram_bytes } => {
-            if allocated > vram_bytes {
-                return Err(PlanError::DoesNotFitVram { need: allocated, have: vram_bytes });
+        Target::Cuda { vram_bytes, ram_bytes } => {
+            let vram = totals.allocated.get(kind_name(RegionKind::Vram)).copied().unwrap_or(0);
+            let host = totals.allocated.get(kind_name(RegionKind::Host)).copied().unwrap_or(0);
+            if vram > vram_bytes {
+                return Err(PlanError::DoesNotFitVram { need: vram, have: vram_bytes, ram: ram_bytes });
+            }
+            if host > ram_bytes {
+                return Err(PlanError::DoesNotFit { need: host, have: ram_bytes, what: "host memory for the weights that do not fit in VRAM" });
+            }
+            if host > 0 {
+                notes.push(format!(
+                    "{} of weights do not fit in the {} of VRAM given and are in host memory; the GPU \
+                     reads them over PCIe every step, which is slower than VRAM",
+                    gib(host),
+                    gib(vram_bytes)
+                ));
             }
         }
     }
@@ -573,6 +624,30 @@ pub fn place(
     };
     plan.seal(model)?;
     Ok(plan)
+}
+
+/// Purpose: This function gives the VRAM a CUDA plan's tensors other than weights take:
+/// the persistent ones packed in one region, and the scratch arena, as [`place`] lays them
+/// out.
+///
+/// Inputs:
+/// - `others`: the layout's non-weight tensors.
+/// - `align`: the alignment of each tensor's offset.
+///
+/// Outputs: the bytes.
+fn cuda_state_bytes(
+    others: &[PlanTensor],
+    align: u64,
+) -> u64
+{
+    let persistent = others.iter().filter(|t| t.role.persists()).fold(0u64, |at, t| align_up(at, align) + t.bytes);
+    let requests: Vec<arena::Request> = others
+        .iter()
+        .filter(|t| t.role.per_step())
+        .map(|t| arena::Request { name: t.name.clone(), bytes: t.bytes, align, first: t.first, last: t.last })
+        .collect();
+    let scratch = if requests.is_empty() { 0 } else { arena::assign(&requests).size };
+    persistent + scratch
 }
 
 /// Purpose: This function returns the largest single GPU buffer a target allows.
@@ -925,18 +1000,45 @@ mod tests {
     fn cuda_fit_all_vram()
     {
         let m = model(4, 1024);
-        let p = place(&m, &others(), &Target::cuda(1 << 30)).unwrap();
+        let p = place(&m, &others(), &Target::cuda(1 << 30, 0)).unwrap();
         assert!(p.regions.iter().all(|r| r.kind == RegionKind::Vram));
         assert!(p.entries.iter().all(|e| e.offset % 256 == 0 || matches!(e.role, Role::View { .. })));
     }
 
     #[test]
-    fn cuda_over_vram_is_deferred_error()
+    fn cuda_over_vram_without_host_memory_does_not_fit()
     {
         let m = model(4, 1024);
-        let err = place(&m, &others(), &Target::cuda(4096)).unwrap_err();
-        assert!(matches!(err, PlanError::DoesNotFitVram { .. }), "{err:?}");
-        assert!(err.to_string().contains("deferred"), "{err}");
+        let err = place(&m, &others(), &Target::cuda(4096, 0)).unwrap_err();
+        assert!(matches!(err, PlanError::DoesNotFitVram { ram: 0, .. }), "{err:?}");
+        assert!(err.to_string().contains("no host memory"), "{err}");
+    }
+
+    #[test]
+    fn cuda_puts_the_weights_that_do_not_fit_in_host_memory()
+    {
+        // Four weights of 4 KiB; the KV cache and scratch take 8 KiB + 2 KiB of VRAM.
+        let m = model(4, 1024);
+        let all = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
+        assert!(all.regions.iter().all(|r| r.kind == RegionKind::Vram), "a model that fits stays in VRAM");
+        assert!(all.notes.is_empty());
+        let bare = place(&m, &others(), &Target::cuda(1 << 30, 0)).unwrap();
+        assert_eq!((&all.regions, &all.entries), (&bare.regions, &bare.entries), "host memory changes nothing when unused");
+
+        let vram = 8192 + 2048 + 2 * 4096;
+        let p = place(&m, &others(), &Target::cuda(vram, 1 << 30)).unwrap();
+        let kind = |w: &str| p.regions[usize::from(p.entry(w).unwrap().region)].kind;
+        assert_eq!([kind("w000"), kind("w001"), kind("w002"), kind("w003")], [RegionKind::Vram, RegionKind::Vram, RegionKind::Host, RegionKind::Host]);
+        assert_eq!(p.totals.allocated["host"], 4096 + 4096);
+        assert!(p.totals.allocated["vram"] <= vram);
+        assert!(p.entries.iter().filter(|e| e.role != Role::Weight).all(|e| p.regions[usize::from(e.region)].kind == RegionKind::Vram), "state stays in VRAM");
+        assert!(p.notes[0].contains("host memory"), "{:?}", p.notes);
+        p.check(&m).unwrap();
+
+        let short = place(&m, &others(), &Target::cuda(vram, 4096)).unwrap_err();
+        assert!(matches!(short, PlanError::DoesNotFit { .. }), "{short:?}");
+        let tiny = place(&m, &others(), &Target::cuda(4096, 1 << 30)).unwrap_err();
+        assert!(matches!(tiny, PlanError::DoesNotFitVram { .. }) && tiny.to_string().contains("KV cache"), "{tiny}");
     }
 
     #[test]
@@ -954,7 +1056,7 @@ mod tests {
     fn region_ids_dense_ordered_and_one_entry_per_weight()
     {
         let m = model(3, 1024);
-        let p = place(&m, &others(), &Target::cuda(1 << 30)).unwrap();
+        let p = place(&m, &others(), &Target::cuda(1 << 30, 0)).unwrap();
         for (i, r) in p.regions.iter().enumerate() {
             assert_eq!(usize::from(r.id), i);
         }
@@ -1024,7 +1126,7 @@ mod tests {
     fn a_tampered_plan_fails_its_check()
     {
         let m = model(2, 1024);
-        let mut p = place(&m, &others(), &Target::cuda(1 << 30)).unwrap();
+        let mut p = place(&m, &others(), &Target::cuda(1 << 30, 0)).unwrap();
         p.entries[0].offset += 1;
         assert!(p.check(&m).is_err());
     }

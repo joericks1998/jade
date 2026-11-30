@@ -817,6 +817,196 @@ fn the_elementwise_ops_match_the_cpu() {
     });
 }
 
+#[test]
+fn the_routing_ops_match_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(23);
+        // A router's rows: 128 experts, as Qwen3-30B-A3B has, for 5 tokens.
+        let (n, rows) = (128i64, 5i64);
+        let vals: Vec<f32> = rng.floats(n * rows).iter().map(|v| v * 6.0).collect();
+        let logits = T::f32s([n, rows, 1, 1], &vals);
+        let dst = T::zeros(0, [n, rows, 1, 1]);
+        let probs = run(
+            gpu,
+            "k_soft_max",
+            [Some(&logits), None, None, None],
+            &dst,
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0; 6],
+            rows,
+            threads::GROUP,
+            0,
+        );
+        for r in 0..rows {
+            let row: Vec<f64> = (0..n).map(|c| logits.get([c, r, 0, 0]) * 0.5).collect();
+            let big = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let sum: f64 = row.iter().map(|x| (x - big).exp()).sum();
+            for c in 0..n {
+                let want = (row[c as usize] - big).exp() / sum;
+                close(&format!("soft_max row {r} col {c}"), probs.get([c, r, 0, 0]), want, 1e-6);
+            }
+        }
+        // argsort, both ways, with a tie: equal values keep their order.
+        let mut tied = vals.clone();
+        tied[3] = tied[70];
+        let src = T::f32s([n, rows, 1, 1], &tied);
+        for order in [0i64, 1] {
+            let out = run(
+                gpu,
+                "k_argsort",
+                [Some(&src), None, None, None],
+                &T::zeros(26, [n, rows, 1, 1]),
+                [0.0; 8],
+                [order, 0, 0, 0, 0, 0],
+                rows,
+                threads::GROUP,
+                0,
+            );
+            for r in 0..rows {
+                let mut want: Vec<i32> = (0..n as i32).collect();
+                let v = |i: i32| src.get([i as i64, r, 0, 0]);
+                want.sort_by(|&a, &b| {
+                    let o = v(a).partial_cmp(&v(b)).unwrap();
+                    if order == 1 { o.reverse() } else { o }
+                });
+                let got: Vec<i32> = (0..n as usize)
+                    .map(|c| {
+                        let off = c * 4 + r as usize * n as usize * 4;
+                        i32::from_le_bytes(out.bytes[off..off + 4].try_into().unwrap())
+                    })
+                    .collect();
+                assert_eq!(got, want, "argsort order {order} row {r}");
+            }
+        }
+        // sum_rows, clamp and div, as the router normalizes its top weights.
+        let (u, t) = (8i64, 6i64);
+        let w = T::f32s([u, t, 1, 1], &rng.floats(u * t));
+        let sums =
+            run(gpu, "k_sum_rows", [Some(&w), None, None, None], &T::zeros(0, [1, t, 1, 1]), [0.0; 8], [0; 6], t, threads::GROUP, 0);
+        for r in 0..t {
+            let want: f64 = (0..u).map(|c| w.get([c, r, 0, 0])).sum();
+            close(&format!("sum_rows row {r}"), sums.get([0, r, 0, 0]), want, 1e-5);
+        }
+        let all = u * t;
+        let clamped = run(
+            gpu,
+            "k_clamp",
+            [Some(&w), None, None, None],
+            &T::zeros(0, [u, t, 1, 1]),
+            [-0.25, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0; 6],
+            all,
+            1,
+            0,
+        );
+        let quot =
+            run(gpu, "k_div", [Some(&w), Some(&sums), None, None], &T::zeros(0, [u, t, 1, 1]), [0.0; 8], [0; 6], all, 1, 0);
+        for r in 0..t {
+            for c in 0..u {
+                let x = w.get([c, r, 0, 0]);
+                close("clamp", clamped.get([c, r, 0, 0]), x.max(-0.25), 0.0);
+                let want = x / sums.get([0, r, 0, 0]);
+                close("div", quot.get([c, r, 0, 0]), want, want.abs() * 1e-6);
+            }
+        }
+    });
+}
+
+/// Purpose: This function makes the experts each of `t` tokens picks, `u` of
+/// `e`, laid out as the router's top-k view lays them out: the first `u` of
+/// each token's `e` sorted indices, so a token's ids are `4 * e` bytes apart.
+/// Expert 0 and expert `e - 2` are picked by every token, more than one tile
+/// of 32 holds, and expert `e - 1` by none.
+fn expert_ids(rng: &mut Rng, u: i64, t: i64, e: i64) -> T {
+    let mut full = Vec::new();
+    for _ in 0..t {
+        let mut row: Vec<i32> = vec![0, (e - 2) as i32];
+        while (row.len() as i64) < u {
+            let x = (rng.next() % (e as u64 - 1)) as i32;
+            if !row.contains(&x) {
+                row.push(x);
+            }
+        }
+        for x in 0..e as i32 {
+            if !row.contains(&x) {
+                row.push(x);
+            }
+        }
+        full.extend(row);
+    }
+    let mut ids = T::i32s([e, t, 1, 1], &full);
+    ids.ne = [u, t, 1, 1];
+    ids.nb = [4, 4 * e, 4 * e * t, 4 * e * t];
+    ids
+}
+
+/// Purpose: This function checks `mul_mat_id` of each weight type against the
+/// CPU, for `t` tokens, with b's columns shared by every expert slot (`b` 1,
+/// as the up and gate projections read) or one per slot (`b` `u`, as the down
+/// projection reads), through `k_mul_mat_id` and through `k_mul_mm_id`.
+fn check_mul_mat_id(t: i64, tiled: bool) {
+    with_gpu(|gpu| {
+        let mut rng = Rng(0x51_7CC1_B727_220A);
+        let (u, e, rows) = (4i64, 8i64, 70i64);
+        for &(ty, name, k) in TYPES {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            let ids = expert_ids(&mut rng, u, t, e);
+            let id = |s: i64, tok: i64| {
+                let off = (s * ids.nb[0] + tok * ids.nb[1]) as usize;
+                i32::from_le_bytes(ids.bytes[off..off + 4].try_into().unwrap()) as i64
+            };
+            for b in [1, u] {
+                let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let (kernel, count, per) = if tiled {
+                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                } else {
+                    ("k_mul_mat_id", rows * u * t, threads::GROUP)
+                };
+                let out = run(
+                    gpu,
+                    kernel,
+                    [Some(&w), Some(&x), Some(&ids), None],
+                    &dst,
+                    [0.0; 8],
+                    [0; 6],
+                    count,
+                    per,
+                    0,
+                );
+                for tok in 0..t {
+                    for s in 0..u {
+                        let xr = x.row(s % b, tok, 0);
+                        for r in 0..rows {
+                            let wr = w.row(r, id(s, tok), 0);
+                            let want: f64 = wr.iter().zip(&xr).map(|(a, c)| a * c).sum();
+                            let mag: f64 = wr.iter().zip(&xr).map(|(a, c)| (a * c).abs()).sum();
+                            close(
+                                &format!("{kernel} {name} b {b} row {r} slot {s} token {tok}"),
+                                out.get([r, s, tok, 0]),
+                                want,
+                                mag * 1e-5 + 1e-6,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn mul_mat_id_of_one_token_matches_the_cpu_for_every_weight_type() {
+    check_mul_mat_id(1, false);
+}
+
+#[test]
+fn mul_mat_id_of_many_tokens_matches_the_cpu_for_every_weight_type() {
+    check_mul_mat_id(45, true);
+    check_mul_mat_id(45, false);
+    check_mul_mat_id(2, true);
+}
+
 /// Every kernel the plan names is one the tests above reach, so a kernel added
 /// to the plan without a check here is noticed.
 #[test]
@@ -1016,5 +1206,60 @@ fn bench_mul_mat() {
         let a = T::f32s([32, 1, 1, 1], &[0.0; 32]);
         let us = time_kernel(gpu, "k_add", [Some(&a), Some(&a), None, None], &a, 32, 1, 1000);
         eprintln!("a launch of a trivial kernel: {us:.1} us");
+    });
+}
+
+/// The expert matmuls of one Qwen3-30B-A3B block: 128 experts, 8 picked per
+/// token, 2048 wide, 768 per expert. Each runs for one token, as a reply does,
+/// and for 512, as reading a prompt does.
+#[test]
+#[ignore]
+fn bench_mul_mat_id() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(3);
+        let (e, u) = (128i64, 8i64);
+        // up or gate, then down.
+        for (ty, k, rows, b) in [(12, 2048, 768, 1), (14, 768, 2048, u)] {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            let gb_expert = w.bytes.len() as f64 / e as f64 / 1e9;
+            for t in [1i64, 512] {
+                // Each token picks 8 experts at random, as a trained router
+                // spreads them, about 32 tokens to an expert.
+                let mut picks = Vec::new();
+                for _ in 0..t {
+                    let mut row: Vec<i32> = Vec::new();
+                    while (row.len() as i64) < u {
+                        let x = (rng.next() % e as u64) as i32;
+                        if !row.contains(&x) {
+                            row.push(x);
+                        }
+                    }
+                    picks.extend(row);
+                }
+                let ids = T::i32s([u, t, 1, 1], &picks);
+                let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let (kernel, count, per) = if t == 1 {
+                    ("k_mul_mat_id", rows * u * t, threads::GROUP)
+                } else {
+                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                };
+                let us = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&w), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    20,
+                );
+                // The experts the tokens picked, each read at least once.
+                let picked = if t == 1 { u } else { e };
+                eprintln!(
+                    "{kernel:12} type {ty:2} {k:5} x {rows:5}, {t:3} tokens: {us:9.1} us, {:6.1} GB/s of picked experts",
+                    gb_expert * picked as f64 / (us / 1e6)
+                );
+            }
+        }
     });
 }
