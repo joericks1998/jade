@@ -409,6 +409,13 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         v.into_int_value()
     }
 
+    /// Purpose: This function writes an int with monotonic atomic ordering.
+    pub fn store_i64_atomic(&self, p: PointerValue<'ctx>, v: IntValue<'ctx>) {
+        let s = ok(self.b.build_store(p, v));
+        let _ = s.set_alignment(8);
+        let _ = s.set_atomic_ordering(AtomicOrdering::Monotonic);
+    }
+
     /// Purpose: This function adds to an int in memory atomically.
     ///
     /// Inputs:

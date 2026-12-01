@@ -21,7 +21,9 @@
 
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
-use crate::codegen::memory::layout::{ARR_DATA, CHAR_TAINT, LEN, STR_DATA, STR_TRUST};
+use crate::codegen::memory::layout::{
+    ARR_DATA, CHAR_TAINT, LEN, STR_ASCII, STR_COUNT_SHIFT, STR_DATA, STR_SCANNED, STR_TRUST,
+};
 use crate::codegen::{Cx, F};
 
 impl<'ctx> Cx<'ctx> {
@@ -181,20 +183,46 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
-    /// Purpose: This function returns `jade.str.charlen(s) -> i64`: how many
-    /// scalars a string holds.
-    pub fn str_charlen_fn(&self) -> FunctionValue<'ctx> {
-        self.support("jade.str.charlen", Some(self.i64t().into()), &[self.ptrt().into()], |f| {
+    /// Purpose: This function returns `jade.str.meta(s) -> i64`: the string's
+    /// trust word with its cache filled in, as `layout::STR_TRUST` describes:
+    /// whether it is all ASCII and how many scalars it holds. The first call
+    /// on a string walks it once and stores what it found; every later one
+    /// reads it back. An immortal string, a constant, is never written: the
+    /// compiler fills its cache in, and one it did not is walked each time.
+    pub fn str_meta_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.str.meta", Some(self.i64t().into()), &[self.ptrt().into()], |f| {
             let s = f.param_ptr(0);
+            let at = f.at_c(s, STR_TRUST);
+            let word = f.load_i64_atomic(at);
+            f.if_(f.ne(f.and(word, f.i64(STR_SCANNED)), f.i64(0)), |f| f.ret(word));
             let data = f.str_data(s);
             let n = f.var(f.i64(0));
+            let high = f.var(f.i8(0));
             f.for_range(f.i64(0), f.str_len(s), |f, i, _| {
                 let b = f.load_i8(f.at(data, i));
+                f.store(high, f.or(f.load_i8(high), b));
                 // Every byte but a continuation byte (10xxxxxx) starts a scalar.
                 let cont = f.eq(f.and(b, f.i8(0xc0u8 as i64)), f.i8(0x80u8 as i64));
                 f.if_(f.not(cont), |f| f.store(n, f.add(f.load_i64(n), f.i64(1))));
             });
-            f.ret(f.load_i64(n));
+            // ASCII when no byte has its top bit.
+            let ascii = f.sge(f.load_i8(high), f.i8(0));
+            let ascii = f.select_int(ascii, f.i64(STR_ASCII), f.i64(0));
+            let filled = f.or(f.and(word, f.i64(1)), f.or(f.i64(STR_SCANNED), ascii));
+            let filled = f.or(filled, f.shl(f.load_i64(n), f.i64(STR_COUNT_SHIFT)));
+            let immortal = f.eq(f.load_i64(s), f.i64(-1));
+            f.if_(f.not(immortal), |f| f.store_i64_atomic(at, filled));
+            f.ret(filled);
+        })
+    }
+
+    /// Purpose: This function returns `jade.str.charlen(s) -> i64`: how many
+    /// scalars a string holds, from its cache.
+    pub fn str_charlen_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.str.charlen", Some(self.i64t().into()), &[self.ptrt().into()], |f| {
+            let s = f.param_ptr(0);
+            let meta = f.call_int(f.cx.str_meta_fn(), &[s.into()]);
+            f.ret(f.lshr(meta, f.i64(STR_COUNT_SHIFT)));
         })
     }
 
@@ -211,6 +239,11 @@ impl<'ctx> Cx<'ctx> {
                 let (s, want) = (f.param_ptr(0), f.param_int(1));
                 f.if_(f.sle(want, f.i64(0)), |f| f.ret(f.i64(0)));
                 let len = f.str_len(s);
+                // An ASCII string's scalar i is its byte i.
+                let meta = f.call_int(f.cx.str_meta_fn(), &[s.into()]);
+                f.if_(f.ne(f.and(meta, f.i64(STR_ASCII)), f.i64(0)), |f| {
+                    f.ret(f.select_int(f.slt(want, len), want, len));
+                });
                 let data = f.str_data(s);
                 let seen = f.var(f.i64(0));
                 f.for_range(f.i64(0), len, |f, i, _| {
@@ -238,6 +271,13 @@ impl<'ctx> Cx<'ctx> {
                 f.fail_if(f.slt(want, f.i64(0)), "string index out of bounds");
                 let len = f.str_len(s);
                 let data = f.str_data(s);
+                // An ASCII string's scalar i is its byte i.
+                let meta = f.call_int(f.cx.str_meta_fn(), &[s.into()]);
+                f.if_(f.ne(f.and(meta, f.i64(STR_ASCII)), f.i64(0)), |f| {
+                    f.fail_if(f.sge(want, len), "string index out of bounds");
+                    let b = f.zext(f.load_i8(f.at(data, want)), f.cx.i32t());
+                    f.ret(f.char_with_trust(b, f.and(meta, f.i64(1))));
+                });
                 let off = f.var(f.i64(0));
                 let seen = f.var(f.i64(0));
                 let step = f.alloca(f.cx.i64t());
@@ -811,9 +851,10 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         self.load_i64(self.at_c(s, LEN))
     }
 
-    /// Purpose: This function reads a string's trust: 0 trusted, 1 tainted.
+    /// Purpose: This function reads a string's trust: 0 trusted, 1 tainted,
+    /// bit 0 of its trust word, whose other bits are the string's cache.
     pub fn str_trust(&self, s: PointerValue<'ctx>) -> IntValue<'ctx> {
-        self.load_i64(self.at_c(s, STR_TRUST))
+        self.and(self.load_i64_atomic(self.at_c(s, STR_TRUST)), self.i64(1))
     }
 
     /// Purpose: This function sets the trust of a string this code just made.

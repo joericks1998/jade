@@ -13,10 +13,22 @@ use crate::mir::Ty;
 
 /// Byte offset of an object's length (strings, arrays, dicts).
 pub const LEN: i64 = 8;
-/// Byte offset of a string's trust word: 0 for a string made only from the
-/// program's own text, 1 for one derived from outside it. Bytes share the
-/// string layout, so they carry it too.
+/// Byte offset of a string's trust word. Bit 0 is the trust: 0 for a string
+/// made only from the program's own text, 1 for one derived from outside it.
+/// Bytes share the string layout, so they carry it too. The rest of a
+/// string's word caches what reading it once found, so indexing and `len`
+/// need not walk its UTF-8 every time: [`STR_SCANNED`] once it is filled in,
+/// then [`STR_ASCII`], and the scalar count from [`STR_COUNT_SHIFT`] up. A
+/// new string starts with only its trust; a string never changes once made,
+/// so what is cached stays true.
 pub const STR_TRUST: i64 = 16;
+/// The trust word's bit for a string whose cache is filled in.
+pub const STR_SCANNED: i64 = 2;
+/// The trust word's bit for a string whose bytes are all ASCII, one byte to a
+/// scalar.
+pub const STR_ASCII: i64 = 4;
+/// Where the trust word holds the string's scalar count.
+pub const STR_COUNT_SHIFT: i64 = 3;
 /// Byte offset of a string's first byte.
 pub const STR_DATA: i64 = 24;
 /// The bit of a char that marks it as taken from a tainted string. A char has
