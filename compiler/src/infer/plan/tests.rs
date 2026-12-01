@@ -615,31 +615,48 @@ fn on_nvidia_each_layers_first_expert_matmul_counts_its_picks() {
 }
 
 #[test]
-fn on_nvidia_a_split_expert_tensor_is_found_through_a_table() {
+fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
     let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
         json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
                "region": region, "offset": offset})
     };
-    // Three experts of 64 bytes, most picked first 2, 0, 1; the first in VRAM, the
-    // other two in host memory.
-    let mut gate = e("gate.weight", "weight", 0, json!([4, 4, 3]), 1, 4096);
-    gate["bytes"] = json!(64);
-    gate["experts"] =
-        json!({"order": [2, 0, 1], "resident": 1, "region": 0, "offset": 0, "stride": 64});
+    // Three experts of 64 bytes, whole in host memory, most picked first 2, 0, 1, one
+    // kept in VRAM; the gate and up projections share the layer's picks.
+    let split = |name: &str, offset: i64| {
+        let mut w = e(name, "weight", 0, json!([4, 4, 3]), 0, offset);
+        w["bytes"] = json!(192);
+        w["experts"] = json!({"order": [2, 0, 1], "resident": 1, "stride": 64});
+        w
+    };
     let extra = vec![
-        gate,
-        e("down.weight", "weight", 0, json!([4, 4, 3]), 0, 128),
+        split("gate.weight", 0),
+        split("up.weight", 192),
+        e("down.weight", "weight", 0, json!([4, 4, 3]), 1, 4096),
         e("picks", "scratch", 26, json!([2, 8]), 1, 2304),
         e("g", "scratch", 0, json!([4, 2, 8]), 1, 2560),
-        e("d", "scratch", 0, json!([4, 2, 8]), 1, 2816),
+        e("u", "scratch", 0, json!([4, 2, 8]), 1, 2816),
+        e("d", "scratch", 0, json!([4, 2, 8]), 1, 3072),
     ];
+    let op = |w: &str, x: &str, out: &str| json!({"op": "mul_mat_id", "inputs": [w, x, "picks"], "outputs": [out], "params": {}});
     let ops = json!([
-        {"op": "mul_mat_id", "inputs": ["gate.weight", "inpL", "picks"], "outputs": ["g"], "params": {}},
-        {"op": "mul_mat_id", "inputs": ["down.weight", "g", "picks"], "outputs": ["d"], "params": {}},
+        op("gate.weight", "inpL", "g"),
+        op("up.weight", "inpL", "u"),
+        op("down.weight", "g", "d")
     ]);
     let r = read_nvidia(&plan(ops, extra)).unwrap();
-    assert_eq!(r.ops[0][66], 1, "the gate finds its experts through the first table");
-    assert_eq!(r.ops[1][66], 0, "a tensor dovata did not split is read where it is");
-    let at = |region, offset| Addr { region, offset };
-    assert_eq!(r.expert_addrs, vec![at(0, 0), at(0, 64), at(1, 4096)], "experts 0, 1 and 2");
+    let tables: Vec<i64> = r.ops.iter().map(|o| o[66]).collect();
+    assert_eq!(
+        tables,
+        vec![1, 4, 0],
+        "gate's table first, up's after its three experts; down is read where it is"
+    );
+    let t = &r.expert_tensors;
+    assert_eq!(t.len(), 2);
+    assert_eq!(
+        (t[0].host, t[0].stride, t[0].n, t[0].slots),
+        (Addr { region: 0, offset: 0 }, 64, 3, 1)
+    );
+    assert_eq!((t[1].host.offset, t[1].table), (192, 3));
+    assert_eq!(t[0].order, vec![2, 0, 1]);
+    assert_eq!((t[0].row, t[1].row), (0, 0), "both move with the layer's picks");
 }

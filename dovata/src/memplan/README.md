@@ -68,12 +68,11 @@ the GPU reads over PCIe, which is slower; the plan's notes say how much. The tok
 embedding goes to host memory first when the model has a separate output weight, since a
 step reads only its tokens' rows. A model that fits is planned as before. The KV cache
 and scratch must be in VRAM, and a model whose state alone does not fit is refused.
-A MoE model added with `--expert-order` and `--offload-experts P` has each layer's
-expert tensors split by expert (`ExpertSplit`): the experts the order ranks first are
-packed in VRAM in that order, and the share `P` it ranks last in the host region, where
-the GPU reads one over PCIe when a token picks it. `Plan::weight_pieces` lists every run
-of file bytes the load copies and where it lands, one piece per expert for a split
-tensor. The design is `design/dovata-vram-cache.md`. One GPU only.
+A MoE model added with `--offload-experts P` keeps each expert tensor whole in host
+memory (`ExpertSplit`), and the plan leaves VRAM free for the program to keep the share
+`1 - P` of each layer's experts in slots of its own, moving in the ones its tokens pick
+most as it runs; `--expert-order` says which it starts with. The design is
+`design/dovata-vram-cache.md`. One GPU only.
 
 Nothing moves while the model runs.
 

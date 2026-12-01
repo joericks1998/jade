@@ -223,7 +223,39 @@ So a fixed order, counted once over one kind of text, does not carry to another:
 working set moves with the task. That is phase B's case: slots that follow the working
 set as a conversation goes, from the counts the kernels already keep.
 
-### Phase B: cache slots filled on the GPU
+### Phase B as Joe chose it: the ranking follows use (built 2026-12-01)
+
+Rather than a fixed order, the ranking is updated as the program runs, and the order a
+model gives, if any, is only where it starts, so any MoE model can be offloaded:
+
+- dovata keeps every offloaded expert tensor whole in host memory and leaves VRAM free
+  for `1 - P` of each layer's experts, slots the program allocates itself: slots whose
+  contents change belong to the one program that changes them, so two programs on a
+  model never rewrite each other's.
+- After every prompt step and every 16 steps of one token, the program reads the pick
+  counts, decays each expert's score by half every 256 tokens and adds its new picks,
+  and while the best expert outside a layer's slots scores more than the worst inside by
+  2 picks or a quarter, whichever is more, copies it into that slot in each of the
+  layer's tensors and points the tables at it; at most 2 experts a layer after a step of
+  one token, any number after a prompt. The copies and the table go on the step's
+  stream, so nothing waits mid-step and a token is still one CUDA graph
+  (`compiler/src/codegen/infer/nvidia/experts.rs`).
+
+Measured as above, no order given:
+
+| | ms a reply token, 720 cells | 7,920 cells | prompt of 720 tokens |
+|---|---|---|---|
+| everything in VRAM | 14.5 | 16.4 | 1.8 s |
+| half offloaded, fixed order (phase A) | 57.2 | 59.1 | 11.9 s |
+| half offloaded, ranking by use | 15.9 | 17.3 | 10.2 s |
+| three quarters offloaded, ranking by use | 24.0 | 25.0 | 15.0 s |
+
+Replies are the same in every row. A prompt still pays: it picks nearly every expert of
+every layer before the slots can follow, and the first prompt also fills the slots.
+Who issues the copies, the program or dovata, is still to be measured against each
+other; this is the program's version.
+
+### Phase B: cache slots filled on the GPU (the first proposal, not built)
 
 Each layer gets `C` slots in VRAM beside its resident experts. A cold expert picked by a
 token is read from RAM once and written into a slot in the same pass, so the next tokens

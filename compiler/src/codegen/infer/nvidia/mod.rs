@@ -21,6 +21,7 @@
 //! The current context is a thread's, and a program's tasks run on threads of
 //! their own, so every entry point makes the model's context current first.
 
+mod experts;
 pub(crate) mod kernels;
 #[cfg(test)]
 mod tests;
@@ -739,51 +740,9 @@ impl<'ctx> Cx<'ctx> {
                 "the experts' pick counts could not be cleared: ",
             );
             f.store(cx.infer_global("jade.cu.picks", Slot::Word(0)), f.load_i64(picks));
-            // Where every expert of each split expert tensor is, as device addresses,
-            // worked out from the plan's regions and offsets once and copied up.
-            let addrs = &cx.plan().expert_addrs;
-            if !addrs.is_empty() {
-                let n = addrs.len() as i64;
-                let pairs: Vec<_> = addrs
-                    .iter()
-                    .flat_map(|a| [a.region, a.offset])
-                    .map(|w| cx.i64t().const_int(w as u64, true))
-                    .collect();
-                let arr = cx.i64t().const_array(&pairs);
-                let g = cx.module.add_global(arr.get_type(), None, "jade.cu.expert_addrs.plan");
-                g.set_initializer(&arr);
-                g.set_constant(true);
-                g.set_linkage(Linkage::Private);
-                // On the heap: a big model's tables are some 150 KB.
-                let host = f.call_ptr(cx.libc("malloc"), &[f.i64(n * 8).into()]);
-                f.for_range(f.i64(0), f.i64(n), |f, i, _| {
-                    let region =
-                        f.load_i64(f.elem(cx.i64t(), g.as_pointer_value(), f.mul(i, f.i64(2))));
-                    let off = f.load_i64(f.elem(
-                        cx.i64t(),
-                        g.as_pointer_value(),
-                        f.add(f.mul(i, f.i64(2)), f.i64(1)),
-                    ));
-                    let base = f.load_ptr(f.elem(cx.ptrt(), cx.infer_regions("base"), region));
-                    let b = f.b.build_ptr_to_int(base, cx.i64t(), "").expect("positioned");
-                    f.store(f.elem(cx.i64t(), host, i), f.add(b, off));
-                });
-                let table = f.var(f.i64(0));
-                cx.cu_check(
-                    f,
-                    "cuMemAlloc_v2",
-                    &[table.into(), f.i64(n * 8).into()],
-                    "VRAM for where the experts are could not be allocated: ",
-                );
-                cx.cu_check(
-                    f,
-                    "cuMemcpyHtoD_v2",
-                    &[f.load_i64(table).into(), host.into(), f.i64(n * 8).into()],
-                    "where the experts are could not be copied to the GPU: ",
-                );
-                f.call(cx.libc("free"), &[host.into()]);
-                f.store(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)), f.load_i64(table));
-            }
+            // A mixture of experts' VRAM slots, and where every expert is.
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            cx.cu_experts_setup(f, stream);
             f.store(cx.infer_ready(), f.i64(1));
             f.ret_void();
         })
@@ -1108,6 +1067,7 @@ impl<'ctx> Cx<'ctx> {
                     "the GPU would not run the model's step: ",
                 );
                 sync(f);
+                cx.cu_after_step(f, n);
                 f.ret_void();
             });
             // A step of one token with no graph yet is captured as it is made.
@@ -1560,6 +1520,7 @@ impl<'ctx> Cx<'ctx> {
             // Waits for the step, the logits' copy last: a kernel that failed
             // fails it.
             sync(f);
+            cx.cu_after_step(f, n);
             f.ret_void();
         })
     }

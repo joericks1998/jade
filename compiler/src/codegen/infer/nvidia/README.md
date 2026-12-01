@@ -77,6 +77,12 @@ At 18,432 cells, one layer's attention takes 1.79 ms with `k_flash_attn`, 16 blo
 - *32-bit division.* A 64-bit division is a long software routine on the GPU. Every count and index of the models these kernels run fits in 31 bits.
 - *Attention.* One warp per query head and token left a step of one token with 16 warps on the whole GPU, each walking the whole cache: 168 microseconds a layer at 100 cells, 1.6 milliseconds at 1,000. A block of 16 warps per head, each taking every 16th cell, takes 9.5 and 59.
 
+*A mixture of experts' slots.* `experts.rs`: when dovata offloads experts, every expert
+tensor is whole in host memory and the program keeps some of each layer's experts in VRAM
+slots it allocates, re-ranked by the picks the expert matmuls count (each layer's first
+`mul_mat_id` adds them up with atomics). The matmuls find every expert through a table of
+addresses, slot or host memory, so moving one is a copy and a table write between steps.
+
 ## Who uses it
 
 *Used by:* `../mod.rs`, which picks this directory's functions when the plan's GPU is `Gpu::Nvidia`, and `../../mod.rs`'s `kernels`, for `--emit kernels`.

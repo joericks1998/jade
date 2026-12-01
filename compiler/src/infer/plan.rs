@@ -268,11 +268,33 @@ pub struct InferPlan {
     /// table of `layers * experts` counts in VRAM, which `dovata::experts`
     /// reads, to rank them for offloading (`design/dovata-vram-cache.md`).
     pub expert_picks: (i64, i64),
-    /// Where every expert of each MoE expert tensor dovata split between VRAM and host
-    /// memory is, by expert id, the tables one after another. A `mul_mat_id` over a split
-    /// tensor finds its experts through its table: int 1 of its record is the table's
-    /// first place here, plus one.
-    pub expert_addrs: Vec<Addr>,
+    /// Each MoE expert tensor dovata keeps whole in host memory with some of its
+    /// experts offloaded, which the program keeps the rest of in VRAM slots of its own
+    /// (`design/dovata-vram-cache.md`). A `mul_mat_id` over one finds its experts
+    /// through a table of their addresses, slot or host memory, by expert id: int 1 of
+    /// its record is the table's first place, plus one.
+    pub expert_tensors: Vec<ExpertTensor>,
+}
+
+/// Purpose: This struct holds one MoE expert tensor whose experts the program keeps in
+/// VRAM slots by how often tokens pick them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertTensor {
+    /// The whole tensor, in host memory.
+    pub host: Addr,
+    /// The bytes of one expert.
+    pub stride: i64,
+    /// Its experts.
+    pub n: i64,
+    /// How many of them the program keeps in VRAM.
+    pub slots: i64,
+    /// Its layer's expert ids, most picked first, to fill the slots from at first.
+    pub order: Vec<i64>,
+    /// Where its table starts among all the tables' addresses.
+    pub table: i64,
+    /// Its layer's row of pick counts ([`InferPlan::expert_picks`]), whose counts move
+    /// its experts in and out of the slots, or -1 when none counts its picks.
+    pub row: i64,
 }
 
 /// Purpose: This function gives a ggml type's block: how many values, and how
@@ -599,9 +621,9 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     // the experts a layer has.
     let mut picked: Vec<&str> = Vec::new();
     let mut n_expert = 0i64;
-    // Each split expert tensor's table, by its name, and the tables.
-    let mut tables: HashMap<String, i64> = HashMap::new();
-    let mut expert_addrs: Vec<Addr> = Vec::new();
+    // Each offloaded expert tensor's place in expert_tensors, by its name.
+    let mut tables: HashMap<String, usize> = HashMap::new();
+    let mut expert_tensors: Vec<ExpertTensor> = Vec::new();
     // Every rope's head width, heads, packed floats, dimensions and mode.
     let mut ropes: Vec<(i64, i64, [i64; 4], i64, i64)> = Vec::new();
     for op in &step.ops {
@@ -765,30 +787,33 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             // A layer's first mul_mat_id counts its picks, into the layer's
             // row of the table: int 0 is that row's first count, plus one.
             "mul_mat_id" if gpu == Gpu::Nvidia => {
-                // Experts split between VRAM and host memory: found through a table.
-                let w = inputs.first().copied().unwrap_or("");
-                if let Some(e) = entries.get(w)
-                    && let Some(x) = &e.experts
-                {
-                    let at = *tables.entry(w.to_string()).or_insert_with(|| {
-                        let first = expert_addrs.len() as i64;
-                        for id in 0..x.order.len() as u16 {
-                            let (region, offset) = x
-                                .place_of(id, e.region, e.offset)
-                                .expect("every expert is in the order");
-                            expert_addrs
-                                .push(Addr { region: i64::from(region), offset: offset as i64 });
-                        }
-                        first
-                    });
-                    ints[1] = at + 1;
-                }
                 let ids = inputs.get(2).copied().unwrap_or("");
                 let experts = rec[1 + 4];
                 if !picked.contains(&ids) && (n_expert == 0 || n_expert == experts) {
                     n_expert = experts;
                     ints[0] = 1 + picked.len() as i64 * experts;
                     picked.push(ids);
+                }
+                // Experts kept in slots by use: found through a table.
+                let w = inputs.first().copied().unwrap_or("");
+                if let Some(e) = entries.get(w)
+                    && let Some(x) = &e.experts
+                {
+                    let row = picked.iter().position(|p| *p == ids).map_or(-1, |r| r as i64);
+                    let at = *tables.entry(w.to_string()).or_insert_with(|| {
+                        let table = expert_tensors.last().map_or(0, |t| t.table + t.n);
+                        expert_tensors.push(ExpertTensor {
+                            host: Addr { region: i64::from(e.region), offset: e.offset as i64 },
+                            stride: x.stride as i64,
+                            n: x.order.len() as i64,
+                            slots: i64::from(x.resident),
+                            order: x.order.iter().map(|id| i64::from(*id)).collect(),
+                            table,
+                            row,
+                        });
+                        expert_tensors.len() - 1
+                    });
+                    ints[1] = expert_tensors[at].table + 1;
                 }
             }
             // How a step of one token works the matmul on NVIDIA: the rows a
@@ -970,7 +995,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         spill,
         rot,
         expert_picks: (picked.len() as i64, n_expert),
-        expert_addrs,
+        expert_tensors: tie_rows(expert_tensors),
     })
 }
 
@@ -979,6 +1004,23 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
 /// `bench_mul_mat_layouts` in `codegen/infer/nvidia/tests.rs`.
 const MV_WARPS_WANTED: i64 = 1024;
 const MV_WARPS_FLOOR: i64 = 512;
+
+/// Purpose: This function keeps a layer's offloaded expert tensors moving together: the
+/// program moves an expert of a layer into a slot in every tensor of the layer at once,
+/// so a layer's tensors must agree on their experts, slots and starting order. A tensor
+/// that does not, or whose layer counts no picks, keeps its slots as they start.
+fn tie_rows(mut tensors: Vec<ExpertTensor>) -> Vec<ExpertTensor> {
+    let first: Vec<Option<(i64, i64, Vec<i64>)>> = tensors
+        .iter()
+        .map(|t| tensors.iter().find(|u| u.row == t.row).map(|u| (u.n, u.slots, u.order.clone())))
+        .collect();
+    for (t, f) in tensors.iter_mut().zip(first) {
+        if t.row < 0 || f != Some((t.n, t.slots, t.order.clone())) {
+            t.row = -1;
+        }
+    }
+    tensors
+}
 
 /// Purpose: This function gives the threads of a norm's block on NVIDIA,
 /// for rows of `n` values: about four values a thread, a whole number of

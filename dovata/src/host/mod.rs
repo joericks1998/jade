@@ -77,8 +77,8 @@ pub struct Spec {
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     #[serde(default)]
     pub vram: Option<u64>,
-    /// On an NVIDIA GPU, the share of each MoE layer's experts to keep in host memory,
-    /// from the end of `expert_order`; 0 keeps them all in VRAM.
+    /// On an NVIDIA GPU, the share of each MoE layer's experts not kept in VRAM: the
+    /// program keeps the ones its tokens pick most there; 0 keeps them all in VRAM.
     #[serde(default)]
     pub offload_experts: f64,
     /// The model's `expert_order` asset: each layer's experts, most picked first.
@@ -122,10 +122,11 @@ pub struct AddOptions {
     pub vram_only: bool,
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     pub vram: Option<u64>,
-    /// On an NVIDIA GPU, the share of each MoE layer's experts to keep in host memory,
-    /// from the end of `expert_order`, which it needs; 0 keeps them all in VRAM.
+    /// On an NVIDIA GPU, the share of each MoE layer's experts not kept in VRAM: the
+    /// program keeps the ones its tokens pick most there; 0 keeps them all in VRAM.
     pub offload_experts: f64,
-    /// The model's `expert_order` asset: each layer's experts, most picked first.
+    /// The model's `expert_order` asset, each layer's experts most picked first, which
+    /// the program starts from; `None` starts from id order.
     pub expert_order: Option<PathBuf>,
 }
 
@@ -1114,9 +1115,6 @@ pub fn spec(
         Some(t) => absolute(t)?,
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
-    if opts.offload_experts > 0.0 && opts.expert_order.is_none() {
-        return Err(HostError::Model("offloading experts takes the model's expert order, each layer's experts most picked first".into()));
-    }
     let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
     Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order })
 }
@@ -1285,8 +1283,7 @@ pub fn holds(
         return vec![Holds::Weights];
     }
     let mut out = Vec::new();
-    let elsewhere = |e: &&crate::memplan::AddressEntry| e.spill.is_some_and(|s| s.region == region) || e.experts.as_ref().is_some_and(|x| x.region == region);
-    for e in plan.entries.iter().filter(|e| e.region == region || elsewhere(e)) {
+    for e in plan.entries.iter().filter(|e| e.region == region || e.spill.is_some_and(|s| s.region == region)) {
         let h = match e.role {
             Role::Weight => Holds::Weights,
             Role::Kv => Holds::KvCache,

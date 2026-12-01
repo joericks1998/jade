@@ -46,7 +46,7 @@ options:
 
 The model and step options of `dovata plan` apply too: --quant, --allow-requantize,
 --layout, --tokenizer, --ctx, --tokens, --outputs, --kv, --kv-k and --kv-v, and for a
-mixture of experts --expert-order and --offload-experts. See `dovata plan --help`.
+mixture of experts --offload-experts and --expert-order. See `dovata plan --help`.
 ";
 
 /// The help text for `dovata remove`.
@@ -332,8 +332,7 @@ pub(crate) fn check(
     let (mut tensors, mut bytes) = (0usize, 0u64);
     let mut kinds: Vec<&'static str> = Vec::new();
     let mut want = vec![0u8; CHECK_CHUNK];
-    // Weights piece by piece: an expert tensor split between VRAM and host memory is
-    // checked expert by expert, each where the plan put it.
+    // Weights piece by piece, each where the plan put it.
     let pieces = plan.weight_pieces();
     let mut last: Option<&str> = None;
     for e in &pieces {

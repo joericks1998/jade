@@ -48,11 +48,13 @@ machine (default: this machine, as `dovata machine target` shows it):
                        the weights and KV cache that do not fit go in RAM
 
 experts (a mixture-of-experts model on an NVIDIA GPU):
-  --expert-order FILE  the model's expert order: for each layer its expert ids, most
-                       picked first, as JSON with n_layers, n_experts and expert_order
-  --offload-experts P  keep the share P, from 0 to 1, of each layer's experts in RAM,
-                       those the order ranks last; the GPU reads one over PCIe when a
-                       token picks it. Needs --expert-order. Default 0
+  --offload-experts P  keep every expert in RAM and only the share 1 - P of each
+                       layer's in VRAM, from 0 to 1: the program keeps there the experts
+                       its tokens pick most, as it runs, and reads the others over PCIe
+                       when a token picks one. Default 0, all in VRAM
+  --expert-order FILE  where the program starts: each layer's expert ids, most picked
+                       first, as JSON with n_layers, n_experts and expert_order, such as
+                       dovata::experts writes. By default it starts from id order
 
 step:
   --ctx N              the most tokens the KV cache may hold. By default the model's
@@ -229,9 +231,6 @@ pub(crate) fn parse(
     if o.memory.is_none() && (o.max_buffer.is_some() || o.page.is_some()) {
         return Err("--max-buffer and --page describe another machine, so they need --memory".into());
     }
-    if o.offload_experts > 0.0 && o.expert_order.is_none() {
-        return Err("--offload-experts offloads the experts the model's order ranks last, so it needs --expert-order".into());
-    }
     if o.vram_only && (o.ram.is_some() || matches!(o.kind, Some(Kind::Apple | Kind::Cpu))) {
         return Err("--vram-only keeps a model in an NVIDIA GPU's VRAM, so it takes no --ram, --target apple or --target cpu".into());
     }
@@ -291,9 +290,9 @@ fn run(
         None => None,
     };
     let layout = layout::for_model(&model, caller).map_err(|e| Fail::Run(e.to_string()))?;
-    let experts = match (o.offload_experts > 0.0, &o.expert_order) {
-        (true, Some(path)) => Some(dovata::moe::placement(path, o.offload_experts).map_err(Fail::Run)?),
-        _ => None,
+    let experts = match o.offload_experts > 0.0 {
+        true => Some(dovata::moe::placement(o.expert_order.as_deref(), o.offload_experts).map_err(Fail::Run)?),
+        false => None,
     };
     let plan = dovata::memplan::plan_to_fit_with(&model, &layout, &o.step, &target, Some(&tokenizer), experts.as_ref()).map_err(|e| Fail::Run(e.to_string()))?;
     if o.json {

@@ -828,7 +828,7 @@ fn plan(
 }
 
 /// Purpose: This function reads how to place a MoE model's experts: the share of each
-/// layer's to offload and the model's `expert_order` asset.
+/// layer's to offload, and the model's `expert_order` asset when given.
 ///
 /// Outputs: `None` when nothing is offloaded, the placement, or a message saying what is
 /// wrong.
@@ -840,14 +840,13 @@ pub(crate) fn experts_of(
     if offload <= 0.0 {
         return Ok(None);
     }
-    let path = order.ok_or("offloading experts takes the model's expert order, each layer's experts most picked first")?;
     #[cfg(feature = "moe")]
     {
-        crate::moe::placement(path, offload).map(Some)
+        crate::moe::placement(order, offload).map(Some)
     }
     #[cfg(not(feature = "moe"))]
     {
-        let _ = path;
+        let _ = order;
         Err("offloading experts needs dovata built with the `moe` feature".into())
     }
 }

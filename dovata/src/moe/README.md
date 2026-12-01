@@ -41,9 +41,10 @@ the deserialization, is the part that matters.
 
 ## Who uses it
 
-`placement` turns an asset and the share of experts to offload into the planner's
-`memplan::Experts`, for `dovata add` and `dovata plan` with `--expert-order` and
-`--offload-experts`. A program writes an asset with `dovata::experts`, from the pick
+`placement` turns the share of experts to offload, and an asset when given, into the
+planner's `memplan::Experts`, for `dovata add` and `dovata plan` with
+`--offload-experts` and `--expert-order`. The asset is only where a program starts: it
+re-ranks each layer's experts by the picks its kernels count as it runs. A program writes an asset with `dovata::experts`, from the pick
 counts its kernels keep. The asset `assets/qwen3-coder-30b.expert-order.json`, 48
 layers by 128 experts, says in its provenance that it was made from Qwen3-30B-A3B's
 routing, 100 prompts and 1,815 tokens; the tests load it. It moved here from the 2.x
