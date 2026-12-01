@@ -4,6 +4,22 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.22
+
+*A mixture of experts runs with most of its experts in RAM.* With dovata 3.3.0, `dovata add <model> --offload-experts P` keeps every expert in RAM and only the share 1 - P of each layer's in VRAM, and the program keeps there the experts its tokens pick most as it runs, so any MoE model can be offloaded with no order given. On an RTX 3090, Qwen3-30B-A3B writes a reply at 14.8 ms a token with half its experts in RAM, against 14.5 with all of them in VRAM, and at 24 with three quarters in RAM.
+
+- *Each layer counts the experts its tokens pick,* in VRAM, at no cost, and `use dovata::experts` reads the counts and writes them as each layer's experts most picked first, an order `--expert-order` can start from.
+- *Picks follow use.* Every 16 tokens, and after every prompt, each layer's scores decay by half every 256 tokens and gain the new picks, and the best expert outside VRAM takes the place of the worst inside when it clearly scores more. The copies run between steps, so a token is still one CUDA graph.
+- *A prompt stages a layer's experts in VRAM before the layer runs,* with the GPU's copy engine, whole experts on 64 KB, while the layers before it compute: a prompt of 720 tokens with half the experts in RAM takes 3.4 s rather than 10.2.
+- *Weights are repacked as dovata loads them.* q4_K and q6_K rows are rearranged, losslessly, so the GPU reads each 32 weights' quants as one aligned run rather than many small pieces, and the prompt kernels copy each tile's raw rows into shared memory together. Qwen3 14B writes a reply at 16.1 ms a token rather than 18.9, and reads a 7,920-token prompt in 8.0 s rather than 11.8; an expert in RAM is read 8 to 10 times faster by a prompt.
+- *A norm takes a block for every row,* rather than one warp walking a row a load at a time, and takes in the residual add before it and the multiply by its weight after it: a layer launches 17 kernels rather than 23.
+- *dovata turns on huge pages for the RAM it holds models in,* which a GPU reads with far fewer address lookups: `dovata start` turns them on when it may, `sudo dovata setup huge-pages` keeps them on, and the install script runs it on Linux. A Linux built without transparent huge pages keeps 4 KB pages, and `dovata machine info` says so.
+- *A MoE model's plan reads.* The router's `clamp`, whose upper bound is infinite, was written to the plan as `null`, which the compiler could not read back.
+
+## dovata v3.3.0
+
+*`dovata add --offload-experts P` and `--expert-order FILE`*, and `dovata plan` too, offload a MoE model's experts to RAM, as above. dovata repacks q4_K and q6_K weights for NVIDIA's kernels as it loads them, and `dovata check` compares them with the file repacked. *`dovata setup huge-pages`* turns on transparent huge pages now and at every boot.
+
 ## v2.0.21
 
 *Replies run faster on an NVIDIA GPU, most as the conversation grows and the model gets bigger.* On an RTX 3090, Qwen3 0.6B writes a reply at 3.8 ms a token rather than 5.7 with 720 tokens in the cache, 5.0 rather than 23.4 with 7,920, 7.8 rather than 67.5 with 25,920, and 9.9 rather than 101 with 39,420; Qwen3 14B at 21.9 ms rather than 36.6, 24.7 rather than 61.4, 31.9 rather than 125, and 37.3 rather than 172.
