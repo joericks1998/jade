@@ -1,8 +1,9 @@
 # dovata: a KV cache that grows, overflows to RAM, and keeps the right cells in VRAM
 
-Status: phase 1 built in jade 2.0.18 and dovata 3.2.5. `kv.slide` shifts the cache in
-place on NVIDIA since jade 2.0.19, and reads the kept tokens again on Apple; phases 2
-and 3 proposed. Phases 1 and 2 are
+Status: phase 1 built in jade 2.0.18 and dovata 3.2.5, with `kv.slide` shifting in place
+since 2.0.19; phase 2 built in jade 2.0.20 and dovata 3.2.7, except the read-once decode
+attention, which waits for the decode work; phase 3 proposed. "As built" notes below say
+where the build differs from the plan. Phases 1 and 2 are
 lossless; phase 3 trades a bounded error for speed and is off by default. It builds on
 the weight spill of dovata 3.2.4 and fits under [`dovata-vram-cache.md`](dovata-vram-cache.md),
 whose lever 2 says the KV cache should move in blocks of tokens.
@@ -185,10 +186,37 @@ Whether the SMs read RAM cells in place or a copy engine streams them into a VRA
 ring while the previous layer computes is to be measured on the 3090; in-place reads are
 simpler and need no staging, copies may get closer to PCIe's peak.
 
+### As built
+
+- *The split.* `memplan::place` gives the weights VRAM first, then the KV cache what is
+  left: each cache tensor's first `cells` cells, the same number for all, and its later
+  ones in one host region, `AddressEntry::spill`. A plan that fits has no spill and the
+  same table hash as before. `dovata add --vram SIZE` caps the VRAM a model may use.
+- *The kernels.* `set_rows` and every attention kernel take the split in int 0 of the op
+  and the spilled cells' addresses in ints 1 and 2, which the step turns from a region
+  and an offset into addresses, and find a cell past the split there. `jade.cu.shift`
+  copies in pieces that never cross the split and turns keys back in two launches.
+- *Growth.* dovata leaves the host region uncommitted; before a step reaches past what is
+  committed, `jade.cu.commit` takes the next 1024 cells of every cache tensor with
+  `posix_fallocate` and registers them with `cuMemHostRegister`. A failure is `-3` from
+  `__infer.next`, which the prelude raises as `kv.MEMORY`, and with no handler as
+  `ContextFull` with reason `"memory"`.
+- *Measured* on the RTX 3090 with Qwen3 0.6B held in 600 MB of VRAM, 1,400 cells of
+  cache in VRAM and the rest in host memory: answers match, but reading an 18,000-token
+  prompt takes 50 s rather than 7, since every block of a prompt step reads its head's
+  spilled cells over PCIe again, and a token of reply at that length takes about 90 ms
+  rather than 12. Streaming the spilled cells into VRAM once per step, and the read-once
+  decode attention, are what bring those down; both belong to the decode work.
+
 ### Smaller cells
 
 A q8_0 cache halves the bytes and a q4_0 cache quarters them, at a small cost in quality;
-llama.cpp offers both. The kernels refuse a quantized cache today; phase 2 adds both.
+llama.cpp offers both. As built, on NVIDIA: `set_rows` quantizes each row's 32-value
+blocks as ggml does, every attention kernel but the tensor-core one reads the blocks back,
+and the step fills the Hadamard rotations llama.cpp turns Q, K and V by first. Qwen3 14B
+answers as with f16 at q4_0; Qwen3 0.6B does at q8_0 and with q4_0 values, but not with
+q4_0 keys, which are too coarse for a model that small. Apple refuses a quantized cache
+still.
 Going further, about 2 bits a value, is known to hold up when keys are quantized per
 channel, across a block of tokens, before RoPE is applied, values per token, and the
 newest tokens stay in f16 until they age out

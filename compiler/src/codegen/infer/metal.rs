@@ -185,6 +185,139 @@ impl<'ctx> Cx<'ctx> {
         f.at(base, f.i64(a.offset))
     }
 
+    /// Purpose: This function returns `jade.infer.shift(keep, drop, held)` on
+    /// Apple's GPU: `kv.slide` in place, on the CPU, since the cache is unified
+    /// memory both read. In every layer the cells after the first `keep +
+    /// drop` move down by `drop`, K's and V's, with `memmove`, and the moved
+    /// keys turn back by `drop` positions, as `k_rope` would turn them, pair by
+    /// pair. Called with the lock held, between steps, so no command buffer is
+    /// reading the cache.
+    pub(super) fn host_shift_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.infer.shift", None, &params, |f| {
+            let cx = f.cx;
+            let sh = cx.plan().shift.clone().expect("a model whose cache can shift");
+            let (keep, drop, held) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            let moved = f.sub(held, f.add(keep, drop));
+            let ptr = cx.ptrt();
+            let memmove =
+                cx.ext("memmove", ptr.fn_type(&[ptr.into(), ptr.into(), i64t.into()], false));
+            for l in &sh.layers {
+                for (a, row) in [(l.k, l.k_row), (l.v, l.v_row)] {
+                    let base = cx.host_addr(f, a);
+                    let dst = f.at(base, f.mul(keep, f.i64(row)));
+                    let src = f.at(base, f.mul(f.add(keep, drop), f.i64(row)));
+                    f.call(memmove, &[dst.into(), src.into(), f.mul(moved, f.i64(row)).into()]);
+                }
+            }
+            // Each pair's angle back: -drop positions, at the pair's frequency,
+            // base^(-2 pair / n_dims), scaled as the rope scales it.
+            let base = f32::from_bits((sh.floats[0] & 0xffff_ffff) as u32) as f64;
+            let scale = f32::from_bits(((sh.floats[0] >> 32) & 0xffff_ffff) as u32) as f64;
+            let pairs = sh.n_dims / 2;
+            let f32t = cx.f32t();
+            let f64t = cx.f64t();
+            let un = |name: &str| cx.ext(name, f64t.fn_type(&[f64t.into()], false));
+            let (cos, sin) = (un("cos"), un("sin"));
+            let cs = f.alloca(f32t.array_type((pairs * 2).max(1) as u32));
+            let back = f.fmul(f.itof(f.sub(f.i64(0), drop)), f.f64(scale));
+            for p in 0..pairs {
+                let freq = base.powf(-2.0 * p as f64 / sh.n_dims as f64);
+                let th = f.fmul(back, f.f64(freq));
+                for (k, fun) in [(0, cos), (1, sin)] {
+                    let v = f.b.build_call(fun, &[th.into()], "").expect("positioned");
+                    let v = match v.try_as_basic_value() {
+                        inkwell::values::ValueKind::Basic(v) => v.into_float_value(),
+                        inkwell::values::ValueKind::Instruction(_) => unreachable!("a double"),
+                    };
+                    let v = f.b.build_float_trunc(v, f32t, "").expect("positioned");
+                    f.b.build_store(f.at_c(cs, (p * 8 + k * 4) as i64), v).expect("positioned");
+                }
+            }
+            let h16 = cx.ctx.f16_type();
+            let i16t = cx.ctx.i16_type();
+            for l in &sh.layers {
+                let ty = l.k_type;
+                let elt = if ty == 0 { 4 } else { 2 };
+                let load = |f: &F<'_, 'ctx>,
+                            at: PointerValue<'ctx>|
+                 -> inkwell::values::FloatValue<'ctx> {
+                    match ty {
+                        0 => f.b.build_load(f32t, at, "").expect("positioned").into_float_value(),
+                        1 => {
+                            let h =
+                                f.b.build_load(h16, at, "").expect("positioned").into_float_value();
+                            f.b.build_float_ext(h, f32t, "").expect("positioned")
+                        }
+                        _ => {
+                            let b =
+                                f.b.build_load(i16t, at, "").expect("positioned").into_int_value();
+                            let w = f.b.build_int_z_extend(b, cx.i32t(), "").expect("positioned");
+                            let w =
+                                f.b.build_left_shift(w, cx.i32t().const_int(16, false), "")
+                                    .expect("positioned");
+                            f.b.build_bit_cast(w, f32t, "").expect("positioned").into_float_value()
+                        }
+                    }
+                };
+                let store = |f: &F<'_, 'ctx>,
+                             at: PointerValue<'ctx>,
+                             v: inkwell::values::FloatValue<'ctx>| {
+                    match ty {
+                        0 => {
+                            f.b.build_store(at, v).expect("positioned");
+                        }
+                        1 => {
+                            let h = f.b.build_float_trunc(v, h16, "").expect("positioned");
+                            f.b.build_store(at, h).expect("positioned");
+                        }
+                        _ => {
+                            let w =
+                                f.b.build_bit_cast(v, cx.i32t(), "")
+                                    .expect("positioned")
+                                    .into_int_value();
+                            let w =
+                                f.b.build_right_shift(w, cx.i32t().const_int(16, false), false, "")
+                                    .expect("positioned");
+                            let b = f.b.build_int_truncate(w, i16t, "").expect("positioned");
+                            f.b.build_store(at, b).expect("positioned");
+                        }
+                    }
+                };
+                let k = cx.host_addr(f, l.k);
+                f.for_range(keep, f.add(keep, moved), |f, c, _| {
+                    let row = f.at(k, f.mul(c, f.i64(l.k_row)));
+                    f.for_range(f.i64(0), f.i64(sh.n_head_kv), |f, h, _| {
+                        let head = f.at(row, f.mul(h, f.i64(sh.head_dim * elt)));
+                        f.for_range(f.i64(0), f.i64(pairs), |f, p, _| {
+                            let (i0, i1) = if sh.mode == 2 {
+                                (p, f.add(p, f.i64(pairs)))
+                            } else {
+                                (f.mul(p, f.i64(2)), f.add(f.mul(p, f.i64(2)), f.i64(1)))
+                            };
+                            let a0 = f.at(head, f.mul(i0, f.i64(elt)));
+                            let a1 = f.at(head, f.mul(i1, f.i64(elt)));
+                            let (x0, x1) = (load(f, a0), load(f, a1));
+                            let c_at = f.at(cs, f.mul(p, f.i64(8)));
+                            let co =
+                                f.b.build_load(f32t, c_at, "")
+                                    .expect("positioned")
+                                    .into_float_value();
+                            let si =
+                                f.b.build_load(f32t, f.at_c(c_at, 4), "")
+                                    .expect("positioned")
+                                    .into_float_value();
+                            store(f, a0, f.fsub(f.fmul(x0, co), f.fmul(x1, si)));
+                            store(f, a1, f.fadd(f.fmul(x0, si), f.fmul(x1, co)));
+                        });
+                    });
+                });
+            }
+            f.ret_void();
+        })
+    }
+
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)`: run
     /// one forward step over `n` tokens, whose ids are `tokens`, an array of
     /// ints, at positions `pos` onward.

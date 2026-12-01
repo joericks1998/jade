@@ -106,6 +106,10 @@ fn gib_text(bytes: i64) -> String {
     format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
 }
 
+/// The cells of every cache tensor's spill a program commits and registers
+/// with the driver at a time.
+const SPILL_CHUNK: i64 = 1024;
+
 /// The most of dovata's record a program reads back to check it.
 const RECORD_BYTES: i64 = 1 << 20;
 
@@ -120,6 +124,8 @@ struct Stage {
     out_ids: i64,
     cells: i64,
     logits: i64,
+    /// A quantized cache's rotations, after the logits.
+    rot: Vec<i64>,
     bytes: i64,
 }
 
@@ -138,8 +144,13 @@ impl<'ctx> Cx<'ctx> {
         let out_ids = up(mask + n * p.n_ctx * 2);
         let cells = up(out_ids + 4);
         let logits = up(cells + 8);
-        let bytes = up(logits + p.n_vocab * 4);
-        Stage { tokens, positions, k_cells, v_cells, mask, out_ids, cells, logits, bytes }
+        let mut at = up(logits + p.n_vocab * 4);
+        let mut rot = Vec::new();
+        for (_, n) in &p.rot {
+            rot.push(at);
+            at = up(at + n * n * 4);
+        }
+        Stage { tokens, positions, k_cells, v_cells, mask, out_ids, cells, logits, rot, bytes: at }
     }
 
     /// Purpose: This function returns where the step writes input `a` before
@@ -156,8 +167,10 @@ impl<'ctx> Cx<'ctx> {
             (p.out_ids, s.out_ids),
         ]
         .iter()
+        .copied()
+        .chain(p.rot.iter().zip(&s.rot).map(|((at, _), o)| (*at, *o)))
         .find(|(at, _)| *at == a)
-        .map(|(_, o)| *o)
+        .map(|(_, o)| o)
         .expect("one of the step's inputs");
         f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), off)
     }
@@ -463,9 +476,18 @@ impl<'ctx> Cx<'ctx> {
                 start.into(),
             ],
         );
-        f.call(self.libc("close"), &[fd.into()]);
         let failed = f.eq(f.b.build_ptr_to_int(p, i64t, "").expect("positioned"), f.i64(-1));
         f.fail_if(failed, &format!("could not map the model's memory ({})", r.name));
+        if r.grows {
+            // The KV cache spilled to host memory takes memory as a conversation
+            // reaches it: `jade.cu.commit` commits and registers it a piece at a
+            // time, through the object, which stays open. Registered host memory
+            // has the same address on the GPU as here.
+            f.store(self.infer_global("jade.cu.spill_fd", Slot::Word(-1)), f.sext(fd, i64t));
+            f.store(f.elem(ptr, self.infer_regions("base"), f.i64(id as i64)), f.at(p, delta));
+            return;
+        }
+        f.call(self.libc("close"), &[fd.into()]);
         let register =
             HOST_REGISTER_DEVICEMAP | if r.writable { 0 } else { HOST_REGISTER_READ_ONLY };
         self.cu_check(
@@ -696,17 +718,47 @@ impl<'ctx> Cx<'ctx> {
                 "cuMemcpyHtoD_v2",
                 &[delta_at.into(), f.at_c(stage, s.cells).into(), f.i64(4).into()],
             );
-            // Moves `moved` rows of `row` bytes from cell keep + drop to cell keep.
-            let move_rows = |f: &F<'_, 'ctx>, base: IntValue<'ctx>, row: i64| {
+            // A cache that spills keeps its cells from `split` on in host memory.
+            let split = f.i64(shift.split);
+            let cell_at = |f: &F<'_, 'ctx>,
+                           base: IntValue<'ctx>,
+                           over: IntValue<'ctx>,
+                           c: IntValue<'ctx>,
+                           row: i64| {
+                let past = f.and(f.sgt(split, f.i64(0)), f.sge(c, split));
+                f.select_int(
+                    past,
+                    f.add(over, f.mul(f.sub(c, split), f.i64(row))),
+                    f.add(base, f.mul(c, f.i64(row))),
+                )
+            };
+            // Moves `moved` rows of `row` bytes from cell keep + drop to cell keep,
+            // in pieces no longer than the drop, none of them across the split.
+            let move_rows = |f: &F<'_, 'ctx>,
+                             base: IntValue<'ctx>,
+                             over: IntValue<'ctx>,
+                             row: i64| {
                 let done = f.var(f.i64(0));
                 f.while_(
                     |f| f.slt(f.load_i64(done), moved),
                     |f, _| {
                         let i = f.load_i64(done);
                         let left = f.sub(moved, i);
-                        let n = f.select_int(f.slt(left, drop), left, drop);
-                        let dst = f.add(base, f.mul(f.add(keep, i), f.i64(row)));
-                        let src = f.add(base, f.mul(f.add(f.add(keep, drop), i), f.i64(row)));
+                        let s = f.add(f.add(keep, drop), i);
+                        let d = f.add(keep, i);
+                        let n = f.var(f.select_int(f.slt(left, drop), left, drop));
+                        f.if_(f.sgt(split, f.i64(0)), |f| {
+                            for c in [s, d] {
+                                f.if_(f.slt(c, split), |f| {
+                                    let room = f.sub(split, c);
+                                    let cur = f.load_i64(n);
+                                    f.store(n, f.select_int(f.slt(room, cur), room, cur));
+                                });
+                            }
+                        });
+                        let n = f.load_i64(n);
+                        let dst = cell_at(f, base, over, d, row);
+                        let src = cell_at(f, base, over, s, row);
                         fail(
                             f,
                             "cuMemcpyDtoDAsync_v2",
@@ -737,65 +789,140 @@ impl<'ctx> Cx<'ctx> {
             for l in &shift.layers {
                 let k = cx.cu_dev(f, l.k);
                 let v = cx.cu_dev(f, l.v);
-                move_rows(f, k, l.k_row);
-                move_rows(f, v, l.v_row);
-                // K's moved cells, as k_rope reads a step's keys: [D, Hkv, cells].
-                let at = f.add(k, f.mul(keep, f.i64(l.k_row)));
-                let elt = if l.k_type == 0 { 4 } else { 2 };
-                for i in 0..abi::WORDS {
-                    word(f, i, f.i64(0));
-                }
-                word(f, 0, at);
-                word(f, 1, delta_at);
-                word(f, 4, at);
-                for slot in [0usize, 4] {
-                    let t = abi::tensor(slot);
-                    for (j, ne) in [f.i64(d), f.i64(h), moved, f.i64(1)].into_iter().enumerate() {
-                        word(f, t + j, ne);
+                let ko = l.k_spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+                let vo = l.v_spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+                move_rows(f, k, ko, l.k_row);
+                move_rows(f, v, vo, l.v_row);
+                // K's moved cells, as k_rope reads a step's keys: [D, Hkv, cells],
+                // in VRAM up to the split and in host memory after it.
+                let end = f.add(keep, moved);
+                let mid = f.select_int(
+                    f.sgt(split, f.i64(0)),
+                    f.select_int(
+                        f.slt(split, keep),
+                        keep,
+                        f.select_int(f.slt(end, split), end, split),
+                    ),
+                    end,
+                );
+                for (from, to) in [(keep, mid), (mid, end)] {
+                    let moved = f.sub(to, from);
+                    let at = cell_at(f, k, ko, from, l.k_row);
+                    let elt = if l.k_type == 0 { 4 } else { 2 };
+                    for i in 0..abi::WORDS {
+                        word(f, i, f.i64(0));
                     }
-                    word(f, t + 4, f.i64(elt));
-                    word(f, t + 5, f.i64(d * elt));
-                    word(f, t + 6, f.i64(l.k_row));
-                    word(f, t + 7, f.mul(moved, f.i64(l.k_row)));
-                    word(f, t + 8, f.i64(l.k_type));
+                    word(f, 0, at);
+                    word(f, 1, delta_at);
+                    word(f, 4, at);
+                    for slot in [0usize, 4] {
+                        let t = abi::tensor(slot);
+                        for (j, ne) in [f.i64(d), f.i64(h), moved, f.i64(1)].into_iter().enumerate()
+                        {
+                            word(f, t + j, ne);
+                        }
+                        word(f, t + 4, f.i64(elt));
+                        word(f, t + 5, f.i64(d * elt));
+                        word(f, t + 6, f.i64(l.k_row));
+                        word(f, t + 7, f.mul(moved, f.i64(l.k_row)));
+                        word(f, t + 8, f.i64(l.k_type));
+                    }
+                    let t = abi::tensor(1);
+                    for j in 0..4 {
+                        word(f, t + j, if j == 0 { moved } else { f.i64(1) });
+                    }
+                    word(f, t + 8, f.i64(26));
+                    for (j, w) in shift.floats.iter().enumerate() {
+                        word(f, abi::FLOATS + j, f.i64(*w));
+                    }
+                    word(f, abi::INTS, f.i64(shift.n_dims));
+                    word(f, abi::INTS + 1, f.i64(shift.mode));
+                    word(f, abi::INTS + 6, cells);
+                    let count = f.mul(f.i64(d * h), moved);
+                    word(f, abi::INTS + 7, count);
+                    let blocks =
+                        f.sdiv(f.add(count, f.i64(kernels::BLOCK - 1)), f.i64(kernels::BLOCK));
+                    f.if_(f.sgt(count, f.i64(0)), |f| {
+                        let one = f.i32(1);
+                        fail(
+                            f,
+                            "cuLaunchKernel",
+                            &[
+                                func.into(),
+                                f.trunc(blocks, i32t).into(),
+                                one.into(),
+                                one.into(),
+                                f.i32(kernels::BLOCK).into(),
+                                one.into(),
+                                one.into(),
+                                f.i32(0).into(),
+                                stream.into(),
+                                f.null().into(),
+                                extra.into(),
+                            ],
+                        );
+                    });
                 }
-                let t = abi::tensor(1);
-                for j in 0..4 {
-                    word(f, t + j, if j == 0 { moved } else { f.i64(1) });
-                }
-                word(f, t + 8, f.i64(26));
-                for (j, w) in shift.floats.iter().enumerate() {
-                    word(f, abi::FLOATS + j, f.i64(*w));
-                }
-                word(f, abi::INTS, f.i64(shift.n_dims));
-                word(f, abi::INTS + 1, f.i64(shift.mode));
-                word(f, abi::INTS + 6, cells);
-                let count = f.mul(f.i64(d * h), moved);
-                word(f, abi::INTS + 7, count);
-                let blocks = f.sdiv(f.add(count, f.i64(kernels::BLOCK - 1)), f.i64(kernels::BLOCK));
-                f.if_(f.sgt(count, f.i64(0)), |f| {
-                    let one = f.i32(1);
-                    fail(
-                        f,
-                        "cuLaunchKernel",
-                        &[
-                            func.into(),
-                            f.trunc(blocks, i32t).into(),
-                            one.into(),
-                            one.into(),
-                            f.i32(kernels::BLOCK).into(),
-                            one.into(),
-                            one.into(),
-                            f.i32(0).into(),
-                            stream.into(),
-                            f.null().into(),
-                            extra.into(),
-                        ],
-                    );
-                });
             }
             fail(f, "cuStreamSynchronize", &[stream.into()]);
             f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.commit(cells)`: it makes sure
+    /// the KV cache spilled to host memory has memory for its first `cells`
+    /// cells, committing and registering the next pieces of every cache
+    /// tensor's spill, [`SPILL_CHUNK`] cells at a time, as a step needs them.
+    /// Called with the lock held, before a step that fills cells up to `cells`.
+    ///
+    /// Outputs: 0, or -3 when the system has no memory for them, which the
+    /// prelude raises as `kv.MEMORY`.
+    pub(super) fn cu_commit_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.cu.commit", Some(i64t.into()), &[i64t.into()], |f| {
+            let cx = f.cx;
+            let plan = cx.plan().clone();
+            let Some(sp) = plan.spill.clone() else {
+                f.ret(f.i64(0));
+                return;
+            };
+            let cells = f.param_int(0);
+            let committed = cx.infer_global("jade.cu.spill_cells", Slot::Word(0));
+            let need = f.sub(cells, f.i64(sp.cells));
+            let have = f.load_i64(committed);
+            f.if_(f.sle(need, have), |f| f.ret(f.i64(0)));
+            let most = plan.n_ctx - sp.cells;
+            let up = f.mul(
+                f.sdiv(f.add(need, f.i64(SPILL_CHUNK - 1)), f.i64(SPILL_CHUNK)),
+                f.i64(SPILL_CHUNK),
+            );
+            let target = f.select_int(f.slt(up, f.i64(most)), up, f.i64(most));
+            cx.cu_current(f);
+            let fd =
+                f.trunc(f.load_i64(cx.infer_global("jade.cu.spill_fd", Slot::Word(-1))), cx.i32t());
+            let region = &plan.regions[sp.region as usize];
+            let base = f.load_ptr(f.elem(cx.ptrt(), cx.infer_regions("base"), f.i64(sp.region)));
+            let fallocate = cx.ext(
+                "posix_fallocate",
+                cx.i32t().fn_type(&[cx.i32t().into(), i64t.into(), i64t.into()], false),
+            );
+            for (off, row) in &sp.tensors {
+                let at = f.add(f.i64(*off), f.mul(have, f.i64(*row)));
+                let len = f.mul(f.sub(target, have), f.i64(*row));
+                let rc = f.call_int(
+                    fallocate,
+                    &[fd.into(), f.add(at, f.i64(region.offset)).into(), len.into()],
+                );
+                f.if_(f.ne(rc, f.i32(0)), |f| f.ret(f.i64(-3)));
+                let r = cx.cu_call(
+                    f,
+                    "cuMemHostRegister_v2",
+                    &[f.at(base, at).into(), len.into(), f.i32(HOST_REGISTER_DEVICEMAP).into()],
+                );
+                f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(-3)));
+            }
+            f.store(committed, target);
+            f.ret(f.i64(0));
         })
     }
 
@@ -898,6 +1025,9 @@ impl<'ctx> Cx<'ctx> {
             input(f, p.v_cells, f.mul(n, f.i64(8)));
             input(f, p.mask, f.mul(n, f.i64(p.n_ctx * 2)));
             input(f, p.out_ids, f.i64(4));
+            for (a, n) in &p.rot {
+                input(f, *a, f.i64(n * n * 4));
+            }
             let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
             up(f, cells, f.at_c(stage, s.cells), f.i64(8));
 
@@ -953,6 +1083,28 @@ impl<'ctx> Cx<'ctx> {
                     f.store(f.at_c(params, word_at(abi::INTS + k)), word(f, 65 + k as i64));
                 }
                 f.store(f.at_c(params, word_at(abi::INTS + 6)), cells);
+                // A cache that spills: the record gives where its cells past the
+                // split are as a region and an offset, ints 1 and 2, and for V 3 and
+                // 4; the kernel takes them as addresses, ints 1 and 2.
+                let split = word(f, 65);
+                let writes = f.eq(word(f, 0), f.i64(7));
+                let attends = f.eq(word(f, 73), f.i64(threads::ATTENTION));
+                f.if_(f.and(f.sgt(split, f.i64(0)), f.or(writes, attends)), |f| {
+                    let addr = |f: &F<'_, 'ctx>, region: IntValue<'ctx>, off: IntValue<'ctx>| {
+                        let base = f.load_ptr(f.elem(ptr, cx.infer_regions("base"), region));
+                        f.add(f.b.build_ptr_to_int(base, i64t, "").expect("positioned"), off)
+                    };
+                    f.store(
+                        f.at_c(params, word_at(abi::INTS + 1)),
+                        addr(f, word(f, 66), word(f, 67)),
+                    );
+                    f.if_(attends, |f| {
+                        f.store(
+                            f.at_c(params, word_at(abi::INTS + 2)),
+                            addr(f, word(f, 68), word(f, 69)),
+                        );
+                    });
+                });
                 let ne = |f: &F<'_, 'ctx>, slot: usize, d: usize| {
                     f.load_i64(f.at_c(params, word_at(abi::tensor(slot) + d)))
                 };
@@ -1007,6 +1159,10 @@ impl<'ctx> Cx<'ctx> {
                             f.and(on16(f, ne(f, slot, 6)), on16(f, addr)),
                         ),
                     );
+                }
+                for i in [1usize, 2] {
+                    packed =
+                        f.and(packed, on16(f, f.load_i64(f.at_c(params, word_at(abi::INTS + i)))));
                 }
                 let fa_tc = f.and(fa_tile, packed);
                 f.if_(fa_tc, |f| {

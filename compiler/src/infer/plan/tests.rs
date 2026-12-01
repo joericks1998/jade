@@ -459,3 +459,33 @@ fn a_plain_cache_can_slide_in_place() {
     other.step.as_mut().unwrap().arch = "deepseek2".into();
     assert!(read_test(&other).unwrap().shift.is_none(), "nor does a compressed one");
 }
+
+/// On Apple's GPU the cache shifts in place on the CPU, over unified memory: a
+/// program that slides compiles the host shift, checked by LLVM's verifier.
+#[test]
+fn a_slide_on_apple_compiles_the_host_shift() {
+    let rope = json!({"op": "rope", "inputs": ["k_cur", "inp_pos"], "outputs": ["k_roped"],
+        "params": {"freq_base": 1000000.0, "freq_scale": 1.0, "attn_factor": 1.0, "ext_factor": 0.0, "n_dims": 4, "mode": 2}});
+    let extra = vec![
+        json!({"tensor": "cache_k_l0", "role": {"kind": "kv"}, "ggml_type": 1, "dims": [8, 16], "region": 1, "offset": 0}),
+        json!({"tensor": "cache_v_l0", "role": {"kind": "kv"}, "ggml_type": 1, "dims": [8, 16], "region": 1, "offset": 256}),
+        json!({"tensor": "k_cur", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 512}),
+        json!({"tensor": "k_roped", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 768}),
+    ];
+    let plan = read_test(&plan(json!([rope]), extra)).unwrap();
+    assert!(plan.shift.is_some());
+    let src = "use dovata::kv\n\
+               fn on_full(sig) {\n    kv.slide(4, sig.held / 2)\n    return kv.RESUME\n}\n\
+               kv.handle(kv.FULL, on_full)\nprompt p = \"hi\"\nprint(?p)\n";
+    let tokens = crate::frontend::lexer::tokenize(src).unwrap();
+    let program = crate::frontend::parser::parse(tokens).unwrap();
+    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
+    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
+    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
+    tree.stmts = crate::stdlib::dedupe(crate::infer::rewrite::inject(tree.stmts).unwrap());
+    let typed = crate::typechecker::infer::check_program(&tree).unwrap();
+    let mut mir = crate::mir::lower_program(&tree, &typed).unwrap();
+    mir.infer = Some(plan);
+    let ir = crate::codegen::ir(&mir).unwrap();
+    assert!(ir.contains("jade.infer.shift"), "the host shift is in the program");
+}

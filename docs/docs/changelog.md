@@ -4,6 +4,17 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.20
+
+*A KV cache larger than VRAM.* With dovata 3.2.7, on an NVIDIA GPU, weights keep VRAM first and the cache takes what they leave; its cells past that live in host memory, which the program commits and registers with the driver a thousand cells at a time as a conversation reaches them, and the GPU reads them over PCIe. When the machine has no memory left, the cache raises `kv.MEMORY`, and with no handler the dereference raises `ContextFull` with reason `"memory"`. `kv.slide` shifts a cache that spills in place too.
+
+- *A q8_0 or q4_0 cache on NVIDIA.* Rows are quantized block by block as they are written and read back by attention, after the Hadamard rotations llama.cpp applies first. Small models may need f16 or q8_0 keys: Qwen3 0.6B answers with q4_0 values but not q4_0 keys; Qwen3 14B answers with both.
+- *`kv.slide` shifts in place on a Mac too,* on the CPU, over the unified memory the cache is in.
+
+## dovata v3.2.7
+
+*`dovata add --vram SIZE` and `dovata plan --vram SIZE`* cap the VRAM a model may use on an NVIDIA GPU. The KV cache keeps the VRAM the weights leave and spills the rest to host memory, which dovata no longer commits up front; the plan's notes say where the split is.
+
 ## v2.0.19
 
 *`kv.slide` slides the cache in place on an NVIDIA GPU.* The kept cells move down and their keys turn back by the distance they moved, with the same `rope` kernel a step runs, so a reply carries on at once rather than reading the conversation again. It covers llama, Qwen2 and Qwen3 models with an f16, bf16 or f32 cache; elsewhere a slide reads what is left again, as before.

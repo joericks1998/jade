@@ -126,6 +126,10 @@ pub struct RegionOpen {
     /// `cuIpcOpenMemHandle`. Empty for host memory.
     pub device: String,
     pub handle: Vec<u8>,
+    /// Whether it holds only the KV cache an NVIDIA GPU spilled to host memory,
+    /// which the program commits and registers with the driver a piece at a
+    /// time, as a conversation reaches it, rather than all at once.
+    pub grows: bool,
 }
 
 /// Purpose: This struct holds what sliding the KV cache in place needs: each
@@ -146,6 +150,22 @@ pub struct KvShift {
     /// The K rope's dimensions and mode.
     pub n_dims: i64,
     pub mode: i64,
+    /// The cells of each cache tensor in VRAM when the cache spills, else 0.
+    pub split: i64,
+}
+
+/// Purpose: This struct holds the KV cache an NVIDIA GPU spilled to host memory:
+/// every cache tensor's cells past the first `cells` are in one host region,
+/// which the program commits and registers a piece at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvSpill {
+    /// The cells of each cache tensor in VRAM.
+    pub cells: i64,
+    /// The host region the rest are in.
+    pub region: i64,
+    /// Each cache tensor's spill: where it starts in the region, and the bytes
+    /// of one cell's row.
+    pub tensors: Vec<(i64, i64)>,
 }
 
 /// Purpose: This struct holds one layer's K and V cache, for [`KvShift`].
@@ -156,6 +176,10 @@ pub struct KvLayer {
     pub k_row: i64,
     pub v_row: i64,
     pub k_type: i64,
+    /// Where K's and V's cells past [`KvShift::split`] are, in host memory,
+    /// when the cache spills.
+    pub k_spill: Option<Addr>,
+    pub v_spill: Option<Addr>,
 }
 
 /// Purpose: This enum names the GPU a program runs its model on, read from
@@ -227,6 +251,12 @@ pub struct InferPlan {
     /// How to slide the KV cache in place, or `None` when this model's cache
     /// is not one a shift can move, and `kv.slide` reads the rest again.
     pub shift: Option<KvShift>,
+    /// The part of the KV cache spilled to host memory, or `None` when VRAM
+    /// holds it all.
+    pub spill: Option<KvSpill>,
+    /// A quantized cache's rotations, inputs the step fills with an n by n
+    /// Hadamard matrix: where each is, and n.
+    pub rot: Vec<(Addr, i64)>,
 }
 
 /// Purpose: This function gives a ggml type's block: how many values, and how
@@ -389,6 +419,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_nsec: f.modified_nsec,
                     device: String::new(),
                     handle: Vec::new(),
+                    grows: false,
                 }
             }
             Open::Shared { name } => RegionOpen {
@@ -402,6 +433,10 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 modified_nsec: 0,
                 device: String::new(),
                 handle: Vec::new(),
+                grows: r.writable
+                    && r.kind == dovata::target::RegionKind::Host
+                    && !r.holds.is_empty()
+                    && r.holds.iter().all(|h| matches!(h, dovata::host::Holds::KvCache)),
             },
             // VRAM dovata shares by IPC handle, which the program opens itself.
             Open::Vram { device, handle } => RegionOpen {
@@ -414,6 +449,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 modified_sec: 0,
                 modified_nsec: 0,
                 device: device.clone(),
+                grows: false,
                 handle: hex(handle).ok_or_else(|| {
                     format!(
                         "region {i} of {} carries no IPC handle dovata wrote; {again}",
@@ -525,6 +561,21 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         })
     };
 
+    // Where a cache tensor, or a view of one, has its cells past the split: the
+    // split, and the host region and byte offset of cell `split` in the view.
+    let spill_of = |name: &str| -> Option<(i64, i64, i64)> {
+        let e = entries.get(name)?;
+        let mut root = *e;
+        for _ in 0..entries.len() {
+            match &root.role {
+                Role::View { of, .. } => root = entries.get(of.as_str())?,
+                _ => break,
+            }
+        }
+        let sp = root.spill?;
+        let within = e.offset as i64 - root.offset as i64;
+        Some((sp.cells as i64, i64::from(sp.region), sp.offset as i64 + within))
+    };
     let mut ops = Vec::new();
     // Every rope's head width, heads, packed floats, dimensions and mode.
     let mut ropes: Vec<(i64, i64, [i64; 4], i64, i64)> = Vec::new();
@@ -657,15 +708,45 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                 }
                 for slot in [1, 2] {
                     let ty = rec[1 + slot * 12 + 10];
-                    if ![0, 1, 30].contains(&ty) {
+                    // NVIDIA's kernels also read a q8_0 or q4_0 cache.
+                    let quant = gpu == Gpu::Nvidia && [8, 2].contains(&ty);
+                    if ![0, 1, 30].contains(&ty) && !quant {
+                        let which = if gpu == Gpu::Nvidia {
+                            "the kernels read f32, f16, bf16, q8_0 or q4_0 caches only"
+                        } else {
+                            "the Metal kernels read f32, f16 or bf16 caches only"
+                        };
                         return Err(fail(format!(
-                            "its attention reads a KV cache of ggml type {ty}, and the Metal \
-                             kernels read f32, f16 or bf16 caches only; add the model to dovata \
-                             with an f16 cache, the default"
+                            "its attention reads a KV cache of ggml type {ty}, and {which}; add the \
+                             model to dovata with an f16 cache, the default"
                         )));
                     }
                 }
                 f[0] = p("scale") as f32;
+            }
+            _ => {}
+        }
+        // A cache that spills: the split, and where the cells past it are, which
+        // the step turns into addresses: ints 1 and 2 for the destination of a
+        // set_rows or for K, and 3 and 4 for V.
+        match kind {
+            "set_rows" => {
+                if let Some((c, r, o)) = spill_of(output) {
+                    ints[0] = c;
+                    ints[1] = r;
+                    ints[2] = o;
+                }
+            }
+            "flash_attn_ext" => {
+                if let (Some((c, kr, ko)), Some((_, vr, vo))) =
+                    (spill_of(inputs.get(1).unwrap_or(&"")), spill_of(inputs.get(2).unwrap_or(&"")))
+                {
+                    ints[0] = c;
+                    ints[1] = kr;
+                    ints[2] = ko;
+                    ints[3] = vr;
+                    ints[4] = vo;
+                }
             }
             _ => {}
         }
@@ -694,15 +775,69 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         ops.push(rec);
     }
-    let shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
+    let mut shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
+    let spill_addr =
+        |name: &str| spill_of(name).map(|(c, r, o)| (c, Addr { region: r, offset: o }));
+    if let Some(sh) = shift.as_mut() {
+        for (l, layer) in sh.layers.iter_mut().enumerate() {
+            let k = spill_addr(&format!("cache_k_l{l}"));
+            let v = spill_addr(&format!("cache_v_l{l}"));
+            if let (Some((c, ka)), Some((_, va))) = (k, v) {
+                sh.split = c;
+                layer.k_spill = Some(ka);
+                layer.v_spill = Some(va);
+            }
+        }
+    }
+    let mut spill: Option<KvSpill> = None;
+    let mut kv_names: Vec<&str> = plan
+        .entries
+        .iter()
+        .filter(|e| e.role == Role::Kv && e.spill.is_some())
+        .map(|e| e.tensor.as_str())
+        .collect();
+    kv_names.sort_unstable();
+    for name in kv_names {
+        let (c, r, o) = spill_of(name).expect("a spilled cache tensor");
+        let row = tensor(name)?.nb[1];
+        let s = spill.get_or_insert(KvSpill { cells: c, region: r, tensors: Vec::new() });
+        if s.cells != c || s.region != r {
+            return Err(fail(
+                "its KV cache spills to host memory unevenly, which a program does not run".into(),
+            ));
+        }
+        s.tensors.push((o, row));
+    }
 
     // The inputs a step fills. Anything else the layout names as an input,
     // such as the rotation a quantized cache takes, is not one this program
     // knows how to fill.
     let known =
         ["inp_tokens", "inp_pos", "inp_k_idxs", "inp_v_idxs", "attn_inp_kq_mask", "inp_out_ids"];
+    // A quantized cache's rotations, which NVIDIA's step fills: Hadamard
+    // matrices llama.cpp turns Q, K and V by before the cache, so a few large
+    // values do not take a whole block's range.
+    let mut rot = Vec::new();
+    for name in ["attn_inp_k_rot", "attn_inp_v_rot"] {
+        if let Some(e) = entries.get(name) {
+            let t = tensor(name)?;
+            let n = t.ne[0];
+            if gpu != Gpu::Nvidia
+                || t.ty != 0
+                || t.ne[1] != n
+                || n & (n - 1) != 0
+                || e.role != Role::Input
+            {
+                return Err(fail(format!(
+                    "its step takes the input {name}, the rotation a quantized KV cache takes, which \
+                     only a program on an NVIDIA GPU fills; add the model to dovata with an f16 cache"
+                )));
+            }
+            rot.push((t.addr, n));
+        }
+    }
     for (name, e) in &entries {
-        if e.role == Role::Input && !known.contains(name) {
+        if e.role == Role::Input && !known.contains(name) && !name.ends_with("_rot") {
             return Err(fail(format!(
                 "its step takes the input {name}, which a program does not fill yet; a quantized \
                  KV cache needs one, so add the model to dovata with an f16 cache"
@@ -759,6 +894,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         added: tok.added,
         split: tok.split,
         shift,
+        spill,
+        rot,
     })
 }
 
@@ -798,9 +935,17 @@ fn kv_shift(
         if ![0, 1, 30].contains(&k.ty) || k.ne[0] != first_k.ne[0] || k.ne[1] != v.ne[1] {
             return None;
         }
-        layers.push(KvLayer { k: k.addr, v: v.addr, k_row: k.nb[1], v_row: v.nb[1], k_type: k.ty });
+        layers.push(KvLayer {
+            k: k.addr,
+            v: v.addr,
+            k_row: k.nb[1],
+            v_row: v.nb[1],
+            k_type: k.ty,
+            k_spill: None,
+            v_spill: None,
+        });
     }
-    Some(KvShift { layers, head_dim, n_head_kv, floats, n_dims, mode })
+    Some(KvShift { layers, head_dim, n_head_kv, floats, n_dims, mode, split: 0 })
 }
 
 /// Purpose: This struct holds the tokenizer's tables, as the prelude reads them.

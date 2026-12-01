@@ -28,8 +28,9 @@ class Signal {
 
 // The cache cannot hold the conversation.
 let FULL = 0
-// The cache could not get memory to grow. Raised once the cache spills to RAM;
-// see phase 2 of the design.
+// The cache could not get memory to grow: on an NVIDIA GPU, the part of the
+// cache past what VRAM holds lives in host memory, which it takes as a
+// conversation reaches it, and the machine had none left.
 let MEMORY = 1
 
 // ── what a handler returns ──────────────────────────────────────────────────

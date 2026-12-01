@@ -215,7 +215,7 @@ impl<'ctx> Cx<'ctx> {
                     // Slide the cache in place: 1 when it moved, 0 when it could
                     // not, and the prelude reads the rest again instead.
                     f.if_(f.eq(op, f.i64(7)), |f| {
-                        let can = f.cx.plan().gpu == Gpu::Nvidia && f.cx.plan().shift.is_some();
+                        let can = f.cx.plan().shift.is_some();
                         let kept = f.load_i64(held);
                         let fits = f.and(
                             f.ne(f.load_i64(owner), f.i64(0)),
@@ -226,7 +226,11 @@ impl<'ctx> Cx<'ctx> {
                         );
                         if can {
                             f.if_(fits, |f| {
-                                f.call(f.cx.cu_shift_fn(), &[a.into(), b.into(), kept.into()]);
+                                let shift = match f.cx.plan().gpu {
+                                    Gpu::Nvidia => f.cx.cu_shift_fn(),
+                                    Gpu::Apple => f.cx.host_shift_fn(),
+                                };
+                                f.call(shift, &[a.into(), b.into(), kept.into()]);
                                 // The ids move with their cells, which are no longer
                                 // pure past the kept ones.
                                 f.for_range(a, f.sub(kept, b), |f, i, _| {
@@ -368,6 +372,33 @@ impl<'ctx> Cx<'ctx> {
         });
         let oi = self.gpu_input(f, p.out_ids);
         f.store(oi, f.trunc(f.sub(n, f.i64(1)), i32t));
+        // A quantized cache's rotations: an n by n Hadamard matrix, entry (i, j)
+        // the sign of the parity of i & j over the square root of n, built as
+        // llama.cpp builds it. The arena may reuse the bytes once a step is past
+        // its last read, so every step writes it again.
+        for (a, size) in &p.rot {
+            let name = format!("jade.infer.hadamard.{size}");
+            let g = self.module.get_global(&name).unwrap_or_else(|| {
+                let f32t = self.f32t();
+                let scale = 1.0 / (*size as f64).sqrt();
+                let vals: Vec<_> = (0..size * size)
+                    .map(|k| {
+                        let (i, j) = (k / size, k % size);
+                        let sign = if (i & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+                        f32t.const_float(sign * scale)
+                    })
+                    .collect();
+                let arr = f32t.const_array(&vals);
+                let g = self.module.add_global(arr.get_type(), None, &name);
+                g.set_initializer(&arr);
+                g.set_constant(true);
+                g.set_linkage(Linkage::Private);
+                g
+            });
+            let dst = self.gpu_input(f, *a);
+            f.b.build_memcpy(dst, 4, g.as_pointer_value(), 4, f.i64(size * size * 4))
+                .expect("positioned");
+        }
     }
 
     /// Purpose: This function returns the op table, a constant array of

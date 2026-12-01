@@ -166,6 +166,26 @@ pub struct AddressEntry {
     /// For scratch, inputs and outputs, the first and last op that touch it. Scratch
     /// entries may share bytes only when these ranges do not overlap.
     pub live: Option<(u32, u32)>,
+    /// For a KV cache tensor only part of which is in VRAM, where the rest is;
+    /// its `bytes` are then the part in its own region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill: Option<Spill>,
+}
+
+/// Purpose: This struct holds where a KV cache tensor's cells past the first
+/// `cells` are, when VRAM holds only those: on CUDA the cache takes the VRAM the
+/// weights leave, and the rest of it goes to host memory, which the GPU reads
+/// over PCIe. Cell `c` of the tensor is row `c` of its own region for `c <
+/// cells`, and row `c - cells` here after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spill {
+    /// The host region the later cells are in.
+    pub region: u16,
+    /// Where they start in it, in bytes: a multiple of the page size, so the
+    /// program can register them with the GPU's driver a piece at a time.
+    pub offset: u64,
+    /// How many cells the tensor's own region holds.
+    pub cells: u64,
 }
 
 /// Purpose: This struct holds which model a plan was made for.
@@ -405,7 +425,9 @@ pub fn place(
             Target::Cuda { vram_bytes, ram_bytes } => (vram_bytes, ram_bytes),
             _ => unreachable!("only CUDA copies weights"),
         };
-        let rest = cuda_state_bytes(others, align);
+        // With host memory, weights keep VRAM first and the KV cache takes what they
+        // leave; without, the cache must fit in VRAM beside them.
+        let rest = cuda_state_bytes(others, align, ram_bytes == 0);
         let mut host = Vec::new();
         if ram_bytes > 0 && packed(&ordered) + rest > vram_bytes {
             // The token embedding goes first when the output has its own weight: a step
@@ -453,10 +475,54 @@ pub fn place(
     let align = alloc_kind.alloc_align();
     let buffer_limit = max_buffer_bytes_of(target).unwrap_or(u64::MAX);
 
+    // On CUDA with host memory, the KV cache keeps the VRAM the weights leave: each
+    // cache tensor's first `vram_cells` cells, and its later ones in one host region.
+    let kv_cells = kv_split(&regions, others, target, align);
+    let mut spill_region: Option<u16> = None;
+    let page = 4096u64;
     // Persistent tensors, packed in layout order, which is layer order. On Apple a
     // region is one Metal buffer, so a new one starts when the next tensor would not fit.
     let mut current: Option<(u16, u64)> = None;
     for t in others.iter().filter(|t| t.role.persists()) {
+        if let (Some(vram_cells), Role::Kv) = (kv_cells, &t.role) {
+            let cells = *t.dims.last().unwrap_or(&1);
+            let row = t.bytes / cells.max(1);
+            let (id, at) = match current {
+                Some((id, used)) => (id, align_up(used, align)),
+                None => {
+                    let id = next_id(&regions)?;
+                    regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: 0, align });
+                    (id, 0)
+                }
+            };
+            let sid = match spill_region {
+                Some(sid) => sid,
+                None => {
+                    let sid = next_id(&regions)?;
+                    regions.push(Region { id: sid, kind: RegionKind::Host, backing: Backing::Alloc, bytes: 0, align: page });
+                    spill_region = Some(sid);
+                    sid
+                }
+            };
+            let sat = align_up(regions[usize::from(sid)].bytes, page);
+            regions[usize::from(sid)].bytes = sat + (cells - vram_cells) * row;
+            entries.push(AddressEntry {
+                tensor: t.name.clone(),
+                role: t.role.clone(),
+                region: id,
+                offset: at,
+                bytes: vram_cells * row,
+                align,
+                ggml_type: t.ggml_type,
+                dims: t.dims.clone(),
+                source: Source::None,
+                live: None,
+                spill: Some(Spill { region: sid, offset: sat, cells: vram_cells }),
+            });
+            regions[usize::from(id)].bytes = at + vram_cells * row;
+            current = Some((id, at + vram_cells * row));
+            continue;
+        }
         if t.bytes > buffer_limit {
             return Err(PlanError::TooLargeForBuffer { tensor: t.name.clone(), bytes: t.bytes, limit: buffer_limit });
         }
@@ -479,6 +545,7 @@ pub fn place(
             dims: t.dims.clone(),
             source: Source::None,
             live: None,
+            spill: None,
         });
         regions[usize::from(id)].bytes = at + t.bytes;
         current = Some((id, at + t.bytes));
@@ -510,6 +577,7 @@ pub fn place(
                 dims: t.dims.clone(),
                 source: Source::None,
                 live: Some((t.first, t.last)),
+                spill: None,
             });
         }
     }
@@ -536,6 +604,7 @@ pub fn place(
                         dims: t.dims.clone(),
                         source: Source::None,
                         live: base.live,
+                        spill: None,
                     };
                     entries.push(e);
                 }
@@ -585,12 +654,21 @@ pub fn place(
             if host > ram_bytes {
                 return Err(PlanError::DoesNotFit { need: host, have: ram_bytes, what: "host memory for the weights that do not fit in VRAM" });
             }
-            if host > 0 {
+            let spilled: u64 = entries.iter().filter(|e| e.role == Role::Weight && regions[usize::from(e.region)].kind == RegionKind::Host).map(|e| e.bytes).sum();
+            if spilled > 0 {
                 notes.push(format!(
                     "{} of weights do not fit in the {} of VRAM given and are in host memory; the GPU \
                      reads them over PCIe every step, which is slower than VRAM",
-                    gib(host),
+                    gib(spilled),
                     gib(vram_bytes)
+                ));
+            }
+            if let Some(sp) = entries.iter().find_map(|e| e.spill) {
+                notes.push(format!(
+                    "the KV cache holds {} tokens in VRAM and the rest in host memory, which takes \
+                     memory as a conversation reaches it; past {} tokens the GPU reads cache cells \
+                     over PCIe, which is slower",
+                    sp.cells, sp.cells
                 ));
             }
         }
@@ -633,14 +711,19 @@ pub fn place(
 /// Inputs:
 /// - `others`: the layout's non-weight tensors.
 /// - `align`: the alignment of each tensor's offset.
+/// - `kv`: count the KV cache; leave it out to give what the rest takes.
 ///
 /// Outputs: the bytes.
 fn cuda_state_bytes(
     others: &[PlanTensor],
     align: u64,
+    kv: bool,
 ) -> u64
 {
-    let persistent = others.iter().filter(|t| t.role.persists()).fold(0u64, |at, t| align_up(at, align) + t.bytes);
+    let persistent = others
+        .iter()
+        .filter(|t| t.role.persists() && (kv || t.role != Role::Kv))
+        .fold(0u64, |at, t| align_up(at, align) + t.bytes);
     let requests: Vec<arena::Request> = others
         .iter()
         .filter(|t| t.role.per_step())
@@ -648,6 +731,50 @@ fn cuda_state_bytes(
         .collect();
     let scratch = if requests.is_empty() { 0 } else { arena::assign(&requests).size };
     persistent + scratch
+}
+
+/// Purpose: This function works out how many cells of each KV cache tensor VRAM holds
+/// on CUDA, when the cache does not fit beside the weights there and host memory can
+/// take the rest: the VRAM the weights, the other persistent tensors and the scratch
+/// leave, shared out a row of every cache tensor at a time.
+///
+/// Inputs:
+/// - `regions`: the regions so far, the weights'.
+/// - `others`: the layout's non-weight tensors.
+/// - `target`: the machine.
+/// - `align`: the alignment of each tensor's offset in VRAM.
+///
+/// Outputs: the cells VRAM holds of every cache tensor, or `None` when the whole cache
+/// goes in VRAM: it fits, the target is not CUDA or gives no host memory, or the cache
+/// tensors do not all have the same cells.
+fn kv_split(
+    regions: &[Region],
+    others: &[PlanTensor],
+    target: &Target,
+    align: u64,
+) -> Option<u64>
+{
+    let Target::Cuda { vram_bytes, ram_bytes } = *target else { return None };
+    if ram_bytes == 0 {
+        return None;
+    }
+    let kv: Vec<&PlanTensor> = others.iter().filter(|t| t.role == Role::Kv).collect();
+    let cells = *kv.first()?.dims.last()?;
+    if cells == 0 || kv.iter().any(|t| t.dims.last() != Some(&cells) || t.bytes % cells != 0) {
+        return None;
+    }
+    let weights: u64 = regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum();
+    let room = vram_bytes.saturating_sub(weights + cuda_state_bytes(others, align, false));
+    let packed = |n: u64| kv.iter().fold(0u64, |at, t| align_up(at, align) + n * (t.bytes / cells));
+    if packed(cells) <= room {
+        return None;
+    }
+    let per_cell: u64 = kv.iter().map(|t| t.bytes / cells).sum();
+    let mut n = (room / per_cell.max(1)).min(cells);
+    while n > 0 && packed(n) > room {
+        n -= 1;
+    }
+    Some(n)
 }
 
 /// Purpose: This function returns the largest single GPU buffer a target allows.
@@ -726,6 +853,7 @@ fn weight_entry(
         dims: t.info.dims.clone(),
         source: Source::File { part: t.part, file_offset: t.file_offset },
         live: None,
+        spill: None,
     }
 }
 
@@ -805,8 +933,27 @@ impl Plan {
             if e.offset % e.align != 0 {
                 return Err(format!("{} at {} is not aligned to {}", e.tensor, e.offset, e.align));
             }
-            if e.offset + e.bytes > r.bytes {
+            // A view of a cache tensor that spills spans both of its parts.
+            let mut root = e;
+            for _ in 0..self.entries.len() {
+                match &root.role {
+                    Role::View { of, .. } => match self.entry(of) {
+                        Some(b) => root = b,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            if e.offset + e.bytes > r.bytes && root.spill.is_none() {
                 return Err(format!("{} ends at {} past region {} of {} bytes", e.tensor, e.offset + e.bytes, r.id, r.bytes));
+            }
+            if let Some(sp) = e.spill {
+                let cells = e.dims.last().copied().unwrap_or(1);
+                let row = e.bytes / sp.cells.max(1);
+                let sr = self.regions.get(usize::from(sp.region)).ok_or_else(|| format!("{} spills to region {}", e.tensor, sp.region))?;
+                if e.role != Role::Kv || sp.cells >= cells || sp.offset + (cells - sp.cells) * row > sr.bytes || sr.kind != RegionKind::Host {
+                    return Err(format!("{} spills past host region {}", e.tensor, sp.region));
+                }
             }
             if let (Backing::File { part, file_start }, Source::File { part: sp, file_offset }) = (r.backing, e.source) {
                 if part != sp || file_start + e.offset != file_offset {
@@ -946,8 +1093,9 @@ mod tests {
     {
         vec![
             t("inp_tokens", Role::Input, 64, 0, 1),
-            t("cache_k_l0", Role::Kv, 4096, 0, 0),
-            t("cache_v_l0", Role::Kv, 4096, 0, 0),
+            // Sixteen cells of 64 f32 values each, as a cache is laid out.
+            PlanTensor { dims: vec![64, 16], ..t("cache_k_l0", Role::Kv, 4096, 0, 0) },
+            PlanTensor { dims: vec![64, 16], ..t("cache_v_l0", Role::Kv, 4096, 0, 0) },
             t("x0", Role::Scratch, 1024, 1, 2),
             t("x1", Role::Scratch, 1024, 3, 4),
             t("logits", Role::Output, 512, 4, 5),
@@ -1017,7 +1165,8 @@ mod tests {
     #[test]
     fn cuda_puts_the_weights_that_do_not_fit_in_host_memory()
     {
-        // Four weights of 4 KiB; the KV cache and scratch take 8 KiB + 2 KiB of VRAM.
+        // Four weights of 4 KiB; the KV cache, two tensors of 16 cells of 256 bytes,
+        // and scratch take 8 KiB + 2 KiB of VRAM.
         let m = model(4, 1024);
         let all = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
         assert!(all.regions.iter().all(|r| r.kind == RegionKind::Vram), "a model that fits stays in VRAM");
@@ -1025,20 +1174,37 @@ mod tests {
         let bare = place(&m, &others(), &Target::cuda(1 << 30, 0)).unwrap();
         assert_eq!((&all.regions, &all.entries), (&bare.regions, &bare.entries), "host memory changes nothing when unused");
 
-        let vram = 8192 + 2048 + 2 * 4096;
+        // Weights keep VRAM first; what is too little for the cache takes part of it.
+        let vram = 4 * 4096 + 2048 + 2 * 6 * 256;
         let p = place(&m, &others(), &Target::cuda(vram, 1 << 30)).unwrap();
-        let kind = |w: &str| p.regions[usize::from(p.entry(w).unwrap().region)].kind;
-        assert_eq!([kind("w000"), kind("w001"), kind("w002"), kind("w003")], [RegionKind::Vram, RegionKind::Vram, RegionKind::Host, RegionKind::Host]);
-        assert_eq!(p.totals.allocated["host"], 4096 + 4096);
+        let kind = |e: &AddressEntry| p.regions[usize::from(e.region)].kind;
+        assert!(p.entries.iter().filter(|e| e.role == Role::Weight).all(|e| kind(e) == RegionKind::Vram), "every weight is in VRAM");
+        let k = p.entry("cache_k_l0").unwrap();
+        let sp = k.spill.expect("the cache spills");
+        assert!((1..16).contains(&sp.cells) && k.bytes == sp.cells * 256, "part of its sixteen cells in VRAM: {sp:?}");
+        let used = p.totals.allocated["vram"];
+        assert!(used <= vram && vram - used < 2 * 256, "as many cells as fit: {used} of {vram}");
+        assert_eq!(p.regions[usize::from(sp.region)].kind, RegionKind::Host);
+        assert_eq!(sp.offset % 4096, 0, "each spill starts on a page");
+        let v = p.entry("cache_v_l0").unwrap().spill.unwrap();
+        assert_eq!(v.region, sp.region);
+        assert!(v.offset >= sp.offset + (16 - sp.cells) * 256 && v.offset % 4096 == 0);
         assert!(p.totals.allocated["vram"] <= vram);
-        assert!(p.entries.iter().filter(|e| e.role != Role::Weight).all(|e| p.regions[usize::from(e.region)].kind == RegionKind::Vram), "state stays in VRAM");
-        assert!(p.notes[0].contains("host memory"), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains(&format!("holds {} tokens in VRAM", sp.cells))), "{:?}", p.notes);
+        assert!(p.entries.iter().filter(|e| matches!(e.role, Role::Input | Role::Scratch | Role::Output)).all(|e| kind(e) == RegionKind::Vram), "scratch stays in VRAM");
+        p.check(&m).unwrap();
+
+        // Weights that do not fit go to host memory too, and the cache gets only what
+        // VRAM has left past them and the scratch.
+        let tight = 2 * 4096 + 2048;
+        let p = place(&m, &others(), &Target::cuda(tight, 1 << 30)).unwrap();
+        let host_weights = p.entries.iter().filter(|e| e.role == Role::Weight && p.regions[usize::from(e.region)].kind == RegionKind::Host).count();
+        assert_eq!(host_weights, 2);
+        assert!(p.entry("cache_k_l0").unwrap().spill.unwrap().cells <= 1);
         p.check(&m).unwrap();
 
         let short = place(&m, &others(), &Target::cuda(vram, 4096)).unwrap_err();
         assert!(matches!(short, PlanError::DoesNotFit { .. }), "{short:?}");
-        let tiny = place(&m, &others(), &Target::cuda(4096, 1 << 30)).unwrap_err();
-        assert!(matches!(tiny, PlanError::DoesNotFitVram { .. }) && tiny.to_string().contains("KV cache"), "{tiny}");
     }
 
     #[test]

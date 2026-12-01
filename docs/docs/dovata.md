@@ -16,6 +16,10 @@ A model reads a conversation, the prompt and then the reply it writes, through i
 
 When a conversation needs more cells than the cache has, inference stops at once, wherever it is: before a prompt that does not fit runs, or in the middle of a reply. What happens next is the program's decision. `dovata::kv` works the way Unix signals do in C: the cache raises a signal, and a handler the program installed, as `signal(2)` installs one, says what happens next.
 
+### Where the cache lives
+
+On an NVIDIA GPU, weights keep VRAM first and the KV cache takes what they leave. When that is not the whole cache, the cells past it go to host memory, which the cache takes a thousand cells at a time as a conversation reaches it, and the GPU reads them over PCIe, which is slower; `dovata plan` notes where the split is. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
+
 ### What a prompt reads again, and what stays
 
 The cache keeps the token ids it holds. A dereference whose prompt starts with ids the cache already holds keeps those cells and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn.
@@ -75,7 +79,7 @@ A handler that returns `kv.RESUME` without making room, such as one that calls n
 |------|-------------|
 | `kv.handle(signal, handler)` | Install `handler` for `signal`, replacing the one before |
 | `kv.FULL` | The signal raised when the cache cannot hold the conversation |
-| `kv.MEMORY` | The signal raised when the cache cannot get memory to grow. Reserved: it is raised once the cache can spill to RAM |
+| `kv.MEMORY` | The signal raised when the cache cannot get memory to grow: on an NVIDIA GPU, the cells past what VRAM holds live in host memory, which the cache takes as a conversation reaches it, and the machine had none left. With no handler, `ContextFull` with reason `"memory"` |
 | `kv.RESUME`, `kv.STOP` | What a handler returns |
 | `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, or after the pinned tokens when there are more, so the rest fits. Returns `drop` |
 | `kv.held()` | The tokens the cache holds now |
