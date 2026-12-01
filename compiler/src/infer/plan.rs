@@ -274,6 +274,13 @@ pub struct InferPlan {
     /// through a table of their addresses, slot or host memory, by expert id: int 1 of
     /// its record is the table's first place, plus one.
     pub expert_tensors: Vec<ExpertTensor>,
+    /// The second instance of the model on: for each, the regions it uses in place of
+    /// instance 0's, as (instance 0's, its own). A program claims an instance when it
+    /// maps the model and maps its regions in place of instance 0's; empty for one.
+    pub instances: Vec<Vec<(i64, i64)>>,
+    /// The model's directory in dovata's run directory, where each instance's lock and
+    /// claim files are: the parent of `clients`.
+    pub lock_dir: String,
 }
 
 /// Purpose: This struct holds one MoE expert tensor whose experts the program keeps in
@@ -559,6 +566,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         .map(|d| d.join("model"))
         .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
         .ok_or_else(|| fail(format!("{} is not a path a program can carry", clients.display())))?;
+    let lock_dir = clients
+        .parent()
+        .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
+        .unwrap_or_default();
     let clients = clients
         .to_str()
         .filter(|t| !t.contains('\0'))
@@ -1010,6 +1021,12 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         rot,
         expert_picks: (picked.len() as i64, n_expert),
         expert_tensors,
+        instances: plan
+            .instances
+            .iter()
+            .map(|i| i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect())
+            .collect(),
+        lock_dir,
     })
 }
 

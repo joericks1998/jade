@@ -14,11 +14,12 @@ sidebar_label: Changelog
 - *Weights are repacked as dovata loads them.* q4_K and q6_K rows are rearranged, losslessly, so the GPU reads each 32 weights' quants as one aligned run rather than many small pieces, and the prompt kernels copy each tile's raw rows into shared memory together. Qwen3 14B writes a reply at 16.1 ms a token rather than 18.9, and reads a 7,920-token prompt in 8.0 s rather than 11.8; an expert in RAM is read 8 to 10 times faster by a prompt.
 - *A norm takes a block for every row,* rather than one warp walking a row a load at a time, and takes in the residual add before it and the multiply by its weight after it: a layer launches 17 kernels rather than 23.
 - *dovata turns on huge pages for the RAM it holds models in,* which a GPU reads with far fewer address lookups: `dovata start` turns them on when it may, `sudo dovata setup huge-pages` keeps them on, and the install script runs it on Linux. A Linux built without transparent huge pages keeps 4 KB pages, and `dovata machine info` says so.
+- *Programs on the same model no longer corrupt each other's answers.* They shared one KV cache while each kept its own record of what it held, so a second program could answer from the first one's cells. Now they take turns on it, and a program whose cache another used since reads its conversation again. `dovata add --instances N` gives each of N programs a cache and scratch of its own, the weights held once.
 - *A MoE model's plan reads.* The router's `clamp`, whose upper bound is infinite, was written to the plan as `null`, which the compiler could not read back.
 
 ## dovata v3.3.0
 
-*`dovata add --offload-experts P` and `--expert-order FILE`*, and `dovata plan` too, offload a MoE model's experts to RAM, as above. dovata repacks q4_K and q6_K weights for NVIDIA's kernels as it loads them, and `dovata check` compares them with the file repacked. *`dovata setup huge-pages`* turns on transparent huge pages now and at every boot.
+*`dovata add --offload-experts P` and `--expert-order FILE`*, and `dovata plan` too, offload a MoE model's experts to RAM, as above. *`--instances N`* holds a model for N programs at once, each with a KV cache of its own. dovata repacks q4_K and q6_K weights for NVIDIA's kernels as it loads them, and `dovata check` compares them with the file repacked. *`dovata setup huge-pages`* turns on transparent huge pages now and at every boot.
 
 ## v2.0.21
 

@@ -21,6 +21,10 @@ When a conversation needs more cells than the cache has, inference stops at once
 
 On an NVIDIA GPU, weights keep VRAM first and the KV cache takes what they leave. When that is not the whole cache, the cells past it go to host memory, which the cache takes a thousand cells at a time as a conversation reaches it, and the GPU reads them over PCIe, which is slower; `dovata plan` notes where the split is. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
 
+### More than one program at once
+
+Several programs may run models at once: each gets its own CUDA context, and the GPU takes turns between them. Each model dovata holds has its own memory, so programs on different models never meet. Programs on the same model share its weights, and by default one KV cache: they take turns on it, a step at a time, and a program whose cache another program used since reads its conversation again, so each gets the answers it would alone. To let programs on one model run side by side, each with a cache of its own, add it with `dovata add <model> --instances N`: the weights are held once and each instance gets a KV cache and scratch of its own, the VRAM the weights leave split among the caches. A program claims a free instance when it starts and keeps it until it exits; more programs than instances share them. An extra instance costs its cache, about 2.5 GiB for Qwen3 14B at 16,384 tokens in f16, and the program's own CUDA context, about half a gigabyte.
+
 ### What a prompt reads again, and what stays
 
 The cache keeps the token ids it holds. A dereference whose prompt starts with ids the cache already holds keeps those cells and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn.

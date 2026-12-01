@@ -85,6 +85,15 @@ pub struct Spec {
     /// The model's `expert_order` asset: each layer's experts, most picked first.
     #[serde(default)]
     pub expert_order: Option<PathBuf>,
+    /// How many programs may run the model at once, each with a KV cache of its own.
+    #[serde(default = "one")]
+    pub instances: u32,
+}
+
+/// Purpose: This function gives 1, a spec's instances when it names none.
+fn one() -> u32
+{
+    1
 }
 
 /// Purpose: This struct holds the options for starting the dovata process from code.
@@ -129,6 +138,9 @@ pub struct AddOptions {
     /// The model's `expert_order` asset, each layer's experts most picked first, which
     /// the program starts from; `None` starts from id order.
     pub expert_order: Option<PathBuf>,
+    /// How many programs may run the model at once, each with a KV cache, a spilled
+    /// cache and a scratch arena of its own; the weights are shared. 1 by default.
+    pub instances: u32,
 }
 
 impl Default for AddOptions {
@@ -152,6 +164,7 @@ impl Default for AddOptions {
             vram: None,
             offload_experts: 0.0,
             expert_order: None,
+            instances: 1,
         }
     }
 }
@@ -1117,7 +1130,7 @@ pub fn spec(
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
     let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order })
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, instances: opts.instances.max(1) })
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1283,6 +1296,8 @@ pub fn holds(
     if plan.regions.get(usize::from(region)).is_some_and(|r| matches!(r.backing, Backing::File { .. })) {
         return vec![Holds::Weights];
     }
+    // Another instance's copy of a region holds what instance 0's does.
+    let region = plan.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == region).map_or(region, |(of, _)| *of);
     let mut out = Vec::new();
     for e in plan.entries.iter().filter(|e| e.region == region || e.spill.is_some_and(|s| s.region == region)) {
         let h = match e.role {
@@ -1441,6 +1456,7 @@ mod pure_tests {
             vram: None,
             offload_experts: 0.25,
             expert_order: Some(PathBuf::from("/m/order.json")),
+            instances: 2,
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

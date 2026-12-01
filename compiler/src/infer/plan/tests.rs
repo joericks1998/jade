@@ -674,3 +674,21 @@ fn a_repacked_q6k_row_takes_its_padded_bytes() {
     assert_eq!(super::row_bytes(14, 768), None, "q6_K's rows are whole blocks");
     assert_eq!(super::block(1014), Some((256, 210)));
 }
+
+#[test]
+fn a_plan_with_instances_names_each_ones_regions_and_the_lock_directory() {
+    let mut p = plan(json!([]), Vec::new());
+    p.regions.push(p.regions[1].clone());
+    p.regions[2].id = 2;
+    p.instances = vec![dovata::memplan::InstanceRegions { regions: vec![(1, 2)] }];
+    let mut h = held();
+    let mut copy = h.regions[1].clone();
+    copy.id = 2;
+    copy.open = Open::Shared { name: "/dovata.0123456789abcdef.2".into() };
+    h.regions.push(copy);
+    let r = read(&h, &p, Path::new("/run/models/m/clients")).unwrap();
+    assert_eq!(r.instances, vec![vec![(1, 2)]], "the second instance uses region 2 for region 1");
+    assert_eq!(r.lock_dir, "/run/models/m");
+    let one = read_test(&plan(json!([]), Vec::new())).unwrap();
+    assert!(one.instances.is_empty());
+}

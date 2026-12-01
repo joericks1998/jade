@@ -812,12 +812,14 @@ fn plan(
         if let Some(cap) = spec.vram {
             *vram_bytes = (*vram_bytes).min(cap);
         }
+        // Room for each instance's program: its CUDA context, kernels and buffers.
         if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
-            *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE));
+            *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE * u64::from(spec.instances.max(1))));
         }
     }
     let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;
-    let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), experts.as_ref()).map_err(|e| bad(&e))?;
+    let placement = crate::memplan::Placement { experts, instances: spec.instances.max(1) };
+    let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), &placement).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
         name: meta.name().map(str::to_owned),

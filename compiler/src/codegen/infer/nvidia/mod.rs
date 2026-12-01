@@ -396,23 +396,46 @@ impl<'ctx> Cx<'ctx> {
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
 
+            // The instance of the model this program runs: its KV cache, spilled
+            // cells and scratch are mapped where instance 0's would be.
+            let inst = cx.infer_claim_instance(f);
+            let copies: Vec<i64> = plan.instances.iter().flatten().map(|(_, c)| *c).collect();
+
             // Every region, by the handle dovata made for it, or by the name
             // of its shared memory.
             let dptr = f.var(f.i64(0));
-            for (id, r) in plan.regions.iter().enumerate() {
+            let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
                 if r.handle.is_empty() {
                     cx.cu_map_host(f, id, r);
-                    continue;
+                    return;
                 }
-                let handle = cx.cu_handle(id, &r.handle);
+                let handle = cx.cu_handle(which, &r.handle);
                 cx.cu_check(
                     f,
                     "cuIpcOpenMemHandle_v2",
                     &[dptr.into(), handle.into(), f.i32(LAZY_ENABLE_PEER_ACCESS).into()],
-                    &format!("the VRAM of {model}'s region {id} could not be opened; add the model to dovata again: "),
+                    &format!("the VRAM of {model}'s region {which} could not be opened; add the model to dovata again: "),
                 );
                 let p = f.b.build_int_to_ptr(f.load_i64(dptr), ptr, "").expect("positioned");
                 f.store(f.elem(ptr, cx.infer_regions("base"), f.i64(id as i64)), p);
+            };
+            for (id, r) in plan.regions.iter().enumerate() {
+                if copies.contains(&(id as i64)) {
+                    continue;
+                }
+                let shared = !plan.instances.iter().flatten().any(|(of, _)| *of == id as i64);
+                if shared {
+                    map_one(f, id, r, id);
+                    continue;
+                }
+                f.if_(f.eq(inst, f.i64(0)), |f| map_one(f, id, r, id));
+                // Another instance maps its own copy in this one's place.
+                for (n, pairs) in plan.instances.iter().enumerate() {
+                    if let Some((_, copy)) = pairs.iter().find(|(of, _)| *of == id as i64) {
+                        let c = *copy as usize;
+                        f.if_(f.eq(inst, f.i64(n as i64 + 1)), |f| map_one(f, id, &plan.regions[c], c));
+                    }
+                }
             }
             let _ = i64t;
             f.store(mapped, f.i64(1));
