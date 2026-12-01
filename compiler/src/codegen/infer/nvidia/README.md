@@ -49,9 +49,12 @@ And at long context, where a token's attention reads the whole cache, Qwen3 0.6B
 
 | cache in use | `k_flash_attn` | split |
 |---|---|---|
-| ~600 cells | 5.7 ms | 4.0 ms |
-| ~6,000 cells | 23.4 ms | 5.2 ms |
-| ~18,000 cells | 67.3 ms | 8.0 ms |
+| 720 cells | 5.7 ms | 4.0 ms |
+| 7,920 cells | 23.1 ms | 5.2 ms |
+| 25,920 cells | 67.5 ms | 8.0 ms |
+| 39,420 cells | 101 ms | 10.1 ms |
+
+Qwen3 14B, whose 8.4 GiB of weights bound a token at some 9 ms, goes from 36.5 to 34.9 ms at 720 cells and from 172 to 50.9 at 39,420.
 
 At 18,432 cells, one layer's attention takes 1.79 ms with `k_flash_attn`, 16 blocks of 512 threads, and 0.12 ms split, 512 blocks of 128 and the merge: some 650 GB/s of the card's 936. Qwen3 14B's heads, five query heads to a KV head, take 0.20 ms (`time_one_token_attention`).
 
