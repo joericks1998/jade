@@ -62,6 +62,7 @@ const DRIVER: &[&str] = &[
     "cuMemHostRegister_v2",
     "cuMemHostGetDevicePointer_v2",
     "cuMemcpyDtoDAsync_v2",
+    "cuMemsetD32_v2",
 ];
 
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
@@ -207,6 +208,7 @@ impl<'ctx> Cx<'ctx> {
             }
             "cuGetErrorString" => vec![i32t.into(), ptr.into()],
             "cuMemAlloc_v2" => vec![ptr.into(), i64t.into()],
+            "cuMemsetD32_v2" => vec![i64t.into(), i32t.into(), i64t.into()],
             "cuStreamCreate" => vec![ptr.into(), i32t.into()],
             "cuStreamSynchronize" => vec![ptr.into()],
             "cuMemcpyHtoDAsync_v2" => vec![i64t.into(), ptr.into(), i64t.into(), ptr.into()],
@@ -720,9 +722,97 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's state could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.cells", Slot::Word(0)), f.load_i64(cells));
+            // A mixture of experts' pick counts, from zero.
+            let (layers, experts) = cx.plan().expert_picks;
+            let n = (layers * experts).max(1);
+            let picks = f.var(f.i64(0));
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[picks.into(), f.i64(n * 4).into()],
+                "VRAM for the experts' pick counts could not be allocated: ",
+            );
+            cx.cu_check(
+                f,
+                "cuMemsetD32_v2",
+                &[f.load_i64(picks).into(), f.i32(0).into(), f.i64(n).into()],
+                "the experts' pick counts could not be cleared: ",
+            );
+            f.store(cx.infer_global("jade.cu.picks", Slot::Word(0)), f.load_i64(picks));
+            // Where every expert of each split expert tensor is, as device addresses,
+            // worked out from the plan's regions and offsets once and copied up.
+            let addrs = &cx.plan().expert_addrs;
+            if !addrs.is_empty() {
+                let n = addrs.len() as i64;
+                let pairs: Vec<_> = addrs
+                    .iter()
+                    .flat_map(|a| [a.region, a.offset])
+                    .map(|w| cx.i64t().const_int(w as u64, true))
+                    .collect();
+                let arr = cx.i64t().const_array(&pairs);
+                let g = cx.module.add_global(arr.get_type(), None, "jade.cu.expert_addrs.plan");
+                g.set_initializer(&arr);
+                g.set_constant(true);
+                g.set_linkage(Linkage::Private);
+                // On the heap: a big model's tables are some 150 KB.
+                let host = f.call_ptr(cx.libc("malloc"), &[f.i64(n * 8).into()]);
+                f.for_range(f.i64(0), f.i64(n), |f, i, _| {
+                    let region =
+                        f.load_i64(f.elem(cx.i64t(), g.as_pointer_value(), f.mul(i, f.i64(2))));
+                    let off = f.load_i64(f.elem(
+                        cx.i64t(),
+                        g.as_pointer_value(),
+                        f.add(f.mul(i, f.i64(2)), f.i64(1)),
+                    ));
+                    let base = f.load_ptr(f.elem(cx.ptrt(), cx.infer_regions("base"), region));
+                    let b = f.b.build_ptr_to_int(base, cx.i64t(), "").expect("positioned");
+                    f.store(f.elem(cx.i64t(), host, i), f.add(b, off));
+                });
+                let table = f.var(f.i64(0));
+                cx.cu_check(
+                    f,
+                    "cuMemAlloc_v2",
+                    &[table.into(), f.i64(n * 8).into()],
+                    "VRAM for where the experts are could not be allocated: ",
+                );
+                cx.cu_check(
+                    f,
+                    "cuMemcpyHtoD_v2",
+                    &[f.load_i64(table).into(), host.into(), f.i64(n * 8).into()],
+                    "where the experts are could not be copied to the GPU: ",
+                );
+                f.call(cx.libc("free"), &[host.into()]);
+                f.store(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)), f.load_i64(table));
+            }
             f.store(cx.infer_ready(), f.i64(1));
             f.ret_void();
         })
+    }
+
+    /// Purpose: This function copies the experts' pick counts from VRAM to
+    /// `host`, `layers * experts` i32 values, for `dovata::experts`. Called
+    /// with the lock held; copies nothing before the model is set up, and
+    /// gives whether it copied.
+    pub(super) fn cu_read_picks(
+        &self,
+        f: &F<'_, 'ctx>,
+        host: PointerValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let (layers, experts) = self.plan().expert_picks;
+        let ready = f.ne(f.load_i64(self.infer_ready()), f.i64(0));
+        let done = f.var(f.i64(0));
+        f.if_(f.and(ready, f.bool(layers * experts > 0)), |f| {
+            self.cu_current(f);
+            let picks = f.load_i64(self.infer_global("jade.cu.picks", Slot::Word(0)));
+            self.cu_check(
+                f,
+                "cuMemcpyDtoH_v2",
+                &[host.into(), picks.into(), f.i64(layers * experts * 4).into()],
+                "the experts' pick counts could not be read from the GPU: ",
+            );
+            f.store(done, f.i64(1));
+        });
+        f.load_i64(done)
     }
 
     /// Purpose: This function returns `jade.cu.shift(keep, drop, held)`: it
@@ -1123,6 +1213,23 @@ impl<'ctx> Cx<'ctx> {
                     f.store(f.at_c(params, word_at(abi::INTS + k)), word(f, 65 + k as i64));
                 }
                 f.store(f.at_c(params, word_at(abi::INTS + 6)), cells);
+                // A layer's first mul_mat_id counts its picks: int 0 is where
+                // its layer's row of counts is, from the plan's place in the
+                // table plus one.
+                // A mul_mat_id over experts split between VRAM and host memory
+                // finds them through its table: int 1 is where the table starts.
+                let table = word(f, 66);
+                f.if_(f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(table, f.i64(0))), |f| {
+                    let all = f.load_i64(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)));
+                    let at = f.add(all, f.mul(f.sub(table, f.i64(1)), f.i64(8)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 1)), at);
+                });
+                let row = word(f, 65);
+                f.if_(f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(row, f.i64(0))), |f| {
+                    let picks = f.load_i64(cx.infer_global("jade.cu.picks", Slot::Word(0)));
+                    let at = f.add(picks, f.mul(f.sub(row, f.i64(1)), f.i64(4)));
+                    f.store(f.at_c(params, word_at(abi::INTS)), at);
+                });
                 // A cache that spills: the record gives where its cells past the
                 // split are as a region and an offset, ints 1 and 2, and for V 3 and
                 // 4; the kernel takes them as addresses, ints 1 and 2.

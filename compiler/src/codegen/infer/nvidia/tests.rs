@@ -374,6 +374,13 @@ thread_local! {
     /// A source the next `run` gives back instead of the destination, by its
     /// slot, for a kernel that writes one, as a fused norm does its sum.
     static READ_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// An `EXTRA` buffer the next `run` gives back instead of the destination,
+    /// by the int it went as, for a kernel that writes one, as an expert
+    /// matmul does its pick counts.
+    static READ_INT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Byte offsets into src0 the next `run` turns into a table of device addresses
+    /// and passes as int 1, as the step passes a split expert tensor's table.
+    static EXPERT_TABLE: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Purpose: This function runs one kernel on the GPU and gives back the
@@ -422,12 +429,24 @@ fn run(
         }
         words[abi::INTS..abi::INTS + 6].copy_from_slice(&ints);
         // Buffers a test hands over as ints, such as a spilled cache's cells.
+        let mut extras = Vec::new();
+        let table = EXPERT_TABLE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        if !table.is_empty() {
+            let addrs: Vec<u8> =
+                table.iter().flat_map(|off| (words[0] + off).to_le_bytes()).collect();
+            let mut p = 0u64;
+            assert_eq!((gpu.alloc)(&mut p, addrs.len()), 0);
+            assert_eq!((gpu.htod)(p, addrs.as_ptr(), addrs.len()), 0);
+            bufs.push(p);
+            words[abi::INTS + 1] = p as i64;
+        }
         for (i, t) in EXTRA.with(|e| std::mem::take(&mut *e.borrow_mut())) {
             let mut p = 0u64;
             assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
             assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
             bufs.push(p);
             words[abi::INTS + i] = p as i64;
+            extras.push((i, p, t));
         }
         let mut at = 0u64;
         assert_eq!((gpu.alloc)(&mut at, 8), 0);
@@ -533,6 +552,15 @@ fn run(
                 "{kernel}: {:.3} ms a launch, {blocks} blocks of {width}",
                 t.elapsed().as_secs_f64() * 200.0
             );
+        }
+        if let Some(i) = READ_INT.with(|r| r.take()) {
+            let (_, p, t) = extras.iter().find(|x| x.0 == i).expect("an extra buffer to read");
+            let mut out = t.clone();
+            assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), *p, out.bytes.len()), 0);
+            for p in bufs {
+                (gpu.free)(p);
+            }
+            return out;
         }
         let slot = READ_SLOT.with(|r| r.take()).unwrap_or(4);
         let mut out =
@@ -1661,6 +1689,86 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
                         }
                     }
                 }
+            }
+        }
+    });
+}
+
+/// A layer's first expert matmul, given a row of pick counts as int 0, adds
+/// each expert its tokens picked to it, once a pick, in both kernels; given
+/// none, it counts nothing.
+#[test]
+fn an_expert_matmul_counts_its_picks() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(11);
+        let (u, e, rows, k) = (4i64, 8i64, 70i64, 96i64);
+        let w = weights(&mut rng, 8, [k, rows, e, 1]);
+        for (t, tiled) in [(1i64, false), (45, false), (45, true)] {
+            let ids = expert_ids(&mut rng, u, t, e);
+            let mut want = vec![0i64; e as usize];
+            for tok in 0..t {
+                for sl in 0..u {
+                    let off = (sl * ids.nb[0] + tok * ids.nb[1]) as usize;
+                    let id = i32::from_le_bytes(ids.bytes[off..off + 4].try_into().unwrap());
+                    want[id as usize] += 1;
+                }
+            }
+            let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
+            let dst = T::zeros(0, [rows, u, t, 1]);
+            let (kernel, count, per) = if tiled {
+                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+            } else {
+                ("k_mul_mat_id", rows * u * t, threads::GROUP)
+            };
+            // Counts start at 5, as a row other steps have added to.
+            EXTRA.with(|x| x.borrow_mut().push((0, T::i32s([e, 1, 1, 1], &vec![5; e as usize]))));
+            READ_INT.with(|r| r.set(Some(0)));
+            let srcs = [Some(&w), Some(&x), Some(&ids), None];
+            let got = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], count, per, 0);
+            for (id, n) in want.iter().enumerate() {
+                let off = id * 4;
+                let c = i32::from_le_bytes(got.bytes[off..off + 4].try_into().unwrap());
+                assert_eq!(c as i64, n + 5, "{kernel}, {t} tokens: expert {id}'s picks");
+            }
+        }
+    });
+}
+
+/// An expert matmul over experts dovata split between VRAM and host memory finds
+/// each through its table, int 1: here the experts are stored in another order,
+/// and the table says where each is.
+#[test]
+fn an_expert_matmul_finds_its_experts_through_their_table() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(12);
+        let (u, e, rows) = (4i64, 8i64, 70i64);
+        for &(ty, name, k) in TYPES {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            let stride = w.nb[2] as usize;
+            // Expert j is stored at place (3 j + 1) mod 8.
+            let place = |j: i64| (3 * j + 1) % e;
+            let mut moved = w.clone();
+            for j in 0..e {
+                let (from, to) = (j as usize * stride, place(j) as usize * stride);
+                moved.bytes[to..to + stride].copy_from_slice(&w.bytes[from..from + stride]);
+            }
+            for (t, tiled) in [(1i64, false), (45, true)] {
+                let ids = expert_ids(&mut rng, u, t, e);
+                let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let (kernel, count, per) = if tiled {
+                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                } else {
+                    ("k_mul_mat_id", rows * u * t, threads::GROUP)
+                };
+                let srcs = [Some(&w), Some(&x), Some(&ids), None];
+                let want = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], count, per, 0);
+                EXPERT_TABLE.with(|tb| {
+                    *tb.borrow_mut() = (0..e).map(|j| place(j) * stride as i64).collect()
+                });
+                let srcs = [Some(&moved), Some(&x), Some(&ids), None];
+                let got = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], count, per, 0);
+                assert_eq!(got.bytes, want.bytes, "{kernel} {name}: through the table");
             }
         }
     });

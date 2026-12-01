@@ -1,7 +1,8 @@
 # dovata: VRAM as a cache over RAM
 
-Status: proposed 2026-11-15, for review. Nothing here is built. It covers discrete GPUs,
-NVIDIA first; on Apple, RAM and the GPU's memory are already one pool.
+Status: proposed 2026-11-15; Joe answered its questions on 2026-12-01 (see *Decided*) and
+chose MoE experts as the first build, below. Nothing here is built yet. It covers discrete
+GPUs, NVIDIA first; on Apple, RAM and the GPU's memory are already one pool.
 
 Joe set the direction:
 
@@ -150,6 +151,117 @@ program says what it holds, and dovata waits for it:
 None of it is the compiler's: the thread and the lease are part of the NVIDIA support code,
 as mapping the model is part of Apple's today.
 
+## MoE experts: the first build
+
+A mixture-of-experts model reads only the experts each token's router picks, so most of its
+weights sit idle in any one token, and it is the model that most rewards a VRAM cache over
+RAM. Qwen3-30B-A3B, the test model, has 48 layers of 128 experts, 8 picked a token; an
+expert's three matrices are about 3 MB at Q4_K_M, so a token reads about 1.1 GB of experts
+out of some 17 GB.
+
+### What the usage data says
+
+Joe's routing study of Qwen3-Coder-30B-A3B (`dovata/docs/moe-expert-offload.md`) found that
+expert use follows roughly a finite exponential distribution: a layer's hottest experts are
+picked far more than its coldest, but every expert is picked often. So:
+
+- *Disk is out.* An expert offloaded to disk is pulled back too often to pay.
+- *RAM is in.* With fast RAM and PCIe 5.0, an expert in RAM costs a PCIe read when it is
+  picked, and the exponential shape means keeping the hottest experts in VRAM and
+  offloading from the cold end keeps those reads few.
+
+(That doc calls the distribution near-uniform. That is a misreading of its own numbers,
+and this section supersedes it.)
+
+### The contract: a priority order and a proportion
+
+- *Each model that offloads experts supplies a priority order:* for each layer, its expert
+  ids, most used first. dovata's `moe::ExpertOrder` already reads and checks this asset
+  (`expert_order`, a permutation per layer). A model with no order offloads no experts.
+- *The user picks the proportion to offload,* a flag of `dovata add`, and dovata places
+  each layer's experts by rank: the first `(1 - P) × n_expert` in VRAM, the rest in RAM.
+  The default, proposed: the smallest proportion with which the model fits beside its KV
+  cache, 0 when it fits whole; a user who wants more cache, or a smaller card, raises it.
+- *Orders are made by counting picks.* A program run over a sample of text counts each
+  layer's router picks on the GPU and writes the order; dovata ships orders as model
+  assets, as it ships the Qwen3-Coder-30B one today.
+
+### Phase A: a static split, read over PCIe
+
+- *dovata* splits each expert tensor (`ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`)
+  by expert: the resident ones packed in VRAM in priority order, the rest packed in a
+  page-locked host region, as a KV cache tensor's cells are split today
+  (`AddressEntry::spill`). The plan records the order and the split.
+- *The program* builds, for each expert tensor, a table of every expert's device address,
+  VRAM or mapped host memory, and `k_mul_mat_id` and `k_mul_mm_id` find an expert through
+  it rather than at `base + e × nb2`. A cold expert is read where it is, over PCIe.
+- Nothing is copied while the model runs and nothing waits on the host, so a token is still
+  one CUDA graph. It is lossless: the same weights, read from another place.
+
+The cost is the picked cold experts' bytes over PCIe each token: about 1.1 GB times the
+share of picks that land on offloaded experts, which the exponential shape keeps well
+under the share of experts offloaded. At 50 GB/s, PCIe 5.0 in practice, every 100 MB of
+cold picks costs 2 ms a token; at the 3090's PCIe 4.0, about 4.
+
+### Phase A as built, measured (2026-12-01)
+
+Built in jade 2.0.22's branch: the pick counter and `dovata::experts`, the split, the
+expert tables, and `dovata add --expert-order FILE --offload-experts P`. Qwen3-30B-A3B at
+Q4_K_M on the 3090, PCIe 4.0 x16, 720 cells, a reply counting from 1:
+
+- *Everything in VRAM:* 14.5 ms a token. The expert matmuls are far from the 2 to 3 ms the
+  active weights allow; that is kernel work, held back for now.
+- *Half of each layer's experts in RAM,* by an order counted over the docs (120k tokens):
+  57 ms a token, the replies unchanged, `dovata check` passing. On the docs themselves 7%
+  of picks land in RAM; on this reply 69% do, some 760 MB a token at about 18 GB/s. So
+  the kernels read RAM at close to PCIe's speed, and the order is what failed.
+- *Within one workload the skew is extreme:* a layer uses 58 of its 128 experts in the
+  whole 257-token reply, and an order counted from the reply itself would send 0.1% of
+  its picks to RAM with half the experts offloaded, 5% with three quarters.
+
+So a fixed order, counted once over one kind of text, does not carry to another: the
+working set moves with the task. That is phase B's case: slots that follow the working
+set as a conversation goes, from the counts the kernels already keep.
+
+### Phase B: cache slots filled on the GPU
+
+Each layer gets `C` slots in VRAM beside its resident experts. A cold expert picked by a
+token is read from RAM once and written into a slot in the same pass, so the next tokens
+that pick it read VRAM.
+
+- *No host sync.* dovata 2.x's offload engine ran its policy on the host, so it read each
+  layer's picks back to the CPU: 48 stalls a token, and it ran slower than offloading whole
+  layers. Here a small kernel after each router assigns slots on the GPU, from a table of
+  which expert is in which slot and when it was last picked, and rewrites the expert
+  address tables; the matmul then reads a missing expert from RAM and writes it to its slot.
+  The graph stays one graph.
+- *Who copies.* Joe asked that the program issuing copies and dovata issuing them be
+  measured against each other. For experts, any copy issued from a host process needs the
+  picks on the host, which is the stall above, so experts are filled by the kernels
+  themselves. The comparison applies to what moves on a schedule the host knows: a dense
+  model's streamed layers, and the KV cache's blocks.
+- *Policy.* Slots evict the least recently picked expert; the resident set never moves.
+  Whether frequency should count too is measured on long replies.
+
+### Phase C: colder experts in fewer bits, opt-in
+
+There is good evidence that the experts picked least can be quantized further with little
+loss. A `dovata add` flag, off unless the user gives it, keeps the offloaded experts in RAM
+at a smaller type, which halves or better what crosses PCIe; the kernels read each expert
+at its own type. It changes answers, so it is never on by default.
+
+### Order
+
+1. The pick counter and the order for Qwen3-30B-A3B, and the model's baseline whole in
+   VRAM on the 3090.
+2. Phase A, measured at several proportions with `--vram` capping the 3090: tokens per
+   second and bytes over PCIe a token, against the share of picks that miss.
+3. Phase B, measured the same way, and on long replies.
+4. Phase C, with quality measured per model (perplexity and needle retrieval).
+
+The KV cache per conversation, which Joe chose, comes after; with it, conversations that
+step together share each cold expert's read.
+
 ## What changes
 
 - *dovata* plans VRAM as resident layers plus staging slots, not one fixed placement, and
@@ -161,12 +273,22 @@ as mapping the model is part of Apple's today.
   current address from dovata's table when the step starts.
 - *The compiler* writes no CPU kernels, and nothing about memory.
 
+## Decided
+
+- *First build:* MoE experts in VRAM over RAM, as above.
+- *Disk:* experts are never offloaded to disk; RAM over fast PCIe only.
+- *Offloading contract:* a model supplies a priority order of its experts by index, per
+  layer; the user picks the proportion offloaded, with a default dovata sets.
+- *Who copies:* measure the program issuing copies against dovata issuing them. Experts are
+  filled by the kernels, for the reason in phase B; the comparison is made for streamed
+  layers and KV blocks.
+- *Colder weights in fewer bits:* yes, opt-in per model, by flags given when the model is
+  added to dovata.
+- *Conversations:* a KV cache per conversation, so conversations can step together and
+  share each streamed byte.
+- *Speculative decoding:* not decided; it is not needed for the MoE build.
+
 ## Questions for Joe
 
-1. Who issues the copies: the program, following dovata's table, or dovata, with the
-   program's GPU waiting on its events?
-2. Speculative decoding with a small resident draft model as the main way to make each
-   streamed byte serve several tokens?
-3. Colder layers in a smaller quantization, or never?
-4. Keep one conversation per model for now, or move to a cache per conversation so
-   conversations can share each streamed layer?
+1. The default proportion: the smallest with which the model fits beside its KV cache, as
+   proposed above?

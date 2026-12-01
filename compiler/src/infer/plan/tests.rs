@@ -584,3 +584,62 @@ fn a_norm_block_has_about_four_values_a_thread() {
     assert_eq!(norm_threads(5120), 1024);
     assert_eq!(norm_threads(8192), 1024);
 }
+
+#[test]
+fn on_nvidia_each_layers_first_expert_matmul_counts_its_picks() {
+    let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    // Two layers of 3 experts, 2 picked; each layer's gate, up and down
+    // projections read the same picks.
+    let mut extra = Vec::new();
+    let mut ops = Vec::new();
+    for l in 0..2i64 {
+        extra.push(e(&format!("picks{l}"), "scratch", 26, json!([2, 8]), 1, 2304 + l * 64));
+        for (j, m) in ["gate", "up", "down"].iter().enumerate() {
+            let w = format!("{m}{l}.weight");
+            extra.push(e(&w, "weight", 0, json!([4, 4, 3]), 0, 0));
+            let out = format!("{m}{l}");
+            extra.push(e(&out, "scratch", 0, json!([4, 2, 8]), 1, 2560 + (l * 3 + j as i64) * 256));
+            ops.push(json!({"op": "mul_mat_id", "inputs": [w, "inpL", format!("picks{l}")],
+                            "outputs": [out], "params": {}}));
+        }
+    }
+    let p = plan(json!(ops), extra);
+    let r = read_nvidia(&p).unwrap();
+    let rows: Vec<i64> = r.ops.iter().map(|o| o[65]).collect();
+    assert_eq!(rows, vec![1, 0, 0, 4, 0, 0], "each layer's gate counts, into its row");
+    assert_eq!(r.expert_picks, (2, 3));
+    assert_eq!(read_test(&p).unwrap().expert_picks, (0, 0), "Apple's kernels count nothing");
+}
+
+#[test]
+fn on_nvidia_a_split_expert_tensor_is_found_through_a_table() {
+    let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    // Three experts of 64 bytes, most picked first 2, 0, 1; the first in VRAM, the
+    // other two in host memory.
+    let mut gate = e("gate.weight", "weight", 0, json!([4, 4, 3]), 1, 4096);
+    gate["bytes"] = json!(64);
+    gate["experts"] =
+        json!({"order": [2, 0, 1], "resident": 1, "region": 0, "offset": 0, "stride": 64});
+    let extra = vec![
+        gate,
+        e("down.weight", "weight", 0, json!([4, 4, 3]), 0, 128),
+        e("picks", "scratch", 26, json!([2, 8]), 1, 2304),
+        e("g", "scratch", 0, json!([4, 2, 8]), 1, 2560),
+        e("d", "scratch", 0, json!([4, 2, 8]), 1, 2816),
+    ];
+    let ops = json!([
+        {"op": "mul_mat_id", "inputs": ["gate.weight", "inpL", "picks"], "outputs": ["g"], "params": {}},
+        {"op": "mul_mat_id", "inputs": ["down.weight", "g", "picks"], "outputs": ["d"], "params": {}},
+    ]);
+    let r = read_nvidia(&plan(ops, extra)).unwrap();
+    assert_eq!(r.ops[0][66], 1, "the gate finds its experts through the first table");
+    assert_eq!(r.ops[1][66], 0, "a tensor dovata did not split is read where it is");
+    let at = |region, offset| Addr { region, offset };
+    assert_eq!(r.expert_addrs, vec![at(0, 0), at(0, 64), at(1, 4096)], "experts 0, 1 and 2");
+}

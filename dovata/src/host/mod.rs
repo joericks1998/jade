@@ -55,7 +55,7 @@ pub struct Process {
 
 /// Purpose: This struct holds what the dovata process needs to add a model: the
 /// model's files, its layout, the step to plan for, and the model's name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     /// The model's name in the process. [`spec`] derives one from the model when none is
     /// given.
@@ -77,6 +77,13 @@ pub struct Spec {
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     #[serde(default)]
     pub vram: Option<u64>,
+    /// On an NVIDIA GPU, the share of each MoE layer's experts to keep in host memory,
+    /// from the end of `expert_order`; 0 keeps them all in VRAM.
+    #[serde(default)]
+    pub offload_experts: f64,
+    /// The model's `expert_order` asset: each layer's experts, most picked first.
+    #[serde(default)]
+    pub expert_order: Option<PathBuf>,
 }
 
 /// Purpose: This struct holds the options for starting the dovata process from code.
@@ -115,6 +122,11 @@ pub struct AddOptions {
     pub vram_only: bool,
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     pub vram: Option<u64>,
+    /// On an NVIDIA GPU, the share of each MoE layer's experts to keep in host memory,
+    /// from the end of `expert_order`, which it needs; 0 keeps them all in VRAM.
+    pub offload_experts: f64,
+    /// The model's `expert_order` asset: each layer's experts, most picked first.
+    pub expert_order: Option<PathBuf>,
 }
 
 impl Default for AddOptions {
@@ -136,6 +148,8 @@ impl Default for AddOptions {
             cpu: false,
             vram_only: false,
             vram: None,
+            offload_experts: 0.0,
+            expert_order: None,
         }
     }
 }
@@ -1100,7 +1114,11 @@ pub fn spec(
         Some(t) => absolute(t)?,
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram })
+    if opts.offload_experts > 0.0 && opts.expert_order.is_none() {
+        return Err(HostError::Model("offloading experts takes the model's expert order, each layer's experts most picked first".into()));
+    }
+    let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order })
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1267,7 +1285,8 @@ pub fn holds(
         return vec![Holds::Weights];
     }
     let mut out = Vec::new();
-    for e in plan.entries.iter().filter(|e| e.region == region || e.spill.is_some_and(|s| s.region == region)) {
+    let elsewhere = |e: &&crate::memplan::AddressEntry| e.spill.is_some_and(|s| s.region == region) || e.experts.as_ref().is_some_and(|x| x.region == region);
+    for e in plan.entries.iter().filter(|e| e.region == region || elsewhere(e)) {
         let h = match e.role {
             Role::Weight => Holds::Weights,
             Role::Kv => Holds::KvCache,
@@ -1422,6 +1441,8 @@ mod pure_tests {
             cpu: true,
             vram_only: false,
             vram: None,
+            offload_experts: 0.25,
+            expert_order: Some(PathBuf::from("/m/order.json")),
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

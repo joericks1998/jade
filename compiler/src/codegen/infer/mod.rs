@@ -278,6 +278,33 @@ impl<'ctx> Cx<'ctx> {
                         f.ret(f.load_i64(pinned));
                     });
                     f.if_(f.eq(op, f.i64(9)), |f| f.ret(pin_now(f)));
+                    // A mixture of experts' pick counts, for dovata::experts:
+                    // 10 the layers counted and 11 each one's experts, 0 for a
+                    // dense model or Apple's GPU, which counts none; 12 reads
+                    // the counts from the GPU into the host's copy, giving
+                    // whether it did; 13 gives count `a` of that copy.
+                    let (layers, experts) = match f.cx.plan().gpu {
+                        Gpu::Nvidia => f.cx.plan().expert_picks,
+                        Gpu::Apple => (0, 0),
+                    };
+                    let n = layers * experts;
+                    let copy =
+                        f.cx.infer_global("jade.infer.picks", Slot::Words((n / 2 + 1) as u32));
+                    f.if_(f.eq(op, f.i64(10)), |f| f.ret(f.i64(layers)));
+                    f.if_(f.eq(op, f.i64(11)), |f| f.ret(f.i64(experts)));
+                    f.if_(f.eq(op, f.i64(12)), |f| {
+                        if n > 0 {
+                            let done = f.cx.cu_read_picks(f, copy);
+                            f.ret(done);
+                        }
+                        f.ret(f.i64(0));
+                    });
+                    f.if_(f.eq(op, f.i64(13)), |f| {
+                        let ok = f.and(f.sge(a, f.i64(0)), f.slt(a, f.i64(n)));
+                        let at = f.select_int(ok, a, f.i64(0));
+                        let v = f.load_i32(f.elem(f.cx.i32t(), copy, at));
+                        f.ret(f.select_int(ok, f.sext(v, f.cx.i64t()), f.i64(0)));
+                    });
                     let held_now =
                         f.select_int(f.eq(f.load_i64(owner), f.i64(0)), f.i64(0), f.load_i64(held));
                     f.ret(f.select_int(f.eq(op, f.i64(1)), f.i64(n_ctx), held_now));

@@ -55,6 +55,12 @@ static LIBRARIES: &[Library] = &[
     Library { root: "std", name: "uhttp", source: include_str!("uhttp.jde"), folds: &[] },
     // The dovata library: the model's memory, as a program sees it.
     Library { root: "dovata", name: "kv", source: include_str!("../dovata/kv.jde"), folds: &[] },
+    Library {
+        root: "dovata",
+        name: "experts",
+        source: include_str!("../dovata/experts.jde"),
+        folds: &[],
+    },
 ];
 
 /// The hook package's name. Library modules write `use std::__sys`; a program

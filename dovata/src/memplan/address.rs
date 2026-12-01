@@ -170,6 +170,10 @@ pub struct AddressEntry {
     /// its `bytes` are then the part in its own region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<Spill>,
+    /// For a MoE expert tensor only some of whose experts are in VRAM, where each expert
+    /// is; its `bytes` are then the resident experts' in its own region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experts: Option<ExpertSplit>,
 }
 
 /// Purpose: This struct holds where a KV cache tensor's cells past the first
@@ -186,6 +190,89 @@ pub struct Spill {
     pub offset: u64,
     /// How many cells the tensor's own region holds.
     pub cells: u64,
+}
+
+/// Purpose: This struct holds where a MoE expert tensor's experts are, when only the most
+/// picked of them are in VRAM: on CUDA, with experts offloaded, each layer's experts go in
+/// the order the model gives, most picked first. The first `resident` are packed in the
+/// tensor's own region, in that order, and its `bytes` are theirs; the rest are packed in
+/// that order in a host region the GPU reads over PCIe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertSplit {
+    /// The layer's expert ids, most picked first: rank `r` holds expert `order[r]`.
+    pub order: Vec<u16>,
+    /// How many of them, from the front of `order`, are in the tensor's own region.
+    pub resident: u32,
+    /// The host region the rest are in.
+    pub region: u16,
+    /// Where they start in it, in bytes.
+    pub offset: u64,
+    /// The bytes of one expert: the tensor's bytes over its experts.
+    pub stride: u64,
+}
+
+impl ExpertSplit {
+    /// Purpose: This function gives where expert `id` of a split tensor is: its region and
+    /// byte offset, in a tensor whose own part starts at `own` in region `own_region`.
+    ///
+    /// Outputs: the region and offset, or `None` for an id not in the order.
+    pub fn place_of(
+        &self,
+        id: u16,
+        own_region: u16,
+        own: u64,
+    ) -> Option<(u16, u64)>
+    {
+        let rank = self.order.iter().position(|e| *e == id)? as u64;
+        let resident = u64::from(self.resident);
+        Some(if rank < resident { (own_region, own + rank * self.stride) } else { (self.region, self.offset + (rank - resident) * self.stride) })
+    }
+}
+
+/// Purpose: This struct holds how to place a MoE model's experts on CUDA: each layer's
+/// expert ids in the order the model gives, most picked first, and the share of each
+/// layer's experts to keep in host memory, from the end of that order. Expert use falls
+/// off roughly exponentially down the order, so the experts offloaded are the ones a
+/// token picks least, and the GPU reads them over PCIe only when one does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Experts {
+    /// `order[layer]` is that layer's expert ids, most picked first.
+    pub order: Vec<Vec<u16>>,
+    /// The share of each layer's experts in host memory, from 0 to 1.
+    pub offload: f64,
+}
+
+impl Experts {
+    /// Purpose: This function gives how many of a layer's `n` experts stay in VRAM: the
+    /// share not offloaded, rounded to the nearest expert.
+    pub fn resident(
+        &self,
+        n: u32,
+    ) -> u32
+    {
+        let off = (self.offload.clamp(0.0, 1.0) * f64::from(n)).round() as u32;
+        n - off.min(n)
+    }
+
+    /// Purpose: This function finds a weight's layer, when it is an expert tensor the
+    /// order covers: `blk.<layer>.ffn_{gate,up,down}_exps.weight`, its experts its third
+    /// dimension, as many as the layer's order has.
+    ///
+    /// Outputs: the layer's order, or `None` for any other weight.
+    fn order_of(
+        &self,
+        name: &str,
+        dims: &[u64],
+    ) -> Option<&[u16]>
+    {
+        let rest = name.strip_prefix("blk.")?;
+        let (layer, tail) = rest.split_once('.')?;
+        if !["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].contains(&tail) || dims.len() != 3 {
+            return None;
+        }
+        let order = self.order.get(layer.parse::<usize>().ok()?)?;
+        (order.len() as u64 == dims[2]).then_some(order.as_slice())
+    }
 }
 
 /// Purpose: This struct holds which model a plan was made for.
@@ -368,6 +455,24 @@ pub fn place(
     target: &Target,
 ) -> Result<Plan, PlanError>
 {
+    place_with(model, others, target, None)
+}
+
+/// Purpose: This function places a model as [`place`] does, and on CUDA with `experts`
+/// given, places each MoE expert tensor the order covers by expert: the most picked in
+/// VRAM, packed in order, and the share `experts.offload` from the end of the order in
+/// host memory, where the GPU reads one over PCIe when a token picks it.
+///
+/// Inputs: as [`place`], and the experts' order and the share offloaded, or `None`.
+///
+/// Outputs: the [`Plan`], or a [`PlanError`].
+pub fn place_with(
+    model: &Model,
+    others: &[PlanTensor],
+    target: &Target,
+    experts: Option<&Experts>,
+) -> Result<Plan, PlanError>
+{
     let mut regions: Vec<Region> = Vec::new();
     let mut entries: Vec<AddressEntry> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -418,6 +523,17 @@ pub fn place(
         // cache and scratch, the ones that do not go in one host region the GPU reads
         // over PCIe.
         let align = RegionKind::Vram.alloc_align();
+        // An expert tensor the order covers keeps only its resident experts in VRAM, and
+        // takes only their bytes there; the rest go to host memory below, whatever fits.
+        let split = |t: &crate::load::TensorRef<'_>, b: u64| -> Option<(Vec<u16>, u32, u64)> {
+            let order = experts.filter(|x| x.offload > 0.0)?.order_of(&t.info.name, &t.info.dims)?;
+            let n = order.len() as u64;
+            b.is_multiple_of(n).then(|| (order.to_vec(), experts.map_or(0, |x| x.resident(n as u32)), b / n))
+        };
+        let weights: Vec<(crate::load::TensorRef<'_>, u64)> = weights
+            .iter()
+            .map(|(t, b)| (*t, split(t, *b).map_or(*b, |(_, resident, stride)| u64::from(resident) * stride)))
+            .collect();
         let mut ordered: Vec<_> = weights.iter().collect();
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
         let packed = |list: &[&(crate::load::TensorRef<'_>, u64)]| list.iter().fold(0u64, |at, (_, b)| align_up(at, align) + b);
@@ -445,18 +561,56 @@ pub fn place(
             host.sort_by_key(|(t, _)| (t.part, t.file_offset));
             ordered = keep;
         }
+        // The offloaded experts, after the weights that did not fit, in the host region.
+        let cold: Vec<(String, Vec<u16>, u32, u64)> = weights
+            .iter()
+            .filter_map(|(t, _)| {
+                let full = t.info.bytes()?;
+                split(t, full).filter(|(o, r, _)| (*r as usize) < o.len()).map(|(o, r, stride)| (t.info.name.clone(), o, r, stride))
+            })
+            .collect();
+        let mut host_region: Option<(u16, u64)> = None;
         for (kind, list) in [(RegionKind::Vram, &ordered), (RegionKind::Host, &host)] {
-            if kind == RegionKind::Host && list.is_empty() {
+            if kind == RegionKind::Host && list.is_empty() && cold.is_empty() {
                 continue;
             }
             let id = next_id(&regions)?;
             let mut at = 0u64;
             for (t, b) in list.iter() {
+                // A weight in host memory is there whole, an expert tensor too.
+                let b = if kind == RegionKind::Host { t.info.bytes().unwrap_or(*b) } else { *b };
                 at = align_up(at, align);
-                entries.push(weight_entry(t, *b, id, at, align));
+                entries.push(weight_entry(t, b, id, at, align));
                 at += b;
             }
+            if kind == RegionKind::Host {
+                host_region = Some((id, at));
+            }
             regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align });
+        }
+        if let Some((hid, mut at)) = host_region {
+            let mut offloaded = 0u64;
+            for (name, order, resident, stride) in cold {
+                at = align_up(at, align);
+                let n_cold = (order.len() as u64) - u64::from(resident);
+                let e = entries.iter_mut().find(|e| e.tensor == name).expect("every weight has an entry");
+                if regions[usize::from(e.region)].kind == RegionKind::Host {
+                    // It did not fit in VRAM even split: it is all in host memory, whole.
+                    continue;
+                }
+                e.experts = Some(ExpertSplit { order, resident, region: hid, offset: at, stride });
+                at += n_cold * stride;
+                offloaded += n_cold * stride;
+            }
+            regions[usize::from(hid)].bytes = at;
+            if offloaded > 0 {
+                notes.push(format!(
+                    "{} of MoE experts, the {:.0}% of each layer's the model's order ranks last, are in \
+                     host memory; the GPU reads one over PCIe when a token picks it",
+                    gib(offloaded),
+                    experts.map_or(0.0, |x| x.offload * 100.0)
+                ));
+            }
         }
     }
 
@@ -518,6 +672,7 @@ pub fn place(
                 source: Source::None,
                 live: None,
                 spill: Some(Spill { region: sid, offset: sat, cells: vram_cells }),
+                experts: None,
             });
             regions[usize::from(id)].bytes = at + vram_cells * row;
             current = Some((id, at + vram_cells * row));
@@ -546,6 +701,7 @@ pub fn place(
             source: Source::None,
             live: None,
             spill: None,
+            experts: None,
         });
         regions[usize::from(id)].bytes = at + t.bytes;
         current = Some((id, at + t.bytes));
@@ -578,6 +734,7 @@ pub fn place(
                 source: Source::None,
                 live: Some((t.first, t.last)),
                 spill: None,
+                experts: None,
             });
         }
     }
@@ -605,6 +762,7 @@ pub fn place(
                         source: Source::None,
                         live: base.live,
                         spill: None,
+                        experts: None,
                     };
                     entries.push(e);
                 }
@@ -854,10 +1012,53 @@ fn weight_entry(
         source: Source::File { part: t.part, file_offset: t.file_offset },
         live: None,
         spill: None,
+        experts: None,
     }
 }
 
+/// Purpose: This struct holds one piece of a weight a plan copies from its file: a run of
+/// file bytes and where they go. A weight is one piece, and an expert tensor split between
+/// VRAM and host memory one per expert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece<'a> {
+    /// The weight's name.
+    pub tensor: &'a str,
+    /// The region the bytes go in, and where in it.
+    pub region: u16,
+    pub offset: u64,
+    /// How many bytes.
+    pub bytes: u64,
+    /// The part file they come from, and where in it.
+    pub part: u16,
+    pub file_offset: u64,
+}
+
 impl Plan {
+    /// Purpose: This function gives every piece of weight the plan copies from its files,
+    /// with where each goes: a weight read from a file in one piece, and an expert tensor
+    /// whose experts are split between VRAM and host memory one piece per expert, expert
+    /// `id`'s bytes going where its rank in the order puts them.
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs: the pieces, in entry order.
+    pub fn weight_pieces(&self) -> Vec<Piece<'_>>
+    {
+        let mut out = Vec::new();
+        for e in self.entries.iter().filter(|e| e.role == Role::Weight) {
+            let Source::File { part, file_offset } = e.source else { continue };
+            let Some(x) = &e.experts else {
+                out.push(Piece { tensor: &e.tensor, region: e.region, offset: e.offset, bytes: e.bytes, part, file_offset });
+                continue;
+            };
+            for id in 0..x.order.len() as u16 {
+                let (region, offset) = x.place_of(id, e.region, e.offset).expect("the order holds every expert");
+                out.push(Piece { tensor: &e.tensor, region, offset, bytes: x.stride, part, file_offset: file_offset + u64::from(id) * x.stride });
+            }
+        }
+        out
+    }
+
     /// Purpose: This function writes the plan as pretty-printed JSON.
     ///
     /// Inputs: none.
@@ -953,6 +1154,18 @@ impl Plan {
                 let sr = self.regions.get(usize::from(sp.region)).ok_or_else(|| format!("{} spills to region {}", e.tensor, sp.region))?;
                 if e.role != Role::Kv || sp.cells >= cells || sp.offset + (cells - sp.cells) * row > sr.bytes || sr.kind != RegionKind::Host {
                     return Err(format!("{} spills past host region {}", e.tensor, sp.region));
+                }
+            }
+            if let Some(x) = &e.experts {
+                // Every expert once, the resident ones in its own part, the rest in host memory.
+                let n = e.dims.get(2).copied().unwrap_or(0);
+                let mut seen = vec![false; n as usize];
+                let whole = x.order.len() as u64 == n && x.order.iter().all(|id| (u64::from(*id) < n) && !std::mem::replace(&mut seen[usize::from(*id)], true));
+                let resident = u64::from(x.resident);
+                let sr = self.regions.get(usize::from(x.region)).ok_or_else(|| format!("{} offloads experts to region {}", e.tensor, x.region))?;
+                let fits = x.stride * resident == e.bytes && x.offset + (n - resident) * x.stride <= sr.bytes;
+                if e.role != Role::Weight || !whole || resident >= n || sr.kind != RegionKind::Host || !fits {
+                    return Err(format!("{} splits its experts badly across host region {}", e.tensor, x.region));
                 }
             }
             if let (Backing::File { part, file_start }, Source::File { part: sp, file_offset }) = (r.backing, e.source) {
@@ -1304,4 +1517,82 @@ mod tests {
         let bad = [PlanTensor { name: "v".into(), role: Role::View { of: "missing".into(), byte_offset: 0, nb: [4, 4, 4, 4] }, dims: vec![1], ggml_type: 0, bytes: 4, first: 0, last: 0 }];
         assert!(matches!(place(&m, &bad, &Target::cpu(1 << 30)).unwrap_err(), PlanError::BadView { .. }));
     }
+
+    /// Purpose: This function builds a test MoE model of F32 weights: two layers of gate,
+    /// up and down expert tensors, each 8 by 2 values for each of 4 experts, and one
+    /// ordinary weight.
+    fn moe_model() -> Model
+    {
+        let mut tensors: Vec<(String, Vec<u64>)> = Vec::new();
+        for l in 0..2 {
+            for m in ["gate", "up", "down"] {
+                tensors.push((format!("blk.{l}.ffn_{m}_exps.weight"), vec![8, 2, 4]));
+            }
+        }
+        tensors.push(("output_norm.weight".into(), vec![8]));
+        let mut b = header_with("llama", None, &[]);
+        b[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let mut at = 0u64;
+        for (name, dims) in &tensors {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&at.to_le_bytes());
+            at += align_up(dims.iter().product::<u64>() * 4, 32);
+        }
+        Model::from_headers(&[("m.gguf".into(), b)]).unwrap()
+    }
+
+    #[test]
+    fn offloaded_experts_go_to_host_memory_from_the_end_of_the_order()
+    {
+        let m = moe_model();
+        let experts = Experts { order: vec![vec![2, 0, 3, 1], vec![1, 2, 3, 0]], offload: 0.5 };
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), Some(&experts)).unwrap();
+        let gate = p.entry("blk.0.ffn_gate_exps.weight").unwrap();
+        let x = gate.experts.as_ref().expect("its experts are split");
+        assert_eq!((x.resident, x.stride, gate.bytes), (2, 64, 128), "the two most picked in VRAM, 64 bytes each");
+        assert_eq!(p.regions[usize::from(gate.region)].kind, RegionKind::Vram);
+        assert_eq!(p.regions[usize::from(x.region)].kind, RegionKind::Host);
+        // Expert 2 is ranked first, expert 1 last.
+        assert_eq!(x.place_of(2, gate.region, gate.offset), Some((gate.region, gate.offset)));
+        assert_eq!(x.place_of(0, gate.region, gate.offset), Some((gate.region, gate.offset + 64)));
+        assert_eq!(x.place_of(1, gate.region, gate.offset), Some((x.region, x.offset + 64)));
+        assert!(p.entry("output_norm.weight").unwrap().experts.is_none(), "an ordinary weight is whole");
+        assert!(p.notes.iter().any(|n| n.contains("MoE experts")), "{:?}", p.notes);
+
+        // Every expert of every split tensor is a piece of its own, from its own bytes of
+        // the file, and no two pieces land on the same bytes.
+        let pieces = p.weight_pieces();
+        let of_gate: Vec<_> = pieces.iter().filter(|q| q.tensor == "blk.0.ffn_gate_exps.weight").collect();
+        assert_eq!(of_gate.len(), 4);
+        let Source::File { file_offset, .. } = gate.source else { panic!("from the file") };
+        assert_eq!(of_gate[1].file_offset, file_offset + 64, "expert 1's bytes");
+        assert_eq!((of_gate[1].region, of_gate[1].offset), (x.region, x.offset + 64));
+        let mut spans: Vec<(u16, u64, u64)> = pieces.iter().map(|q| (q.region, q.offset, q.offset + q.bytes)).collect();
+        spans.sort();
+        assert!(spans.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1), "pieces overlap: {spans:?}");
+
+        // Nothing offloaded, or no order for the model's experts: every tensor is whole.
+        for none in [Experts { offload: 0.0, ..experts.clone() }, Experts { order: vec![vec![0, 1]], offload: 0.5 }] {
+            let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), Some(&none)).unwrap();
+            assert!(p.entries.iter().all(|e| e.experts.is_none()));
+        }
+    }
+
+    #[test]
+    fn the_share_offloaded_rounds_to_whole_experts()
+    {
+        let x = |offload| Experts { order: Vec::new(), offload };
+        assert_eq!(x(0.0).resident(128), 128);
+        assert_eq!(x(0.25).resident(128), 96);
+        assert_eq!(x(0.3).resident(128), 90);
+        assert_eq!(x(1.0).resident(128), 0);
+        assert_eq!(x(2.0).resident(128), 0);
+    }
+
 }

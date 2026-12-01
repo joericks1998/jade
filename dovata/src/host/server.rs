@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::{self, Layout};
 use crate::load::Model as GgufModel;
-use crate::memplan::{AddressEntry, Backing, Plan, Role, Source};
+use crate::memplan::{Backing, Piece, Plan};
 use crate::quantize::Ftype;
 use crate::target::{RegionKind, Target};
 
@@ -816,7 +816,8 @@ fn plan(
             *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE));
         }
     }
-    let plan = crate::memplan::plan_to_fit(&model, &layout, &spec.step, &target, Some(&tokenizer)).map_err(|e| bad(&e))?;
+    let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;
+    let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), experts.as_ref()).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
         name: meta.name().map(str::to_owned),
@@ -824,6 +825,31 @@ fn plan(
         file_type: meta.file_type().and_then(Ftype::from_file_type).map(|f| f.to_string()),
     };
     Ok((plan, info))
+}
+
+/// Purpose: This function reads how to place a MoE model's experts: the share of each
+/// layer's to offload and the model's `expert_order` asset.
+///
+/// Outputs: `None` when nothing is offloaded, the placement, or a message saying what is
+/// wrong.
+pub(crate) fn experts_of(
+    offload: f64,
+    order: Option<&std::path::Path>,
+) -> Result<Option<crate::memplan::Experts>, String>
+{
+    if offload <= 0.0 {
+        return Ok(None);
+    }
+    let path = order.ok_or("offloading experts takes the model's expert order, each layer's experts most picked first")?;
+    #[cfg(feature = "moe")]
+    {
+        crate::moe::placement(path, offload).map(Some)
+    }
+    #[cfg(not(feature = "moe"))]
+    {
+        let _ = path;
+        Err("offloading experts needs dovata built with the `moe` feature".into())
+    }
 }
 
 /// Purpose: This function takes the run directory for this process: its lock, then the
@@ -1049,10 +1075,12 @@ impl Held {
                 p.map.touch(&mut progress);
             }
         }
+        // Each region's pieces of weight, by offset: a weight is one piece, and an expert
+        // tensor split between VRAM and host memory one per expert.
+        let pieces = plan.weight_pieces();
         let weights_in = |id: usize| {
-            let mut w: Vec<&AddressEntry> =
-                plan.entries.iter().filter(|e| usize::from(e.region) == id && e.role == Role::Weight && matches!(e.source, Source::File { .. })).collect();
-            w.sort_by_key(|e| e.offset);
+            let mut w: Vec<Piece<'_>> = pieces.iter().filter(|p| usize::from(p.region) == id).copied().collect();
+            w.sort_by_key(|p| p.offset);
             w
         };
         for (id, a) in self.allocs.iter().enumerate() {
@@ -1102,14 +1130,14 @@ impl Held {
     fn read_in(
         &self,
         map: &Map,
-        weights: &[&AddressEntry],
+        weights: &[Piece<'_>],
         cancelled: &AtomicBool,
         progress: &mut impl FnMut(u64),
     ) -> Result<u64, String>
     {
         let mut read = 0u64;
         for e in weights {
-            let Source::File { part, file_offset } = e.source else { continue };
+            let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
             let end = e.offset.checked_add(e.bytes).filter(|end| *end <= map.len() as u64).ok_or_else(|| format!("{} runs past the end of its region", e.tensor))?;
             let mut at = e.offset;
@@ -1148,7 +1176,7 @@ impl Held {
     fn copy_in(
         &self,
         mem: &Vram,
-        weights: &[&AddressEntry],
+        weights: &[Piece<'_>],
         cancelled: &AtomicBool,
         progress: &mut impl FnMut(u64),
     ) -> Result<u64, String>
@@ -1162,7 +1190,7 @@ impl Held {
             if cancelled.load(Ordering::Acquire) {
                 return Err("the model was removed while it loaded".into());
             }
-            let Source::File { part, file_offset } = e.source else { continue };
+            let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
             let read = |to: &mut [u8], at: u64| p.file.read_exact_at(to, at).map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor));
             let bytes = usize::try_from(e.bytes).map_err(|_| format!("{} is too large for this machine", e.tensor))?;

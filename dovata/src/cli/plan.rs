@@ -47,6 +47,13 @@ machine (default: this machine, as `dovata machine target` shows it):
   --vram SIZE          on an NVIDIA GPU, the most VRAM the model may use, such as 8G;
                        the weights and KV cache that do not fit go in RAM
 
+experts (a mixture-of-experts model on an NVIDIA GPU):
+  --expert-order FILE  the model's expert order: for each layer its expert ids, most
+                       picked first, as JSON with n_layers, n_experts and expert_order
+  --offload-experts P  keep the share P, from 0 to 1, of each layer's experts in RAM,
+                       those the order ranks last; the GPU reads one over PCIe when a
+                       token picks it. Needs --expert-order. Default 0
+
 step:
   --ctx N              the most tokens the KV cache may hold. By default the model's
                        trained context length; either way the cache is as long as fits
@@ -101,6 +108,10 @@ pub(crate) struct Opts {
     pub(crate) vram_only: bool,
     /// `--vram`.
     pub(crate) vram: Option<u64>,
+    /// `--offload-experts`.
+    pub(crate) offload_experts: f64,
+    /// `--expert-order`.
+    pub(crate) expert_order: Option<PathBuf>,
     /// `--ctx`, `--tokens`, `--outputs`, `--kv`, `--kv-k` and `--kv-v`.
     pub(crate) step: BindOptions,
     /// `--json`.
@@ -149,6 +160,8 @@ pub(crate) fn parse(
         ram: None,
         vram_only: false,
         vram: None,
+        offload_experts: 0.0,
+        expert_order: None,
         step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
     };
@@ -193,6 +206,11 @@ pub(crate) fn parse(
             "--json" => (o.json, takes_value) = (true, false),
             "--vram-only" => (o.vram_only, takes_value) = (true, false),
             "--vram" => o.vram = Some(parse_size(value()?)?),
+            "--offload-experts" => {
+                let v = value()?;
+                o.offload_experts = v.parse::<f64>().ok().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| format!("{flag} takes a share from 0 to 1, such as 0.25, not {v:?}"))?;
+            }
+            "--expert-order" => o.expert_order = Some(PathBuf::from(value()?)),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
             f if f.starts_with("--") => return Err(format!("unknown option {f:?}")),
             m => {
@@ -210,6 +228,9 @@ pub(crate) fn parse(
     }
     if o.memory.is_none() && (o.max_buffer.is_some() || o.page.is_some()) {
         return Err("--max-buffer and --page describe another machine, so they need --memory".into());
+    }
+    if o.offload_experts > 0.0 && o.expert_order.is_none() {
+        return Err("--offload-experts offloads the experts the model's order ranks last, so it needs --expert-order".into());
     }
     if o.vram_only && (o.ram.is_some() || matches!(o.kind, Some(Kind::Apple | Kind::Cpu))) {
         return Err("--vram-only keeps a model in an NVIDIA GPU's VRAM, so it takes no --ram, --target apple or --target cpu".into());
@@ -270,7 +291,11 @@ fn run(
         None => None,
     };
     let layout = layout::for_model(&model, caller).map_err(|e| Fail::Run(e.to_string()))?;
-    let plan = dovata::memplan::plan_to_fit(&model, &layout, &o.step, &target, Some(&tokenizer)).map_err(|e| Fail::Run(e.to_string()))?;
+    let experts = match (o.offload_experts > 0.0, &o.expert_order) {
+        (true, Some(path)) => Some(dovata::moe::placement(path, o.offload_experts).map_err(Fail::Run)?),
+        _ => None,
+    };
+    let plan = dovata::memplan::plan_to_fit_with(&model, &layout, &o.step, &target, Some(&tokenizer), experts.as_ref()).map_err(|e| Fail::Run(e.to_string()))?;
     if o.json {
         out(&format!("{}\n", json(&plan)));
     } else {

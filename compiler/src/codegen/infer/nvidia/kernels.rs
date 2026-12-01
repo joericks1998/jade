@@ -878,6 +878,43 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         args.push(v.into());
         self.call(f, &args);
     }
+    /// Purpose: This function finds row `r` of expert `e` of src0, an expert tensor: at
+    /// `e * nb2` from src0's start, or, when dovata split its experts between VRAM and
+    /// host memory, from the expert's own address in the op's table of them, int 1, by
+    /// expert id. A host expert is read over PCIe.
+    fn expert_row(&self, r: IntValue<'ctx>, e: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let row = self.mul(r, self.nb(0, 1));
+        let packed = self.add(
+            self.b.build_ptr_to_int(self.tp(0), self.i64t(), "").unwrap(),
+            self.mul(e, self.nb(0, 2)),
+        );
+        let table = self.iparam(1);
+        let base = self.var(packed.into());
+        self.if_(self.ne_i(table, self.c(0)), |k| {
+            let at = k.iptr(1, k.mul(e, k.c(8)));
+            k.set(base, k.load(k.i64t(), at, 8));
+        });
+        let p = self
+            .b
+            .build_int_to_ptr(self.get_i(base), self.ctx.ptr_type(AddressSpace::from(GLOBAL)), "")
+            .unwrap();
+        self.at(p, row)
+    }
+    /// Purpose: This function adds `n` picks of expert `e` to the layer's row
+    /// of pick counts, int 0 of the op, when the op counts them (int 0 not 0),
+    /// as each layer's first `mul_mat_id` does on NVIDIA.
+    fn count_picks(&self, e: IntValue<'ctx>, n: IntValue<'ctx>) {
+        self.if_(self.ne_i(self.iparam(0), self.c(0)), |k| {
+            let at = k.iptr(0, k.mul(e, k.c(4)));
+            k.b.build_atomicrmw(
+                inkwell::AtomicRMWBinOp::Add,
+                at,
+                k.narrow(n),
+                inkwell::AtomicOrdering::Monotonic,
+            )
+            .unwrap();
+        });
+    }
     /// Writes element `(i0, i1, i2, i3)` of the destination.
     fn store_t(&self, i: [IntValue<'ctx>; 4], v: FloatValue<'ctx>) {
         self.store_slot(4, i, v);
@@ -1838,11 +1875,15 @@ fn k_mul_mat_id<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.if_(k.ge(out, k.count()), |k| k.ret());
     let i = k.unflatten(out, 4);
     let e = k.index_t(2, i[1], i[2]);
-    let w = k.at(k.tp(0), k.add(k.mul(i[0], k.nb(0, 1)), k.mul(e, k.nb(0, 2))));
+    let w = k.expert_row(i[0], e);
     let col = k.urem(i[1], k.ne(1, 1));
     let x = k.at(k.tp(1), k.add(k.mul(col, k.nb(1, 1)), k.mul(i[2], k.nb(1, 2))));
     let total = k.warp_dot(w, x);
-    k.if_(k.eq(k.lane(), k.c(0)), |k| k.store_t(i, total));
+    k.if_(k.eq(k.lane(), k.c(0)), |k| {
+        k.store_t(i, total);
+        // The warp of a pick's first row counts it.
+        k.if_(k.eq(i[0], k.c(0)), |k| k.count_picks(e, k.c(1)));
+    });
     k.finish();
 }
 
@@ -2642,10 +2683,12 @@ fn k_mul_mm_id<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             k.barrier();
             let cnt = k.load(k.i64t(), st(k, 0), 8).into_int_value();
             k.set(cursor, k.load(k.i64t(), st(k, 1), 8).into_int_value());
+            // The block of the expert's first rows counts its picks.
+            k.if_(k.land(k.eq(k.tid(), k.c(0)), k.eq(r0, k.c(0))), |k| k.count_picks(e, cnt));
             k.if_(k.lt(k.c(0), cnt), |k| {
                 // Warp 0's rows of the expert; warp 1's columns, one per pair.
                 let r = k.add(r0, lane);
-                let w = k.at(k.tp(0), k.add(k.mul(r, k.nb(0, 1)), k.mul(e, k.nb(0, 2))));
+                let w = k.expert_row(r, e);
                 let x = k.var(k.tp(1).into());
                 let have_x = k.lt(lane, cnt);
                 let is_x = k.b.build_not(is_w, "").unwrap();

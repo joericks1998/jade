@@ -10,7 +10,6 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dovata::host::{self, AddOptions, HostError, Holds, ModelStatus, StartLine, StartOptions, State, Status};
-use dovata::memplan::{Role, Source};
 use dovata::target::RegionKind;
 
 use super::{json, out, plan, size, target_text, Fail};
@@ -46,8 +45,8 @@ options:
   --json        print the model's status as JSON once it is loaded
 
 The model and step options of `dovata plan` apply too: --quant, --allow-requantize,
---layout, --tokenizer, --ctx, --tokens, --outputs, --kv, --kv-k and --kv-v. See
-`dovata plan --help`.
+--layout, --tokenizer, --ctx, --tokens, --outputs, --kv, --kv-k and --kv-v, and for a
+mixture of experts --expert-order and --offload-experts. See `dovata plan --help`.
 ";
 
 /// The help text for `dovata remove`.
@@ -174,7 +173,7 @@ pub(crate) fn add(
     let parts = got.parts.clone();
     let gguf = dovata::load::Model::from_parts(&parts).map_err(|e| Fail::Run(format!("{}: {e}", parts[0].display())))?;
     let tokenizer = plan::tokenizer_file(&o.plan, &got, &gguf)?;
-    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, ..AddOptions::default() };
+    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, offload_experts: o.plan.offload_experts, expert_order: o.plan.expert_order.clone(), ..AddOptions::default() };
     let spec = host::spec(&parts, &opts).map_err(fail)?;
     eprintln!("dovata: adding {} as {}", parts[0].display(), spec.name);
     let m = p.add_parts(&parts, &AddOptions { name: Some(spec.name), ..opts }).map_err(fail)?;
@@ -333,8 +332,12 @@ pub(crate) fn check(
     let (mut tensors, mut bytes) = (0usize, 0u64);
     let mut kinds: Vec<&'static str> = Vec::new();
     let mut want = vec![0u8; CHECK_CHUNK];
-    for e in &plan.entries {
-        let (Role::Weight, Source::File { part, file_offset }) = (&e.role, e.source) else { continue };
+    // Weights piece by piece: an expert tensor split between VRAM and host memory is
+    // checked expert by expert, each where the plan put it.
+    let pieces = plan.weight_pieces();
+    let mut last: Option<&str> = None;
+    for e in &pieces {
+        let (part, file_offset) = (e.part, e.file_offset);
         let region = mem.region(e.region).ok_or_else(|| Fail::Run(format!("{} is in region {}, which the model has not", e.tensor, e.region)))?;
         let file = files.get(usize::from(part)).ok_or_else(|| Fail::Run(format!("{} is in part {}, which the model has not", e.tensor, part + 1)))?;
         let k = kind(region.kind());
@@ -360,7 +363,11 @@ pub(crate) fn check(
             }
             done += n;
         }
-        tensors += 1;
+        // A split tensor's pieces come together, so count it at its first.
+        if !matches!(last, Some(t) if t == e.tensor) {
+            tensors += 1;
+        }
+        last = Some(e.tensor);
         bytes += e.bytes;
     }
     out(&format!(

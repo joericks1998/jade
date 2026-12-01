@@ -1,6 +1,12 @@
 # MoE expert offload — index-driven pin + dynamic VRAM cache
 
 **Status:** planned (design locked, not yet implemented).
+
+> **Correction (2026-12-01).** §1 below calls the measured expert usage "near-uniform". That
+> misreads its own numbers: usage follows roughly a finite exponential distribution, and
+> every expert is still picked often. The conclusion Joe drew is that offloading experts to
+> disk is futile, and offloading the coldest to RAM over fast PCIe pays. The 3.x design that
+> replaces this one is in `design/dovata-vram-cache.md`, *MoE experts: the first build*.
 **Goal:** raise the native context window of Qwen3-Coder-30B-A3B to **256k tokens on a
 single RTX 3090 (24 GiB, driving a display)** by offloading cold MoE experts to host RAM,
 guided by a measured per-layer expert-usage index. Lossless (same math, only weight

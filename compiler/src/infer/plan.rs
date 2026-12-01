@@ -262,6 +262,17 @@ pub struct InferPlan {
     /// A quantized cache's rotations, inputs the step fills with an n by n
     /// Hadamard matrix: where each is, and n.
     pub rot: Vec<(Addr, i64)>,
+    /// A mixture of experts' pick counts: the layers whose picks are counted
+    /// and each layer's experts, or (0, 0) for a dense model. On NVIDIA each
+    /// layer's first `mul_mat_id` adds the experts its tokens picked to a
+    /// table of `layers * experts` counts in VRAM, which `dovata::experts`
+    /// reads, to rank them for offloading (`design/dovata-vram-cache.md`).
+    pub expert_picks: (i64, i64),
+    /// Where every expert of each MoE expert tensor dovata split between VRAM and host
+    /// memory is, by expert id, the tables one after another. A `mul_mat_id` over a split
+    /// tensor finds its experts through its table: int 1 of its record is the table's
+    /// first place here, plus one.
+    pub expert_addrs: Vec<Addr>,
 }
 
 /// Purpose: This function gives a ggml type's block: how many values, and how
@@ -584,6 +595,13 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let mut ops = Vec::new();
     // Each record's op, sources and destination, by name, for fuse_norms.
     let mut named: Vec<(&str, Vec<&str>, &str)> = Vec::new();
+    // The picks each counted layer's mul_mat_ids read, in layer order, and
+    // the experts a layer has.
+    let mut picked: Vec<&str> = Vec::new();
+    let mut n_expert = 0i64;
+    // Each split expert tensor's table, by its name, and the tables.
+    let mut tables: HashMap<String, i64> = HashMap::new();
+    let mut expert_addrs: Vec<Addr> = Vec::new();
     // Every rope's head width, heads, packed floats, dimensions and mode.
     let mut ropes: Vec<(i64, i64, [i64; 4], i64, i64)> = Vec::new();
     for op in &step.ops {
@@ -742,6 +760,35 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     ints[0] = c;
                     ints[1] = r;
                     ints[2] = o;
+                }
+            }
+            // A layer's first mul_mat_id counts its picks, into the layer's
+            // row of the table: int 0 is that row's first count, plus one.
+            "mul_mat_id" if gpu == Gpu::Nvidia => {
+                // Experts split between VRAM and host memory: found through a table.
+                let w = inputs.first().copied().unwrap_or("");
+                if let Some(e) = entries.get(w)
+                    && let Some(x) = &e.experts
+                {
+                    let at = *tables.entry(w.to_string()).or_insert_with(|| {
+                        let first = expert_addrs.len() as i64;
+                        for id in 0..x.order.len() as u16 {
+                            let (region, offset) = x
+                                .place_of(id, e.region, e.offset)
+                                .expect("every expert is in the order");
+                            expert_addrs
+                                .push(Addr { region: i64::from(region), offset: offset as i64 });
+                        }
+                        first
+                    });
+                    ints[1] = at + 1;
+                }
+                let ids = inputs.get(2).copied().unwrap_or("");
+                let experts = rec[1 + 4];
+                if !picked.contains(&ids) && (n_expert == 0 || n_expert == experts) {
+                    n_expert = experts;
+                    ints[0] = 1 + picked.len() as i64 * experts;
+                    picked.push(ids);
                 }
             }
             // How a step of one token works the matmul on NVIDIA: the rows a
@@ -922,6 +969,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         shift,
         spill,
         rot,
+        expert_picks: (picked.len() as i64, n_expert),
+        expert_addrs,
     })
 }
 
