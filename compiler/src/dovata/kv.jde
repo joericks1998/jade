@@ -66,14 +66,22 @@ fn capacity() {
     return __infer.kv(1, 0, 0)
 }
 
-// Purpose: This function empties the cache. The next dereference reads its
-// whole prompt again.
+// Purpose: This function gives the tokens pinned at the start of the cache:
+// the text every prompt of the program starts with, which the compiler found
+// and the program read in when it set the model up. A slide never drops them.
+fn pinned() {
+    return __infer.kv(9, 0, 0)
+}
+
+// Purpose: This function empties the cache but for the pinned tokens. The
+// next dereference reads its prompt again from there.
 fn clear() {
     __infer.kv(2, 0, 0)
 }
 
 // Purpose: This function drops `drop` tokens of the conversation that ran
-// out of room, after its first `keep`, so the rest fits: the first tokens,
+// out of room, after its first `keep`, or after the pinned tokens when there
+// are more of those, so the rest fits: the first tokens,
 // which every later one attends to, stay, and the oldest after them go. The
 // model forgets what was dropped. Call it from a handler, then return
 // `kv.RESUME`. It returns how many tokens it will drop.

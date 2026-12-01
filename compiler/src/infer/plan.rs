@@ -128,6 +128,36 @@ pub struct RegionOpen {
     pub handle: Vec<u8>,
 }
 
+/// Purpose: This struct holds what sliding the KV cache in place needs: each
+/// layer's K and V cache, and how the model rotates K. `kv.slide` moves the
+/// kept cells down and rotates their keys back by the distance they moved,
+/// rather than reading the conversation again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvShift {
+    /// Each layer's caches: K's address, V's, the bytes of one cell's row of
+    /// each, and K's ggml type, f32, f16 or bf16.
+    pub layers: Vec<KvLayer>,
+    /// The width of one head of K, and how many KV heads one row holds.
+    pub head_dim: i64,
+    pub n_head_kv: i64,
+    /// The K rope's floats, packed two to a word as an op record packs them,
+    /// with its attention factor 1, since the cached keys already carry it.
+    pub floats: [i64; 4],
+    /// The K rope's dimensions and mode.
+    pub n_dims: i64,
+    pub mode: i64,
+}
+
+/// Purpose: This struct holds one layer's K and V cache, for [`KvShift`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvLayer {
+    pub k: Addr,
+    pub v: Addr,
+    pub k_row: i64,
+    pub v_row: i64,
+    pub k_type: i64,
+}
+
 /// Purpose: This enum names the GPU a program runs its model on, read from
 /// where dovata holds the model's memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +224,9 @@ pub struct InferPlan {
     pub added: String,
     /// Which pre-tokenizer splits text: 1 Qwen 2's, 2 Llama 3's, 3 GPT-2's.
     pub split: i64,
+    /// How to slide the KV cache in place, or `None` when this model's cache
+    /// is not one a shift can move, and `kv.slide` reads the rest again.
+    pub shift: Option<KvShift>,
 }
 
 /// Purpose: This function gives a ggml type's block: how many values, and how
@@ -464,7 +497,20 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                 [bytes, row, row * ne[1], row * ne[1] * ne[2]]
             }
         };
-        let grows = !matches!(e.role, Role::Weight | Role::Kv) && n_tokens > 1;
+        // A view grows with the step only if what it views does: a view of the KV
+        // cache, such as attention's `[D, n_kv, Hkv]`, has cells, not tokens, even
+        // when the cache is exactly `n_tokens` long.
+        let mut base = *e;
+        for _ in 0..entries.len() {
+            match &base.role {
+                Role::View { of, .. } => match entries.get(of.as_str()) {
+                    Some(b) => base = *b,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        let grows = !matches!(base.role, Role::Weight | Role::Kv | Role::State) && n_tokens > 1;
         let token_axis = if grows {
             (0..4).filter(|&i| ne[i] == n_tokens).max_by_key(|&i| nb[i]).map_or(-1, |i| i as i64)
         } else {
@@ -480,6 +526,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     };
 
     let mut ops = Vec::new();
+    // Every rope's head width, heads, packed floats, dimensions and mode.
+    let mut ropes: Vec<(i64, i64, [i64; 4], i64, i64)> = Vec::new();
     for op in &step.ops {
         let kind = op.op.as_str();
         let inputs: Vec<&str> = op.inputs.iter().map(String::as_str).collect();
@@ -629,8 +677,24 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         rec[65..73].copy_from_slice(&ints);
         rec[73] = rule;
         rec[74] = width;
+        if kind == "rope" {
+            // The attention factor scales a key once, as it is cached; turning a
+            // cached key does not scale it again.
+            let lo = f[0].to_bits() as i64;
+            let hi = f[1].to_bits() as i64;
+            let one = 1.0f32.to_bits() as i64;
+            let log2 = f[3].to_bits() as i64;
+            ropes.push((
+                rec[3],
+                rec[4],
+                [lo | (hi << 32), one | (log2 << 32), 0, 0],
+                ints[0],
+                ints[1],
+            ));
+        }
         ops.push(rec);
     }
+    let shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
 
     // The inputs a step fills. Anything else the layout names as an input,
     // such as the rotation a quantized cache takes, is not one this program
@@ -694,7 +758,49 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         merges: tok.merges,
         added: tok.added,
         split: tok.split,
+        shift,
     })
+}
+
+/// Purpose: This function works out how to slide the KV cache in place, for
+/// the architectures whose cache is one row of whole roped keys per cell:
+/// llama, qwen2, qwen3 and qwen3moe. A model with a compressed cache, such as
+/// deepseek2's, or one with layers of their own window, such as llama4's, is
+/// not one a shift can move.
+///
+/// Inputs:
+/// - `arch`: the step's architecture.
+/// - `n_layer`: its layers.
+/// - `ropes`: every rope op's head width, heads, floats, dimensions and mode.
+/// - `tensor`: finds a tensor of the plan.
+///
+/// Outputs: the shift, or `None` when the cache cannot be shifted.
+fn kv_shift(
+    arch: &str,
+    n_layer: u32,
+    ropes: &[(i64, i64, [i64; 4], i64, i64)],
+    tensor: impl Fn(&str) -> Option<Tensor>,
+) -> Option<KvShift> {
+    if !["llama", "qwen2", "qwen3", "qwen3moe"].contains(&arch) || n_layer == 0 {
+        return None;
+    }
+    let first_k = tensor("cache_k_l0")?;
+    // K's rope is the one whose heads fill a row of the K cache.
+    let mut k_ropes = ropes.iter().filter(|r| r.0 * r.1 == first_k.ne[0]);
+    let &(head_dim, n_head_kv, floats, n_dims, mode) = k_ropes.next()?;
+    if k_ropes.any(|r| (r.2, r.3, r.4) != (floats, n_dims, mode)) || n_dims > head_dim {
+        return None;
+    }
+    let mut layers = Vec::new();
+    for l in 0..n_layer {
+        let k = tensor(&format!("cache_k_l{l}"))?;
+        let v = tensor(&format!("cache_v_l{l}"))?;
+        if ![0, 1, 30].contains(&k.ty) || k.ne[0] != first_k.ne[0] || k.ne[1] != v.ne[1] {
+            return None;
+        }
+        layers.push(KvLayer { k: k.addr, v: v.addr, k_row: k.nb[1], v_row: v.nb[1], k_type: k.ty });
+    }
+    Some(KvShift { layers, head_dim, n_head_kv, floats, n_dims, mode })
 }
 
 /// Purpose: This struct holds the tokenizer's tables, as the prelude reads them.
