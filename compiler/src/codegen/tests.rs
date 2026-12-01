@@ -278,6 +278,36 @@ fn a_commands_output_is_refused_as_a_command_however_it_is_rebuilt() {
     assert_eq!(code, 0);
 }
 
+/// A string's index, `len` and slice read from its cache once it is filled
+/// in: an ASCII string a byte a scalar, any other by walking its UTF-8. Both
+/// kinds, as literals the compiler fills in and as strings made at run time,
+/// index, count and slice the same, past the end raises, and a char taken from
+/// a tainted string is still refused as a command.
+#[test]
+fn a_string_indexes_and_counts_from_its_cache() {
+    let src = "use std::sh\n\
+               let lits = [\"plain ascii\", \"héllo wörld 🚀 ok\"]\n\
+               let made = [lits[0] + \"!\", lits[1] + \"!\"]\n\
+               for s in [lits[0], lits[1], made[0], made[1]] {\n\
+                   let back = \"\"\n    let i = 0\n\
+                   while (i < len(s)) {\n        back = s[i] + back\n        i = i + 1\n    }\n\
+                   print(f\"{len(s)} {s[2]} {s[len(s) - 1]} {s.slice(1, 5)} {back}\")\n\
+                   try {\n        print(s[len(s)])\n    } catch e {\n        print(e.message)\n    }\n}\n\
+               let t = sh.exec(\"echo ls\")\n\
+               print(len(t))\n\
+               try {\n    sh.run(toString(t[0]) + toString(t[1]))\n    print(\"ran\")\n} catch e {\n    print(\"refused\")\n}\n";
+    let (out, err, code) = run(src);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "11 a i lain iicsa nialp\nstring index out of bounds\n\
+         16 l k éllo ko 🚀 dlröw olléh\nstring index out of bounds\n\
+         12 a ! lain !iicsa nialp\nstring index out of bounds\n\
+         17 l ! éllo !ko 🚀 dlröw olléh\nstring index out of bounds\n\
+         2\nrefused\n"
+    );
+}
+
 #[test]
 fn sized_numbers_compute_at_their_width_and_raise_past_it() {
     let src = "@byte\nlet b = 250\nprint(b + 5)\ntry {\n    print(b + 6)\n} catch e {\n    print(e.message)\n}\n\

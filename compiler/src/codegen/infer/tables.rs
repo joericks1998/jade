@@ -23,7 +23,13 @@ impl<'ctx> Cx<'ctx> {
         let init = ty.const_named_struct(&[
             self.i64t().const_int(u64::MAX, true).into(),
             self.i64t().const_int(s.len() as u64, false).into(),
-            self.i64t().const_zero().into(),
+            // Its cache, filled in here: a constant is never written.
+            {
+                use crate::codegen::memory::layout::{STR_ASCII, STR_COUNT_SHIFT, STR_SCANNED};
+                let ascii = if s.is_ascii() { STR_ASCII } else { 0 };
+                let word = STR_SCANNED | ascii | ((s.chars().count() as i64) << STR_COUNT_SHIFT);
+                self.i64t().const_int(word as u64, false).into()
+            },
             bytes.into(),
         ]);
         let g = self.module.add_global(ty, None, name);

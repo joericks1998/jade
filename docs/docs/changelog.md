@@ -4,6 +4,16 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.21
+
+*Replies run faster on an NVIDIA GPU, most as the conversation grows and the model gets bigger.* On an RTX 3090, Qwen3 0.6B writes a reply at 3.8 ms a token rather than 5.7 with 720 tokens in the cache, 5.0 rather than 23.4 with 7,920, 7.8 rather than 67.5 with 25,920, and 9.9 rather than 101 with 39,420; Qwen3 14B at 21.9 ms rather than 36.6, 24.7 rather than 61.4, 31.9 rather than 125, and 37.3 rather than 172.
+
+- *A step of one token's attention is split along the cache,* as flash-decoding splits it: a block for every piece of every KV head, each reading a cell's key and value once for every query head that shares them, then a pass that adds the pieces' softmaxes up.
+- *A step of one token's matmuls read several rows at a time,* each thread reading its part of the input once for all of them, with their weights' loads in flight together, and a matrix of few rows splits each row among several warps. The plan picks, for each matmul from its shape, how many rows a group of warps reads, 4 or 8, and how many warps share them, 1, 2 or 4, from what `bench_mul_mat_layouts` measured. Qwen3 14B's matmuls for a token take about half as long, near 650 GB/s of the card's 936 for the large ones.
+
+- *Indexing a string, its `len` and `slice` take constant time for ASCII text.* A string read every char from its start to find `s[i]`, and walked its whole UTF-8 for `len(s)`, so a loop over a long string by index was quadratic: 1.2 s for a 75,000-char string, now 1 ms. A string's trust word caches, the first time it is indexed or counted, whether it is all ASCII and how many chars it holds; literals carry it from the compiler. Text that is not ASCII still walks its UTF-8 to index, but counts in constant time.
+- *A long prompt is tokenized in linear time.* The tokenizer read the prompt a char at a time by index, and indexing a string by char reads it from the start, so a 35,000-token prompt took 3.5 s to tokenize before anything ran. Asking about the same long notes again now takes 27 ms rather than 3.5 s.
+
 ## v2.0.20
 
 *A KV cache larger than VRAM.* With dovata 3.2.7, on an NVIDIA GPU, weights keep VRAM first and the cache takes what they leave; its cells past that live in host memory, which the program commits and registers with the driver a thousand cells at a time as a conversation reaches them, and the GPU reads them over PCIe. When the machine has no memory left, the cache raises `kv.MEMORY`, and with no handler the dereference raises `ContextFull` with reason `"memory"`. `kv.slide` shifts a cache that spills in place too.

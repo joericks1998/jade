@@ -654,6 +654,46 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_flash_attn_tc is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.fa_tc", Slot::Ptr), f.load_ptr(func));
+            // The mul_mat kernels for one token that read several rows at a time.
+            for (name, _, _) in kernels::MV_KERNELS {
+                cx.cu_check(
+                    f,
+                    "cuModuleGetFunction",
+                    &[func.into(), m.into(), cx.cstr(name).into()],
+                    &format!("the GPU kernel {name} is missing from the loaded kernels: "),
+                );
+                f.store(cx.infer_global(&format!("jade.cu.{name}"), Slot::Ptr), f.load_ptr(func));
+            }
+            // A step of one token's attention, split along the cache, and the
+            // pass that adds up its pieces.
+            for (name, global) in [("k_attn_part", "jade.cu.ap"), ("k_attn_merge", "jade.cu.am")] {
+                cx.cu_check(
+                    f,
+                    "cuModuleGetFunction",
+                    &[func.into(), m.into(), cx.cstr(name).into()],
+                    &format!("the GPU kernel {name} is missing from the loaded kernels: "),
+                );
+                f.store(cx.infer_global(global, Slot::Ptr), f.load_ptr(func));
+            }
+            // Their partial softmaxes: ATTN_PARTS of them for every query head
+            // of the widest attention, each its largest score, its sum and its
+            // weighted values.
+            let parts = cx
+                .plan()
+                .ops
+                .iter()
+                .filter(|r| r[73] == threads::ATTENTION)
+                .map(|r| r[1 + 4] * (r[1 + 2 * 12 + 2] + 2))
+                .max()
+                .unwrap_or(0);
+            let scratch = f.var(f.i64(0));
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[scratch.into(), f.i64((parts * kernels::ATTN_PARTS * 4).max(256)).into()],
+                "VRAM for the step's attention could not be allocated: ",
+            );
+            f.store(cx.infer_global("jade.cu.scratch", Slot::Word(0)), f.load_i64(scratch));
             let stage = f.var(f.null());
             let bytes = cx.cu_stage_layout().bytes;
             cx.cu_check(
@@ -1165,6 +1205,30 @@ impl<'ctx> Cx<'ctx> {
                         f.and(packed, on16(f, f.load_i64(f.at_c(params, word_at(abi::INTS + i)))));
                 }
                 let fa_tc = f.and(fa_tile, packed);
+                // Attention for one token over the same cache, heads at most
+                // SPLIT_MAX_HEAD wide, runs split along the cache: k_attn_part,
+                // a block for every KV head, group of query heads and piece,
+                // then k_attn_merge, below, a block for every query head.
+                let split_attn = f.and(
+                    f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.eq(ne(f, 0, 1), f.i64(1))),
+                    f.and(
+                        packed,
+                        f.and(
+                            f.sle(ne(f, 0, 0), f.i64(kernels::SPLIT_MAX_HEAD)),
+                            f.eq(ne(f, 0, 0), ne(f, 2, 0)),
+                        ),
+                    ),
+                );
+                f.if_(split_attn, |f| {
+                    let group = f.sdiv(ne(f, 0, 2), ne(f, 1, 2));
+                    let subs = f.sdiv(
+                        f.add(group, f.i64(kernels::SPLIT_GROUP - 1)),
+                        f.i64(kernels::SPLIT_GROUP),
+                    );
+                    f.store(count, f.mul(f.mul(ne(f, 1, 2), subs), f.i64(kernels::ATTN_PARTS)));
+                    let scratch = f.load_i64(cx.infer_global("jade.cu.scratch", Slot::Word(0)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 5)), scratch);
+                });
                 f.if_(fa_tc, |f| {
                     let tiles = f.sdiv(
                         f.add(ne(f, 0, 1), f.i64(kernels::FAT_TOKENS - 1)),
@@ -1196,20 +1260,52 @@ impl<'ctx> Cx<'ctx> {
                 // A k_mul_mm or k_mul_mm_id tile and an attention head each have
                 // a block of their own; every other op packs its threads into blocks of
                 // BLOCK.
-                let attention = f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.not(fa_tile));
+                let attention = f.and(
+                    f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.not(fa_tile)),
+                    f.not(split_attn),
+                );
                 let kernel = f.select_int(
                     tiled,
                     f.i64(MUL_MM),
                     f.select_int(tiled_id, f.i64(MUL_MM_ID), word(f, 0)),
                 );
                 let tiled = f.or(tiled, tiled_id);
-                let own = f.or(f.or(f.or(tiled, attention), fa_tile), tensor);
+                let own = f.or(f.or(f.or(f.or(tiled, attention), fa_tile), tensor), split_attn);
                 let threads = f.mul(count, word(f, 74));
                 let blocks = f.select_int(
                     own,
                     count,
                     f.sdiv(f.add(threads, f.i64(kernels::BLOCK - 1)), f.i64(kernels::BLOCK)),
                 );
+                // A mul_mat for one token runs a k_mul_mv kernel, a block of
+                // MV_WARPS warps for MV_WARPS / slices groups of so many rows,
+                // as the plan chose, ints 3 and 4, when its rows all read
+                // whole and come in whole blocks: rows that start on 16 bytes
+                // for q4_K and q5_K, on 2 for the rest, and M a multiple of the
+                // block's rows. Otherwise k_mul_mat, a warp for every output.
+                let mul_mat =
+                    KERNELS.iter().position(|k| *k == "k_mul_mat").expect("k_mul_mat") as i64;
+                let mv_rows = word(f, 65 + 3);
+                let slices = word(f, 65 + 4);
+                let chosen = f.and(f.sgt(mv_rows, f.i64(0)), f.sgt(slices, f.i64(0)));
+                let mv_rows = f.select_int(chosen, mv_rows, f.i64(1));
+                let slices = f.select_int(chosen, slices, f.i64(1));
+                let per_block = f.mul(mv_rows, f.sdiv(f.i64(kernels::MV_WARPS), slices));
+                let wt = ne(f, 0, 8);
+                let wide = f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13)));
+                let mask = f.select_int(wide, f.i64(15), f.i64(1));
+                let w_addr = f.load_i64(f.at_c(params, word_at(0)));
+                let aligned = f.and(
+                    f.eq(f.and(w_addr, mask), f.i64(0)),
+                    f.eq(f.and(ne(f, 0, 5), mask), f.i64(0)),
+                );
+                // Only a step of one token: one of more runs on the tensor cores.
+                let one = f.and(f.eq(kernel, f.i64(mul_mat)), f.not(tensor));
+                let mv = f.and(
+                    f.and(one, chosen),
+                    f.and(aligned, f.eq(f.srem(ne(f, 4, 0), per_block), f.i64(0))),
+                );
+                let blocks = f.select_int(mv, f.sdiv(count, per_block), blocks);
                 let width = f.select_int(
                     tiled,
                     f.i64(kernels::MM_BLOCK),
@@ -1223,11 +1319,30 @@ impl<'ctx> Cx<'ctx> {
                                 f.i64(kernels::FAT_THREADS),
                                 f.i64(kernels::FA_THREADS),
                             ),
-                            f.select_int(tensor, f.i64(kernels::TC_THREADS), f.i64(kernels::BLOCK)),
+                            f.select_int(
+                                tensor,
+                                f.i64(kernels::TC_THREADS),
+                                f.select_int(
+                                    split_attn,
+                                    f.i64(kernels::SPLIT_THREADS),
+                                    f.i64(kernels::BLOCK),
+                                ),
+                            ),
                         ),
                     ),
                 );
+                let width = f.select_int(mv, f.i64(kernels::MV_WARPS * 32), width);
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
+                let mut func = func;
+                for (name, rows, n_slices) in kernels::MV_KERNELS {
+                    let v = f.load_ptr(cx.infer_global(&format!("jade.cu.{name}"), Slot::Ptr));
+                    let pick =
+                        f.and(mv, f.and(f.eq(mv_rows, f.i64(rows)), f.eq(slices, f.i64(n_slices))));
+                    func =
+                        f.b.build_select(pick, v, func, "")
+                            .expect("positioned")
+                            .into_pointer_value();
+                }
                 let tile_fn = f.load_ptr(cx.infer_global("jade.cu.fa_tile", Slot::Ptr));
                 let func =
                     f.b.build_select(fa_tile, tile_fn, func, "")
@@ -1243,6 +1358,11 @@ impl<'ctx> Cx<'ctx> {
                     f.b.build_select(tensor, tc_fn, func, "")
                         .expect("positioned")
                         .into_pointer_value();
+                let ap_fn = f.load_ptr(cx.infer_global("jade.cu.ap", Slot::Ptr));
+                let func =
+                    f.b.build_select(split_attn, ap_fn, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);
                     checked(
@@ -1254,6 +1374,31 @@ impl<'ctx> Cx<'ctx> {
                             one.into(),
                             one.into(),
                             f.trunc(width, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                        "the GPU would not run a kernel of the model's step: ",
+                    );
+                });
+                // The split attention's second half: a block for every query
+                // head, the token's one.
+                f.if_(split_attn, |f| {
+                    let heads = ne(f, 0, 2);
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), heads);
+                    let one = f.i32(1);
+                    checked(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            f.load_ptr(cx.infer_global("jade.cu.am", Slot::Ptr)).into(),
+                            f.trunc(heads, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(kernels::SPLIT_THREADS).into(),
                             one.into(),
                             one.into(),
                             f.i32(0).into(),

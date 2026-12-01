@@ -737,6 +737,13 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     ints[2] = o;
                 }
             }
+            // How a step of one token works the matmul on NVIDIA: the rows a
+            // group of warps reads at once and the warps of a group.
+            "mul_mat" if gpu == Gpu::Nvidia => {
+                let (rows, slices) = mv_layout(rec[1 + 2], rec[1 + 3]);
+                ints[3] = rows;
+                ints[4] = slices;
+            }
             "flash_attn_ext" => {
                 if let (Some((c, kr, ko)), Some((_, vr, vo))) =
                     (spill_of(inputs.get(1).unwrap_or(&"")), spill_of(inputs.get(2).unwrap_or(&"")))
@@ -897,6 +904,43 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         spill,
         rot,
     })
+}
+
+/// Warps of a step of one token's `mul_mat` that keep an RTX 3090's 82 SMs
+/// busy, and the fewest worth taking rows from a warp for: measured with
+/// `bench_mul_mat_layouts` in `codegen/infer/nvidia/tests.rs`.
+const MV_WARPS_WANTED: i64 = 1024;
+const MV_WARPS_FLOOR: i64 = 512;
+
+/// Purpose: This function chooses how NVIDIA's `k_mul_mv` kernels work a
+/// `mul_mat` for one token of K values a row and M rows: the rows a group of
+/// warps reads at once, 8 or 4, and the warps that share a group, its slices,
+/// 1, 2 or 4, each taking every so many 1024 values of K. More rows read the
+/// column fewer times and keep more loads in flight; more slices give a
+/// matrix of few rows enough warps. It takes 8 rows and the fewest slices
+/// that make [`MV_WARPS_WANTED`] warps, as many as K allows when none do: a
+/// slice for every 1024 values, up to 4. When even that leaves fewer than
+/// [`MV_WARPS_FLOOR`], it takes 4 rows the same way.
+///
+/// Outputs: the rows and the slices, which ints 3 and 4 of the op carry.
+pub fn mv_layout(k: i64, m: i64) -> (i64, i64) {
+    let most = if k <= 1024 {
+        1
+    } else if k <= 2048 {
+        2
+    } else {
+        4
+    };
+    let pick = |rows: i64| {
+        let groups = m / rows;
+        [1, 2, 4]
+            .into_iter()
+            .filter(|s| *s <= most)
+            .find(|s| groups * s >= MV_WARPS_WANTED)
+            .unwrap_or(most)
+    };
+    let slices = pick(8);
+    if m / 8 * slices >= MV_WARPS_FLOOR { (8, slices) } else { (4, pick(4)) }
 }
 
 /// Purpose: This function works out how to slide the KV cache in place, for

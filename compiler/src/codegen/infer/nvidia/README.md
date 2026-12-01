@@ -30,6 +30,10 @@ tests.rs    each kernel run on this machine's GPU and checked against the CPU
 
 *A KV cache that spills.* When VRAM holds only a cache's first cells, `set_rows` and the attention kernels take the split in int 0 of the op and the spilled cells' addresses in ints 1 and 2, which the step makes from the region and offset the record carries, and `K::cell_at` finds a cell on the right side. The program maps the spill's host region without committing it; `jade.cu.commit` commits and registers its next 1024 cells of every cache tensor with `posix_fallocate` and `cuMemHostRegister` before a step needs them, and gives -3, `kv.MEMORY`, when the system has no memory left. A q8_0 or q4_0 cache's rows are quantized by `set_rows` block by block, read back by the tile and one-token attention through `quant_at`, and its Hadamard rotations are inputs the step fills from constants.
 
+*A step of one token's matmuls read several rows at a time.* A `k_mul_mv` block of four warps works groups of rows next to each other: each thread reads its 32-value chunks of the input once for every row of its group, and decodes every row's quants before it multiplies any, so their loads are in flight together; a group's warps, its slices, each take every so many 1024 values of K, so a matrix of few rows, such as a model's K and V projections, still has enough warps to fill the GPU, and their sums meet in shared memory. The rows and the slices are fixed when a kernel is built, so that the rows' sums stay in registers, which makes nine kernels; `infer::plan::mv_layout` picks one for each matmul from its shape, ints 3 and 4 of the op, and the step runs it when the matmul's rows all read whole and M is a multiple of the block's rows, `k_mul_mat`, a warp for every output, when not. Keeping the rare case in a kernel of its own matters: the fallback inside the same kernel cost the fast path a tenth to a fifth of its speed in registers.
+
+*A step of one token's attention is split along the cache,* as flash-decoding splits it. `k_attn_part` cuts each KV head's cells into `ATTN_PARTS` pieces, a block each, whose threads read a cell's key and value once, 16 threads to a cell and 16 bytes each, and score it against every query head that shares it, up to `SPLIT_GROUP` of them; each block leaves its piece's largest score, sum and weighted values in a scratch buffer the program allocates at setup, and `k_attn_merge` adds the pieces up, each scaled by how far its largest score is below theirs, the same merge a block's warps make. The number of pieces is fixed, so a recorded step replays unchanged as the cache grows, and a piece past the cells in use is empty. It takes an f16 cache packed along each cell with heads at most 128 wide; `k_flash_attn` remains for any other.
+
 *A step of one token replays a CUDA graph.* Every token of a reply after the first launches the same kernels with the same parameters: the position reaches the GPU only through the inputs, and attention reads the cache cells in use from VRAM rather than from a parameter. So the first such step is captured as a graph, the copies and some 650 launches for Qwen3 0.6B, and every later one is one `cuGraphLaunch`.
 
 ## How the kernels are tuned
@@ -42,6 +46,28 @@ What made a token fast, in the order it mattered, measured on an RTX 3090 with Q
 | `mul_mat` reads quants 16 or 2 bytes at a time and turns them into floats without the GPU's int-to-float conversion; index math in 32 bits | 11.3 |
 | attention splits each head's cache cells among 16 warps, which then merge their softmaxes | 3.7 |
 | a step of one token replays a CUDA graph | 3.2 |
+
+For Qwen3 14B, whose 8.4 GiB of weights bound a token at some 9 ms, the matmuls are what a token costs at short context. One layer's for a token, `bench_mul_mat_layouts`:
+
+| | a warp an output | `k_mul_mv`, as the plan picks |
+|---|---|---|
+| q and o, 5120 × 5120, q4_K | 56 µs | 29 µs |
+| gate and up, 5120 × 17408, q4_K | 167 µs | 75 µs |
+| down, 17408 × 5120, q6_K | 211 µs | 118 µs |
+| a layer's seven | about 690 µs | about 360 µs |
+
+And at long context, where a token's attention reads the whole cache, Qwen3 0.6B's reply tokens, measured end to end on the same card:
+
+| cache in use | `k_flash_attn` | split |
+|---|---|---|
+| 720 cells | 5.7 ms | 4.0 ms |
+| 7,920 cells | 23.1 ms | 5.2 ms |
+| 25,920 cells | 67.5 ms | 8.0 ms |
+| 39,420 cells | 101 ms | 10.1 ms |
+
+With the matmuls below as well, Qwen3 14B goes from 36.6 ms to 21.9 at 720 cells and from 172 to 37.3 at 39,420.
+
+At 18,432 cells, one layer's attention takes 1.79 ms with `k_flash_attn`, 16 blocks of 512 threads, and 0.12 ms split, 512 blocks of 128 and the merge: some 650 GB/s of the card's 936. Qwen3 14B's heads, five query heads to a KV head, take 0.20 ms (`time_one_token_attention`).
 
 - *Mixture of experts.* `k_mul_mat_id` is `k_mul_mat`'s warp-per-output dot product, over the row of the expert the token picked. `k_mul_mm_id` is `k_mul_mm`'s tile, one block per expert and 32 of its rows: warp 0 finds the (slot, token) pairs that picked the block's expert 32 ids at a time, with `vote.ballot.sync` and a count of the set bits below each thread, and each 32 found are a tile of columns. Both share their inner loops with the dense kernels, `K::warp_dot` and `K::mm_tile`.
 - *Reading blocks whole.* A q4_K or q5_K block is 144 or 176 bytes, a multiple of 16, so in a row that starts on 16 bytes its quants load 16 bytes at a time. q8_0, q4_0 and q6_K blocks are even but not multiples of 16, so every other q6_K row starts 8 bytes off 16; theirs load two bytes at a time. `K::row_ok` checks a row's start, and a kernel reads a row that fails it one value at a time.
@@ -57,7 +83,7 @@ What made a token fast, in the order it mattered, measured on an RTX 3090 with Q
 
 ## What it does not do yet
 
-- *Read-once decode attention.* A step of one token reads each cache cell once per query head, not once per KV head, and a spilled cache's host cells cross PCIe for every block that reads them: some 90 ms a token at 18,000 cells with a spill, against 12 without.
+- *A spilled cache's replies.* Every reply token reads every spilled cell across PCIe, which bounds a token at the cells' size over PCIe's bandwidth however the kernel reads them.
 - *A quantized cache on the tensor cores.* `k_flash_attn_tc` reads only an f16 cache, so a q8_0 or q4_0 cache's prompt runs on `k_flash_attn_tile`, at about half the speed.
 - *Fused ops.* A token runs some 650 kernels, most of them small: an rms_norm and the multiply after it, a rope, a copy. Fusing them would take most of what is left of a token's 3.2 ms.
 - *Picking the token on the GPU.* The step brings back all 151,936 logits, 593 KiB, and the host finds the largest.
@@ -68,6 +94,7 @@ What made a token fast, in the order it mattered, measured on an RTX 3090 with Q
 ```sh
 cargo test nvidia::                                            # PTX built and loaded; every kernel checked on the GPU
 cargo test --release bench_mul_mat -- --ignored --nocapture    # kernel timings, registers and spills
+cargo test --release bench_mul_mat_layouts -- --ignored --nocapture  # every one-token matmul layout, the plan's rule's data
 ```
 
 The GPU tests skip, saying why, on a machine without NVIDIA's driver. `tests.rs` decodes every block type from ggml's definitions on its own, so a kernel that reads a block wrong disagrees with it.

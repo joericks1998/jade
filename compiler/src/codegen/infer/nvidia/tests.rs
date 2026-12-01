@@ -349,7 +349,25 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     t
 }
 
+/// Purpose: This function gives the `per` code `run` and `time_kernel` take
+/// for a `k_mul_mat` kernel of `rows` rows a group and `slices` warps a group.
+fn mv(rows: i64, slices: i64) -> i64 {
+    -(1000 + rows * 10 + slices)
+}
+
+/// Purpose: This function gives the blocks, their width and int 4, the
+/// slices, for a `k_mul_mat` kernel's `per` code, as the step launches one.
+fn mv_launch(count: i64, per: i64) -> (i64, i64, i64) {
+    let code = -per - 1000;
+    let (rows, slices) = (code / 10, code % 10);
+    let per_block = rows * (super::kernels::MV_WARPS / slices);
+    ((count + per_block - 1) / per_block, 32 * super::kernels::MV_WARPS, slices)
+}
+
 thread_local! {
+    /// A second kernel the next `run` launches after the first, over the same
+    /// buffers, with its own count and threads per output, as `run` takes them.
+    static THEN: std::cell::RefCell<Option<(&'static str, i64, i64)>> = const { std::cell::RefCell::new(None) };
     /// Buffers the next `run` copies to the GPU and passes as int `i` of the op,
     /// each its device address.
     static EXTRA: std::cell::RefCell<Vec<(usize, T)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -423,6 +441,12 @@ fn run(
             -2 => (count, super::kernels::FA_THREADS),
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
+            -5 => (count, super::kernels::SPLIT_THREADS),
+            p if p <= -1000 => {
+                let (b, w, sl) = mv_launch(count, p);
+                words[abi::INTS + 4] = sl;
+                (b, w)
+            }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let mut size = std::mem::size_of_val(&words);
@@ -448,6 +472,40 @@ fn run(
         );
         assert_eq!(r, 0, "launching {kernel}");
         assert_eq!((gpu.sync)(), 0, "running {kernel}");
+        if let Some((second, count, per)) = THEN.with(|t| t.borrow_mut().take()) {
+            let name = CString::new(second).unwrap();
+            let mut g = std::ptr::null_mut();
+            assert_eq!((gpu.get_fn)(&mut g, gpu.module, name.as_ptr().cast()), 0);
+            let (blocks, width) = match per {
+                -5 => (count, super::kernels::SPLIT_THREADS),
+                _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
+            };
+            let mut words2 = words;
+            words2[abi::INTS + 7] = count;
+            let mut size2 = std::mem::size_of_val(&words2);
+            let mut extra2: [*mut u8; 5] = [
+                std::ptr::without_provenance_mut::<u8>(1),
+                words2.as_mut_ptr().cast(),
+                std::ptr::without_provenance_mut::<u8>(2),
+                (&mut size2 as *mut usize).cast(),
+                std::ptr::null_mut(),
+            ];
+            let r = (gpu.launch)(
+                g,
+                blocks as u32,
+                1,
+                1,
+                width as u32,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                extra2.as_mut_ptr(),
+            );
+            assert_eq!(r, 0, "launching {second}");
+            assert_eq!((gpu.sync)(), 0, "running {second}");
+        }
         if std::env::var_os("JADE_KERNEL_TIME").is_some() {
             let t = std::time::Instant::now();
             for _ in 0..5 {
@@ -557,6 +615,40 @@ fn mul_mat_of_one_token_matches_the_cpu_for_every_weight_type() {
 #[test]
 fn mul_mat_of_many_tokens_matches_the_cpu_for_every_weight_type() {
     check_mul_mat(45);
+}
+
+/// Every `k_mul_mv` kernel, each layout of rows and slices the plan can pick,
+/// matches the CPU for every weight type, with rows long enough that each of
+/// four slices has values to take and, for f32, f16 and bf16, rows that end
+/// part way through a chunk of 32.
+#[test]
+fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(53);
+        for &(ty, name, short) in TYPES {
+            let k = 3072 + short;
+            let rows = 64;
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            for (kernel, r, sl) in super::kernels::MV_KERNELS {
+                let srcs = [Some(&w), Some(&x), None, None];
+                let out = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], rows, mv(r, sl), 0);
+                for row in 0..rows {
+                    let wr = w.row(row, 0, 0);
+                    let xr = x.row(0, 0, 0);
+                    let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                    let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                    close(
+                        &format!("{kernel} {name} row {row}"),
+                        out.get([row, 0, 0, 0]),
+                        want,
+                        mag * 1e-5 + 1e-6,
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// The tensor-core matmul a step of many tokens runs matches the CPU for
@@ -1012,11 +1104,14 @@ fn attention_reads_a_cache_that_spills() {
         }
         let dst = T::zeros(0, [d, heads, tokens, 1]);
         let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let parts = super::kernels::ATTN_PARTS;
         for (kernel, count, per) in [
             ("k_flash_attn_tile", heads * 3, -2),
             ("k_flash_attn_tc", heads * 2, -4),
             ("k_flash_attn", heads * tokens, -1),
+            ("k_attn_part", kv_heads * parts * tokens, -5),
         ] {
+            split_then(kernel, heads, tokens, d);
             let one = run(
                 gpu,
                 kernel,
@@ -1034,6 +1129,7 @@ fn attention_reads_a_cache_that_spills() {
                     (2, part(&vf, split, cells - split)),
                 ])
             });
+            split_then(kernel, heads, tokens, d);
             // The view of a cache that spills still spans every cell; its own
             // buffer holds only those before the split.
             let first = |f: &[f32]| {
@@ -1055,6 +1151,91 @@ fn attention_reads_a_cache_that_spills() {
             for i in 0..(d * heads * tokens) {
                 let at = [i % d, (i / d) % heads, i / (d * heads), 0];
                 close(&format!("{kernel} split value {at:?}"), two.get(at), one.get(at), 1e-6);
+            }
+        }
+    });
+}
+
+/// Purpose: This function readies the next `run` of `k_attn_part`, and does
+/// nothing for any other kernel: its scratch, the partial softmaxes, as int
+/// 5, and `k_attn_merge` after it, one block per head and token.
+fn split_then(kernel: &str, heads: i64, tokens: i64, dv: i64) {
+    if kernel != "k_attn_part" {
+        return;
+    }
+    let n = heads * tokens * super::kernels::ATTN_PARTS * (dv + 2);
+    EXTRA.with(|e| e.borrow_mut().push((5, T::zeros(0, [n, 1, 1, 1]))));
+    THEN.with(|t| *t.borrow_mut() = Some(("k_attn_merge", heads * tokens, -5)));
+}
+
+/// A step of one token's attention split along the cache, `k_attn_part` then
+/// `k_attn_merge`, matches a softmax on the CPU: query heads one, two and five
+/// to a KV head, the last a group past `SPLIT_GROUP`; heads 128 and 64 wide;
+/// masked cells; and caches from a few cells, most pieces empty, to thousands.
+#[test]
+fn split_attention_for_one_token_matches_a_softmax_on_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(43);
+        for (d, heads, kv_heads, cells, used) in [
+            (128i64, 16i64, 8i64, 3000i64, 2500i64),
+            (128, 40, 8, 700, 650),
+            (64, 4, 4, 300, 5),
+            (128, 8, 2, 64, 64),
+        ] {
+            let q = T::f32s([d, 1, heads, 1], &rng.floats(d * heads));
+            let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            // Every seventh cell hidden, as a window or padding would be.
+            let sees = |j: i64| j % 7 != 3;
+            let mut m = T::zeros(1, [cells, 1, 1, 1]);
+            for j in 0..cells {
+                if !sees(j) {
+                    m.bytes[(j * 2) as usize..(j * 2 + 2) as usize]
+                        .copy_from_slice(&0xFC00u16.to_le_bytes());
+                }
+            }
+            let dst = T::zeros(0, [d, heads, 1, 1]);
+            let scale = 1.0 / (d as f32).sqrt();
+            let group = heads / kv_heads;
+            let subs = (group + super::kernels::SPLIT_GROUP - 1) / super::kernels::SPLIT_GROUP;
+            split_then("k_attn_part", heads, 1, d);
+            let out = run(
+                gpu,
+                "k_attn_part",
+                [Some(&q), Some(&k), Some(&v), Some(&m)],
+                &dst,
+                [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0; 6],
+                kv_heads * subs * super::kernels::ATTN_PARTS,
+                -5,
+                used,
+            );
+            for h in 0..heads {
+                let hk = h / group;
+                let qr = q.row(0, h, 0);
+                let s: Vec<(i64, f64)> = (0..used)
+                    .filter(|&j| sees(j))
+                    .map(|j| {
+                        let dot: f64 = qr.iter().zip(&k.row(j, hk, 0)).map(|(a, b)| a * b).sum();
+                        (j, dot * scale as f64)
+                    })
+                    .collect();
+                let max = s.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
+                let denom: f64 = s.iter().map(|x| (x.1 - max).exp()).sum();
+                for e in 0..d {
+                    let want: f64 = s
+                        .iter()
+                        .map(|(j, x)| (x - max).exp() / denom * v.get([e, *j, hk, 0]))
+                        .sum();
+                    close(
+                        &format!(
+                            "split d {d} heads {heads}/{kv_heads} used {used} head {h} value {e}"
+                        ),
+                        out.get([e, h, 0, 0]),
+                        want,
+                        1e-4,
+                    );
+                }
             }
         }
     });
@@ -1511,6 +1692,11 @@ fn time_kernel_cells(
             -2 => (count, super::kernels::FA_THREADS),
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
+            p if p <= -1000 => {
+                let (b, w, sl) = mv_launch(count, p);
+                words[abi::INTS + 4] = sl;
+                (b, w)
+            }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let mut size = std::mem::size_of_val(&words);
@@ -1552,6 +1738,53 @@ fn time_kernel_cells(
     }
 }
 
+/// Times every `k_mul_mat` layout, rows a block by warps a block, at Qwen3
+/// 0.6B's and 14B's shapes for one token, which is what the plan's choice of
+/// layout (`infer::plan::mv_layout`) rests on:
+/// `cargo test --release bench_mul_mat_layouts -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_mul_mat_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(5);
+        let shapes = [
+            (12, 1024, 1024),
+            (12, 1024, 2048),
+            (12, 1024, 3072),
+            (14, 3072, 1024),
+            (12, 2048, 1024),
+            (14, 1024, 151936),
+            (12, 5120, 5120),
+            (12, 5120, 1024),
+            (14, 5120, 1024),
+            (12, 5120, 17408),
+            (14, 17408, 5120),
+            (14, 5120, 151936),
+        ];
+        for (ty, k, rows) in shapes {
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let gb = w.bytes.len() as f64 / 1e9;
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            let mut line = format!("type {ty:2} {k:5} x {rows:6}:");
+            for r in [2i64, 4, 8] {
+                for wp in [1i64, 2, 4] {
+                    // wp: the warps that share a group of rows.
+                    let name = super::kernels::MV_KERNELS
+                        .iter()
+                        .find(|m| m.1 == r && m.2 == wp)
+                        .unwrap()
+                        .0;
+                    let srcs = [Some(&w), Some(&x), None, None];
+                    let us = time_kernel(gpu, name, srcs, &dst, rows, mv(r, wp), 50);
+                    line += &format!(" {r}x{wp} {us:6.1}us {:4.0}", gb / (us / 1e6));
+                }
+            }
+            eprintln!("{line}");
+        }
+    });
+}
+
 /// Times `mul_mat` at Qwen3 0.6B's shapes, one token and a prompt's worth.
 /// Run with `cargo test --release bench_ -- --ignored --nocapture`.
 #[test]
@@ -1565,6 +1798,11 @@ fn bench_mul_mat() {
             (12, 1024, 3072),
             (14, 3072, 1024),
             (14, 1024, 151936),
+            // Qwen3 14B's: q and o, k and v, gate and up, down.
+            (12, 5120, 5120),
+            (12, 5120, 1024),
+            (12, 5120, 17408),
+            (14, 17408, 5120),
         ];
         let mut total = 0.0;
         for (ty, k, rows) in shapes {
@@ -1574,7 +1812,7 @@ fn bench_mul_mat() {
                 let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
                 let dst = T::zeros(0, [rows, n, 1, 1]);
                 let (kernel, count, per) = if n == 1 {
-                    ("k_mul_mat", rows, threads::GROUP)
+                    ("k_mul_mv_r4s1", rows, mv(4, 1))
                 } else {
                     ("k_mul_mm", ((rows + 31) / 32) * ((n + 31) / 32), 0)
                 };
@@ -1599,7 +1837,8 @@ fn bench_mul_mat() {
         eprintln!("one of each, one token: {total:.0} us");
         // What NVIDIA's compiler made of each kernel: CU_FUNC_ATTRIBUTE_NUM_REGS
         // and CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, which is nonzero when it spills.
-        for name in KERNELS {
+        let mv: Vec<&str> = super::kernels::MV_KERNELS.iter().map(|m| m.0).collect();
+        for name in KERNELS.iter().chain(mv.iter()) {
             let c = CString::new(*name).unwrap();
             let mut f = std::ptr::null_mut();
             // SAFETY: a kernel of the loaded module, and two attributes cuda.h names.
@@ -1697,6 +1936,39 @@ fn bench_mul_mat_id() {
                     gb_expert * picked as f64 / (us / 1e6)
                 );
             }
+        }
+    });
+}
+
+/// Times a step of one token's attention at 18,432 cells, the old kernel
+/// against the split one and its merge, for Qwen3 0.6B's heads and 14B's:
+/// `JADE_KERNEL_TIME=1 cargo test --release time_one_token_attention --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn time_one_token_attention() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(47);
+        for (heads, kv_heads) in [(16i64, 8i64), (40, 8)] {
+            let (d, cells) = (128i64, 18432i64);
+            let q = T::f32s([d, 1, heads, 1], &rng.floats(d * heads));
+            let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let m = T::zeros(1, [cells, 1, 1, 1]);
+            let dst = T::zeros(0, [d, heads, 1, 1]);
+            let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let srcs = [Some(&q), Some(&k), Some(&v), Some(&m)];
+            eprintln!("{heads} query heads, {kv_heads} KV heads, {cells} cells");
+            run(gpu, "k_flash_attn", srcs, &dst, fl, [0; 6], heads, -1, cells);
+            let group = heads / kv_heads;
+            let subs = (group + super::kernels::SPLIT_GROUP - 1) / super::kernels::SPLIT_GROUP;
+            let parts = super::kernels::ATTN_PARTS;
+            split_then("k_attn_part", heads, 1, d);
+            THEN.with(|t| t.borrow_mut().take());
+            run(gpu, "k_attn_part", srcs, &dst, fl, [0; 6], kv_heads * subs * parts, -5, cells);
+            split_then("k_attn_part", heads, 1, d);
+            THEN.with(|t| t.borrow_mut().take());
+            run(gpu, "k_attn_merge", srcs, &dst, fl, [0; 6], heads, -5, cells);
         }
     });
 }

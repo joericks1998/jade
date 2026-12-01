@@ -132,9 +132,9 @@ fn is_newline(c) {
 }
 
 // Purpose: This function finds where a contraction such as `'s` or `'ll`
-// starting at `i` ends, or returns `i` when there is none.
-fn contraction(cs, i, fold) {
-    let n = len(cs)
+// starting at `i` ends, or returns `i` when there is none. The text ends at
+// `n`, which may be before the end of `cs`.
+fn contraction(cs, i, n, fold) {
     if (cs[i] != "'" or i + 1 >= n) {
         return i
     }
@@ -164,13 +164,13 @@ fn contraction(cs, i, fold) {
 // Inputs:
 // - `cs`: the text's chars.
 // - `i`: where the word starts.
+// - `n`: where the text ends, which may be before the end of `cs`.
 //
 // Outputs: the index one past the word's last char.
-fn word_end(cs, i) {
-    let n = len(cs)
+fn word_end(cs, i, n) {
     let c = cs[i]
     let gpt2 = SPLIT == 3
-    let end = contraction(cs, i, not gpt2)
+    let end = contraction(cs, i, n, not gpt2)
     if (end > i) {
         return end
     }
@@ -319,15 +319,12 @@ fn encode_word(word, out) {
     }
 }
 
-// Purpose: This function encodes plain text, with no added tokens in it.
-fn encode_plain(text, out) {
-    let cs = []
-    for c in text {
-        cs.push(c)
-    }
-    let i = 0
-    while (i < len(cs)) {
-        let end = word_end(cs, i)
+// Purpose: This function encodes the plain text `cs[start..to)`, chars with
+// no added tokens among them.
+fn encode_plain(cs, start, to, out) {
+    let i = start
+    while (i < to) {
+        let end = word_end(cs, i, to)
         let word = ""
         let k = i
         while (k < end) {
@@ -340,32 +337,49 @@ fn encode_plain(text, out) {
 }
 
 // Purpose: This function turns text into the model's token ids, matching each
-// added token, such as `<|im_start|>`, as its own id first.
+// added token, such as `<|im_start|>`, as its own id first. It walks the
+// text's chars once: indexing a string by char reads it from the start, which
+// over a long prompt would be quadratic.
 fn encode(text) {
     let out = []
-    let plain = ""
+    let cs = []
+    for c in text {
+        cs.push(c)
+    }
+    let n = len(cs)
+    let longest = 0
+    for t in ADDED_TEXT {
+        if (len(t) > longest) {
+            longest = len(t)
+        }
+    }
+    let start = 0
     let i = 0
-    let n = len(text)
     while (i < n) {
         let found = ""
-        if (text[i] == "<") {
+        if (cs[i] == "<") {
+            let window = ""
+            let k = i
+            while (k < n and k - i < longest) {
+                window = window + cs[k]
+                k = k + 1
+            }
             for t in ADDED_TEXT {
-                if (len(t) > len(found) and text.slice(i, i + len(t)) == t) {
+                if (len(t) > len(found) and window.starts_with(t)) {
                     found = t
                 }
             }
         }
         if (len(found) > 0) {
-            encode_plain(plain, out)
-            plain = ""
+            encode_plain(cs, start, i, out)
             out.push(ADDED[found])
             i = i + len(found)
+            start = i
         } else {
-            plain = plain + text[i]
             i = i + 1
         }
     }
-    encode_plain(plain, out)
+    encode_plain(cs, start, n, out)
     return out
 }
 

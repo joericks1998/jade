@@ -151,6 +151,11 @@ fn build() -> Result<String, String> {
     k_flash_attn_tile(&ctx, &m);
     k_mul_mm_tc(&ctx, &m);
     k_flash_attn_tc(&ctx, &m);
+    k_attn_part(&ctx, &m);
+    for (name, rows, slices) in MV_KERNELS {
+        k_mul_mv(&ctx, &m, name, rows, slices);
+    }
+    k_attn_merge(&ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
     m.run_passes(PIPELINE, &tm, PassBuilderOptions::create())
         .map_err(|e| format!("optimizing the NVIDIA kernels: {e}"))?;
@@ -1386,41 +1391,73 @@ impl<'ctx> K<'_, 'ctx> {
         k0: IntValue<'ctx>,
         len: IntValue<'ctx>,
     ) -> FloatValue<'ctx> {
+        self.dot32_rows(&[w], wt, wnb, x, xnb, xt, k0, len)[0]
+    }
+
+    /// Purpose: This function gives the dot products of 32 values of each of
+    /// several weight rows of one type with the same 32 values of a float row,
+    /// which it reads once for all of them. Each row's quants are read before
+    /// any is multiplied, so their loads are in flight together.
+    ///
+    /// Inputs: as [`K::dot32`], with `ws` the rows' first bytes.
+    ///
+    /// Outputs: a dot product for each row.
+    #[allow(clippy::too_many_arguments)]
+    fn dot32_rows(
+        &self,
+        ws: &[PointerValue<'ctx>],
+        wt: IntValue<'ctx>,
+        wnb: IntValue<'ctx>,
+        x: PointerValue<'ctx>,
+        xnb: IntValue<'ctx>,
+        xt: IntValue<'ctx>,
+        k0: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+    ) -> Vec<FloatValue<'ctx>> {
         let xv = self.load32(x, xnb, xt, k0, len);
-        let out = self.var_f(0.0);
+        let outs: Vec<PointerValue> = ws.iter().map(|_| self.var_f(0.0)).collect();
         let float_ty = self.lor(
             self.eq(wt, self.c(T_F32)),
             self.lor(self.eq(wt, self.c(T_F16)), self.eq(wt, self.c(T_BF16))),
         );
         self.if_(float_ty, |k| {
-            for (l, x) in xv.iter().enumerate() {
-                k.if_(k.lt(k.c(l as i64), len), |k| {
-                    let wv = k.float_at(w, wnb, wt, k.add(k0, k.c(l as i64)));
-                    k.set(out, k.fma(wv, *x, k.get_f(out)));
-                });
+            for (w, out) in ws.iter().zip(&outs) {
+                for (l, x) in xv.iter().enumerate() {
+                    k.if_(k.lt(k.c(l as i64), len), |k| {
+                        let wv = k.float_at(*w, wnb, wt, k.add(k0, k.c(l as i64)));
+                        k.set(*out, k.fma(wv, *x, k.get_f(*out)));
+                    });
+                }
             }
         });
         for t in QUANTS {
             self.if_(self.eq(wt, self.c(t)), |k| {
+                // Every row's quants first, then the sums.
+                let rows: Vec<_> = ws.iter().map(|w| k.quants32(*w, t, k0)).collect();
                 // sum(scale * q * x - low * x): the 32 share each term's factor.
-                let (q, scale, low) = k.quants32(w, t, k0);
-                let (mut first, mut second, mut xs) = (k.cf(0.0), k.cf(0.0), k.cf(0.0));
-                for (l, x) in xv.iter().enumerate() {
-                    if l < 16 {
-                        first = k.fma(q[l], *x, first);
-                    } else {
-                        second = k.fma(q[l], *x, second);
-                    }
-                    if t == T_Q4_K || t == T_Q5_K {
+                let mut xs = k.cf(0.0);
+                if t == T_Q4_K || t == T_Q5_K {
+                    for x in &xv {
                         xs = k.fadd(xs, *x);
                     }
                 }
-                let v = k.fadd(k.fmul(scale[0], first), k.fmul(scale[1], second));
-                let v = if t == T_Q4_K || t == T_Q5_K { k.fsub(v, k.fmul(low, xs)) } else { v };
-                k.set(out, v);
+                for ((q, scale, low), out) in rows.iter().zip(&outs) {
+                    let (mut first, mut second) = (k.cf(0.0), k.cf(0.0));
+                    for (l, x) in xv.iter().enumerate() {
+                        if l < 16 {
+                            first = k.fma(q[l], *x, first);
+                        } else {
+                            second = k.fma(q[l], *x, second);
+                        }
+                    }
+                    let v = k.fadd(k.fmul(scale[0], first), k.fmul(scale[1], second));
+                    let v =
+                        if t == T_Q4_K || t == T_Q5_K { k.fsub(v, k.fmul(*low, xs)) } else { v };
+                    k.set(*out, v);
+                }
             });
         }
-        self.get_f(out)
+        outs.iter().map(|o| self.get_f(*o)).collect()
     }
 }
 
@@ -1604,25 +1641,129 @@ fn k_clamp<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// Purpose: This function defines `k_mul_mat` for a step of one token: each
 /// output is the dot product of a row of src0 and a column of src1, src0's
 /// batch dimensions broadcast over src1's. One warp per output: thread `lane`
-/// takes the row's 32-value chunks `lane`, `lane + 32` and so on.
+/// takes the row's 32-value chunks `lane`, `lane + 32` and so on. It runs a
+/// `mul_mat` the `k_mul_mv` kernels cannot: rows that do not start where their
+/// blocks read whole, or too few to fill a block.
 fn k_mul_mat<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
     let k = K::kernel(ctx, m, "k_mul_mat");
     let out = k.lshr(k.gid(), k.c(5));
     k.if_(k.ge(out, k.count()), |k| k.ret());
-    let i = k.unflatten(out, 4);
-    let b2 = k.udiv(i[2], k.udiv(k.ne(4, 2), k.ne(0, 2)));
-    let b3 = k.udiv(i[3], k.udiv(k.ne(4, 3), k.ne(0, 3)));
-    let w = k.at(
-        k.tp(0),
-        k.add(k.mul(i[0], k.nb(0, 1)), k.add(k.mul(b2, k.nb(0, 2)), k.mul(b3, k.nb(0, 3)))),
-    );
-    let x = k.at(
-        k.tp(1),
-        k.add(k.mul(i[1], k.nb(1, 1)), k.add(k.mul(i[2], k.nb(1, 2)), k.mul(i[3], k.nb(1, 3)))),
-    );
+    let (i, w, x) = k.mv_place(out);
     let total = k.warp_dot(w, x);
     k.if_(k.eq(k.lane(), k.c(0)), |k| k.store_t(i, total));
+    k.finish();
+}
+
+/// The `mul_mat` kernels for a step of one token that read several rows at a
+/// time, NVIDIA's alone, by the rows a group of warps works and the warps of
+/// a group, its slices, both fixed when the kernel is built so that its rows'
+/// sums stay in registers. The plan picks one for each op, ints 3 and 4 of
+/// the op (`infer::plan::mv_layout`), and the step runs it when the op's rows
+/// all read whole and come in whole blocks, `k_mul_mat` when not.
+pub const MV_KERNELS: [(&str, i64, i64); 9] = [
+    ("k_mul_mv_r2s1", 2, 1),
+    ("k_mul_mv_r2s2", 2, 2),
+    ("k_mul_mv_r2s4", 2, 4),
+    ("k_mul_mv_r4s1", 4, 1),
+    ("k_mul_mv_r4s2", 4, 2),
+    ("k_mul_mv_r4s4", 4, 4),
+    ("k_mul_mv_r8s1", 8, 1),
+    ("k_mul_mv_r8s2", 8, 2),
+    ("k_mul_mv_r8s4", 8, 4),
+];
+
+/// The warps of a `k_mul_mv` block: [`MV_WARPS`] / slices groups of rows,
+/// each worked by `slices` warps.
+pub const MV_WARPS: i64 = 4;
+
+impl<'a, 'ctx> K<'a, 'ctx> {
+    /// Purpose: This function finds output `out` of a `mul_mat`: its index in
+    /// the destination, its row of src0, src0's batch dimensions broadcast over
+    /// src1's, and its column of src1.
+    fn mv_place(
+        &self,
+        out: IntValue<'ctx>,
+    ) -> ([IntValue<'ctx>; 4], PointerValue<'ctx>, PointerValue<'ctx>) {
+        let i = self.unflatten(out, 4);
+        let b2 = self.udiv(i[2], self.udiv(self.ne(4, 2), self.ne(0, 2)));
+        let b3 = self.udiv(i[3], self.udiv(self.ne(4, 3), self.ne(0, 3)));
+        let w = self.at(
+            self.tp(0),
+            self.add(
+                self.mul(i[0], self.nb(0, 1)),
+                self.add(self.mul(b2, self.nb(0, 2)), self.mul(b3, self.nb(0, 3))),
+            ),
+        );
+        let x = self.at(
+            self.tp(1),
+            self.add(
+                self.mul(i[1], self.nb(1, 1)),
+                self.add(self.mul(i[2], self.nb(1, 2)), self.mul(i[3], self.nb(1, 3))),
+            ),
+        );
+        (i, w, x)
+    }
+}
+
+/// Purpose: This function defines a `k_mul_mv` kernel, `mul_mat` for a step of
+/// one token. A block of [`MV_WARPS`] warps works `MV_WARPS / slices` groups
+/// of `rows` outputs next to each other of one column. A group's warps each
+/// take every `slices`-th 1024 values of K, so a matrix of few rows, such as a
+/// model's K and V projections, still has enough warps to fill the GPU;
+/// within a warp each thread reads its chunks of the column once for all the
+/// group's rows, whose weights' loads are in flight together, as
+/// [`K::warp_dot_rows`] works them, and with more than one slice the warps'
+/// sums meet in shared memory. The step runs it only on rows that all start
+/// where their blocks read whole, M a multiple of the block's rows.
+fn k_mul_mv<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, rows: i64, slices: i64) {
+    device_fns(ctx, m);
+    let partial = shared_array(m, ctx.f32_type(), rows * MV_WARPS, &format!("{name}_part"));
+    let k = K::kernel(ctx, m, name);
+    let per_block = MV_WARPS / slices * rows;
+    let block_first = k.mul(k.block_id(), k.c(per_block));
+    // A whole block has the same rows, so it leaves together.
+    k.if_(k.ge(block_first, k.count()), |k| k.ret());
+    let warp = k.lshr(k.tid(), k.c(5));
+    let group = k.udiv(warp, k.c(slices));
+    let slice = k.urem(warp, k.c(slices));
+    let first = k.add(block_first, k.mul(group, k.c(rows)));
+    let (i, w, x) = k.mv_place(first);
+    let ws: Vec<PointerValue> = (0..rows).map(|j| k.at(w, k.mul(k.c(j), k.nb(0, 1)))).collect();
+    let sums = k.warp_dot_rows(&ws, x, slice, k.c(slices));
+    if slices == 1 {
+        // The warp has its rows' whole sums, and writes them.
+        k.if_(k.eq(k.lane(), k.c(0)), |k| {
+            for (j, s) in sums.iter().enumerate() {
+                k.store_t([k.add(i[0], k.c(j as i64)), i[1], i[2], i[3]], *s);
+            }
+        });
+        k.finish();
+        return;
+    }
+    let four = k.c(4);
+    k.if_(k.eq(k.lane(), k.c(0)), |k| {
+        for (j, s) in sums.iter().enumerate() {
+            let at = k.add(k.mul(warp, k.c(rows)), k.c(j as i64));
+            k.st_f(partial, k.mul(at, four), *s);
+        }
+    });
+    k.barrier();
+    // Thread t gives row t % rows of group t / rows, adding up its slices'
+    // sums.
+    let t = k.tid();
+    k.if_(k.lt(t, k.c(per_block)), |k| {
+        let g = k.udiv(t, k.c(rows));
+        let j = k.urem(t, k.c(rows));
+        let mut total = k.cf(0.0);
+        for sl in 0..slices {
+            let w = k.add(k.mul(g, k.c(slices)), k.c(sl));
+            let at = k.add(k.mul(w, k.c(rows)), j);
+            total = k.fadd(total, k.f(partial, k.mul(at, four)));
+        }
+        let (i, _, _) = k.mv_place(k.add(block_first, t));
+        k.store_t(i, total);
+    });
     k.finish();
 }
 
@@ -1684,6 +1825,41 @@ impl<'a, 'ctx> K<'a, 'ctx> {
             },
         );
         self.warp_sum(self.get_f(sum))
+    }
+
+    /// Purpose: This function gives the dot products of several rows of
+    /// src0's type, of one alignment [`K::row_ok`] accepts, with one column of
+    /// src1's, worked by one warp as [`K::warp_dot`] works one: each thread
+    /// reads a chunk of the column once for every row.
+    ///
+    /// Inputs:
+    /// - `ws`: the rows' first bytes.
+    /// - `x`: the column's first byte.
+    /// - `slice`, `slices`: the warp takes every `slices`-th 1024 values of
+    ///   the rows from the `slice`-th, so that several warps can share them.
+    ///
+    /// Outputs: a dot product for each row, over the warp's values, given to
+    /// every thread of the warp.
+    fn warp_dot_rows(
+        &self,
+        ws: &[PointerValue<'ctx>],
+        x: PointerValue<'ctx>,
+        slice: IntValue<'ctx>,
+        slices: IntValue<'ctx>,
+    ) -> Vec<FloatValue<'ctx>> {
+        let lane = self.lane();
+        let k_n = self.ne(0, 0);
+        let (wt, xt, wnb, xnb) = (self.ty(0), self.ty(1), self.nb(0, 0), self.nb(1, 0));
+        let sums: Vec<PointerValue> = ws.iter().map(|_| self.var_f(0.0)).collect();
+        let start = self.add(self.mul(lane, self.c(32)), self.mul(slice, self.c(32 * 32)));
+        self.for_(start, k_n, self.mul(self.c(32 * 32), slices), |k, k0| {
+            let len = k.min(k.sub(k_n, k0), k.c(32));
+            let d = k.dot32_rows(ws, wt, wnb, x, xnb, xt, k0, len);
+            for (s, d) in sums.iter().zip(d) {
+                k.set(*s, k.fadd(k.get_f(*s), d));
+            }
+        });
+        sums.iter().map(|s| self.warp_sum(self.get_f(*s))).collect()
     }
 
     /// Purpose: This function multiplies one tile: 32 rows of src0 by 32
@@ -2781,6 +2957,244 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         }
         let ok =
             k.land(k.b.build_not(none, "").unwrap(), k.fcmp(FloatPredicate::OGT, den, k.cf(0.0)));
+        let v = k.sel_f(ok, k.fdiv(num, den), k.cf(0.0));
+        k.store_t([tid, h, t, k.c(0)], v);
+    });
+    k.finish();
+}
+
+/// The pieces `k_attn_part` cuts a step of one token's cache into, each a
+/// block of its own for every KV head: enough blocks to fill the GPU however
+/// few heads a model has, and a fixed number, so a recorded step replays
+/// unchanged as the cache grows.
+pub const ATTN_PARTS: i64 = 64;
+
+/// The threads in a `k_attn_part` or `k_attn_merge` block.
+pub const SPLIT_THREADS: i64 = 128;
+
+/// The query heads one `k_attn_part` block scores each cell it reads against.
+/// A KV head shared by more is read once for every four.
+pub const SPLIT_GROUP: i64 = 4;
+
+/// The widest head `k_attn_part` takes: 16 threads to a cell, eight values each.
+pub const SPLIT_MAX_HEAD: i64 = 128;
+
+/// The cells a `k_attn_part` block reads at once: two to a warp.
+const SPLIT_SLOTS: i64 = SPLIT_THREADS / 16;
+
+/// Purpose: This function defines `k_attn_part`, the first half of a step of
+/// one token's attention, split along the cache as flash-decoding splits it.
+/// Same parameters as `k_flash_attn`, plus int 5, the address of the partial
+/// softmaxes `k_attn_merge` adds up. One block per KV head, group of
+/// [`SPLIT_GROUP`] query heads that share it, piece of [`ATTN_PARTS`], and
+/// token, in that order fastest first. Its threads read the piece's cells 16
+/// to a cell, 16 bytes each, so a cell's key and value are read once and
+/// scored against every query head of the group. Each 16 keeps a softmax of
+/// its own; then the block's meet in shared memory, and the block writes the
+/// piece's largest score, its sum and its weighted values for each head:
+/// `[m, l, o[0..Dv)]`, at `((t * H + h) * ATTN_PARTS + part) * (Dv + 2)`
+/// floats. For an f16 cache packed along each cell, its rows and both its
+/// parts on 16 bytes, heads a multiple of 8 and at most [`SPLIT_MAX_HEAD`]
+/// wide, keys and values alike: the step checks.
+fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let g_n = SPLIT_GROUP as usize;
+    let s_max = shared_array(m, ctx.f32_type(), SPLIT_SLOTS * SPLIT_GROUP, "ap_max");
+    let s_den = shared_array(m, ctx.f32_type(), SPLIT_SLOTS * SPLIT_GROUP, "ap_den");
+    let s_acc =
+        shared_array(m, ctx.f32_type(), SPLIT_SLOTS * SPLIT_GROUP * SPLIT_MAX_HEAD, "ap_acc");
+    let k = K::kernel(ctx, m, "k_attn_part");
+    let item = k.block_id();
+    k.if_(k.ge(item, k.count()), |k| k.ret());
+    let tid = k.tid();
+    let slot = k.lshr(tid, k.c(4));
+    let sl = k.and(tid, k.c(15));
+    let d = k.ne(0, 0);
+    let heads = k.ne(0, 2);
+    let hkvs = k.ne(1, 2);
+    let group = k.udiv(heads, hkvs);
+    let subs = k.udiv(k.add(group, k.c(SPLIT_GROUP - 1)), k.c(SPLIT_GROUP));
+    let part = k.urem(item, k.c(ATTN_PARTS));
+    let rest = k.udiv(item, k.c(ATTN_PARTS));
+    let sub = k.urem(rest, subs);
+    let rest = k.udiv(rest, subs);
+    let hkv = k.urem(rest, hkvs);
+    let t = k.udiv(rest, hkvs);
+    let cells_at =
+        k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
+    let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
+    let n_kv = k.min(k.ne(1, 1), cells);
+    // This piece's cells, [c0, c1).
+    let per = k.udiv(k.add(n_kv, k.c(ATTN_PARTS - 1)), k.c(ATTN_PARTS));
+    let c0 = k.min(k.mul(part, per), n_kv);
+    let c1 = k.min(k.add(c0, per), n_kv);
+    // This thread's eight values of a row, and whether the head has them.
+    let e0 = k.mul(sl, k.c(8));
+    let mine = k.lt(e0, d);
+    let scale = k.fparam(0);
+    // The query heads of the group, each scaled once; a head past the group's
+    // end scores zeros and is never written.
+    let first = k.add(k.mul(hkv, group), k.mul(sub, k.c(SPLIT_GROUP)));
+    let live: Vec<IntValue> =
+        (0..g_n).map(|g| k.lt(k.add(k.mul(sub, k.c(SPLIT_GROUP)), k.c(g as i64)), group)).collect();
+    let mut qv: Vec<[FloatValue; 8]> = Vec::new();
+    for (g, ok) in live.iter().enumerate() {
+        let vars: Vec<PointerValue> = (0..8).map(|_| k.var_f(0.0)).collect();
+        let h = k.add(first, k.c(g as i64));
+        k.if_(k.land(*ok, mine), |k| {
+            for (i, v) in vars.iter().enumerate() {
+                let x = k.load_t(0, [k.add(e0, k.c(i as i64)), t, h, k.c(0)]);
+                k.set(*v, k.fmul(x, scale));
+            }
+        });
+        qv.push(std::array::from_fn(|i| k.get_f(vars[i])));
+    }
+    let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
+    let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
+    let split = k.iparam(0);
+    let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
+    let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
+    let m_row = k.at(k.tp(3), k.mul(t, k.nb(3, 1)));
+    let (k_nb1, v_nb1, m_nb0, mt) = (k.nb(1, 1), k.nb(2, 1), k.nb(3, 0), k.ty(3));
+    let maxes: Vec<PointerValue> = (0..g_n).map(|_| k.var_f(f64::NEG_INFINITY)).collect();
+    let dens: Vec<PointerValue> = (0..g_n).map(|_| k.var_f(0.0)).collect();
+    let accs: Vec<Vec<PointerValue>> =
+        (0..g_n).map(|_| (0..8).map(|_| k.var_f(0.0)).collect()).collect();
+    let h8 = ctx.f16_type().vec_type(8);
+    let eight = |k: &K<'_, 'ctx>, row: PointerValue<'ctx>| -> [FloatValue<'ctx>; 8] {
+        let out: Vec<PointerValue> = (0..8).map(|_| k.var_f(0.0)).collect();
+        k.if_(mine, |k| {
+            let v = k.load(h8, k.at(row, k.mul(e0, k.c(2))), 16).into_vector_value();
+            for (i, o) in out.iter().enumerate() {
+                let x = k.b.build_extract_element(v, k.c32(i as i64), "").unwrap();
+                k.set(*o, k.b.build_float_ext(x.into_float_value(), k.f32t(), "").unwrap());
+            }
+        });
+        std::array::from_fn(|i| k.get_f(out[i]))
+    };
+    let (i32t, f32t) = (k.i32t(), k.f32t());
+    let shfl = k.intrinsic(
+        "llvm.nvvm.shfl.sync.bfly.f32",
+        f32t.fn_type(&[i32t.into(), f32t.into(), i32t.into(), i32t.into()], false),
+    );
+    // Every thread of a warp runs every pass, a cell past the piece's end
+    // scored minus infinity, so the shuffles always find all 32.
+    k.for_(c0, c1, k.c(SPLIT_SLOTS), |k, j0| {
+        let j = k.add(j0, slot);
+        let ok = k.lt(j, c1);
+        let j = k.sel_i(ok, j, c0);
+        let mk = k.float_at(m_row, m_nb0, mt, j);
+        let mk = k.sel_f(ok, mk, k.cf(f64::NEG_INFINITY));
+        let kr = eight(k, k.cell_at(k_head, k_spill, split, j, k_nb1));
+        let vr = eight(k, k.cell_at(v_head, v_spill, split, j, v_nb1));
+        for g in 0..g_n {
+            let mut s = k.cf(0.0);
+            for i in 0..8 {
+                s = k.fma(qv[g][i], kr[i], s);
+            }
+            for w in [8, 4, 2, 1] {
+                let o =
+                    k.callf(shfl, &[k.c32(-1).into(), s.into(), k.c32(w).into(), k.c32(31).into()]);
+                s = k.fadd(s, o);
+            }
+            let s = k.fadd(s, mk);
+            let old = k.get_f(maxes[g]);
+            let next = k.fmax(old, s);
+            // Minus infinity on both sides gives zeros, never a NaN.
+            let none = k.fcmp(FloatPredicate::OEQ, next, k.cf(f64::NEG_INFINITY));
+            let base = k.sel_f(none, k.cf(0.0), next);
+            let old_scale = k.exp(k.fsub(old, base));
+            let wgt = k.exp(k.fsub(s, base));
+            k.set(dens[g], k.fma(k.get_f(dens[g]), old_scale, wgt));
+            for (i, a) in accs[g].iter().enumerate() {
+                k.set(*a, k.fma(k.get_f(*a), old_scale, k.fmul(wgt, vr[i])));
+            }
+            k.set(maxes[g], next);
+        }
+    });
+    // Each 16's softmaxes, into shared memory.
+    let four = k.c(4);
+    for g in 0..g_n {
+        let at = k.mul(k.add(k.mul(slot, k.c(SPLIT_GROUP)), k.c(g as i64)), four);
+        k.if_(k.eq(sl, k.c(0)), |k| {
+            k.st_f(s_max, at, k.get_f(maxes[g]));
+            k.st_f(s_den, at, k.get_f(dens[g]));
+        });
+        let row = k.mul(k.add(k.mul(slot, k.c(SPLIT_GROUP)), k.c(g as i64)), k.c(SPLIT_MAX_HEAD));
+        for (i, a) in accs[g].iter().enumerate() {
+            k.st_f(s_acc, k.mul(k.add(row, k.add(e0, k.c(i as i64))), four), k.get_f(*a));
+        }
+    }
+    k.barrier();
+    // Thread `e` gives value `e` of every head's partial; thread 0 also the
+    // largest score and the sum.
+    let rec = k.add(d, k.c(2));
+    for (g, ok) in live.iter().enumerate() {
+        k.if_(k.land(*ok, k.lt(tid, d)), |k| {
+            let mut top = k.cf(f64::NEG_INFINITY);
+            for s in 0..SPLIT_SLOTS {
+                top = k.fmax(top, k.f(s_max, k.c((s * SPLIT_GROUP + g as i64) * 4)));
+            }
+            let none = k.fcmp(FloatPredicate::OEQ, top, k.cf(f64::NEG_INFINITY));
+            let base = k.sel_f(none, k.cf(0.0), top);
+            let (mut num, mut den) = (k.cf(0.0), k.cf(0.0));
+            for s in 0..SPLIT_SLOTS {
+                let at = (s * SPLIT_GROUP + g as i64) * 4;
+                let f = k.exp(k.fsub(k.f(s_max, k.c(at)), base));
+                den = k.fma(k.f(s_den, k.c(at)), f, den);
+                let row = (s * SPLIT_GROUP + g as i64) * SPLIT_MAX_HEAD;
+                num = k.fma(k.f(s_acc, k.mul(k.add(k.c(row), tid), four)), f, num);
+            }
+            let h = k.add(first, k.c(g as i64));
+            let at = k.mul(k.add(k.mul(t, heads), h), k.c(ATTN_PARTS));
+            let out = k.mul(k.mul(k.add(at, part), rec), four);
+            k.st_f(k.iptr(5, out), k.mul(k.add(tid, k.c(2)), four), num);
+            k.if_(k.eq(tid, k.c(0)), |k| {
+                k.st_f(k.iptr(5, out), k.c(0), top);
+                k.st_f(k.iptr(5, out), four, den);
+            });
+        });
+    }
+    k.finish();
+}
+
+/// Purpose: This function defines `k_attn_merge`, the second half of a step
+/// of one token's attention: one block per query head and token adds up the
+/// [`ATTN_PARTS`] partial softmaxes `k_attn_part` left at int 5, each scaled
+/// by how far its largest score is below theirs, and thread `e` writes value
+/// `e` of the head's output.
+fn k_attn_merge<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let k = K::kernel(ctx, m, "k_attn_merge");
+    let item = k.block_id();
+    k.if_(k.ge(item, k.count()), |k| k.ret());
+    let tid = k.tid();
+    let dv = k.ne(2, 0);
+    let heads = k.ne(0, 2);
+    let h = k.urem(item, heads);
+    let t = k.udiv(item, heads);
+    let four = k.c(4);
+    let rec = k.mul(k.add(dv, k.c(2)), four);
+    let first = k.mul(k.mul(k.add(k.mul(t, heads), h), k.c(ATTN_PARTS)), rec);
+    let base = k.iptr(5, first);
+    k.if_(k.lt(tid, dv), |k| {
+        let top = k.var_f(f64::NEG_INFINITY);
+        k.for_(k.c(0), k.c(ATTN_PARTS), k.c(1), |k, p| {
+            k.set(top, k.fmax(k.get_f(top), k.f(base, k.mul(p, rec))));
+        });
+        let top = k.get_f(top);
+        let none = k.fcmp(FloatPredicate::OEQ, top, k.cf(f64::NEG_INFINITY));
+        let shift = k.sel_f(none, k.cf(0.0), top);
+        let (num, den) = (k.var_f(0.0), k.var_f(0.0));
+        let val = k.mul(k.add(tid, k.c(2)), four);
+        k.for_(k.c(0), k.c(ATTN_PARTS), k.c(1), |k, p| {
+            let at = k.mul(p, rec);
+            let f = k.exp(k.fsub(k.f(base, at), shift));
+            k.set(den, k.fma(k.f(base, k.add(at, four)), f, k.get_f(den)));
+            k.set(num, k.fma(k.f(base, k.add(at, val)), f, k.get_f(num)));
+        });
+        let (num, den) = (k.get_f(num), k.get_f(den));
+        let ok = k.fcmp(FloatPredicate::OGT, den, k.cf(0.0));
         let v = k.sel_f(ok, k.fdiv(num, den), k.cf(0.0));
         k.store_t([tid, h, t, k.c(0)], v);
     });
