@@ -1405,7 +1405,10 @@ impl<'ctx> Cx<'ctx> {
                 let slices = f.select_int(chosen, slices, f.i64(1));
                 let per_block = f.mul(mv_rows, f.sdiv(f.i64(kernels::MV_WARPS), slices));
                 let wt = ne(f, 0, 8);
-                let wide = f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13)));
+                let wide = f.or(
+                    f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13))),
+                    f.eq(wt, f.i64(dovata::repack::Q6_K_R as i64)),
+                );
                 let mask = f.select_int(wide, f.i64(15), f.i64(1));
                 let w_addr = f.load_i64(f.at_c(params, word_at(0)));
                 let aligned = f.and(

@@ -29,6 +29,9 @@ pub mod arena;
 /// Places every tensor of a model in memory on one target machine.
 pub mod memplan;
 
+/// Weight layouts the GPU kernels read better than GGUF's, and the lossless repacking.
+pub mod repack;
+
 /// Describes a model's tokenizer for its plan, and turns text into its token ids and back.
 pub mod tokenize;
 
