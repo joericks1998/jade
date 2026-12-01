@@ -233,12 +233,12 @@ fn model_plan(source_path: Option<&Path>) -> Result<crate::infer::plan::InferPla
                     Silicon Macs and for NVIDIA GPUs on x86-64 Linux only so far"
             .to_string());
     }
-    let name = source_path
-        .and_then(|p| p.parent())
-        .and_then(crate::project::find_project_root_from)
-        .and_then(|root| crate::project::load_project(&root).ok())
-        .and_then(|m| m.model)
-        .and_then(|m| m.name);
+    // The nearest jade.toml that names a model, a project's or a config-only one. A
+    // bare file name's parent is empty: the current directory.
+    let name = source_path.and_then(|p| p.parent()).and_then(|d| {
+        let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
+        crate::project::find_model_name_from(&std::path::absolute(d).ok()?)
+    });
     let plan = crate::infer::plan::from_dovata(name.as_deref())?;
     match plan.gpu {
         Gpu::Apple if !apple => Err(format!(

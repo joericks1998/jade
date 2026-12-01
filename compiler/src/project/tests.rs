@@ -900,3 +900,19 @@ fn a_package_manifest_is_a_project_root() {
     let found = find_project_root_from(&tmp.path().join("src")).unwrap();
     assert_eq!(found.canonicalize().unwrap(), tmp.path().canonicalize().unwrap());
 }
+
+#[test]
+fn a_config_only_jade_toml_names_the_model() {
+    let dir = std::env::temp_dir().join(format!("jade-model-name-{}", std::process::id()));
+    let sub = dir.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(dir.join("jade.toml"), "[model]\nname = \"qwen3-14b\"\n").unwrap();
+    assert_eq!(find_model_name_from(&sub), Some("qwen3-14b".to_string()), "found from below");
+    std::fs::write(sub.join("jade.toml"), "[project]\nname = \"p\"\n").unwrap();
+    assert_eq!(
+        find_model_name_from(&sub),
+        Some("qwen3-14b".to_string()),
+        "past a project that names none"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
