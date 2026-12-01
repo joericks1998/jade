@@ -4,6 +4,12 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.21
+
+*A reply runs faster as the conversation grows, on an NVIDIA GPU.* A step of one token's attention is split along the cache, as flash-decoding splits it: a block for every piece of every KV head, each reading a cell's key and value once for every query head that shares them, then a pass that adds the pieces' softmaxes up. Qwen3 0.6B on an RTX 3090 writes a reply at 4.0 ms a token rather than 5.7 with 600 tokens in the cache, 5.2 rather than 23.4 with 6,000, and 8.0 rather than 67 with 18,000.
+
+- *A long prompt is tokenized in linear time.* The tokenizer read the prompt a char at a time by index, and indexing a string by char reads it from the start, so a 35,000-token prompt took 3.5 s to tokenize before anything ran. Asking about the same long notes again now takes 27 ms rather than 3.5 s.
+
 ## v2.0.20
 
 *A KV cache larger than VRAM.* With dovata 3.2.7, on an NVIDIA GPU, weights keep VRAM first and the cache takes what they leave; its cells past that live in host memory, which the program commits and registers with the driver a thousand cells at a time as a conversation reaches them, and the GPU reads them over PCIe. When the machine has no memory left, the cache raises `kv.MEMORY`, and with no handler the dereference raises `ContextFull` with reason `"memory"`. `kv.slide` shifts a cache that spills in place too.
