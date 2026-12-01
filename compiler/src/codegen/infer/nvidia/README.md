@@ -57,7 +57,8 @@ What made a token fast, in the order it mattered, measured on an RTX 3090 with Q
 
 ## What it does not do yet
 
-- *Tensor cores.* `k_mul_mm`, `mul_mat` over a prompt's tokens, multiplies 32 by 32 tiles in f32 on the CUDA cores, two warps a block, at 8 to 23 GB/s in `bench_mul_mat`: reading a prompt is the slowest part of a short reply.
+- *Read-once decode attention.* A step of one token reads each cache cell once per query head, not once per KV head, and a spilled cache's host cells cross PCIe for every block that reads them: some 90 ms a token at 18,000 cells with a spill, against 12 without.
+- *A quantized cache on the tensor cores.* `k_flash_attn_tc` reads only an f16 cache, so a q8_0 or q4_0 cache's prompt runs on `k_flash_attn_tile`, at about half the speed.
 - *Fused ops.* A token runs some 650 kernels, most of them small: an rms_norm and the multiply after it, a rope, a copy. Fusing them would take most of what is left of a token's 3.2 ms.
 - *Picking the token on the GPU.* The step brings back all 151,936 logits, 593 KiB, and the host finds the largest.
 - *AMD.* `design/v2-gpu-targets.md`, decision 8.
