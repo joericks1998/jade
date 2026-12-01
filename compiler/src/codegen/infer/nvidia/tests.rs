@@ -371,6 +371,9 @@ thread_local! {
     /// Buffers the next `run` copies to the GPU and passes as int `i` of the op,
     /// each its device address.
     static EXTRA: std::cell::RefCell<Vec<(usize, T)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A source the next `run` gives back instead of the destination, by its
+    /// slot, for a kernel that writes one, as a fused norm does its sum.
+    static READ_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Purpose: This function runs one kernel on the GPU and gives back the
@@ -442,6 +445,7 @@ fn run(
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
             -5 => (count, super::kernels::SPLIT_THREADS),
+            p if p <= -2000 => (count, -p - 2000),
             p if p <= -1000 => {
                 let (b, w, sl) = mv_launch(count, p);
                 words[abi::INTS + 4] = sl;
@@ -530,8 +534,10 @@ fn run(
                 t.elapsed().as_secs_f64() * 200.0
             );
         }
-        let mut out = dst.clone();
-        assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), words[4] as u64, out.bytes.len()), 0);
+        let slot = READ_SLOT.with(|r| r.take()).unwrap_or(4);
+        let mut out =
+            if slot == 4 { dst.clone() } else { srcs[slot].expect("a source to read").clone() };
+        assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), words[slot] as u64, out.bytes.len()), 0);
         for p in bufs {
             (gpu.free)(p);
         }
@@ -764,31 +770,81 @@ fn get_rows_decodes_every_weight_type() {
     });
 }
 
+/// The `per` code that launches a norm as the step does: a block for every
+/// row, as wide as the plan gives for rows of `n` values.
+fn norm_launch(n: i64) -> i64 {
+    -2000 - crate::infer::plan::norm_threads(n)
+}
+
 #[test]
 fn rms_norm_matches_the_cpu() {
     with_gpu(|gpu| {
         let mut rng = Rng(3);
-        let (n, rows) = (1000, 5);
-        let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
-        let dst = T::zeros(0, [n, rows, 1, 1]);
         let eps = 1e-6f32;
-        let out = run(
-            gpu,
-            "k_rms_norm",
-            [Some(&x), None, None, None],
-            &dst,
-            [eps, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0; 6],
-            rows,
-            32,
-            0,
-        );
+        let floats = [eps, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        // Rows narrower than a block, wider, and not a multiple of 32.
+        for (n, rows) in [(128i64, 6i64), (1000, 5), (5120, 3)] {
+            let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+            let res = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+            let w = T::f32s([n, 1, 1, 1], &rng.floats(n));
+            let dst = T::zeros(0, [n, rows, 1, 1]);
+            let sum = T::zeros(0, [n, rows, 1, 1]);
+            // Plain; with a weight after; with a residual before, its sum kept
+            // or not.
+            for (weight, residual, keep) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, true),
+                (false, true, false),
+            ] {
+                let srcs = [
+                    Some(&x),
+                    weight.then_some(&w),
+                    residual.then_some(&res),
+                    keep.then_some(&sum),
+                ];
+                let out =
+                    run(gpu, "k_rms_norm", srcs, &dst, floats, [0; 6], rows, norm_launch(n), 0);
+                let what = format!("rms_norm n {n} weight {weight} residual {residual}");
+                for r in 0..rows {
+                    let row: Vec<f64> = (0..n)
+                        .map(|c| {
+                            let v = x.get([c, r, 0, 0]);
+                            if residual { v + res.get([c, r, 0, 0]) } else { v }
+                        })
+                        .collect();
+                    let mean = row.iter().map(|v| v * v).sum::<f64>() / n as f64;
+                    let scale = 1.0 / (mean + eps as f64).sqrt();
+                    for (c, v) in row.iter().enumerate() {
+                        let c = c as i64;
+                        let want = v * scale * if weight { w.get([c, 0, 0, 0]) } else { 1.0 };
+                        close(&what, out.get([c, r, 0, 0]), want, 1e-4);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A norm that adds a residual writes the sum, src0 + src2, into src3, as the
+/// `add` it replaces did, for the later ops that read it.
+#[test]
+fn a_norm_that_adds_a_residual_keeps_the_sum() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(4);
+        let (n, rows) = (1000i64, 3i64);
+        let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        let res = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        let sum = T::zeros(0, [n, rows, 1, 1]);
+        let dst = T::zeros(0, [n, rows, 1, 1]);
+        let floats = [1e-6f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        READ_SLOT.with(|r| r.set(Some(3)));
+        let srcs = [Some(&x), None, Some(&res), Some(&sum)];
+        let got = run(gpu, "k_rms_norm", srcs, &dst, floats, [0; 6], rows, norm_launch(n), 0);
         for r in 0..rows {
-            let row = x.row(r, 0, 0);
-            let mean = row.iter().map(|v| v * v).sum::<f64>() / n as f64;
-            let scale = 1.0 / (mean + eps as f64).sqrt();
-            for (c, v) in row.iter().enumerate() {
-                close("rms_norm", out.get([c as i64, r, 0, 0]), v * scale, 1e-5);
+            for c in 0..n {
+                let want = x.get([c, r, 0, 0]) + res.get([c, r, 0, 0]);
+                close("the kept sum", got.get([c, r, 0, 0]), want, 1e-6);
             }
         }
     });
@@ -1692,6 +1748,7 @@ fn time_kernel_cells(
             -2 => (count, super::kernels::FA_THREADS),
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
+            p if p <= -2000 => (count, -p - 2000),
             p if p <= -1000 => {
                 let (b, w, sl) = mv_launch(count, p);
                 words[abi::INTS + 4] = sl;

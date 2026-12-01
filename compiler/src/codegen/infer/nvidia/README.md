@@ -34,7 +34,7 @@ tests.rs    each kernel run on this machine's GPU and checked against the CPU
 
 *A step of one token's attention is split along the cache,* as flash-decoding splits it. `k_attn_part` cuts each KV head's cells into `ATTN_PARTS` pieces, a block each, whose threads read a cell's key and value once, 16 threads to a cell and 16 bytes each, and score it against every query head that shares it, up to `SPLIT_GROUP` of them; each block leaves its piece's largest score, sum and weighted values in a scratch buffer the program allocates at setup, and `k_attn_merge` adds the pieces up, each scaled by how far its largest score is below theirs, the same merge a block's warps make. The number of pieces is fixed, so a recorded step replays unchanged as the cache grows, and a piece past the cells in use is empty. It takes an f16 cache packed along each cell with heads at most 128 wide; `k_flash_attn` remains for any other.
 
-*A step of one token replays a CUDA graph.* Every token of a reply after the first launches the same kernels with the same parameters: the position reaches the GPU only through the inputs, and attention reads the cache cells in use from VRAM rather than from a parameter. So the first such step is captured as a graph, the copies and some 650 launches for Qwen3 0.6B, and every later one is one `cuGraphLaunch`.
+*A step of one token replays a CUDA graph.* Every token of a reply after the first launches the same kernels with the same parameters: the position reaches the GPU only through the inputs, and attention reads the cache cells in use from VRAM rather than from a parameter. So the first such step is captured as a graph, the copies and some 510 launches for Qwen3 0.6B, and every later one is one `cuGraphLaunch`.
 
 ## How the kernels are tuned
 
@@ -67,6 +67,8 @@ And at long context, where a token's attention reads the whole cache, Qwen3 0.6B
 
 With the matmuls below as well, Qwen3 14B goes from 36.6 ms to 21.9 at 720 cells and from 172 to 37.3 at 39,420.
 
+*Norms.* `k_rms_norm` gave each row one warp, which walked a 5120-wide row of Qwen3 14B's 160 loads at a time, one after another, twice: 53 µs a norm, 4.2 ms of a token's 21.8. It now gives each row a block, about four values a thread up to 1,024 threads (`plan::norm_threads`), whose warps' sums meet in shared memory: about 4 µs. And the plan folds the ops around each norm into it (`plan::fuse_norms`): the residual `add` before it, whose sum it writes as well for the next `add`, and the multiply by its weight after it. A layer launches 17 kernels rather than 23. Measured end to end, Qwen3 14B goes from 21.8 ms a token to 18.9 at 720 cells and from 24.4 to 21.5 at 7,920; Qwen3 0.6B from 3.8 to 3.4, 5.0 to 4.6 and 7.7 to 7.3 at 25,920.
+
 At 18,432 cells, one layer's attention takes 1.79 ms with `k_flash_attn`, 16 blocks of 512 threads, and 0.12 ms split, 512 blocks of 128 and the merge: some 650 GB/s of the card's 936. Qwen3 14B's heads, five query heads to a KV head, take 0.20 ms (`time_one_token_attention`).
 
 - *Mixture of experts.* `k_mul_mat_id` is `k_mul_mat`'s warp-per-output dot product, over the row of the expert the token picked. `k_mul_mm_id` is `k_mul_mm`'s tile, one block per expert and 32 of its rows: warp 0 finds the (slot, token) pairs that picked the block's expert 32 ids at a time, with `vote.ballot.sync` and a count of the set bits below each thread, and each 32 found are a tile of columns. Both share their inner loops with the dense kernels, `K::warp_dot` and `K::mm_tile`.
@@ -85,7 +87,7 @@ At 18,432 cells, one layer's attention takes 1.79 ms with `k_flash_attn`, 16 blo
 
 - *A spilled cache's replies.* Every reply token reads every spilled cell across PCIe, which bounds a token at the cells' size over PCIe's bandwidth however the kernel reads them.
 - *A quantized cache on the tensor cores.* `k_flash_attn_tc` reads only an f16 cache, so a q8_0 or q4_0 cache's prompt runs on `k_flash_attn_tile`, at about half the speed.
-- *Fused ops.* A token runs some 650 kernels, most of them small: an rms_norm and the multiply after it, a rope, a copy. Fusing them would take most of what is left of a token's 3.2 ms.
+- *More fused ops.* Each layer still launches its ropes, its two cache writes, its swiglu, and q, k and v, gate and up, as kernels of their own. Each costs about 4 µs in the graph, some 1.4 ms of Qwen3 14B's 18.9 ms token: skipping every small kernel, wrongly, gives 17.5. The rest of the gap to the weights' 9 ms is the matmuls, at about 650 GB/s of the card's 936.
 - *Picking the token on the GPU.* The step brings back all 151,936 logits, 593 KiB, and the host finds the largest.
 - *AMD.* `design/v2-gpu-targets.md`, decision 8.
 

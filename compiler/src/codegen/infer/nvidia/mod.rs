@@ -32,7 +32,7 @@ use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerVa
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, OP_WORDS, threads};
+use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, threads};
 use crate::mir::Ty;
 use kernels::abi;
 
@@ -1270,7 +1270,10 @@ impl<'ctx> Cx<'ctx> {
                     f.select_int(tiled_id, f.i64(MUL_MM_ID), word(f, 0)),
                 );
                 let tiled = f.or(tiled, tiled_id);
+                // A norm has a block for every row, as wide as the plan says.
+                let norm = f.eq(kernel, f.i64(NORM));
                 let own = f.or(f.or(f.or(f.or(tiled, attention), fa_tile), tensor), split_attn);
+                let own = f.or(own, norm);
                 let threads = f.mul(count, word(f, 74));
                 let blocks = f.select_int(
                     own,
@@ -1332,6 +1335,7 @@ impl<'ctx> Cx<'ctx> {
                     ),
                 );
                 let width = f.select_int(mv, f.i64(kernels::MV_WARPS * 32), width);
+                let width = f.select_int(norm, word(f, 74), width);
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
                 let mut func = func;
                 for (name, rows, n_slices) in kernels::MV_KERNELS {

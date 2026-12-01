@@ -513,3 +513,74 @@ fn a_one_token_matmul_takes_the_layout_its_shape_wants() {
         assert_eq!(mv_layout(k, m), want, "K {k}, M {m}");
     }
 }
+
+/// Purpose: This function reads a test's plan as a model held on an NVIDIA
+/// GPU: the weights in host memory, the step's tensors in VRAM.
+fn read_nvidia(p: &Plan) -> Result<InferPlan, String> {
+    let mut h = held();
+    h.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
+    h.regions[0].kind = RegionKind::Host;
+    h.regions[1].open = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    h.regions[1].kind = RegionKind::Vram;
+    read(&h, p, Path::new("/c"))
+}
+
+#[test]
+fn on_nvidia_a_norm_takes_in_the_add_before_it_and_the_weight_after_it() {
+    let e = |name: &str, kind: &str, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": 0, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    let extra = vec![
+        e("norm.weight", "weight", json!([4]), 0, 48),
+        e("res", "scratch", json!([4, 8]), 1, 2304),
+        e("sum", "scratch", json!([4, 8]), 1, 2560),
+        e("normed", "scratch", json!([4, 8]), 1, 2816),
+        e("out", "scratch", json!([4, 8]), 1, 3072),
+        e("next", "scratch", json!([4, 8]), 1, 3328),
+    ];
+    let op = |op: &str, inputs: serde_json::Value, output: &str| json!({"op": op, "inputs": inputs, "outputs": [output], "params": {"eps": 1e-6}});
+    // A block's norm, then a later residual add that reads the sum again.
+    let ops = json!([
+        op("add", json!(["inpL", "res"]), "sum"),
+        op("rms_norm", json!(["sum"]), "normed"),
+        op("mul", json!(["normed", "norm.weight"]), "out"),
+        op("add", json!(["out", "sum"]), "next"),
+    ]);
+    let r = read_nvidia(&plan(ops.clone(), extra.clone())).unwrap();
+    assert_eq!(r.ops.len(), 2, "add, norm and mul are one launch");
+    let norm = &r.ops[0];
+    assert_eq!(norm[0], NORM);
+    let at = |slot: usize| (norm[1 + slot * 12], norm[1 + slot * 12 + 1]);
+    assert_eq!(at(0), (1, 2048), "src0, the add's first source");
+    assert_eq!(at(1), (0, 48), "src1, the weight");
+    assert_eq!(at(2), (1, 2304), "src2, the add's second source");
+    assert_eq!(at(3), (1, 2560), "src3, the sum, which the last add reads");
+    assert_eq!(at(4), (1, 3072), "the mul's destination");
+    assert_eq!(norm[74], 32, "a block of one warp for a row of four");
+    assert_eq!(r.ops[1][0], 3);
+
+    // Apple's kernels run each op as it is.
+    let apple = read_test(&plan(ops, extra.clone())).unwrap();
+    assert_eq!(apple.ops.len(), 4);
+
+    // A norm whose output another op reads too keeps its mul.
+    let ops = json!([
+        op("rms_norm", json!(["inpL"]), "normed"),
+        op("mul", json!(["normed", "norm.weight"]), "out"),
+        op("add", json!(["out", "normed"]), "next"),
+    ]);
+    let r = read_nvidia(&plan(ops, extra)).unwrap();
+    assert_eq!(r.ops.iter().map(|o| o[0]).collect::<Vec<_>>(), vec![NORM, 2, 3]);
+    assert_eq!(r.ops[0][1 + 12], -1, "no weight");
+}
+
+#[test]
+fn a_norm_block_has_about_four_values_a_thread() {
+    use super::norm_threads;
+    assert_eq!(norm_threads(4), 32);
+    assert_eq!(norm_threads(128), 32);
+    assert_eq!(norm_threads(1024), 256);
+    assert_eq!(norm_threads(5120), 1024);
+    assert_eq!(norm_threads(8192), 1024);
+}

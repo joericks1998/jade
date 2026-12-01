@@ -56,6 +56,11 @@ pub const KERNELS: &[&str] = &[
 /// in [`KERNELS`]. No op record names it; the step picks it.
 pub const MUL_MM: i64 = 10;
 
+/// The norm kernel, `k_rms_norm`, by its place in [`KERNELS`]. On NVIDIA it
+/// has a block for every row, word 74 of its record wide, and may hold the ops
+/// [`fuse_norms`] folds into it.
+pub const NORM: i64 = 1;
+
 /// The kernel a `mul_mat_id` runs in a step of more than one token, by its
 /// place in [`KERNELS`]. No op record names it; the step picks it.
 pub const MUL_MM_ID: i64 = 17;
@@ -577,6 +582,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         Some((sp.cells as i64, i64::from(sp.region), sp.offset as i64 + within))
     };
     let mut ops = Vec::new();
+    // Each record's op, sources and destination, by name, for fuse_norms.
+    let mut named: Vec<(&str, Vec<&str>, &str)> = Vec::new();
     // Every rope's head width, heads, packed floats, dimensions and mode.
     let mut ropes: Vec<(i64, i64, [i64; 4], i64, i64)> = Vec::new();
     for op in &step.ops {
@@ -764,7 +771,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         rec[65..73].copy_from_slice(&ints);
         rec[73] = rule;
-        rec[74] = width;
+        rec[74] =
+            if kind == "rms_norm" && gpu == Gpu::Nvidia { norm_threads(rec[1 + 2]) } else { width };
         if kind == "rope" {
             // The attention factor scales a key once, as it is cached; turning a
             // cached key does not scale it again.
@@ -781,6 +789,17 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             ));
         }
         ops.push(rec);
+        named.push((kind, inputs.clone(), output));
+    }
+    if gpu == Gpu::Nvidia {
+        // How many ops read each tensor, views among them.
+        let mut readers: HashMap<&str, usize> = HashMap::new();
+        for op in &step.ops {
+            for i in &op.inputs {
+                *readers.entry(i.as_str()).or_default() += 1;
+            }
+        }
+        ops = fuse_norms(ops, &named, &readers);
     }
     let mut shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
     let spill_addr =
@@ -911,6 +930,107 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
 /// `bench_mul_mat_layouts` in `codegen/infer/nvidia/tests.rs`.
 const MV_WARPS_WANTED: i64 = 1024;
 const MV_WARPS_FLOOR: i64 = 512;
+
+/// Purpose: This function gives the threads of a norm's block on NVIDIA,
+/// for rows of `n` values: about four values a thread, a whole number of
+/// warps, at most [`NORM_MAX_THREADS`].
+pub fn norm_threads(n: i64) -> i64 {
+    let warps = (n + 127) / 128;
+    (warps * 32).clamp(32, NORM_MAX_THREADS)
+}
+
+/// The most threads a norm's block has on NVIDIA. The kernel's shared memory
+/// holds a sum for each of its warps, so it is the same number.
+pub const NORM_MAX_THREADS: i64 = 1024;
+
+/// Purpose: This function folds into each norm, on NVIDIA, the ops next to it
+/// that only feed it or only use it, so a step launches fewer kernels:
+/// - an `add` just before it, whose sum it normalizes: the norm adds the two
+///   itself, its src0 and src2, and writes the sum, which later ops read, as
+///   its src3;
+/// - a `mul` just after it by a weight of one row, its only reader: the norm
+///   multiplies by the weight, its src1, and writes the `mul`'s destination.
+///
+/// A transformer runs each of its norms so, `add`, `rms_norm`, `mul`, and
+/// both folds drop three launches to one.
+///
+/// Inputs:
+/// - `ops`: the records, in run order.
+/// - `named`: each record's op, sources and destination, by name.
+/// - `readers`: how many of the step's ops read each tensor.
+///
+/// Outputs: the records with the folded ones gone.
+fn fuse_norms(
+    ops: Vec<[i64; OP_WORDS]>,
+    named: &[(&str, Vec<&str>, &str)],
+    readers: &HashMap<&str, usize>,
+) -> Vec<[i64; OP_WORDS]> {
+    let slot = |rec: &[i64; OP_WORDS], s: usize| -> [i64; 12] {
+        let b = 1 + s * 12;
+        rec[b..b + 12].try_into().expect("twelve words")
+    };
+    let put = |rec: &mut [i64; OP_WORDS], s: usize, words: [i64; 12]| {
+        let b = 1 + s * 12;
+        rec[b..b + 12].copy_from_slice(&words);
+    };
+    // ne, nb, type and token axis: the same tensor shape and layout.
+    let same_shape = |a: [i64; 12], b: [i64; 12]| a[2..12] == b[2..12];
+    let f32_row = |t: [i64; 12]| t[10] == 0 && t[6] == 4;
+    let mut out: Vec<[i64; OP_WORDS]> = Vec::with_capacity(ops.len());
+    // The record each of `out`'s came from, by its place in `ops`.
+    let mut from: Vec<usize> = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        let (kind, inputs, output) = &named[i];
+        if *kind != "rms_norm" {
+            out.push(ops[i]);
+            from.push(i);
+            i += 1;
+            continue;
+        }
+        let mut rec = ops[i];
+        let x = slot(&rec, 0);
+        // The add just before, whose sum this norm reads, both its sources
+        // the sum's shape.
+        if let Some(&p) = from.last()
+            && p + 1 == i
+            && named[p].0 == "add"
+            && inputs.first() == Some(&named[p].2)
+        {
+            let add = ops[p];
+            let (a, b, sum) = (slot(&add, 0), slot(&add, 1), slot(&add, 4));
+            if a[2..6] == sum[2..6] && b[2..6] == sum[2..6] && same_shape(sum, x) {
+                out.pop();
+                from.pop();
+                put(&mut rec, 0, a);
+                put(&mut rec, 2, b);
+                put(&mut rec, 3, sum);
+            }
+        }
+        // The mul just after, by a weight of one row, the norm's only reader.
+        if let Some((nk, nin, _)) = named.get(i + 1)
+            && *nk == "mul"
+            && nin.first() == Some(output)
+            && readers.get(output) == Some(&1)
+        {
+            let mul = ops[i + 1];
+            let (w, dst) = (slot(&mul, 1), slot(&mul, 4));
+            let one_row = w[3..6] == [1, 1, 1] && w[2] == x[2];
+            if one_row && f32_row(w) && dst[2..6] == slot(&rec, 4)[2..6] {
+                put(&mut rec, 1, w);
+                put(&mut rec, 4, dst);
+                out.push(rec);
+                from.push(i);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(rec);
+        from.push(i);
+        i += 1;
+    }
+    out
+}
 
 /// Purpose: This function chooses how NVIDIA's `k_mul_mv` kernels work a
 /// `mul_mat` for one token of K values a row and M rows: the rows a group of

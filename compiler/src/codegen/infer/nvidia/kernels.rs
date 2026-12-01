@@ -880,9 +880,15 @@ impl<'a, 'ctx> K<'a, 'ctx> {
     }
     /// Writes element `(i0, i1, i2, i3)` of the destination.
     fn store_t(&self, i: [IntValue<'ctx>; 4], v: FloatValue<'ctx>) {
+        self.store_slot(4, i, v);
+    }
+    /// Writes element `(i0, i1, i2, i3)` of tensor `slot`, a source the op
+    /// writes as well, as a fused norm does the sum it adds.
+    fn store_slot(&self, slot: usize, i: [IntValue<'ctx>; 4], v: FloatValue<'ctx>) {
         let f = self.m.get_function("store_elem").expect("defined first");
-        let mut args: Vec<BasicMetadataValueEnum> = vec![self.tp(4).into(), self.ty(4).into()];
-        args.extend((0..4).map(|d| BasicMetadataValueEnum::from(self.nb(4, d))));
+        let mut args: Vec<BasicMetadataValueEnum> =
+            vec![self.tp(slot).into(), self.ty(slot).into()];
+        args.extend((0..4).map(|d| BasicMetadataValueEnum::from(self.nb(slot, d))));
         args.extend(i.iter().map(|v| BasicMetadataValueEnum::from(*v)));
         args.push(v.into());
         self.call(f, &args);
@@ -1476,14 +1482,29 @@ fn k_get_rows<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.finish();
 }
 
-/// Purpose: This function defines `k_rms_norm`: one warp per row, each thread
-/// taking every 32nd value.
+/// The most threads a `k_rms_norm` block has: one block per row, so a wide
+/// row's loads are in flight together rather than one warp's at a time.
+const NORM_MAX_THREADS: i64 = crate::infer::plan::NORM_MAX_THREADS;
+
+/// Purpose: This function defines `k_rms_norm`: one block per row, each thread
+/// taking every `ntid`-th value, the warps' sums meeting in shared memory.
+///
+/// The plan folds the ops around a norm into it on NVIDIA
+/// (`infer::plan::fuse_norms`), each part there when its tensor is:
+/// - src2, a residual added first: the row is src0 + src2, and src3, when
+///   given, gets that sum, as the `add` it replaces wrote it.
+/// - src1, a weight the row is multiplied by after, as the `mul` it replaces
+///   did, broadcast along the row's other dimensions.
+///
+/// A thread reads back in its second pass only what it wrote or read in its
+/// first, at the same places, so src3 or the destination may share memory
+/// with src0 or src2.
 fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
+    let partial = shared_array(m, ctx.f32_type(), NORM_MAX_THREADS / 32, "norm_part");
     let k = K::kernel(ctx, m, "k_rms_norm");
-    let row = k.lshr(k.gid(), k.c(5));
-    let lane = k.lane();
-    // A whole warp has the same row, so it leaves together.
+    let row = k.block_id();
+    // A whole block has the same row, so it leaves together.
     k.if_(k.ge(row, k.count()), |k| k.ret());
     let rows = k.ne(4, 1);
     let i1 = k.urem(row, rows);
@@ -1491,17 +1512,53 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let i2 = k.urem(rest, k.ne(4, 2));
     let i3 = k.udiv(rest, k.ne(4, 2));
     let n = k.ne(0, 0);
+    let threads = k.sreg("ntid.x");
+    let given = |slot: usize| {
+        let a = k.b.build_ptr_to_int(k.tp(slot), k.i64t(), "").unwrap();
+        k.ne_i(a, k.c(0))
+    };
+    let (residual, keep_sum, weight) = (given(2), given(3), given(1));
     let sum = k.var_f(0.0);
-    k.for_(lane, n, k.c(32), |k, j| {
-        let x = k.load_t(0, [j, i1, i2, i3]);
-        k.set(sum, k.fma(x, x, k.get_f(sum)));
+    k.for_(k.tid(), n, threads, |k, j| {
+        let at = [j, i1, i2, i3];
+        let x = k.load_t(0, at);
+        let v = k.var(x.into());
+        k.if_(residual, |k| {
+            let r = k.fadd(x, k.load_t(2, at));
+            k.set(v, r);
+            k.if_(keep_sum, |k| k.store_slot(3, at, r));
+        });
+        let v = k.get_f(v);
+        k.set(sum, k.fma(v, v, k.get_f(sum)));
     });
-    let total = k.warp_sum(k.get_f(sum));
-    let mean = k.fdiv(total, k.itof(n));
+    let warp_total = k.warp_sum(k.get_f(sum));
+    let warp = k.lshr(k.tid(), k.c(5));
+    k.if_(k.eq(k.lane(), k.c(0)), |k| k.st_f(partial, k.mul(warp, k.c(4)), warp_total));
+    k.barrier();
+    let total = k.var_f(0.0);
+    k.for_(k.c(0), k.lshr(threads, k.c(5)), k.c(1), |k, w| {
+        k.set(total, k.fadd(k.get_f(total), k.f(partial, k.mul(w, k.c(4)))));
+    });
+    let mean = k.fdiv(k.get_f(total), k.itof(n));
     let scale = k.fdiv(k.cf(1.0), k.sqrt(k.fadd(mean, k.fparam(0))));
-    k.for_(lane, n, k.c(32), |k, j| {
-        let x = k.load_t(0, [j, i1, i2, i3]);
-        k.store_t([j, i1, i2, i3], k.fmul(x, scale));
+    let wn = k.ne(1, 0);
+    k.for_(k.tid(), n, threads, |k, j| {
+        let at = [j, i1, i2, i3];
+        // The sum this thread wrote, or src0 + src2 again with none kept.
+        let v = k.var(k.load_t(0, at).into());
+        k.if_(residual, |k| {
+            k.if_else(
+                keep_sum,
+                |k| k.set(v, k.load_t(3, at)),
+                |k| k.set(v, k.fadd(k.get_f(v), k.load_t(2, at))),
+            );
+        });
+        let y = k.var(k.fmul(k.get_f(v), scale).into());
+        k.if_(weight, |k| {
+            let w = k.load_t(1, [k.urem(j, wn), k.c(0), k.c(0), k.c(0)]);
+            k.set(y, k.fmul(k.get_f(y), w));
+        });
+        k.store_t(at, k.get_f(y));
     });
     k.finish();
 }
