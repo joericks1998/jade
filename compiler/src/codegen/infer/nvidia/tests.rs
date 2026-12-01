@@ -38,6 +38,8 @@ struct Gpu {
     sync: unsafe extern "C" fn() -> R,
     attr: unsafe extern "C" fn(*mut i32, i32, *mut u8) -> R,
     set_current: unsafe extern "C" fn(*mut u8) -> R,
+    alloc_host: unsafe extern "C" fn(*mut *mut u8, usize) -> R,
+    free_host: unsafe extern "C" fn(*mut u8) -> R,
     ctx: *mut u8,
 }
 
@@ -98,6 +100,8 @@ fn open() -> Option<Gpu> {
             launch: *lib.get(b"cuLaunchKernel").ok()?,
             sync: *lib.get(b"cuCtxSynchronize").ok()?,
             attr: *lib.get(b"cuFuncGetAttribute").ok()?,
+            alloc_host: *lib.get(b"cuMemAllocHost_v2").ok()?,
+            free_host: *lib.get(b"cuMemFreeHost").ok()?,
             set_current,
             ctx,
             _lib: lib,
@@ -381,6 +385,9 @@ thread_local! {
     /// Byte offsets into src0 the next `run` turns into a table of device addresses
     /// and passes as int 1, as the step passes a split expert tensor's table.
     static EXPERT_TABLE: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether `time_kernel` puts src0 in page-locked host memory, which the GPU
+    /// reads over PCIe, as it reads experts dovata offloads.
+    static HOST_SRC0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Purpose: This function runs one kernel on the GPU and gives back the
@@ -1828,8 +1835,21 @@ fn time_kernel_cells(
     unsafe {
         let mut words = [0i64; abi::WORDS];
         let mut bufs = Vec::new();
+        let mut host = std::ptr::null_mut();
         for (slot, t) in srcs.iter().map(|s| s.cloned()).chain([Some(dst.clone())]).enumerate() {
             let Some(t) = t else { continue };
+            if slot == 0 && HOST_SRC0.with(|h| h.get()) {
+                // Page-locked, and with unified addressing its host address is
+                // its device address.
+                assert_eq!((gpu.alloc_host)(&mut host, t.bytes.len().max(16)), 0);
+                std::ptr::copy_nonoverlapping(t.bytes.as_ptr(), host, t.bytes.len());
+                words[0] = host as i64;
+                let b = abi::tensor(0);
+                words[b..b + 4].copy_from_slice(&t.ne);
+                words[b + 4..b + 8].copy_from_slice(&t.nb);
+                words[b + 8] = t.ty;
+                continue;
+            }
             let mut p = 0u64;
             assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
             assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
@@ -1898,6 +1918,9 @@ fn time_kernel_cells(
         let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
         for p in bufs {
             (gpu.free)(p);
+        }
+        if !host.is_null() {
+            (gpu.free_host)(host);
         }
         us
     }
@@ -2047,6 +2070,80 @@ fn bench_mul_mat() {
         let a = T::f32s([32, 1, 1, 1], &[0.0; 32]);
         let us = time_kernel(gpu, "k_add", [Some(&a), Some(&a), None, None], &a, 32, 1, 1000);
         eprintln!("a launch of a trivial kernel: {us:.1} us");
+    });
+}
+
+/// The expert matmuls of Qwen3-30B-A3B read from VRAM and from page-locked host
+/// memory over PCIe, as offloaded experts are: one token's 8 picks, as a reply
+/// reads them, and 512 tokens' worth, as a prompt does, and the bandwidth each
+/// gets from the bytes of the experts picked. With the copy engine's speed for
+/// comparison:
+/// `cargo test --release bench_experts_over_pcie -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_experts_over_pcie() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(21);
+        let (e, u) = (128i64, 8i64);
+        // gate or up, down in q4_K, down in q6_K.
+        for (ty, k, rows, b) in [(12, 2048, 768, 1), (12, 768, 2048, u), (14, 768, 2048, u)] {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            let expert = w.nb[2] as f64;
+            for t in [1i64, 512] {
+                let mut picks = Vec::new();
+                for _ in 0..t {
+                    let mut row: Vec<i32> = Vec::new();
+                    while (row.len() as i64) < u {
+                        let x = (rng.next() % e as u64) as i32;
+                        if !row.contains(&x) {
+                            row.push(x);
+                        }
+                    }
+                    picks.extend(row);
+                }
+                let distinct = picks.iter().collect::<std::collections::HashSet<_>>().len() as f64;
+                let ids = T::i32s([u, t, 1, 1], &picks);
+                let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let (kernel, count, per) = if t == 1 {
+                    ("k_mul_mat_id", rows * u * t, threads::GROUP)
+                } else {
+                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                };
+                let srcs = [Some(&w), Some(&x), Some(&ids), None];
+                let vram = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
+                HOST_SRC0.with(|h| h.set(true));
+                let host = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
+                HOST_SRC0.with(|h| h.set(false));
+                let gb = distinct * expert / 1e9;
+                eprintln!(
+                    "{kernel:13} type {ty:2} {k:4} x {rows:4}, {t:3} tokens, {distinct:3} experts of {:4.0} KiB: \
+                     VRAM {vram:8.0} us ({:5.0} GB/s), host {host:8.0} us ({:5.1} GB/s), {:4.1}x",
+                    expert / 1024.0,
+                    gb / (vram / 1e6),
+                    gb / (host / 1e6),
+                    host / vram
+                );
+            }
+        }
+        // The copy engine, host to VRAM, for the same 128 experts of gate.
+        let bytes = 128 * 884_736usize;
+        // SAFETY: page-locked host memory and VRAM of `bytes`, freed below.
+        unsafe {
+            let mut h = std::ptr::null_mut();
+            assert_eq!((gpu.alloc_host)(&mut h, bytes), 0);
+            let mut d = 0u64;
+            assert_eq!((gpu.alloc)(&mut d, bytes), 0);
+            assert_eq!((gpu.htod)(d, h, bytes), 0);
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 {
+                assert_eq!((gpu.htod)(d, h, bytes), 0);
+            }
+            let s = t0.elapsed().as_secs_f64() / 5.0;
+            eprintln!("copy engine, host to VRAM: {:.1} GB/s", bytes as f64 / s / 1e9);
+            (gpu.free)(d);
+            (gpu.free_host)(h);
+        }
     });
 }
 

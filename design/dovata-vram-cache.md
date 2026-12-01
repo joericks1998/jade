@@ -255,6 +255,25 @@ every layer before the slots can follow, and the first prompt also fills the slo
 Who issues the copies, the program or dovata, is still to be measured against each
 other; this is the program's version.
 
+### Staging for prompts (built 2026-12-01)
+
+`bench_experts_over_pcie` measured why a prompt paid: a step of one token reads an
+offloaded expert along its rows at 16 GB/s, three quarters of the copy engine's 21.7, but
+a prompt's tile kernel reads it across rows, a few bytes a row, at 0.9 to 1.4 GB/s. So a
+step of more than one token now copies each layer's experts not in slots into one of two
+staging buffers with the copy engine before the layer's first expert matmul, every expert
+on 64 KB, and reads them through a second table; the copies for layer l + 2 run on their
+own stream while the layers between compute. dovata reserves the two buffers' VRAM and
+puts offloaded expert tensors on 64 KB in host memory.
+
+| prompt, half offloaded | before | staged | all in VRAM |
+|---|---|---|---|
+| 720 tokens | 10.2 s | 3.5 s | 1.8 s |
+| 7,920 tokens | 27.2 s | 20.4 s | 18.5 s |
+
+What is left of a long prompt is the tile kernel itself, slow from VRAM too:
+`design/weight-layouts.md`.
+
 ### Phase B: cache slots filled on the GPU (the first proposal, not built)
 
 Each layer gets `C` slots in VRAM beside its resident experts. A cold expert picked by a

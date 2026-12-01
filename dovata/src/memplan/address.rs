@@ -192,6 +192,10 @@ pub struct Spill {
     pub cells: u64,
 }
 
+/// The alignment of an offloaded MoE expert tensor in host memory, and of each expert in
+/// the buffers a program stages them in: 64 KB, a GPU large page.
+pub const EXPERT_ALIGN: u64 = 65536;
+
 /// Purpose: This struct holds how a MoE expert tensor's experts are kept on CUDA when some
 /// are offloaded: the tensor is whole in host memory, its entry's region, and the program
 /// keeps `resident` of its experts in VRAM slots of its own, which the plan leaves VRAM
@@ -530,7 +534,14 @@ pub fn place_with(
                 None => ordered.push(w),
             }
         }
-        reserved = splits.iter().map(|s| align_up(u64::from(s.3) * s.4, align)).sum();
+        // The slots, and two buffers a step of more than one token stages a layer's other
+        // experts in, each the most any layer's take, every expert on 64 KB.
+        let mut stage: BTreeMap<&str, u64> = BTreeMap::new();
+        for s in &splits {
+            let layer = s.0.info.name.split('.').nth(1).unwrap_or("");
+            *stage.entry(layer).or_default() += (s.2.len() as u64 - u64::from(s.3)) * align_up(s.4, EXPERT_ALIGN);
+        }
+        reserved = splits.iter().map(|s| align_up(u64::from(s.3) * s.4, align)).sum::<u64>() + 2 * stage.values().copied().max().unwrap_or(0);
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
         let packed = |list: &[&(crate::load::TensorRef<'_>, u64)]| list.iter().fold(0u64, |at, (_, b)| align_up(at, align) + b);
         // With host memory, weights keep VRAM first and the KV cache takes what they
@@ -562,8 +573,11 @@ pub fn place_with(
             let id = next_id(&regions)?;
             let mut at = 0u64;
             for (t, b) in list.iter() {
-                at = align_up(at, align);
-                entries.push(weight_entry(t, *b, id, at, align));
+                // An offloaded expert tensor starts on 64 KB, so each expert, whose size
+                // is a multiple of 4 KB, crosses PCIe in whole pages.
+                let a = if splits.iter().any(|s| s.0.info.name == t.info.name) { EXPERT_ALIGN } else { align };
+                at = align_up(at, a);
+                entries.push(weight_entry(t, *b, id, at, a));
                 at += b;
             }
             regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align });

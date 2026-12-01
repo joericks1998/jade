@@ -13,7 +13,17 @@
 //! more than the worst inside, it takes that one's slot, in every tensor of the
 //! layer at once. The copies and the table go on the step's stream, so the next
 //! step reads the new table, and a token is still one CUDA graph. An expert not
-//! in a slot is read over PCIe where it is.
+//! in a slot is read over PCIe where it is by a step of one token, which reads
+//! along a row and so gets near PCIe's speed.
+//!
+//! A step of more than one token reads each expert's rows across a tile, a few
+//! bytes a row, which over PCIe gets a twentieth of that. So it stages: before a
+//! layer's first expert matmul it copies every expert of the layer not in a slot
+//! into a staging buffer with the copy engine, whole experts on 64 KB, and reads
+//! them through a second table that points there. Two buffers take turns, even
+//! layers and odd: the copies for layer l + 2 go on a stream of their own once
+//! layer l's last expert matmul is done with the buffer, so they run while the
+//! layers between compute, and events order the two streams.
 
 use inkwell::FloatPredicate;
 use inkwell::module::Linkage;
@@ -21,6 +31,7 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
+use crate::infer::plan::{STAGE_ALIGN, align_to, stage_bytes};
 
 /// Steps of one token between re-rankings.
 pub const RERANK_EVERY: i64 = 16;
@@ -42,8 +53,9 @@ const MARGIN_SHARE: f64 = 0.25;
 
 /// The words of each tensor's row in the constant table: its layer's row,
 /// where its table starts, the bytes of an expert, where its slots start in the
-/// slots' allocation, its host region and offset, its slots and its experts.
-const WORDS: i64 = 8;
+/// slots' allocation, its host region and offset, its slots, its experts, and
+/// where its experts not in slots start in its layer's staging buffer.
+const WORDS: i64 = 9;
 
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function says whether the plan has expert tensors whose
@@ -91,14 +103,41 @@ impl<'ctx> Cx<'ctx> {
         let ts = &self.plan().expert_tensors;
         let mut words = Vec::new();
         let mut order = Vec::new();
+        let mut staged: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
         for (t, o) in ts.iter().zip(offs) {
-            words.extend([t.row, t.table, t.stride, o, t.host.region, t.host.offset, t.slots, t.n]);
+            let at = staged.entry(t.row).or_default();
+            let stage = *at;
+            *at += (t.n - t.slots) * align_to(t.stride, STAGE_ALIGN);
+            words.extend([
+                t.row,
+                t.table,
+                t.stride,
+                o,
+                t.host.region,
+                t.host.offset,
+                t.slots,
+                t.n,
+                stage,
+            ]);
             order.extend(t.order.iter().copied());
         }
         (
             self.cu_const_words("jade.cu.ex.tensors", &words),
             self.cu_const_words("jade.cu.ex.order", &order),
         )
+    }
+
+    /// Purpose: This function says whether a step of more than one token
+    /// stages a layer's experts not in slots: when every layer counted has
+    /// tensors that move with its picks, so every staged layer's copies come
+    /// in turn.
+    pub(super) fn cu_stages(&self) -> bool {
+        let (rows, _) = self.plan().expert_picks;
+        let ts = &self.plan().expert_tensors;
+        rows > 0
+            && stage_bytes(ts) > 0
+            && (0..rows).all(|r| ts.iter().any(|t| t.row == r))
+            && ts.iter().all(|t| t.row >= 0)
     }
 
     /// The layers whose picks are counted, their experts, and the most slots
@@ -185,12 +224,171 @@ impl<'ctx> Cx<'ctx> {
             "where the experts are could not be copied to the GPU: ",
         );
         f.store(self.infer_global("jade.cu.expert_addrs", Slot::Word(0)), f.load_i64(dev));
+        if self.cu_stages() {
+            // Two staging buffers, a stream for their copies, and the events
+            // that order it with the step's.
+            let stage = self.infer_global("jade.cu.ex.stage", Slot::Words(2));
+            for i in 0..2 {
+                let b = f.var(f.i64(0));
+                self.cu_check(
+                    f,
+                    "cuMemAlloc_v2",
+                    &[b.into(), f.i64(stage_bytes(ts).max(256)).into()],
+                    "VRAM to stage the experts in could not be allocated: ",
+                );
+                f.store(f.elem(i64t, stage, f.i64(i)), f.load_i64(b));
+            }
+            let copy = f.var(f.null());
+            self.cu_check(
+                f,
+                "cuStreamCreate",
+                &[copy.into(), f.i32(1).into()],
+                "a stream to stage the experts on could not be made: ",
+            );
+            f.store(self.infer_global("jade.cu.ex.copy", Slot::Ptr), f.load_ptr(copy));
+            let events = self.infer_global("jade.cu.ex.events", Slot::Ptrs(4));
+            for i in 0..4 {
+                let ev = f.var(f.null());
+                // CU_EVENT_DISABLE_TIMING.
+                self.cu_check(
+                    f,
+                    "cuEventCreate",
+                    &[ev.into(), f.i32(2).into()],
+                    "an event to stage the experts by could not be made: ",
+                );
+                f.store(f.elem(self.ptrt(), events, f.i64(i)), f.load_ptr(ev));
+            }
+            let ptable = f.call_ptr(self.libc("malloc"), &[f.i64(n_tables * 8).into()]);
+            f.store(self.infer_global("jade.cu.ex.host_ptable", Slot::Ptr), ptable);
+            let pdev = f.var(f.i64(0));
+            self.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[pdev.into(), f.i64(n_tables * 8).into()],
+                "VRAM for where the staged experts are could not be allocated: ",
+            );
+            f.store(self.infer_global("jade.cu.ex.prompt_addrs", Slot::Word(0)), f.load_i64(pdev));
+            self.cu_prompt_table(f, stream);
+        }
         self.cu_check(
             f,
             "cuStreamSynchronize",
             &[stream.into()],
             "the experts could not be copied into VRAM: ",
         );
+    }
+
+    /// Purpose: This function rebuilds the table a step of more than one token
+    /// reads its experts through, from the host's copy of the main one, and
+    /// copies it up on `stream`: an expert in a slot is there, and one not in a
+    /// slot is in its layer's staging buffer, the experts not in slots in id
+    /// order.
+    fn cu_prompt_table(&self, f: &F<'_, 'ctx>, stream: PointerValue<'ctx>) {
+        let i64t = self.i64t();
+        let ts = &self.plan().expert_tensors;
+        let n_tables: i64 = ts.iter().map(|t| t.n).sum();
+        let (rows, experts, _) = self.cu_ex_shape();
+        let (consts, _) = self.cu_expert_consts();
+        let table = f.load_ptr(self.infer_global("jade.cu.ex.host_table", Slot::Ptr));
+        let ptable = f.load_ptr(self.infer_global("jade.cu.ex.host_ptable", Slot::Ptr));
+        let stage = self.infer_global("jade.cu.ex.stage", Slot::Words(2));
+        let slot_of =
+            self.infer_global("jade.cu.ex.slot_of", Slot::Words((rows * experts).max(1) as u32));
+        f.for_range(f.i64(0), f.i64(ts.len() as i64), |f, t, _| {
+            let w =
+                |k: i64| f.load_i64(f.elem(i64t, consts, f.add(f.mul(t, f.i64(WORDS)), f.i64(k))));
+            let (row, first, stride, n, off) = (w(0), w(1), w(2), w(7), w(8));
+            let astride = f.mul(
+                f.sdiv(f.add(stride, f.i64(STAGE_ALIGN - 1)), f.i64(STAGE_ALIGN)),
+                f.i64(STAGE_ALIGN),
+            );
+            let buf = f.load_i64(f.elem(i64t, stage, f.srem(row, f.i64(2))));
+            let idx = f.var(f.i64(0));
+            f.for_range(f.i64(0), n, |f, e, _| {
+                let at = f.add(first, e);
+                let cold = f.slt(
+                    f.load_i64(f.elem(i64t, slot_of, f.add(f.mul(row, f.i64(experts)), e))),
+                    f.i64(0),
+                );
+                f.if_else(
+                    cold,
+                    |f| {
+                        let i = f.load_i64(idx);
+                        f.store(
+                            f.elem(i64t, ptable, at),
+                            f.add(f.add(buf, off), f.mul(i, astride)),
+                        );
+                        f.store(idx, f.add(i, f.i64(1)));
+                    },
+                    |f| f.store(f.elem(i64t, ptable, at), f.load_i64(f.elem(i64t, table, at))),
+                );
+            });
+        });
+        let pdev = f.load_i64(self.infer_global("jade.cu.ex.prompt_addrs", Slot::Word(0)));
+        self.cu_check(
+            f,
+            "cuMemcpyHtoDAsync_v2",
+            &[pdev.into(), ptable.into(), f.i64(n_tables * 8).into(), stream.into()],
+            "where the staged experts are could not be copied to the GPU: ",
+        );
+    }
+
+    /// Purpose: This function copies layer `row`'s experts not in slots into
+    /// its staging buffer, in every tensor of the layer, on the copy stream,
+    /// in the order [`Cx::cu_prompt_table`] places them.
+    pub(super) fn cu_stage_row(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) {
+        let i64t = self.i64t();
+        let ts = &self.plan().expert_tensors;
+        let (rows, experts, _) = self.cu_ex_shape();
+        let (consts, _) = self.cu_expert_consts();
+        let stage = self.infer_global("jade.cu.ex.stage", Slot::Words(2));
+        let slot_of =
+            self.infer_global("jade.cu.ex.slot_of", Slot::Words((rows * experts).max(1) as u32));
+        let copy = f.load_ptr(self.infer_global("jade.cu.ex.copy", Slot::Ptr));
+        f.for_range(f.i64(0), f.i64(ts.len() as i64), |f, t, _| {
+            let w =
+                |k: i64| f.load_i64(f.elem(i64t, consts, f.add(f.mul(t, f.i64(WORDS)), f.i64(k))));
+            f.if_(f.eq(w(0), row), |f| {
+                let (stride, n, off) = (w(2), w(7), w(8));
+                let host = self.cu_ex_host(f, w(4), w(5));
+                let astride = f.mul(
+                    f.sdiv(f.add(stride, f.i64(STAGE_ALIGN - 1)), f.i64(STAGE_ALIGN)),
+                    f.i64(STAGE_ALIGN),
+                );
+                let buf = f.load_i64(f.elem(i64t, stage, f.srem(row, f.i64(2))));
+                let idx = f.var(f.i64(0));
+                f.for_range(f.i64(0), n, |f, e, _| {
+                    let cold = f.slt(
+                        f.load_i64(f.elem(i64t, slot_of, f.add(f.mul(row, f.i64(experts)), e))),
+                        f.i64(0),
+                    );
+                    f.if_(cold, |f| {
+                        let i = f.load_i64(idx);
+                        let dst = f.add(f.add(buf, off), f.mul(i, astride));
+                        self.cu_check(
+                            f,
+                            "cuMemcpyDtoDAsync_v2",
+                            &[
+                                dst.into(),
+                                f.add(host, f.mul(e, stride)).into(),
+                                stride.into(),
+                                copy.into(),
+                            ],
+                            "an expert could not be staged in VRAM: ",
+                        );
+                        f.store(idx, f.add(i, f.i64(1)));
+                    });
+                });
+            });
+        });
+    }
+
+    /// Purpose: This function returns event `i` of the staging's four: 0 and 1
+    /// say a buffer's copies are done, 2 and 3 that its layer's last expert
+    /// matmul is.
+    pub(super) fn cu_stage_event(&self, f: &F<'_, 'ctx>, i: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let events = self.infer_global("jade.cu.ex.events", Slot::Ptrs(4));
+        f.load_ptr(f.elem(self.ptrt(), events, i))
     }
 
     /// Purpose: This function gives the device address of a host region's
@@ -386,6 +584,9 @@ impl<'ctx> Cx<'ctx> {
                     &[dev.into(), table.into(), f.i64(n_tables * 8).into(), stream.into()],
                     "where the experts are could not be copied to the GPU: ",
                 );
+                if cx.cu_stages() {
+                    cx.cu_prompt_table(f, stream);
+                }
             });
             f.ret_void();
         })

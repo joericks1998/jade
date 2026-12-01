@@ -873,6 +873,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         ops = fuse_norms(ops, &named, &readers);
     }
+    let expert_tensors = tie_rows(expert_tensors);
+    mark_stages(&mut ops, &expert_tensors);
     let mut shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
     let spill_addr =
         |name: &str| spill_of(name).map(|(c, r, o)| (c, Addr { region: r, offset: o }));
@@ -995,7 +997,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         spill,
         rot,
         expert_picks: (picked.len() as i64, n_expert),
-        expert_tensors: tie_rows(expert_tensors),
+        expert_tensors,
     })
 }
 
@@ -1004,6 +1006,54 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
 /// `bench_mul_mat_layouts` in `codegen/infer/nvidia/tests.rs`.
 const MV_WARPS_WANTED: i64 = 1024;
 const MV_WARPS_FLOOR: i64 = 512;
+
+/// Purpose: This function marks, among the `mul_mat_id`s over offloaded expert tensors,
+/// each layer's first and last: int 2 of the first and int 3 of the last are the layer's
+/// row plus one. A step of more than one token copies a layer's experts not in its slots
+/// into a staging buffer before the first, and may reuse the buffer after the last.
+fn mark_stages(ops: &mut [[i64; OP_WORDS]], tensors: &[ExpertTensor]) {
+    let row_of = |rec: &[i64; OP_WORDS]| -> Option<i64> {
+        if rec[0] != 16 || rec[65 + 1] <= 0 {
+            return None;
+        }
+        let table = rec[65 + 1] - 1;
+        tensors.iter().find(|t| t.table == table).map(|t| t.row).filter(|r| *r >= 0)
+    };
+    let mut first: HashMap<i64, usize> = HashMap::new();
+    let mut last: HashMap<i64, usize> = HashMap::new();
+    for (i, rec) in ops.iter().enumerate() {
+        if let Some(r) = row_of(rec) {
+            first.entry(r).or_insert(i);
+            last.insert(r, i);
+        }
+    }
+    for (r, i) in first {
+        ops[i][65 + 2] = r + 1;
+    }
+    for (r, i) in last {
+        ops[i][65 + 3] = r + 1;
+    }
+}
+
+/// Purpose: This function gives the bytes of one layer's experts not in its slots, the
+/// most any layer has, each expert of each tensor on 64 KB: the size of each of the two
+/// buffers a step of more than one token stages them in.
+pub fn stage_bytes(tensors: &[ExpertTensor]) -> i64 {
+    let mut by_row: HashMap<i64, i64> = HashMap::new();
+    for t in tensors.iter().filter(|t| t.row >= 0) {
+        *by_row.entry(t.row).or_default() += (t.n - t.slots) * align_to(t.stride, STAGE_ALIGN);
+    }
+    by_row.values().copied().max().unwrap_or(0)
+}
+
+/// The alignment of each expert in a staging buffer: 64 KB, so a copy into it starts on
+/// a GPU large page.
+pub const STAGE_ALIGN: i64 = 65536;
+
+/// Purpose: This function rounds `v` up to a multiple of `a`.
+pub fn align_to(v: i64, a: i64) -> i64 {
+    (v + a - 1) / a * a
+}
 
 /// Purpose: This function keeps a layer's offloaded expert tensors moving together: the
 /// program moves an expert of a layer into a slot in every tensor of the layer at once,

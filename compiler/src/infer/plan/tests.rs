@@ -659,4 +659,10 @@ fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
     assert_eq!((t[1].host.offset, t[1].table), (192, 3));
     assert_eq!(t[0].order, vec![2, 0, 1]);
     assert_eq!((t[0].row, t[1].row), (0, 0), "both move with the layer's picks");
+    // A step of more tokens stages the layer before its first expert matmul and
+    // frees the buffer after its last: ints 2 and 3, the row plus one.
+    let marks: Vec<(i64, i64)> = r.ops.iter().map(|o| (o[67], o[68])).collect();
+    assert_eq!(marks, vec![(1, 0), (0, 1), (0, 0)]);
+    // Two experts of each tensor not in slots, each on 64 KB.
+    assert_eq!(super::stage_bytes(t), 2 * 2 * 65536);
 }

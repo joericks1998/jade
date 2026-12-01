@@ -64,6 +64,9 @@ const DRIVER: &[&str] = &[
     "cuMemHostGetDevicePointer_v2",
     "cuMemcpyDtoDAsync_v2",
     "cuMemsetD32_v2",
+    "cuEventCreate",
+    "cuEventRecord",
+    "cuStreamWaitEvent",
 ];
 
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
@@ -210,6 +213,9 @@ impl<'ctx> Cx<'ctx> {
             "cuGetErrorString" => vec![i32t.into(), ptr.into()],
             "cuMemAlloc_v2" => vec![ptr.into(), i64t.into()],
             "cuMemsetD32_v2" => vec![i64t.into(), i32t.into(), i64t.into()],
+            "cuEventCreate" => vec![ptr.into(), i32t.into()],
+            "cuEventRecord" => vec![ptr.into(), ptr.into()],
+            "cuStreamWaitEvent" => vec![ptr.into(), ptr.into(), i32t.into()],
             "cuStreamCreate" => vec![ptr.into(), i32t.into()],
             "cuStreamSynchronize" => vec![ptr.into()],
             "cuMemcpyHtoDAsync_v2" => vec![i64t.into(), ptr.into(), i64t.into(), ptr.into()],
@@ -1138,6 +1144,24 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.at_c(extra, 32), f.null());
             let table = cx.op_table();
             let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
+            // A step of more tokens stages its first two layers' experts not in
+            // slots before it starts; each layer's last expert matmul stages
+            // the layer two on.
+            if cx.cu_stages() {
+                f.if_(f.sgt(n, f.i64(1)), |f| {
+                    let copy = f.load_ptr(cx.infer_global("jade.cu.ex.copy", Slot::Ptr));
+                    for r in 0..cx.plan().expert_picks.0.min(2) {
+                        cx.cu_stage_row(f, f.i64(r));
+                        let ready = cx.cu_stage_event(f, f.i64(r));
+                        checked(
+                            f,
+                            "cuEventRecord",
+                            &[ready.into(), copy.into()],
+                            "the step could not mark its experts staged: ",
+                        );
+                    }
+                });
+            }
             let word_at = |i: usize| (i * 8) as i64;
             let i32t = cx.i32t();
             f.for_range(f.i64(0), f.i64(p.ops.len() as i64), |f, op, _| {
@@ -1180,7 +1204,26 @@ impl<'ctx> Cx<'ctx> {
                 // finds them through its table: int 1 is where the table starts.
                 let table = word(f, 66);
                 f.if_(f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(table, f.i64(0))), |f| {
-                    let all = f.load_i64(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)));
+                    let mut all =
+                        f.load_i64(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)));
+                    if cx.cu_stages() {
+                        // A step of more tokens reads the experts not in slots
+                        // from where they are staged.
+                        let staged =
+                            f.load_i64(cx.infer_global("jade.cu.ex.prompt_addrs", Slot::Word(0)));
+                        all = f.select_int(f.sgt(n, f.i64(1)), staged, all);
+                        // Wait for this layer's staging before its first.
+                        let first = word(f, 67);
+                        f.if_(f.and(f.sgt(n, f.i64(1)), f.sgt(first, f.i64(0))), |f| {
+                            let ev = cx.cu_stage_event(f, f.srem(f.sub(first, f.i64(1)), f.i64(2)));
+                            checked(
+                                f,
+                                "cuStreamWaitEvent",
+                                &[stream.into(), ev.into(), f.i32(0).into()],
+                                "the step could not wait for its experts: ",
+                            );
+                        });
+                    }
                     let at = f.add(all, f.mul(f.sub(table, f.i64(1)), f.i64(8)));
                     f.store(f.at_c(params, word_at(abi::INTS + 1)), at);
                 });
@@ -1455,6 +1498,41 @@ impl<'ctx> Cx<'ctx> {
                         "the GPU would not run a kernel of the model's step: ",
                     );
                 });
+                // After a layer's last expert matmul its staging buffer is
+                // free: stage layer + 2 in it.
+                if cx.cu_stages() {
+                    let last = word(f, 68);
+                    let is_last = f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(last, f.i64(0)));
+                    f.if_(f.and(f.sgt(n, f.i64(1)), is_last), |f| {
+                        let row = f.sub(last, f.i64(1));
+                        let par = f.srem(row, f.i64(2));
+                        let done = cx.cu_stage_event(f, f.add(par, f.i64(2)));
+                        checked(
+                            f,
+                            "cuEventRecord",
+                            &[done.into(), stream.into()],
+                            "the step could not mark its experts used: ",
+                        );
+                        let next = f.add(row, f.i64(2));
+                        f.if_(f.slt(next, f.i64(cx.plan().expert_picks.0)), |f| {
+                            let copy = f.load_ptr(cx.infer_global("jade.cu.ex.copy", Slot::Ptr));
+                            checked(
+                                f,
+                                "cuStreamWaitEvent",
+                                &[copy.into(), done.into(), f.i32(0).into()],
+                                "the experts' copies could not wait for the step: ",
+                            );
+                            cx.cu_stage_row(f, next);
+                            let ready = cx.cu_stage_event(f, par);
+                            checked(
+                                f,
+                                "cuEventRecord",
+                                &[ready.into(), copy.into()],
+                                "the step could not mark its experts staged: ",
+                            );
+                        });
+                    });
+                }
                 // The split attention's second half: a block for every query
                 // head, the token's one.
                 f.if_(split_attn, |f| {
