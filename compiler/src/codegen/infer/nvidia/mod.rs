@@ -1407,7 +1407,10 @@ impl<'ctx> Cx<'ctx> {
                 let wt = ne(f, 0, 8);
                 let wide = f.or(
                     f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13))),
-                    f.eq(wt, f.i64(dovata::repack::Q6_K_R as i64)),
+                    f.or(
+                        f.eq(wt, f.i64(dovata::repack::Q6_K_R as i64)),
+                        f.eq(wt, f.i64(dovata::repack::Q4_K_R as i64)),
+                    ),
                 );
                 let mask = f.select_int(wide, f.i64(15), f.i64(1));
                 let w_addr = f.load_i64(f.at_c(params, word_at(0)));

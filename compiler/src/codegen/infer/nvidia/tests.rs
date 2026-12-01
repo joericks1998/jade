@@ -187,6 +187,12 @@ impl T {
             dovata::repack::r_to_q6k(&self.bytes[off..off + self.nb[1] as usize], k, &mut blocks);
             return blocks.chunks(210).flat_map(|b| dequant(14, b)).collect();
         }
+        if self.ty == Q4_K_R {
+            let k = self.ne[0] as usize;
+            let mut blocks = vec![0u8; k / 256 * 144];
+            dovata::repack::r_to_q4k(&self.bytes[off..off + self.nb[1] as usize], k, &mut blocks);
+            return blocks.chunks(144).flat_map(|b| dequant(12, b)).collect();
+        }
         let (blk, size) = block(self.ty).unwrap();
         if blk == 1 {
             return (0..self.ne[0]).map(|k| self.get([k, i1, i2, i3])).collect();
@@ -339,6 +345,9 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     if ty == Q6_K_R {
         return repack_q6k(&weights(rng, 14, ne));
     }
+    if ty == Q4_K_R {
+        return repack(&weights(rng, 12, ne), dovata::repack::Q4_K_R);
+    }
     if [0, 1, 30].contains(&ty) {
         let vals = rng.floats(ne.iter().product());
         return T::floats(ty, ne, &vals);
@@ -365,6 +374,30 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
 
 /// `dovata::repack`'s q6_K_r, as an op record names it.
 const Q6_K_R: i64 = dovata::repack::Q6_K_R as i64;
+
+/// `dovata::repack`'s q4_K_r.
+const Q4_K_R: i64 = dovata::repack::Q4_K_R as i64;
+
+/// Purpose: This function repacks a tensor's rows into `layout`, as dovata does when it
+/// loads one.
+fn repack(t: &T, layout: u32) -> T {
+    let k = t.ne[0] as usize;
+    let (_, row) = dovata::repack::rows_of(layout, k as u64).unwrap();
+    let row = row as i64;
+    let rows = t.ne[1] * t.ne[2] * t.ne[3];
+    let mut bytes = vec![0u8; (row * rows) as usize];
+    for r in 0..rows as usize {
+        let src = &t.bytes[r * t.nb[1] as usize..(r + 1) * t.nb[1] as usize];
+        dovata::repack::repack_row(
+            layout,
+            src,
+            k,
+            &mut bytes[r * row as usize..(r + 1) * row as usize],
+        );
+    }
+    let nb = [t.nb[0], row, row * t.ne[1], row * t.ne[1] * t.ne[2]];
+    T { bytes, ne: t.ne, nb, ty: i64::from(layout) }
+}
 
 /// Purpose: This function repacks a q6_K tensor's rows into q6_K_r, as dovata does
 /// when it loads one.
@@ -629,6 +662,7 @@ const TYPES: &[(i64, &str, i64)] = &[
     (13, "q5_K", 512),
     (14, "q6_K", 512),
     (Q6_K_R, "q6_K_r", 512),
+    (Q4_K_R, "q4_K_r", 512),
 ];
 
 /// Purpose: This function checks `mul_mat` of each weight type against the
@@ -2099,6 +2133,130 @@ fn bench_mul_mat() {
         let a = T::f32s([32, 1, 1, 1], &[0.0; 32]);
         let us = time_kernel(gpu, "k_add", [Some(&a), Some(&a), None, None], &a, 32, 1, 1000);
         eprintln!("a launch of a trivial kernel: {us:.1} us");
+    });
+}
+
+/// q4_K against its repacked layout, q4_K_r, as `bench_q6k_layouts` does q6_K:
+/// `cargo test --release bench_q4k_layouts -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_q4k_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(41);
+        let pair = |w: &T| (w.clone(), repack(w, dovata::repack::Q4_K_R));
+        // One token: Qwen3 0.6B's up, 14B's q and o, k and v, gate and up.
+        for (k, rows) in [(1024i64, 3072i64), (5120, 5120), (5120, 1024), (5120, 17408)] {
+            let (q, r) = pair(&weights(&mut rng, 12, [k, rows, 1, 1]));
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            let best = |w: &T| {
+                super::kernels::MV_KERNELS
+                    .iter()
+                    .map(|m| {
+                        time_kernel(
+                            gpu,
+                            m.0,
+                            [Some(w), Some(&x), None, None],
+                            &dst,
+                            rows,
+                            mv(m.1, m.2),
+                            30,
+                        )
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let (a, b) = (best(&q), best(&r));
+            let gb = q.bytes.len() as f64 / 1e9;
+            eprintln!(
+                "one token {k:5} x {rows:6}: q4_K {a:7.1} us ({:4.0} GB/s), q4_K_r {b:7.1} us ({:4.0} GB/s), {:4.2}x",
+                gb / (a / 1e6),
+                gb / (b / 1e6),
+                a / b
+            );
+        }
+        // Qwen3-30B-A3B's gate experts: 128 experts of 2048 x 768.
+        let (e, u, k, rows) = (128i64, 8i64, 2048i64, 768i64);
+        let (q, r) = pair(&weights(&mut rng, 12, [k, rows, e, 1]));
+        for t in [1i64, 512] {
+            let mut picks = Vec::new();
+            for _ in 0..t {
+                let mut row: Vec<i32> = Vec::new();
+                while (row.len() as i64) < u {
+                    let x = (rng.next() % e as u64) as i32;
+                    if !row.contains(&x) {
+                        row.push(x);
+                    }
+                }
+                picks.extend(row);
+            }
+            let ids = T::i32s([u, t, 1, 1], &picks);
+            let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
+            let dst = T::zeros(0, [rows, u, t, 1]);
+            let (kernel, count, per) = if t == 1 {
+                ("k_mul_mat_id", rows * u * t, threads::GROUP)
+            } else {
+                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+            };
+            for host in [false, true] {
+                HOST_SRC0.with(|h| h.set(host));
+                let a = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&q), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    5,
+                );
+                HOST_SRC0.with(|h| h.set(host));
+                let b = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&r), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    5,
+                );
+                HOST_SRC0.with(|h| h.set(false));
+                eprintln!(
+                    "{kernel:13} {t:3} tokens from {}: q4_K {a:9.0} us, q4_K_r {b:9.0} us, {:4.2}x",
+                    if host { "RAM " } else { "VRAM" },
+                    a / b
+                );
+            }
+        }
+        // A prompt of 512 tokens through 14B's gate projection on the tensor cores.
+        let (k, rows, tokens) = (5120i64, 17408i64, 512i64);
+        let (q, r) = pair(&weights(&mut rng, 12, [k, rows, 1, 1]));
+        let x = T::f32s([k, tokens, 1, 1], &rng.floats(k * tokens));
+        let dst = T::zeros(0, [rows, tokens, 1, 1]);
+        let tc = super::kernels::TC_TILE;
+        let tiles = ((rows + tc - 1) / tc) * ((tokens + tc - 1) / tc);
+        for _ in 0..2 {
+            let a = time_kernel(
+                gpu,
+                "k_mul_mm_tc",
+                [Some(&q), Some(&x), None, None],
+                &dst,
+                tiles,
+                -3,
+                5,
+            );
+            let b = time_kernel(
+                gpu,
+                "k_mul_mm_tc",
+                [Some(&r), Some(&x), None, None],
+                &dst,
+                tiles,
+                -3,
+                5,
+            );
+            eprintln!(
+                "k_mul_mm_tc 5120 x 17408, 512 tokens: q4_K {a:8.0} us, q4_K_r {b:8.0} us, {:4.2}x",
+                a / b
+            );
+        }
     });
 }
 

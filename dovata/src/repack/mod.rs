@@ -14,11 +14,23 @@
 //! [factors, 2 B per 256][zeros to a multiple of 16 B]
 //! ```
 //!
-//! Within the 32 values `c` of a row, value `l`'s low nibble is in byte `l % 16` of the
+//! q4_K's rows are already on 16 bytes, but each 64 values' quants interleave two 32s'
+//! nibbles, and a block's factors and scales sit in front of its quants: `q4_K_r` puts
+//! every 32 values' 16 bytes of quants together, the row's quants first and then each
+//! block's 16 bytes of factors and packed scales, so a row stays the same size.
+//!
+//! Within the 32 values `c` of a q6_K_r row, value `l`'s low nibble is in byte `l % 16` of the
 //! low part's 16, the low half for `l < 16` and the high for the rest; its high two bits
 //! are in byte `l % 8` of the 8, at bit `2 * (l / 8)`; its scale is byte `l / 16` of the
 //! 2. So the 32 values take four loads, of 16, 8, 2 and 2 bytes, and a warp reading
 //! along a row reads each part as one contiguous run.
+
+/// ggml's q4_K.
+pub const Q4_K: u32 = 12;
+
+/// The `q4_K_r` row: q4_K's quants, every 32 values' 16 bytes together, then each block's
+/// 16 bytes of factors and packed scales, unchanged. The same size as q4_K's row.
+pub const Q4_K_R: u32 = 1012;
 
 /// ggml's q6_K.
 pub const Q6_K: u32 = 14;
@@ -114,6 +126,100 @@ pub fn r_to_q6k(
     }
 }
 
+/// Purpose: This function gives the layout dovata repacks a ggml type into for NVIDIA's
+/// kernels, or `None` for a type it keeps as the file has it.
+pub fn repacked(
+    ggml_type: u32,
+) -> Option<u32>
+{
+    match ggml_type {
+        Q4_K => Some(Q4_K_R),
+        Q6_K => Some(Q6_K_R),
+        _ => None,
+    }
+}
+
+/// Purpose: This function gives the bytes of a row of `k` values, `k` a multiple of 256,
+/// of a repacked layout, and of the ggml type it comes from.
+///
+/// Outputs: (the type's row, the layout's row), or `None` for a type not repacked.
+pub fn rows_of(
+    layout: u32,
+    k: u64,
+) -> Option<(u64, u64)>
+{
+    match layout {
+        Q4_K_R => Some((k / 256 * 144, k / 256 * 144)),
+        Q6_K_R => Some((k / 256 * 210, q6k_r_row_bytes(k))),
+        _ => None,
+    }
+}
+
+/// Purpose: This function repacks one row of `k` values of the ggml type `layout` comes
+/// from into `layout`.
+pub fn repack_row(
+    layout: u32,
+    src: &[u8],
+    k: usize,
+    dst: &mut [u8],
+)
+{
+    match layout {
+        Q4_K_R => q4k_to_r(src, k, dst),
+        Q6_K_R => q6k_to_r(src, k, dst),
+        other => unreachable!("{other} is not a repacked layout"),
+    }
+}
+
+/// Purpose: This function repacks one q4_K row of `k` values into a `q4_K_r` row: for the
+/// 32 values `c` of the row, byte `j` of their 16 holds value `j`'s 4 bits low and value
+/// `j + 16`'s high; after the `k / 2` bytes of quants, each block's first 16 bytes, its
+/// two factors and twelve packed scales, as q4_K has them.
+pub fn q4k_to_r(
+    src: &[u8],
+    k: usize,
+    dst: &mut [u8],
+)
+{
+    let hdr_at = k / 2;
+    for b in 0..k / 256 {
+        let blk = &src[b * 144..b * 144 + 144];
+        for is in 0..8usize {
+            let (group, shift) = (is / 2, (is & 1) * 4);
+            let q = |l: usize| (blk[16 + group * 32 + l] >> shift) & 0xF;
+            let c = b * 8 + is;
+            for j in 0..16 {
+                dst[c * 16 + j] = q(j) | (q(j + 16) << 4);
+            }
+        }
+        dst[hdr_at + b * 16..hdr_at + b * 16 + 16].copy_from_slice(&blk[..16]);
+    }
+}
+
+/// Purpose: This function turns a `q4_K_r` row back into q4_K blocks, [`q4k_to_r`]'s
+/// inverse.
+pub fn r_to_q4k(
+    src: &[u8],
+    k: usize,
+    dst: &mut [u8],
+)
+{
+    let hdr_at = k / 2;
+    for b in 0..k / 256 {
+        let blk = &mut dst[b * 144..b * 144 + 144];
+        blk[16..].fill(0);
+        blk[..16].copy_from_slice(&src[hdr_at + b * 16..hdr_at + b * 16 + 16]);
+        for is in 0..8usize {
+            let (group, shift) = (is / 2, (is & 1) * 4);
+            let c = b * 8 + is;
+            for l in 0..32 {
+                let q = (src[c * 16 + l % 16] >> (4 * (l / 16))) & 0xF;
+                blk[16 + group * 32 + l] |= q << shift;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +247,31 @@ mod tests {
         assert_eq!(q6k_r_row_bytes(768), 640);
         assert_eq!(q6k_r_row_bytes(2048), 1680);
         assert_eq!(q6k_r_row_bytes(5120), 4208);
+    }
+
+    #[test]
+    fn a_q4k_row_survives_repacking_both_ways()
+    {
+        for k in [256usize, 768, 2048] {
+            let mut x = 0x1234_5678u32;
+            let src: Vec<u8> = (0..k / 256 * 144)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect();
+            let (from, to) = rows_of(Q4_K_R, k as u64).unwrap();
+            assert_eq!((from, to), (src.len() as u64, src.len() as u64), "the same size");
+            let mut r = vec![0u8; to as usize];
+            repack_row(Q4_K_R, &src, k, &mut r);
+            let mut back = vec![0u8; src.len()];
+            r_to_q4k(&r, k, &mut back);
+            assert_eq!(back, src, "k {k}");
+        }
+        assert_eq!(repacked(Q4_K), Some(Q4_K_R));
+        assert_eq!(repacked(13), None, "q5_K stays as it is, for now");
     }
 
     #[test]

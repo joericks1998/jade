@@ -147,7 +147,7 @@ GB/s, before and after.
 
 1. q6_K first, the worst (built, above): its layout and its two kernels, measured against today's at
    Qwen3-30B-A3B's and Qwen3-14B's shapes, from VRAM and from RAM.
-2. q4_K and q5_K, then q8_0 and q4_0.
+2. q4_K (built, above); q5_K, q8_0 and q4_0 when a model uses them.
 3. The PTX cleanup with each.
 4. Huge pages for host regions (built).
 5. Every model measured end to end against the numbers above.
@@ -179,6 +179,26 @@ End to end, replies unchanged:
 
 The expert prompt kernel from VRAM gains only 1.1x: it multiplies its tile with plain FMAs
 where the dense one uses the tensor cores, and that is what bounds it now.
+
+## q4_K, built (2026-12-01)
+
+`q4_K_r`: every 32 values' 16 bytes of quants together, the row's quants first and then
+each block's 16 bytes of factors and packed scales, unchanged; a row is q4_K's size, no
+padding. Its prompt tiles are staged as q6_K_r's are, 144 bytes a row.
+
+Kernels against q4_K (`bench_q4k_layouts`): one token 1.09 to 1.13x, to 679 GB/s; a
+512-token prompt on the tensor cores 1.37x; Qwen3-30B-A3B's gate experts over a prompt
+from RAM 8.8x, for one token from RAM 1.57x.
+
+End to end with q4_K and q6_K both repacked, replies unchanged:
+
+| | before | repacked |
+|---|---|---|
+| Qwen3-14B, reply at 720 cells | 18.9 ms a token | 16.1 |
+| Qwen3-14B, reply at 7,920 cells | 21.7 | 18.7 |
+| Qwen3-14B, prompt of 7,920 tokens | 11.8 s | 8.0 s |
+| Qwen3-30B-A3B, half offloaded, reply at 720 cells | 15.9 | 14.8 |
+| Qwen3-30B-A3B, half offloaded, prompt of 7,920 tokens | 20.4 s | 18.5 s |
 
 ## Questions for Joe
 

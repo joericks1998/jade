@@ -521,18 +521,15 @@ pub fn place_with(
         // keeps the file's layout, which the view's strides describe.
         let viewed: std::collections::HashSet<&str> =
             others.iter().filter_map(|t| if let Role::View { of, .. } = &t.role { Some(of.as_str()) } else { None }).collect();
-        let repacks = |t: &crate::load::TensorRef<'_>| {
-            t.info.kind == crate::repack::Q6_K && !viewed.contains(t.info.name.as_str()) && t.info.dims.first().is_some_and(|k| k % 256 == 0)
+        let repacks = |t: &crate::load::TensorRef<'_>| -> Option<u32> {
+            let layout = crate::repack::repacked(t.info.kind)?;
+            (!viewed.contains(t.info.name.as_str()) && t.info.dims.first().is_some_and(|k| k % 256 == 0)).then_some(layout)
         };
         let weights: Vec<(crate::load::TensorRef<'_>, u64)> = weights
             .iter()
-            .map(|(t, b)| {
-                if repacks(t) {
-                    let rows: u64 = t.info.dims.iter().skip(1).product();
-                    (*t, rows * crate::repack::q6k_r_row_bytes(t.info.dims[0]))
-                } else {
-                    (*t, *b)
-                }
+            .map(|(t, b)| match repacks(t).and_then(|l| crate::repack::rows_of(l, t.info.dims[0])) {
+                Some((_, row)) => (*t, t.info.dims.iter().skip(1).product::<u64>() * row),
+                None => (*t, *b),
             })
             .collect();
         // A MoE expert tensor with experts offloaded is whole in host memory: the copy each
@@ -602,8 +599,8 @@ pub fn place_with(
             regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align });
         }
         for e in entries.iter_mut().filter(|e| e.role == Role::Weight) {
-            if weights.iter().any(|(t, _)| t.info.name == e.tensor && repacks(t)) {
-                e.ggml_type = crate::repack::Q6_K_R;
+            if let Some(layout) = weights.iter().find(|(t, _)| t.info.name == e.tensor).and_then(|(t, _)| repacks(t)) {
+                e.ggml_type = layout;
             }
         }
         let mut offloaded = 0u64;
@@ -1042,9 +1039,9 @@ pub struct Piece<'a> {
     /// The part file they come from, and where in it.
     pub part: u16,
     pub file_offset: u64,
-    /// When the file's bytes are q6_K rows of this many values that go in as
-    /// `crate::repack`'s q6_K_r: the load repacks them, a row at a time.
-    pub repack_k: Option<u64>,
+    /// When the file's bytes go in repacked: the layout, one of `crate::repack`'s, and
+    /// the values in a row. The load repacks them, a row at a time.
+    pub repack: Option<(u32, u64)>,
 }
 
 impl Plan {
@@ -1059,8 +1056,9 @@ impl Plan {
         let mut out = Vec::new();
         for e in self.entries.iter().filter(|e| e.role == Role::Weight) {
             let Source::File { part, file_offset } = e.source else { continue };
-            let repack_k = (e.ggml_type == crate::repack::Q6_K_R).then(|| e.dims.first().copied().unwrap_or(0));
-            out.push(Piece { tensor: &e.tensor, region: e.region, offset: e.offset, bytes: e.bytes, part, file_offset, repack_k });
+            let k = e.dims.first().copied().unwrap_or(0);
+            let repack = crate::repack::rows_of(e.ggml_type, k).map(|_| (e.ggml_type, k));
+            out.push(Piece { tensor: &e.tensor, region: e.region, offset: e.offset, bytes: e.bytes, part, file_offset, repack });
         }
         out
     }
@@ -1584,10 +1582,10 @@ mod tests {
     }
 
     #[test]
-    fn on_cuda_q6k_weights_are_repacked_and_elsewhere_kept()
+    fn on_cuda_q4k_and_q6k_weights_are_repacked_and_elsewhere_kept()
     {
         // One q6_K weight of 512 values a row by 3 rows, and one f32.
-        let tensors: [(&str, u32, Vec<u64>); 2] = [("w.q6", 14, vec![512, 3]), ("w.f32", 0, vec![8])];
+        let tensors: [(&str, u32, Vec<u64>); 3] = [("w.q6", 14, vec![512, 3]), ("w.f32", 0, vec![8]), ("w.q4", 12, vec![256, 2])];
         let mut b = header_with("llama", None, &[]);
         b[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
         let mut at = 0u64;
@@ -1608,8 +1606,10 @@ mod tests {
         assert_eq!(e.ggml_type, crate::repack::Q6_K_R);
         assert_eq!(e.bytes, 3 * crate::repack::q6k_r_row_bytes(512), "three padded rows");
         let piece = p.weight_pieces().into_iter().find(|q| q.tensor == "w.q6").unwrap();
-        assert_eq!(piece.repack_k, Some(512));
+        assert_eq!(piece.repack, Some((crate::repack::Q6_K_R, 512)));
         assert_eq!(p.entry("w.f32").unwrap().ggml_type, 0);
+        let q4 = p.entry("w.q4").unwrap();
+        assert_eq!((q4.ggml_type, q4.bytes), (crate::repack::Q4_K_R, 2 * 144), "q4_K_r rows are q4_K's size");
         let apple = place(&m, &others(), &Target::apple(1 << 30, 1 << 30)).unwrap();
         assert_eq!(apple.entry("w.q6").unwrap().ggml_type, 14, "a mapped file keeps its layout");
     }

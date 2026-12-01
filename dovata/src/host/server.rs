@@ -1144,11 +1144,11 @@ impl Held {
         for e in weights {
             let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
-            if let Some(k) = e.repack_k {
+            if let Some((layout, k)) = e.repack {
                 if e.offset + e.bytes > map.len() as u64 {
                     return Err(format!("{} runs past the end of its region", e.tensor));
                 }
-                read += repacked(p, e, k, cancelled, progress, |off, bytes| {
+                read += repacked(p, e, layout, k, cancelled, progress, |off, bytes| {
                     // SAFETY: inside the mapping, checked above, which is read-write and
                     // stays mapped while `self` lives, and only this thread writes it.
                     let to = unsafe { std::slice::from_raw_parts_mut(map.as_ptr().as_ptr().add((e.offset + off) as usize), bytes.len()) };
@@ -1210,9 +1210,9 @@ impl Held {
             }
             let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
-            if let Some(k) = e.repack_k {
+            if let Some((layout, k)) = e.repack {
                 flush(mem, &mut stage, start, &mut used, &mut copied, progress)?;
-                copied += repacked(p, e, k, cancelled, progress, |off, bytes| {
+                copied += repacked(p, e, layout, k, cancelled, progress, |off, bytes| {
                     stage.bytes()[..bytes.len()].copy_from_slice(bytes);
                     mem.write(e.offset + off, &stage.bytes()[..bytes.len()])
                 })?;
@@ -1291,27 +1291,29 @@ fn vram_gpu(
 /// - `progress`: called with the bytes copied.
 ///
 /// Outputs: `Ok(())`, or the driver's error.
-/// Purpose: This function reads a piece of q6_K rows from its file and repacks them into
-/// `crate::repack`'s q6_K_r, a batch of rows at a time, handing each batch to `put` with
-/// where it goes in the piece.
+/// Purpose: This function reads a piece's rows from its file and repacks them into
+/// `layout`, one of `crate::repack`'s, a batch of rows at a time, handing each batch to
+/// `put` with where it goes in the piece.
 ///
 /// Inputs:
 /// - `p`: the part file.
-/// - `e`: the piece: its bytes are q6_K_r rows of `k` values.
+/// - `e`: the piece: its bytes are `layout` rows of `k` values.
 /// - `cancelled`, `progress`: as the loads take them.
 /// - `put`: writes a batch at a byte offset into the piece.
 ///
 /// Outputs: the bytes written, or a message saying what failed.
+#[allow(clippy::too_many_arguments)]
 fn repacked(
     p: &Part,
     e: &Piece<'_>,
+    layout: u32,
     k: u64,
     cancelled: &AtomicBool,
     progress: &mut impl FnMut(u64),
     mut put: impl FnMut(u64, &[u8]) -> Result<(), String>,
 ) -> Result<u64, String>
 {
-    let (src_row, dst_row) = (k / 256 * 210, crate::repack::q6k_r_row_bytes(k));
+    let (src_row, dst_row) = crate::repack::rows_of(layout, k).ok_or_else(|| format!("{} names layout {layout}, which dovata cannot repack", e.tensor))?;
     let rows = e.bytes / dst_row;
     let batch = ((STAGE_BYTES as u64) / dst_row).max(1);
     let mut src = vec![0u8; (batch * src_row) as usize];
@@ -1328,7 +1330,7 @@ fn repacked(
             .map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor))?;
         for r in 0..n as usize {
             let (sr, dr) = (src_row as usize, dst_row as usize);
-            crate::repack::q6k_to_r(&src[r * sr..(r + 1) * sr], k as usize, &mut dst[r * dr..(r + 1) * dr]);
+            crate::repack::repack_row(layout, &src[r * sr..(r + 1) * sr], k as usize, &mut dst[r * dr..(r + 1) * dr]);
         }
         put(r0 * dst_row, &dst[..d])?;
         progress(d as u64);

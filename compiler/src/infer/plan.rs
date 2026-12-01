@@ -319,6 +319,8 @@ pub fn block(t: i64) -> Option<(i64, i64)> {
         // q6_K repacked by dovata (`dovata::repack`): q6_K's blocks, rows padded
         // to 16 bytes, so a row's bytes come from `row_bytes`, not the block.
         1014 => (256, 210),
+        // q4_K repacked: the same bytes a block, in another order.
+        1012 => (256, 144),
         _ => return None,
     })
 }

@@ -74,9 +74,9 @@ memory (`ExpertSplit`), and the plan leaves VRAM free for the program to keep th
 most as it runs; `--expert-order` says which it starts with. The design is
 `design/dovata-vram-cache.md`. One GPU only.
 
-On CUDA every q6_K weight is repacked as it is copied in, to `crate::repack`'s q6_K_r,
-which NVIDIA's kernels read in a quarter of the loads: its entry names type 1014 and the
-repacked bytes, its source stays the file's q6_K bytes, and `Plan::weight_pieces` marks
+On CUDA every q4_K and q6_K weight is repacked as it is copied in, to `crate::repack`'s
+q4_K_r and q6_K_r, which NVIDIA's kernels read as whole runs: its entry names the layout,
+1012 or 1014, and the repacked bytes, its source stays the file's q6_K bytes, and `Plan::weight_pieces` marks
 the piece so the load repacks it a batch of rows at a time. A weight a view reads keeps
 the file's layout, which the view's strides describe.
 
