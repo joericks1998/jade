@@ -654,6 +654,16 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_flash_attn_tc is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.fa_tc", Slot::Ptr), f.load_ptr(func));
+            // The mul_mat kernels for one token that read several rows at a time.
+            for (name, _, _) in kernels::MV_KERNELS {
+                cx.cu_check(
+                    f,
+                    "cuModuleGetFunction",
+                    &[func.into(), m.into(), cx.cstr(name).into()],
+                    &format!("the GPU kernel {name} is missing from the loaded kernels: "),
+                );
+                f.store(cx.infer_global(&format!("jade.cu.{name}"), Slot::Ptr), f.load_ptr(func));
+            }
             // A step of one token's attention, split along the cache, and the
             // pass that adds up its pieces.
             for (name, global) in [("k_attn_part", "jade.cu.ap"), ("k_attn_merge", "jade.cu.am")] {
@@ -1267,6 +1277,35 @@ impl<'ctx> Cx<'ctx> {
                     count,
                     f.sdiv(f.add(threads, f.i64(kernels::BLOCK - 1)), f.i64(kernels::BLOCK)),
                 );
+                // A mul_mat for one token runs a k_mul_mv kernel, a block of
+                // MV_WARPS warps for MV_WARPS / slices groups of so many rows,
+                // as the plan chose, ints 3 and 4, when its rows all read
+                // whole and come in whole blocks: rows that start on 16 bytes
+                // for q4_K and q5_K, on 2 for the rest, and M a multiple of the
+                // block's rows. Otherwise k_mul_mat, a warp for every output.
+                let mul_mat =
+                    KERNELS.iter().position(|k| *k == "k_mul_mat").expect("k_mul_mat") as i64;
+                let mv_rows = word(f, 65 + 3);
+                let slices = word(f, 65 + 4);
+                let chosen = f.and(f.sgt(mv_rows, f.i64(0)), f.sgt(slices, f.i64(0)));
+                let mv_rows = f.select_int(chosen, mv_rows, f.i64(1));
+                let slices = f.select_int(chosen, slices, f.i64(1));
+                let per_block = f.mul(mv_rows, f.sdiv(f.i64(kernels::MV_WARPS), slices));
+                let wt = ne(f, 0, 8);
+                let wide = f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13)));
+                let mask = f.select_int(wide, f.i64(15), f.i64(1));
+                let w_addr = f.load_i64(f.at_c(params, word_at(0)));
+                let aligned = f.and(
+                    f.eq(f.and(w_addr, mask), f.i64(0)),
+                    f.eq(f.and(ne(f, 0, 5), mask), f.i64(0)),
+                );
+                // Only a step of one token: one of more runs on the tensor cores.
+                let one = f.and(f.eq(kernel, f.i64(mul_mat)), f.not(tensor));
+                let mv = f.and(
+                    f.and(one, chosen),
+                    f.and(aligned, f.eq(f.srem(ne(f, 4, 0), per_block), f.i64(0))),
+                );
+                let blocks = f.select_int(mv, f.sdiv(count, per_block), blocks);
                 let width = f.select_int(
                     tiled,
                     f.i64(kernels::MM_BLOCK),
@@ -1292,7 +1331,18 @@ impl<'ctx> Cx<'ctx> {
                         ),
                     ),
                 );
+                let width = f.select_int(mv, f.i64(kernels::MV_WARPS * 32), width);
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
+                let mut func = func;
+                for (name, rows, n_slices) in kernels::MV_KERNELS {
+                    let v = f.load_ptr(cx.infer_global(&format!("jade.cu.{name}"), Slot::Ptr));
+                    let pick =
+                        f.and(mv, f.and(f.eq(mv_rows, f.i64(rows)), f.eq(slices, f.i64(n_slices))));
+                    func =
+                        f.b.build_select(pick, v, func, "")
+                            .expect("positioned")
+                            .into_pointer_value();
+                }
                 let tile_fn = f.load_ptr(cx.infer_global("jade.cu.fa_tile", Slot::Ptr));
                 let func =
                     f.b.build_select(fa_tile, tile_fn, func, "")

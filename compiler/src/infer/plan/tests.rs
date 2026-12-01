@@ -489,3 +489,27 @@ fn a_slide_on_apple_compiles_the_host_shift() {
     let ir = crate::codegen::ir(&mir).unwrap();
     assert!(ir.contains("jade.infer.shift"), "the host shift is in the program");
 }
+
+/// The layout a step of one token's matmul takes on NVIDIA, for Qwen3 0.6B's
+/// and 14B's shapes, is the fastest `bench_mul_mat_layouts` measured on an
+/// RTX 3090, or within a tenth of it.
+#[test]
+fn a_one_token_matmul_takes_the_layout_its_shape_wants() {
+    use super::mv_layout;
+    // (K, M) and the layout.
+    let cases = [
+        ((1024, 1024), (4, 1)),
+        ((1024, 3072), (4, 1)),
+        ((2048, 1024), (4, 2)),
+        ((3072, 1024), (8, 4)),
+        ((1024, 151936), (8, 1)),
+        ((5120, 5120), (8, 2)),
+        ((5120, 1024), (8, 4)),
+        ((5120, 17408), (8, 1)),
+        ((17408, 5120), (8, 2)),
+        ((5120, 151936), (8, 1)),
+    ];
+    for ((k, m), want) in cases {
+        assert_eq!(mv_layout(k, m), want, "K {k}, M {m}");
+    }
+}

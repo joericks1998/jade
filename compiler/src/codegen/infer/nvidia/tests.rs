@@ -349,6 +349,21 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     t
 }
 
+/// Purpose: This function gives the `per` code `run` and `time_kernel` take
+/// for a `k_mul_mat` kernel of `rows` rows a group and `slices` warps a group.
+fn mv(rows: i64, slices: i64) -> i64 {
+    -(1000 + rows * 10 + slices)
+}
+
+/// Purpose: This function gives the blocks, their width and int 4, the
+/// slices, for a `k_mul_mat` kernel's `per` code, as the step launches one.
+fn mv_launch(count: i64, per: i64) -> (i64, i64, i64) {
+    let code = -per - 1000;
+    let (rows, slices) = (code / 10, code % 10);
+    let per_block = rows * (super::kernels::MV_WARPS / slices);
+    ((count + per_block - 1) / per_block, 32 * super::kernels::MV_WARPS, slices)
+}
+
 thread_local! {
     /// A second kernel the next `run` launches after the first, over the same
     /// buffers, with its own count and threads per output, as `run` takes them.
@@ -427,6 +442,11 @@ fn run(
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
             -5 => (count, super::kernels::SPLIT_THREADS),
+            p if p <= -1000 => {
+                let (b, w, sl) = mv_launch(count, p);
+                words[abi::INTS + 4] = sl;
+                (b, w)
+            }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let mut size = std::mem::size_of_val(&words);
@@ -595,6 +615,40 @@ fn mul_mat_of_one_token_matches_the_cpu_for_every_weight_type() {
 #[test]
 fn mul_mat_of_many_tokens_matches_the_cpu_for_every_weight_type() {
     check_mul_mat(45);
+}
+
+/// Every `k_mul_mv` kernel, each layout of rows and slices the plan can pick,
+/// matches the CPU for every weight type, with rows long enough that each of
+/// four slices has values to take and, for f32, f16 and bf16, rows that end
+/// part way through a chunk of 32.
+#[test]
+fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(53);
+        for &(ty, name, short) in TYPES {
+            let k = 3072 + short;
+            let rows = 64;
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            for (kernel, r, sl) in super::kernels::MV_KERNELS {
+                let srcs = [Some(&w), Some(&x), None, None];
+                let out = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], rows, mv(r, sl), 0);
+                for row in 0..rows {
+                    let wr = w.row(row, 0, 0);
+                    let xr = x.row(0, 0, 0);
+                    let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                    let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                    close(
+                        &format!("{kernel} {name} row {row}"),
+                        out.get([row, 0, 0, 0]),
+                        want,
+                        mag * 1e-5 + 1e-6,
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// The tensor-core matmul a step of many tokens runs matches the CPU for
@@ -1638,6 +1692,11 @@ fn time_kernel_cells(
             -2 => (count, super::kernels::FA_THREADS),
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
+            p if p <= -1000 => {
+                let (b, w, sl) = mv_launch(count, p);
+                words[abi::INTS + 4] = sl;
+                (b, w)
+            }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let mut size = std::mem::size_of_val(&words);
@@ -1679,6 +1738,53 @@ fn time_kernel_cells(
     }
 }
 
+/// Times every `k_mul_mat` layout, rows a block by warps a block, at Qwen3
+/// 0.6B's and 14B's shapes for one token, which is what the plan's choice of
+/// layout (`infer::plan::mv_layout`) rests on:
+/// `cargo test --release bench_mul_mat_layouts -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_mul_mat_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(5);
+        let shapes = [
+            (12, 1024, 1024),
+            (12, 1024, 2048),
+            (12, 1024, 3072),
+            (14, 3072, 1024),
+            (12, 2048, 1024),
+            (14, 1024, 151936),
+            (12, 5120, 5120),
+            (12, 5120, 1024),
+            (14, 5120, 1024),
+            (12, 5120, 17408),
+            (14, 17408, 5120),
+            (14, 5120, 151936),
+        ];
+        for (ty, k, rows) in shapes {
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let gb = w.bytes.len() as f64 / 1e9;
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            let mut line = format!("type {ty:2} {k:5} x {rows:6}:");
+            for r in [2i64, 4, 8] {
+                for wp in [1i64, 2, 4] {
+                    // wp: the warps that share a group of rows.
+                    let name = super::kernels::MV_KERNELS
+                        .iter()
+                        .find(|m| m.1 == r && m.2 == wp)
+                        .unwrap()
+                        .0;
+                    let srcs = [Some(&w), Some(&x), None, None];
+                    let us = time_kernel(gpu, name, srcs, &dst, rows, mv(r, wp), 50);
+                    line += &format!(" {r}x{wp} {us:6.1}us {:4.0}", gb / (us / 1e6));
+                }
+            }
+            eprintln!("{line}");
+        }
+    });
+}
+
 /// Times `mul_mat` at Qwen3 0.6B's shapes, one token and a prompt's worth.
 /// Run with `cargo test --release bench_ -- --ignored --nocapture`.
 #[test]
@@ -1692,6 +1798,11 @@ fn bench_mul_mat() {
             (12, 1024, 3072),
             (14, 3072, 1024),
             (14, 1024, 151936),
+            // Qwen3 14B's: q and o, k and v, gate and up, down.
+            (12, 5120, 5120),
+            (12, 5120, 1024),
+            (12, 5120, 17408),
+            (14, 17408, 5120),
         ];
         let mut total = 0.0;
         for (ty, k, rows) in shapes {
@@ -1701,7 +1812,7 @@ fn bench_mul_mat() {
                 let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
                 let dst = T::zeros(0, [rows, n, 1, 1]);
                 let (kernel, count, per) = if n == 1 {
-                    ("k_mul_mat", rows, threads::GROUP)
+                    ("k_mul_mv_r4s1", rows, mv(4, 1))
                 } else {
                     ("k_mul_mm", ((rows + 31) / 32) * ((n + 31) / 32), 0)
                 };
@@ -1726,7 +1837,8 @@ fn bench_mul_mat() {
         eprintln!("one of each, one token: {total:.0} us");
         // What NVIDIA's compiler made of each kernel: CU_FUNC_ATTRIBUTE_NUM_REGS
         // and CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, which is nonzero when it spills.
-        for name in KERNELS {
+        let mv: Vec<&str> = super::kernels::MV_KERNELS.iter().map(|m| m.0).collect();
+        for name in KERNELS.iter().chain(mv.iter()) {
             let c = CString::new(*name).unwrap();
             let mut f = std::ptr::null_mut();
             // SAFETY: a kernel of the loaded module, and two attributes cuda.h names.
