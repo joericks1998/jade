@@ -23,6 +23,7 @@ use crate::target::{RegionKind, Target};
 mod client;
 #[cfg(all(feature = "host", unix))]
 mod cuda;
+pub mod huge;
 #[cfg(all(feature = "host", unix))]
 mod memory;
 #[cfg(all(feature = "host", unix))]

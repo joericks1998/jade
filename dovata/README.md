@@ -193,7 +193,11 @@ curl -fsSL https://jadelang.org/dovata/install.sh | sh
 `DOVATA_INSTALL_DIR` picks another directory. The script checks the download against
 the release's `checksums.txt` before installing anything, then runs `dovata setup`,
 which installs the llama.cpp build dovata quantizes with into `~/.dovata/llama.cpp`.
-Run it as yourself; it asks for sudo only to write to the install directory. The file
+On Linux it then turns on huge pages for the RAM dovata holds models in, with `sudo
+dovata setup huge-pages`, since a GPU reads RAM far better on 2 MB pages than on 4 KB
+ones; `dovata start` also turns them on until the next reboot when it may, and `dovata
+machine info` says whether they are on. Run it as yourself; it asks for sudo only to write
+to the install directory and to turn huge pages on. The file
 lives here, as `dovata/install.sh`, and `deploy-docs.yml` copies it to the site.
 
 `dovata upgrade` installs a newer release over the one you have, checked the same way,

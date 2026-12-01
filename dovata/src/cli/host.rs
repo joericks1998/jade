@@ -149,7 +149,25 @@ pub(crate) fn start(
     let s = p.status().map_err(fail)?;
     let log = host::run_dir().map(|d| host::log_path(&d).display().to_string()).unwrap_or_default();
     out(&format!("dovata is running, pid {}. Add a model with `dovata add <model>`.\nIts log is {log}.\n", s.pid));
+    out(&format!("{}\n", huge_pages_now()));
     Ok(())
+}
+
+/// Purpose: This function turns huge pages on for dovata's RAM where they are off and it
+/// may, and says what is in effect: a GPU reads RAM much better on 2 MB pages, so dovata
+/// wants them whenever Linux has them.
+///
+/// Outputs: a line for the user.
+fn huge_pages_now() -> String
+{
+    use dovata::host::huge::{self, HugePages};
+    match huge::state() {
+        HugePages::Off(_) => match huge::enable() {
+            Ok(now) => format!("Huge pages: {}, turned on by dovata until the next reboot; `sudo dovata setup huge-pages` keeps them on.", now.text()),
+            Err(_) => format!("Huge pages: {}.", huge::state().text()),
+        },
+        now => format!("Huge pages: {}.", now.text()),
+    }
 }
 
 /// Purpose: This function runs `dovata add`.

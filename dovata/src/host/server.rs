@@ -963,7 +963,10 @@ impl Held {
                     if r.align > page {
                         return Err(bad(format!("it needs alignment {}, more than the {page}-byte pages shared memory starts on", r.align)));
                     }
-                    let len = r.bytes.max(1).div_ceil(page) * page;
+                    // A region of a huge page or more is a whole number of them, so the
+                    // last gets one too where Linux gives shared memory huge pages.
+                    let unit = if r.bytes >= super::huge::HUGE as u64 { super::huge::HUGE as u64 } else { page };
+                    let len = r.bytes.max(1).div_ceil(unit) * unit;
                     let name = state::shared_name(dir, name, &plan.table_hash, r.id);
                     let io = |e: io::Error| HostError::Io(format!("shared memory {name} of {len} bytes for region {}: {e}", r.id));
                     // A failure removes the names made so far, this one included.
@@ -981,7 +984,10 @@ impl Held {
                         }
                     };
                     match Map::new(fd.as_fd(), 0, len as usize, true) {
-                        Ok(map) => Some(Alloc::Shared { name, _fd: fd, map, grows }),
+                        Ok(map) => {
+                            super::huge::advise(map.as_ptr().as_ptr(), len as usize);
+                            Some(Alloc::Shared { name, _fd: fd, map, grows })
+                        }
                         Err(e) => {
                             memory::unlink_shared(&name);
                             held.unlink();

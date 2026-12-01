@@ -97,10 +97,21 @@ layout; `dovata check` compares against the repacked bytes.
 | GPU large page, OS huge page | 64 KB, 2 MB | experts start on 64 KB in RAM and VRAM; RAM on huge pages where the system has them |
 | copy | at least about 1 MB | whole experts, 864 to 1,260 KB, one copy each |
 
-Offloaded experts already start on 64 KB (built with the staging). Left: the host region
-on 2 MB huge pages, which cuts IOMMU and TLB misses when the GPU reads RAM; this kernel
-has no transparent huge pages, so it takes `hugetlbfs` pages the system reserves, and
-falls back to 4 KB pages when there are none. The plan records each region's page size.
+Offloaded experts already start on 64 KB (built with the staging). Huge pages for the
+host regions, which cut IOMMU and TLB misses when the GPU reads RAM, are on by default
+(built 2026-12-01; Joe: "basically a requirement for our system to run well"):
+
+- dovata asks for them on each of its shared memory regions with `madvise`, and makes a
+  region of 2 MB or more a whole number of huge pages.
+- Linux gives shared memory huge pages only when
+  `/sys/kernel/mm/transparent_hugepage/shmem_enabled` allows it, and most distributions
+  ship it `never`. dovata wants `within_size`, which also covers memory committed with
+  `fallocate`, as a model's is, and `madvise` for ordinary memory.
+- `dovata start` sets them when it may; `sudo dovata setup huge-pages` sets them and keeps
+  them at every boot through `/etc/tmpfiles.d/dovata-huge-pages.conf`; the install script
+  runs that with sudo on Linux. `dovata machine info` says what is in effect.
+- A Linux built without `CONFIG_TRANSPARENT_HUGEPAGE`, like the 3090 box's, keeps 4 KB
+  pages, and dovata says so. Jade's own operating system turns them on.
 
 ## PTX overhead
 
@@ -133,11 +144,9 @@ GB/s, before and after.
    Qwen3-30B-A3B's and Qwen3-14B's shapes, from VRAM and from RAM.
 2. q4_K and q5_K, then q8_0 and q4_0.
 3. The PTX cleanup with each.
-4. Huge pages for host regions.
+4. Huge pages for host regions (built).
 5. Every model measured end to end against the numbers above.
 
 ## Questions for Joe
 
 1. Decode K-quant scales to f16 at load, about 3% more memory for faster kernels?
-2. Huge pages: use them only when the system has reserved some, or should `dovata
-   setup` offer to reserve them?
