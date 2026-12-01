@@ -79,9 +79,14 @@ q6_K goes from 35 loads per 32 weights to about 4, q4_K from 7 to about 3, and e
 sector fetched is used. No padding: each array is a multiple of 16 bytes for the shapes
 these models have.
 
-*Optionally, scales decoded at load.* K-quants pack their scales in 6 bits; decoding them
-to f16 once, when the model is loaded, costs about 3% more memory for q4_K and saves the
-unpacking in every kernel. A question for Joe, below.
+*Scales stay as the file packs them.* q4_K and q5_K pack each block's scales and mins in
+6 bits, and a kernel unpacks them for each 32 weights. Decoding them when the model is
+loaded was measured and turned down (2026-12-01): a build that skipped the unpacking
+entirely, the most any decoding could gain, ran the one-token q4_K matmuls 2 to 11%
+faster and the expert matmuls 3 to 6%, while 8-bit scales would add 2.8% to the bytes
+every kernel reads and f16 ones 11%, in kernels bound by those bytes. The layout already
+reads a block's scales once rather than eight times. Weights stay the size of the file;
+if the kernels are bound by arithmetic once their loads are fixed, this is measured again.
 
 *Lossless.* The same values in another order. dovata repacks as it loads, since it
 already copies every weight into VRAM or page-locked RAM; the plan records each tensor's
@@ -149,4 +154,4 @@ GB/s, before and after.
 
 ## Questions for Joe
 
-1. Decode K-quant scales to f16 at load, about 3% more memory for faster kernels?
+None open.
