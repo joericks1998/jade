@@ -9,6 +9,7 @@ The dovata library is how a program that runs a model reaches the model's memory
 | Import | Binds | What it is for |
 |--------|-------|----------------|
 | `use dovata::kv` | `kv` | The model's KV cache, and what happens when a conversation no longer fits in it |
+| `use dovata::experts` | `experts` | A mixture-of-experts model's experts: how often each was picked, and their order for offloading |
 
 ## `dovata::kv`
 
@@ -19,6 +20,10 @@ When a conversation needs more cells than the cache has, inference stops at once
 ### Where the cache lives
 
 On an NVIDIA GPU, weights keep VRAM first and the KV cache takes what they leave. When that is not the whole cache, the cells past it go to host memory, which the cache takes a thousand cells at a time as a conversation reaches it, and the GPU reads them over PCIe, which is slower; `dovata plan` notes where the split is. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
+
+### More than one program at once
+
+Several programs may run models at once: each gets its own CUDA context, and the GPU takes turns between them. Each model dovata holds has its own memory, so programs on different models never meet. Programs on the same model share its weights, and by default one KV cache: they take turns on it, a step at a time, and a program whose cache another program used since reads its conversation again, so each gets the answers it would alone. To let programs on one model run side by side, each with a cache of its own, add it with `dovata add <model> --instances N`: the weights are held once and each instance gets a KV cache and scratch of its own, the VRAM the weights leave split among the caches. A program claims a free instance when it starts and keeps it until it exits; more programs than instances share them. An extra instance costs its cache, about 2.5 GiB for Qwen3 14B at 16,384 tokens in f16, and the program's own CUDA context, about half a gigabyte.
 
 ### What a prompt reads again, and what stays
 
@@ -94,3 +99,36 @@ A handler that returns `kv.RESUME` without making room, such as one that calls n
 On an NVIDIA GPU the cache slides in place: the kept cells move down and their keys are turned back by the distance they moved, so the reply carries on at once, for llama, Qwen2 and Qwen3 models with an f16, bf16 or f32 cache. Their later tokens still carry what they read from the dropped ones, as llama.cpp's context shift does. Elsewhere, and for other models, the model reads what is left again from the start, which costs about one prompt's worth of reading, and those tokens are read as if the dropped ones had never been there. Dropping half the window at a time, as `sig.held / 2` does, pays either cost once per half a window.
 
 `dovata::kv` names only what a program may use. Its functions starting with `_` belong to the inference prelude, and a program that calls one is refused.
+
+## `dovata::experts`
+
+A mixture-of-experts model, such as Qwen3-30B-A3B, runs each token through only a few of each layer's experts, the ones its router picks. Use falls off roughly exponentially from a layer's most picked expert to its least, so dovata can keep the experts picked least in RAM and the rest in VRAM, and the GPU reads an expert from RAM over PCIe only when a token picks it. To know which experts those are, dovata needs the model's *expert order*: for each layer, its expert ids, most picked first.
+
+On an NVIDIA GPU, each layer counts the experts its tokens pick, from when the program sets the model up, prompts and replies alike. `dovata::experts` reads the counts, so a program that reads a sample of text through the model can write the order:
+
+```jade
+use dovata::experts
+use std::fs
+
+set_max_tokens(1)
+prompt p = fs.read("sample.txt")
+?p
+fs.write("qwen3-30b-a3b.order.json", experts.order_json(0))
+```
+
+| Name | What it does |
+|------|--------------|
+| `experts.layers()` | The layers whose picks are counted: the model's layers with experts, or 0 for a dense model or on Apple's GPU, which counts none |
+| `experts.count()` | The experts of each such layer, or 0 |
+| `experts.picks()` | Every layer's pick counts so far: a list per layer, a count per expert, by id |
+| `experts.order()` | Every layer's expert ids, most picked first, fewer ids first among equal counts |
+| `experts.order_json(tokens)` | The order as dovata's `expert_order` JSON, with `tokens`, how much text the counts came from, in its provenance |
+
+To offload experts, tell dovata the share of each layer's experts not to keep in VRAM when you add the model:
+
+```
+dovata add Qwen3-30B-A3B-Q4_K_M.gguf --offload-experts 0.5
+```
+
+dovata keeps every expert in RAM, and the program keeps the rest in VRAM: as it runs, it moves the experts its tokens pick most into VRAM and reads the others over PCIe when a token picks one. Any MoE model can be added this way. An order, from `--expert-order`, is only where the program starts, before it has counted any picks. A program runs the same either way, and its answers are the same: only where the experts are changes, and how fast a token is when it picks one in RAM. On an RTX 3090, Qwen3-30B-A3B writes a reply at 15.9 ms a token with half its experts offloaded, against 14.5 with all of them in VRAM.
+

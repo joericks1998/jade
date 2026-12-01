@@ -1,8 +1,10 @@
 # dovata: a KV cache that grows, overflows to RAM, and keeps the right cells in VRAM
 
 Status: phase 1 built in jade 2.0.18 and dovata 3.2.5, with `kv.slide` shifting in place
-since 2.0.19; phase 2 built in jade 2.0.20 and dovata 3.2.7, except the read-once decode
-attention, which waits for the decode work; phase 3 proposed. "As built" notes below say
+since 2.0.19; phase 2 built in jade 2.0.20 and dovata 3.2.7, its read-once decode
+attention in 2.0.21 (split along the cache, each cell read once for the query heads that
+share it); a cache for each of several instances of a model, and programs taking turns on
+a shared one, in jade 2.0.22 and dovata 3.3.0 (see *Instances*); phase 3 proposed. "As built" notes below say
 where the build differs from the plan. Phases 1 and 2 are
 lossless; phase 3 trades a bounded error for speed and is off by default. It builds on
 the weight spill of dovata 3.2.4 and fits under [`dovata-vram-cache.md`](dovata-vram-cache.md),
@@ -312,6 +314,26 @@ about a prefix costs only the reuse, never a wrong answer.
 2. The new attention kernel, measured in VRAM alone, since it pays there too.
 3. Phase 2's ceiling and split tensors, measured against the table above.
 4. The attention-mass measurement, then phase 3 if the numbers support it.
+
+## Instances (built in 2.0.22)
+
+Programs on one model shared its one KV cache and scratch, which dovata allocated once,
+while each kept its own record of what the cache held: two at once overwrote each other's
+steps, and even taking turns one trusted cells the other had overwritten (measured: a
+program asked for primary colors answered "France"). Now:
+
+- `dovata add --instances N` holds the weights once and, for each instance, a KV cache,
+  its spilled cells and a scratch arena; the VRAM the weights leave is split among the
+  caches. The kernels change nothing: a program maps its instance's regions where
+  instance 0's would be, since every address is a region's base plus an offset.
+- A program claims a free instance with a lock on `instance-<i>.claim` in the model's
+  directory, held until it exits; with every one claimed it shares one.
+- Every step and cache operation holds `instance-<i>.lock`, whose first 8 bytes mark the
+  program that used the cache last; a program that finds another's mark forgets what it
+  thought the cache held and reads its conversation again.
+
+A cache that grows by blocks, for each conversation, from a pool every instance draws on,
+is the paged cache, still to come.
 
 ## Decided
 

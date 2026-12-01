@@ -10,7 +10,6 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dovata::host::{self, AddOptions, HostError, Holds, ModelStatus, StartLine, StartOptions, State, Status};
-use dovata::memplan::{Role, Source};
 use dovata::target::RegionKind;
 
 use super::{json, out, plan, size, target_text, Fail};
@@ -46,8 +45,9 @@ options:
   --json        print the model's status as JSON once it is loaded
 
 The model and step options of `dovata plan` apply too: --quant, --allow-requantize,
---layout, --tokenizer, --ctx, --tokens, --outputs, --kv, --kv-k and --kv-v. See
-`dovata plan --help`.
+--layout, --tokenizer, --ctx, --tokens, --outputs, --kv, --kv-k and --kv-v, and for a
+mixture of experts --offload-experts and --expert-order, and --instances. See `dovata
+plan --help`.
 ";
 
 /// The help text for `dovata remove`.
@@ -150,7 +150,25 @@ pub(crate) fn start(
     let s = p.status().map_err(fail)?;
     let log = host::run_dir().map(|d| host::log_path(&d).display().to_string()).unwrap_or_default();
     out(&format!("dovata is running, pid {}. Add a model with `dovata add <model>`.\nIts log is {log}.\n", s.pid));
+    out(&format!("{}\n", huge_pages_now()));
     Ok(())
+}
+
+/// Purpose: This function turns huge pages on for dovata's RAM where they are off and it
+/// may, and says what is in effect: a GPU reads RAM much better on 2 MB pages, so dovata
+/// wants them whenever Linux has them.
+///
+/// Outputs: a line for the user.
+fn huge_pages_now() -> String
+{
+    use dovata::host::huge::{self, HugePages};
+    match huge::state() {
+        HugePages::Off(_) => match huge::enable() {
+            Ok(now) => format!("Huge pages: {}, turned on by dovata until the next reboot; `sudo dovata setup huge-pages` keeps them on.", now.text()),
+            Err(_) => format!("Huge pages: {}.", huge::state().text()),
+        },
+        now => format!("Huge pages: {}.", now.text()),
+    }
 }
 
 /// Purpose: This function runs `dovata add`.
@@ -174,7 +192,7 @@ pub(crate) fn add(
     let parts = got.parts.clone();
     let gguf = dovata::load::Model::from_parts(&parts).map_err(|e| Fail::Run(format!("{}: {e}", parts[0].display())))?;
     let tokenizer = plan::tokenizer_file(&o.plan, &got, &gguf)?;
-    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, ..AddOptions::default() };
+    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, offload_experts: o.plan.offload_experts, expert_order: o.plan.expert_order.clone(), instances: o.plan.instances, ..AddOptions::default() };
     let spec = host::spec(&parts, &opts).map_err(fail)?;
     eprintln!("dovata: adding {} as {}", parts[0].display(), spec.name);
     let m = p.add_parts(&parts, &AddOptions { name: Some(spec.name), ..opts }).map_err(fail)?;
@@ -333,8 +351,11 @@ pub(crate) fn check(
     let (mut tensors, mut bytes) = (0usize, 0u64);
     let mut kinds: Vec<&'static str> = Vec::new();
     let mut want = vec![0u8; CHECK_CHUNK];
-    for e in &plan.entries {
-        let (Role::Weight, Source::File { part, file_offset }) = (&e.role, e.source) else { continue };
+    // Weights piece by piece, each where the plan put it.
+    let pieces = plan.weight_pieces();
+    let mut last: Option<&str> = None;
+    for e in &pieces {
+        let (part, file_offset) = (e.part, e.file_offset);
         let region = mem.region(e.region).ok_or_else(|| Fail::Run(format!("{} is in region {}, which the model has not", e.tensor, e.region)))?;
         let file = files.get(usize::from(part)).ok_or_else(|| Fail::Run(format!("{} is in part {}, which the model has not", e.tensor, part + 1)))?;
         let k = kind(region.kind());
@@ -342,6 +363,30 @@ pub(crate) fn check(
             kinds.push(k);
         }
         let len = usize::try_from(e.bytes).map_err(|_| Fail::Run(format!("{} is too large for this machine", e.tensor)))?;
+        // Rows dovata repacked as it loaded them: each compared with its file row
+        // repacked the same way.
+        if let Some((layout, k)) = e.repack {
+            let (src_row, dst_row) = dovata::repack::rows_of(layout, k).ok_or_else(|| Fail::Run(format!("{} names layout {layout}, which this dovata cannot repack", e.tensor)))?;
+            let (src_row, dst_row) = (src_row as usize, dst_row as usize);
+            let mut src = vec![0u8; src_row];
+            let mut want_row = vec![0u8; dst_row];
+            for r in 0..len / dst_row {
+                file.read_exact_at(&mut src, file_offset + (r * src_row) as u64)
+                    .map_err(|err| Fail::Run(format!("{}: {err}", held.files[usize::from(part)].path.display())))?;
+                dovata::repack::repack_row(layout, &src, k as usize, &mut want_row);
+                let at = usize::try_from(e.offset).ok().and_then(|o| o.checked_add(r * dst_row));
+                let got = at.and_then(|at| region.read(at, dst_row)).ok_or_else(|| Fail::Run(format!("{} cannot be read back from dovata's memory", e.tensor)))?;
+                if let Some(i) = got.iter().zip(&want_row).position(|(a, b)| a != b) {
+                    return Err(Fail::Run(format!("{} differs from its file, repacked, at byte {} of row {r}", e.tensor, i)));
+                }
+            }
+            if !matches!(last, Some(t) if t == e.tensor) {
+                tensors += 1;
+            }
+            last = Some(e.tensor);
+            bytes += e.bytes;
+            continue;
+        }
         let mut done = 0;
         while done < len {
             let n = (len - done).min(CHECK_CHUNK);
@@ -360,7 +405,11 @@ pub(crate) fn check(
             }
             done += n;
         }
-        tensors += 1;
+        // A split tensor's pieces come together, so count it at its first.
+        if !matches!(last, Some(t) if t == e.tensor) {
+            tensors += 1;
+        }
+        last = Some(e.tensor);
         bytes += e.bytes;
     }
     out(&format!(

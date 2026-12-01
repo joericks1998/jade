@@ -708,6 +708,25 @@ pub fn find_project_root_from(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Purpose: This function finds the model a program in `start` runs: the `[model] name`
+/// of the nearest `jade.toml` at or above it that gives one, whether or not that file
+/// declares a `[project]`, as a config-only file of just `[model]` does.
+///
+/// Outputs: the model's name, or `None` when no `jade.toml` above names one.
+pub fn find_model_name_from(start: &Path) -> Option<String> {
+    let mut dir = start.to_path_buf();
+    loop {
+        if let Ok(m) = read_manifest(&dir)
+            && let Some(name) = m.model.and_then(|m| m.name)
+        {
+            return Some(name);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
 /// Why a `jade.toml` could not be turned into a [`ProjectManifest`].
 ///
 /// The distinction that matters is *absent* versus *present and broken*. Both

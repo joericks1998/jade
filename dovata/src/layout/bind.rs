@@ -168,8 +168,55 @@ pub struct BoundTensor {
 #[serde(untagged)]
 pub enum Param {
     Int(i64),
+    /// JSON has no infinities, so a float that is not finite is written as `"inf"`,
+    /// `"-inf"` or `"nan"`, as a MoE router's `clamp` has no upper bound. `null`, which
+    /// plans written before this read for infinity, reads as `inf`.
+    #[serde(serialize_with = "float_out", deserialize_with = "float_in")]
     Float(f64),
     Ints(Vec<i64>),
+}
+
+/// Purpose: This function writes a float parameter: a JSON number when finite, else
+/// `"inf"`, `"-inf"` or `"nan"`.
+fn float_out<S: serde::Serializer>(
+    v: &f64,
+    s: S,
+) -> Result<S::Ok, S::Error>
+{
+    if v.is_finite() {
+        s.serialize_f64(*v)
+    } else if v.is_nan() {
+        s.serialize_str("nan")
+    } else if *v > 0.0 {
+        s.serialize_str("inf")
+    } else {
+        s.serialize_str("-inf")
+    }
+}
+
+/// Purpose: This function reads a float parameter as [`float_out`] writes it, and `null`
+/// as infinity.
+fn float_in<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<f64, D::Error>
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Number(f64),
+        Text(String),
+        Null(()),
+    }
+    match Wire::deserialize(d)? {
+        Wire::Number(v) => Ok(v),
+        Wire::Null(()) => Ok(f64::INFINITY),
+        Wire::Text(t) => match t.as_str() {
+            "inf" => Ok(f64::INFINITY),
+            "-inf" => Ok(f64::NEG_INFINITY),
+            "nan" => Ok(f64::NAN),
+            other => Err(serde::de::Error::custom(format!("a float parameter, not {other:?}"))),
+        },
+    }
 }
 
 /// Purpose: This struct holds one ggml op of a bound forward step.
@@ -948,4 +995,22 @@ mod tests {
         assert_eq!(trim([1, 1, 1, 1]), vec![1]);
         assert_eq!(trim([1, 8, 7, 1]), vec![1, 8, 7]);
     }
+
+#[cfg(test)]
+mod param_json_tests {
+    use super::Param;
+
+    #[test]
+    fn a_float_that_is_not_finite_survives_json()
+    {
+        for v in [f64::INFINITY, f64::NEG_INFINITY, 0.5] {
+            let text = serde_json::to_string(&Param::Float(v)).unwrap();
+            assert_eq!(serde_json::from_str::<Param>(&text).unwrap(), Param::Float(v), "{text}");
+        }
+        assert!(matches!(serde_json::from_str::<Param>("\"nan\"").unwrap(), Param::Float(v) if v.is_nan()));
+        assert_eq!(serde_json::from_str::<Param>("null").unwrap(), Param::Float(f64::INFINITY), "as older plans wrote it");
+        assert_eq!(serde_json::from_str::<Param>("3").unwrap(), Param::Int(3));
+    }
+}
+
 }

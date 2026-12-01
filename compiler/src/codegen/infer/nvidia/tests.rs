@@ -38,6 +38,8 @@ struct Gpu {
     sync: unsafe extern "C" fn() -> R,
     attr: unsafe extern "C" fn(*mut i32, i32, *mut u8) -> R,
     set_current: unsafe extern "C" fn(*mut u8) -> R,
+    alloc_host: unsafe extern "C" fn(*mut *mut u8, usize) -> R,
+    free_host: unsafe extern "C" fn(*mut u8) -> R,
     ctx: *mut u8,
 }
 
@@ -98,6 +100,8 @@ fn open() -> Option<Gpu> {
             launch: *lib.get(b"cuLaunchKernel").ok()?,
             sync: *lib.get(b"cuCtxSynchronize").ok()?,
             attr: *lib.get(b"cuFuncGetAttribute").ok()?,
+            alloc_host: *lib.get(b"cuMemAllocHost_v2").ok()?,
+            free_host: *lib.get(b"cuMemFreeHost").ok()?,
             set_current,
             ctx,
             _lib: lib,
@@ -176,6 +180,19 @@ impl T {
     /// Row `(i1, i2, i3)` decoded, as ggml dequantizes it.
     fn row(&self, i1: i64, i2: i64, i3: i64) -> Vec<f64> {
         let off = (i1 * self.nb[1] + i2 * self.nb[2] + i3 * self.nb[3]) as usize;
+        if self.ty == Q6_K_R {
+            // Back to q6_K blocks, and decoded as those.
+            let k = self.ne[0] as usize;
+            let mut blocks = vec![0u8; k / 256 * 210];
+            dovata::repack::r_to_q6k(&self.bytes[off..off + self.nb[1] as usize], k, &mut blocks);
+            return blocks.chunks(210).flat_map(|b| dequant(14, b)).collect();
+        }
+        if self.ty == Q4_K_R {
+            let k = self.ne[0] as usize;
+            let mut blocks = vec![0u8; k / 256 * 144];
+            dovata::repack::r_to_q4k(&self.bytes[off..off + self.nb[1] as usize], k, &mut blocks);
+            return blocks.chunks(144).flat_map(|b| dequant(12, b)).collect();
+        }
         let (blk, size) = block(self.ty).unwrap();
         if blk == 1 {
             return (0..self.ne[0]).map(|k| self.get([k, i1, i2, i3])).collect();
@@ -325,6 +342,12 @@ impl Rng {
 /// Purpose: This function makes a random weight tensor of type `ty`: random
 /// quants, and every block's scales a small normal f16.
 fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
+    if ty == Q6_K_R {
+        return repack_q6k(&weights(rng, 14, ne));
+    }
+    if ty == Q4_K_R {
+        return repack(&weights(rng, 12, ne), dovata::repack::Q4_K_R);
+    }
     if [0, 1, 30].contains(&ty) {
         let vals = rng.floats(ne.iter().product());
         return T::floats(ty, ne, &vals);
@@ -349,6 +372,48 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     t
 }
 
+/// `dovata::repack`'s q6_K_r, as an op record names it.
+const Q6_K_R: i64 = dovata::repack::Q6_K_R as i64;
+
+/// `dovata::repack`'s q4_K_r.
+const Q4_K_R: i64 = dovata::repack::Q4_K_R as i64;
+
+/// Purpose: This function repacks a tensor's rows into `layout`, as dovata does when it
+/// loads one.
+fn repack(t: &T, layout: u32) -> T {
+    let k = t.ne[0] as usize;
+    let (_, row) = dovata::repack::rows_of(layout, k as u64).unwrap();
+    let row = row as i64;
+    let rows = t.ne[1] * t.ne[2] * t.ne[3];
+    let mut bytes = vec![0u8; (row * rows) as usize];
+    for r in 0..rows as usize {
+        let src = &t.bytes[r * t.nb[1] as usize..(r + 1) * t.nb[1] as usize];
+        dovata::repack::repack_row(
+            layout,
+            src,
+            k,
+            &mut bytes[r * row as usize..(r + 1) * row as usize],
+        );
+    }
+    let nb = [t.nb[0], row, row * t.ne[1], row * t.ne[1] * t.ne[2]];
+    T { bytes, ne: t.ne, nb, ty: i64::from(layout) }
+}
+
+/// Purpose: This function repacks a q6_K tensor's rows into q6_K_r, as dovata does
+/// when it loads one.
+fn repack_q6k(t: &T) -> T {
+    let k = t.ne[0] as usize;
+    let row = dovata::repack::q6k_r_row_bytes(k as u64) as i64;
+    let rows = t.ne[1] * t.ne[2] * t.ne[3];
+    let mut bytes = vec![0u8; (row * rows) as usize];
+    for r in 0..rows as usize {
+        let src = &t.bytes[r * t.nb[1] as usize..(r + 1) * t.nb[1] as usize];
+        dovata::repack::q6k_to_r(src, k, &mut bytes[r * row as usize..(r + 1) * row as usize]);
+    }
+    let nb = [210, row, row * t.ne[1], row * t.ne[1] * t.ne[2]];
+    T { bytes, ne: t.ne, nb, ty: Q6_K_R }
+}
+
 /// Purpose: This function gives the `per` code `run` and `time_kernel` take
 /// for a `k_mul_mat` kernel of `rows` rows a group and `slices` warps a group.
 fn mv(rows: i64, slices: i64) -> i64 {
@@ -371,6 +436,19 @@ thread_local! {
     /// Buffers the next `run` copies to the GPU and passes as int `i` of the op,
     /// each its device address.
     static EXTRA: std::cell::RefCell<Vec<(usize, T)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A source the next `run` gives back instead of the destination, by its
+    /// slot, for a kernel that writes one, as a fused norm does its sum.
+    static READ_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// An `EXTRA` buffer the next `run` gives back instead of the destination,
+    /// by the int it went as, for a kernel that writes one, as an expert
+    /// matmul does its pick counts.
+    static READ_INT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Byte offsets into src0 the next `run` turns into a table of device addresses
+    /// and passes as int 1, as the step passes a split expert tensor's table.
+    static EXPERT_TABLE: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether `time_kernel` puts src0 in page-locked host memory, which the GPU
+    /// reads over PCIe, as it reads experts dovata offloads.
+    static HOST_SRC0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Purpose: This function runs one kernel on the GPU and gives back the
@@ -419,12 +497,24 @@ fn run(
         }
         words[abi::INTS..abi::INTS + 6].copy_from_slice(&ints);
         // Buffers a test hands over as ints, such as a spilled cache's cells.
+        let mut extras = Vec::new();
+        let table = EXPERT_TABLE.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        if !table.is_empty() {
+            let addrs: Vec<u8> =
+                table.iter().flat_map(|off| (words[0] + off).to_le_bytes()).collect();
+            let mut p = 0u64;
+            assert_eq!((gpu.alloc)(&mut p, addrs.len()), 0);
+            assert_eq!((gpu.htod)(p, addrs.as_ptr(), addrs.len()), 0);
+            bufs.push(p);
+            words[abi::INTS + 1] = p as i64;
+        }
         for (i, t) in EXTRA.with(|e| std::mem::take(&mut *e.borrow_mut())) {
             let mut p = 0u64;
             assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
             assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
             bufs.push(p);
             words[abi::INTS + i] = p as i64;
+            extras.push((i, p, t));
         }
         let mut at = 0u64;
         assert_eq!((gpu.alloc)(&mut at, 8), 0);
@@ -442,6 +532,7 @@ fn run(
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
             -5 => (count, super::kernels::SPLIT_THREADS),
+            p if p <= -2000 => (count, -p - 2000),
             p if p <= -1000 => {
                 let (b, w, sl) = mv_launch(count, p);
                 words[abi::INTS + 4] = sl;
@@ -530,8 +621,19 @@ fn run(
                 t.elapsed().as_secs_f64() * 200.0
             );
         }
-        let mut out = dst.clone();
-        assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), words[4] as u64, out.bytes.len()), 0);
+        if let Some(i) = READ_INT.with(|r| r.take()) {
+            let (_, p, t) = extras.iter().find(|x| x.0 == i).expect("an extra buffer to read");
+            let mut out = t.clone();
+            assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), *p, out.bytes.len()), 0);
+            for p in bufs {
+                (gpu.free)(p);
+            }
+            return out;
+        }
+        let slot = READ_SLOT.with(|r| r.take()).unwrap_or(4);
+        let mut out =
+            if slot == 4 { dst.clone() } else { srcs[slot].expect("a source to read").clone() };
+        assert_eq!((gpu.dtoh)(out.bytes.as_mut_ptr(), words[slot] as u64, out.bytes.len()), 0);
         for p in bufs {
             (gpu.free)(p);
         }
@@ -559,6 +661,8 @@ const TYPES: &[(i64, &str, i64)] = &[
     (12, "q4_K", 512),
     (13, "q5_K", 512),
     (14, "q6_K", 512),
+    (Q6_K_R, "q6_K_r", 512),
+    (Q4_K_R, "q4_K_r", 512),
 ];
 
 /// Purpose: This function checks `mul_mat` of each weight type against the
@@ -764,31 +868,81 @@ fn get_rows_decodes_every_weight_type() {
     });
 }
 
+/// The `per` code that launches a norm as the step does: a block for every
+/// row, as wide as the plan gives for rows of `n` values.
+fn norm_launch(n: i64) -> i64 {
+    -2000 - crate::infer::plan::norm_threads(n)
+}
+
 #[test]
 fn rms_norm_matches_the_cpu() {
     with_gpu(|gpu| {
         let mut rng = Rng(3);
-        let (n, rows) = (1000, 5);
-        let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
-        let dst = T::zeros(0, [n, rows, 1, 1]);
         let eps = 1e-6f32;
-        let out = run(
-            gpu,
-            "k_rms_norm",
-            [Some(&x), None, None, None],
-            &dst,
-            [eps, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0; 6],
-            rows,
-            32,
-            0,
-        );
+        let floats = [eps, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        // Rows narrower than a block, wider, and not a multiple of 32.
+        for (n, rows) in [(128i64, 6i64), (1000, 5), (5120, 3)] {
+            let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+            let res = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+            let w = T::f32s([n, 1, 1, 1], &rng.floats(n));
+            let dst = T::zeros(0, [n, rows, 1, 1]);
+            let sum = T::zeros(0, [n, rows, 1, 1]);
+            // Plain; with a weight after; with a residual before, its sum kept
+            // or not.
+            for (weight, residual, keep) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, true),
+                (false, true, false),
+            ] {
+                let srcs = [
+                    Some(&x),
+                    weight.then_some(&w),
+                    residual.then_some(&res),
+                    keep.then_some(&sum),
+                ];
+                let out =
+                    run(gpu, "k_rms_norm", srcs, &dst, floats, [0; 6], rows, norm_launch(n), 0);
+                let what = format!("rms_norm n {n} weight {weight} residual {residual}");
+                for r in 0..rows {
+                    let row: Vec<f64> = (0..n)
+                        .map(|c| {
+                            let v = x.get([c, r, 0, 0]);
+                            if residual { v + res.get([c, r, 0, 0]) } else { v }
+                        })
+                        .collect();
+                    let mean = row.iter().map(|v| v * v).sum::<f64>() / n as f64;
+                    let scale = 1.0 / (mean + eps as f64).sqrt();
+                    for (c, v) in row.iter().enumerate() {
+                        let c = c as i64;
+                        let want = v * scale * if weight { w.get([c, 0, 0, 0]) } else { 1.0 };
+                        close(&what, out.get([c, r, 0, 0]), want, 1e-4);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A norm that adds a residual writes the sum, src0 + src2, into src3, as the
+/// `add` it replaces did, for the later ops that read it.
+#[test]
+fn a_norm_that_adds_a_residual_keeps_the_sum() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(4);
+        let (n, rows) = (1000i64, 3i64);
+        let x = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        let res = T::f32s([n, rows, 1, 1], &rng.floats(n * rows));
+        let sum = T::zeros(0, [n, rows, 1, 1]);
+        let dst = T::zeros(0, [n, rows, 1, 1]);
+        let floats = [1e-6f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        READ_SLOT.with(|r| r.set(Some(3)));
+        let srcs = [Some(&x), None, Some(&res), Some(&sum)];
+        let got = run(gpu, "k_rms_norm", srcs, &dst, floats, [0; 6], rows, norm_launch(n), 0);
         for r in 0..rows {
-            let row = x.row(r, 0, 0);
-            let mean = row.iter().map(|v| v * v).sum::<f64>() / n as f64;
-            let scale = 1.0 / (mean + eps as f64).sqrt();
-            for (c, v) in row.iter().enumerate() {
-                close("rms_norm", out.get([c as i64, r, 0, 0]), v * scale, 1e-5);
+            for c in 0..n {
+                let want = x.get([c, r, 0, 0]) + res.get([c, r, 0, 0]);
+                close("the kept sum", got.get([c, r, 0, 0]), want, 1e-6);
             }
         }
     });
@@ -1610,6 +1764,86 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
     });
 }
 
+/// A layer's first expert matmul, given a row of pick counts as int 0, adds
+/// each expert its tokens picked to it, once a pick, in both kernels; given
+/// none, it counts nothing.
+#[test]
+fn an_expert_matmul_counts_its_picks() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(11);
+        let (u, e, rows, k) = (4i64, 8i64, 70i64, 96i64);
+        let w = weights(&mut rng, 8, [k, rows, e, 1]);
+        for (t, tiled) in [(1i64, false), (45, false), (45, true)] {
+            let ids = expert_ids(&mut rng, u, t, e);
+            let mut want = vec![0i64; e as usize];
+            for tok in 0..t {
+                for sl in 0..u {
+                    let off = (sl * ids.nb[0] + tok * ids.nb[1]) as usize;
+                    let id = i32::from_le_bytes(ids.bytes[off..off + 4].try_into().unwrap());
+                    want[id as usize] += 1;
+                }
+            }
+            let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
+            let dst = T::zeros(0, [rows, u, t, 1]);
+            let (kernel, count, per) = if tiled {
+                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+            } else {
+                ("k_mul_mat_id", rows * u * t, threads::GROUP)
+            };
+            // Counts start at 5, as a row other steps have added to.
+            EXTRA.with(|x| x.borrow_mut().push((0, T::i32s([e, 1, 1, 1], &vec![5; e as usize]))));
+            READ_INT.with(|r| r.set(Some(0)));
+            let srcs = [Some(&w), Some(&x), Some(&ids), None];
+            let got = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], count, per, 0);
+            for (id, n) in want.iter().enumerate() {
+                let off = id * 4;
+                let c = i32::from_le_bytes(got.bytes[off..off + 4].try_into().unwrap());
+                assert_eq!(c as i64, n + 5, "{kernel}, {t} tokens: expert {id}'s picks");
+            }
+        }
+    });
+}
+
+/// An expert matmul over experts dovata split between VRAM and host memory finds
+/// each through its table, int 1: here the experts are stored in another order,
+/// and the table says where each is.
+#[test]
+fn an_expert_matmul_finds_its_experts_through_their_table() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(12);
+        let (u, e, rows) = (4i64, 8i64, 70i64);
+        for &(ty, name, k) in TYPES {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            let stride = w.nb[2] as usize;
+            // Expert j is stored at place (3 j + 1) mod 8.
+            let place = |j: i64| (3 * j + 1) % e;
+            let mut moved = w.clone();
+            for j in 0..e {
+                let (from, to) = (j as usize * stride, place(j) as usize * stride);
+                moved.bytes[to..to + stride].copy_from_slice(&w.bytes[from..from + stride]);
+            }
+            for (t, tiled) in [(1i64, false), (45, true)] {
+                let ids = expert_ids(&mut rng, u, t, e);
+                let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let (kernel, count, per) = if tiled {
+                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                } else {
+                    ("k_mul_mat_id", rows * u * t, threads::GROUP)
+                };
+                let srcs = [Some(&w), Some(&x), Some(&ids), None];
+                let want = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], count, per, 0);
+                EXPERT_TABLE.with(|tb| {
+                    *tb.borrow_mut() = (0..e).map(|j| place(j) * stride as i64).collect()
+                });
+                let srcs = [Some(&moved), Some(&x), Some(&ids), None];
+                let got = run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], count, per, 0);
+                assert_eq!(got.bytes, want.bytes, "{kernel} {name}: through the table");
+            }
+        }
+    });
+}
+
 #[test]
 fn mul_mat_id_of_one_token_matches_the_cpu_for_every_weight_type() {
     check_mul_mat_id(1, false);
@@ -1664,8 +1898,21 @@ fn time_kernel_cells(
     unsafe {
         let mut words = [0i64; abi::WORDS];
         let mut bufs = Vec::new();
+        let mut host = std::ptr::null_mut();
         for (slot, t) in srcs.iter().map(|s| s.cloned()).chain([Some(dst.clone())]).enumerate() {
             let Some(t) = t else { continue };
+            if slot == 0 && HOST_SRC0.with(|h| h.get()) {
+                // Page-locked, and with unified addressing its host address is
+                // its device address.
+                assert_eq!((gpu.alloc_host)(&mut host, t.bytes.len().max(16)), 0);
+                std::ptr::copy_nonoverlapping(t.bytes.as_ptr(), host, t.bytes.len());
+                words[0] = host as i64;
+                let b = abi::tensor(0);
+                words[b..b + 4].copy_from_slice(&t.ne);
+                words[b + 4..b + 8].copy_from_slice(&t.nb);
+                words[b + 8] = t.ty;
+                continue;
+            }
             let mut p = 0u64;
             assert_eq!((gpu.alloc)(&mut p, t.bytes.len().max(16)), 0);
             assert_eq!((gpu.htod)(p, t.bytes.as_ptr(), t.bytes.len()), 0);
@@ -1692,6 +1939,7 @@ fn time_kernel_cells(
             -2 => (count, super::kernels::FA_THREADS),
             -3 => (count, super::kernels::TC_THREADS),
             -4 => (count, super::kernels::FAT_THREADS),
+            p if p <= -2000 => (count, -p - 2000),
             p if p <= -1000 => {
                 let (b, w, sl) = mv_launch(count, p);
                 words[abi::INTS + 4] = sl;
@@ -1733,6 +1981,9 @@ fn time_kernel_cells(
         let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
         for p in bufs {
             (gpu.free)(p);
+        }
+        if !host.is_null() {
+            (gpu.free_host)(host);
         }
         us
     }
@@ -1882,6 +2133,314 @@ fn bench_mul_mat() {
         let a = T::f32s([32, 1, 1, 1], &[0.0; 32]);
         let us = time_kernel(gpu, "k_add", [Some(&a), Some(&a), None, None], &a, 32, 1, 1000);
         eprintln!("a launch of a trivial kernel: {us:.1} us");
+    });
+}
+
+/// q4_K against its repacked layout, q4_K_r, as `bench_q6k_layouts` does q6_K:
+/// `cargo test --release bench_q4k_layouts -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_q4k_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(41);
+        let pair = |w: &T| (w.clone(), repack(w, dovata::repack::Q4_K_R));
+        // One token: Qwen3 0.6B's up, 14B's q and o, k and v, gate and up.
+        for (k, rows) in [(1024i64, 3072i64), (5120, 5120), (5120, 1024), (5120, 17408)] {
+            let (q, r) = pair(&weights(&mut rng, 12, [k, rows, 1, 1]));
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            let best = |w: &T| {
+                super::kernels::MV_KERNELS
+                    .iter()
+                    .map(|m| {
+                        time_kernel(
+                            gpu,
+                            m.0,
+                            [Some(w), Some(&x), None, None],
+                            &dst,
+                            rows,
+                            mv(m.1, m.2),
+                            30,
+                        )
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let (a, b) = (best(&q), best(&r));
+            let gb = q.bytes.len() as f64 / 1e9;
+            eprintln!(
+                "one token {k:5} x {rows:6}: q4_K {a:7.1} us ({:4.0} GB/s), q4_K_r {b:7.1} us ({:4.0} GB/s), {:4.2}x",
+                gb / (a / 1e6),
+                gb / (b / 1e6),
+                a / b
+            );
+        }
+        // Qwen3-30B-A3B's gate experts: 128 experts of 2048 x 768.
+        let (e, u, k, rows) = (128i64, 8i64, 2048i64, 768i64);
+        let (q, r) = pair(&weights(&mut rng, 12, [k, rows, e, 1]));
+        for t in [1i64, 512] {
+            let mut picks = Vec::new();
+            for _ in 0..t {
+                let mut row: Vec<i32> = Vec::new();
+                while (row.len() as i64) < u {
+                    let x = (rng.next() % e as u64) as i32;
+                    if !row.contains(&x) {
+                        row.push(x);
+                    }
+                }
+                picks.extend(row);
+            }
+            let ids = T::i32s([u, t, 1, 1], &picks);
+            let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
+            let dst = T::zeros(0, [rows, u, t, 1]);
+            let (kernel, count, per) = if t == 1 {
+                ("k_mul_mat_id", rows * u * t, threads::GROUP)
+            } else {
+                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+            };
+            for host in [false, true] {
+                HOST_SRC0.with(|h| h.set(host));
+                let a = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&q), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    5,
+                );
+                HOST_SRC0.with(|h| h.set(host));
+                let b = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&r), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    5,
+                );
+                HOST_SRC0.with(|h| h.set(false));
+                eprintln!(
+                    "{kernel:13} {t:3} tokens from {}: q4_K {a:9.0} us, q4_K_r {b:9.0} us, {:4.2}x",
+                    if host { "RAM " } else { "VRAM" },
+                    a / b
+                );
+            }
+        }
+        // A prompt of 512 tokens through 14B's gate projection on the tensor cores.
+        let (k, rows, tokens) = (5120i64, 17408i64, 512i64);
+        let (q, r) = pair(&weights(&mut rng, 12, [k, rows, 1, 1]));
+        let x = T::f32s([k, tokens, 1, 1], &rng.floats(k * tokens));
+        let dst = T::zeros(0, [rows, tokens, 1, 1]);
+        let tc = super::kernels::TC_TILE;
+        let tiles = ((rows + tc - 1) / tc) * ((tokens + tc - 1) / tc);
+        for _ in 0..2 {
+            let a = time_kernel(
+                gpu,
+                "k_mul_mm_tc",
+                [Some(&q), Some(&x), None, None],
+                &dst,
+                tiles,
+                -3,
+                5,
+            );
+            let b = time_kernel(
+                gpu,
+                "k_mul_mm_tc",
+                [Some(&r), Some(&x), None, None],
+                &dst,
+                tiles,
+                -3,
+                5,
+            );
+            eprintln!(
+                "k_mul_mm_tc 5120 x 17408, 512 tokens: q4_K {a:8.0} us, q4_K_r {b:8.0} us, {:4.2}x",
+                a / b
+            );
+        }
+    });
+}
+
+/// q6_K against its repacked layout, q6_K_r, at the shapes models give it: the
+/// best one-token layout for each; the expert kernels for one token and 512, from
+/// VRAM and from page-locked host memory; and the tensor cores' prompt tiles:
+/// `cargo test --release bench_q6k_layouts -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_q6k_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(31);
+        let pair = |w: &T| (w.clone(), repack_q6k(w));
+        // One token: Qwen3 0.6B's down and output, 14B's down and output.
+        for (k, rows) in [(3072i64, 1024i64), (1024, 151936), (17408, 5120), (5120, 151936)] {
+            let (q, r) = pair(&weights(&mut rng, 14, [k, rows, 1, 1]));
+            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
+            let dst = T::zeros(0, [rows, 1, 1, 1]);
+            let best = |w: &T| {
+                super::kernels::MV_KERNELS
+                    .iter()
+                    .map(|m| {
+                        time_kernel(
+                            gpu,
+                            m.0,
+                            [Some(w), Some(&x), None, None],
+                            &dst,
+                            rows,
+                            mv(m.1, m.2),
+                            30,
+                        )
+                    })
+                    .fold(f64::MAX, f64::min)
+            };
+            let (a, b) = (best(&q), best(&r));
+            let gb = q.bytes.len() as f64 / 1e9;
+            eprintln!(
+                "one token {k:5} x {rows:6}: q6_K {a:7.1} us ({:4.0} GB/s), q6_K_r {b:7.1} us ({:4.0} GB/s), {:4.2}x",
+                gb / (a / 1e6),
+                gb / (b / 1e6),
+                a / b
+            );
+        }
+        // Qwen3-30B-A3B's q6_K down experts: 128 experts of 768 x 2048.
+        let (e, u, k, rows) = (128i64, 8i64, 768i64, 2048i64);
+        let (q, r) = pair(&weights(&mut rng, 14, [k, rows, e, 1]));
+        for t in [1i64, 512] {
+            let mut picks = Vec::new();
+            for _ in 0..t {
+                let mut row: Vec<i32> = Vec::new();
+                while (row.len() as i64) < u {
+                    let x = (rng.next() % e as u64) as i32;
+                    if !row.contains(&x) {
+                        row.push(x);
+                    }
+                }
+                picks.extend(row);
+            }
+            let ids = T::i32s([u, t, 1, 1], &picks);
+            let x = T::f32s([k, u, t, 1], &rng.floats(k * u * t));
+            let dst = T::zeros(0, [rows, u, t, 1]);
+            let (kernel, count, per) = if t == 1 {
+                ("k_mul_mat_id", rows * u * t, threads::GROUP)
+            } else {
+                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+            };
+            for host in [false, true] {
+                HOST_SRC0.with(|h| h.set(host));
+                let a = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&q), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    5,
+                );
+                HOST_SRC0.with(|h| h.set(host));
+                let b = time_kernel(
+                    gpu,
+                    kernel,
+                    [Some(&r), Some(&x), Some(&ids), None],
+                    &dst,
+                    count,
+                    per,
+                    5,
+                );
+                HOST_SRC0.with(|h| h.set(false));
+                eprintln!(
+                    "{kernel:13} {t:3} tokens from {}: q6_K {a:9.0} us, q6_K_r {b:9.0} us, {:4.2}x",
+                    if host { "RAM " } else { "VRAM" },
+                    a / b
+                );
+            }
+        }
+        // A prompt of 512 tokens through 14B's down projection on the tensor cores.
+        let (k, rows, tokens) = (17408i64, 5120i64, 512i64);
+        let (q, r) = pair(&weights(&mut rng, 14, [k, rows, 1, 1]));
+        let x = T::f32s([k, tokens, 1, 1], &rng.floats(k * tokens));
+        let dst = T::zeros(0, [rows, tokens, 1, 1]);
+        let tc = super::kernels::TC_TILE;
+        let tiles = ((rows + tc - 1) / tc) * ((tokens + tc - 1) / tc);
+        let a =
+            time_kernel(gpu, "k_mul_mm_tc", [Some(&q), Some(&x), None, None], &dst, tiles, -3, 5);
+        let b =
+            time_kernel(gpu, "k_mul_mm_tc", [Some(&r), Some(&x), None, None], &dst, tiles, -3, 5);
+        eprintln!(
+            "k_mul_mm_tc 17408 x 5120, 512 tokens: q6_K {a:8.0} us, q6_K_r {b:8.0} us, {:4.2}x",
+            a / b
+        );
+    });
+}
+
+/// The expert matmuls of Qwen3-30B-A3B read from VRAM and from page-locked host
+/// memory over PCIe, as offloaded experts are: one token's 8 picks, as a reply
+/// reads them, and 512 tokens' worth, as a prompt does, and the bandwidth each
+/// gets from the bytes of the experts picked. With the copy engine's speed for
+/// comparison:
+/// `cargo test --release bench_experts_over_pcie -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_experts_over_pcie() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(21);
+        let (e, u) = (128i64, 8i64);
+        // gate or up, down in q4_K, down in q6_K.
+        for (ty, k, rows, b) in [(12, 2048, 768, 1), (12, 768, 2048, u), (14, 768, 2048, u)] {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            let expert = w.nb[2] as f64;
+            for t in [1i64, 512] {
+                let mut picks = Vec::new();
+                for _ in 0..t {
+                    let mut row: Vec<i32> = Vec::new();
+                    while (row.len() as i64) < u {
+                        let x = (rng.next() % e as u64) as i32;
+                        if !row.contains(&x) {
+                            row.push(x);
+                        }
+                    }
+                    picks.extend(row);
+                }
+                let distinct = picks.iter().collect::<std::collections::HashSet<_>>().len() as f64;
+                let ids = T::i32s([u, t, 1, 1], &picks);
+                let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let (kernel, count, per) = if t == 1 {
+                    ("k_mul_mat_id", rows * u * t, threads::GROUP)
+                } else {
+                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                };
+                let srcs = [Some(&w), Some(&x), Some(&ids), None];
+                let vram = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
+                HOST_SRC0.with(|h| h.set(true));
+                let host = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
+                HOST_SRC0.with(|h| h.set(false));
+                let gb = distinct * expert / 1e9;
+                eprintln!(
+                    "{kernel:13} type {ty:2} {k:4} x {rows:4}, {t:3} tokens, {distinct:3} experts of {:4.0} KiB: \
+                     VRAM {vram:8.0} us ({:5.0} GB/s), host {host:8.0} us ({:5.1} GB/s), {:4.1}x",
+                    expert / 1024.0,
+                    gb / (vram / 1e6),
+                    gb / (host / 1e6),
+                    host / vram
+                );
+            }
+        }
+        // The copy engine, host to VRAM, for the same 128 experts of gate.
+        let bytes = 128 * 884_736usize;
+        // SAFETY: page-locked host memory and VRAM of `bytes`, freed below.
+        unsafe {
+            let mut h = std::ptr::null_mut();
+            assert_eq!((gpu.alloc_host)(&mut h, bytes), 0);
+            let mut d = 0u64;
+            assert_eq!((gpu.alloc)(&mut d, bytes), 0);
+            assert_eq!((gpu.htod)(d, h, bytes), 0);
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 {
+                assert_eq!((gpu.htod)(d, h, bytes), 0);
+            }
+            let s = t0.elapsed().as_secs_f64() / 5.0;
+            eprintln!("copy engine, host to VRAM: {:.1} GB/s", bytes as f64 / s / 1e9);
+            (gpu.free)(d);
+            (gpu.free_host)(h);
+        }
     });
 }
 

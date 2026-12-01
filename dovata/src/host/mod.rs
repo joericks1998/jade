@@ -23,6 +23,7 @@ use crate::target::{RegionKind, Target};
 mod client;
 #[cfg(all(feature = "host", unix))]
 mod cuda;
+pub mod huge;
 #[cfg(all(feature = "host", unix))]
 mod memory;
 #[cfg(all(feature = "host", unix))]
@@ -55,7 +56,7 @@ pub struct Process {
 
 /// Purpose: This struct holds what the dovata process needs to add a model: the
 /// model's files, its layout, the step to plan for, and the model's name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Spec {
     /// The model's name in the process. [`spec`] derives one from the model when none is
     /// given.
@@ -77,6 +78,22 @@ pub struct Spec {
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     #[serde(default)]
     pub vram: Option<u64>,
+    /// On an NVIDIA GPU, the share of each MoE layer's experts not kept in VRAM: the
+    /// program keeps the ones its tokens pick most there; 0 keeps them all in VRAM.
+    #[serde(default)]
+    pub offload_experts: f64,
+    /// The model's `expert_order` asset: each layer's experts, most picked first.
+    #[serde(default)]
+    pub expert_order: Option<PathBuf>,
+    /// How many programs may run the model at once, each with a KV cache of its own.
+    #[serde(default = "one")]
+    pub instances: u32,
+}
+
+/// Purpose: This function gives 1, a spec's instances when it names none.
+fn one() -> u32
+{
+    1
 }
 
 /// Purpose: This struct holds the options for starting the dovata process from code.
@@ -115,6 +132,15 @@ pub struct AddOptions {
     pub vram_only: bool,
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     pub vram: Option<u64>,
+    /// On an NVIDIA GPU, the share of each MoE layer's experts not kept in VRAM: the
+    /// program keeps the ones its tokens pick most there; 0 keeps them all in VRAM.
+    pub offload_experts: f64,
+    /// The model's `expert_order` asset, each layer's experts most picked first, which
+    /// the program starts from; `None` starts from id order.
+    pub expert_order: Option<PathBuf>,
+    /// How many programs may run the model at once, each with a KV cache, a spilled
+    /// cache and a scratch arena of its own; the weights are shared. 1 by default.
+    pub instances: u32,
 }
 
 impl Default for AddOptions {
@@ -136,6 +162,9 @@ impl Default for AddOptions {
             cpu: false,
             vram_only: false,
             vram: None,
+            offload_experts: 0.0,
+            expert_order: None,
+            instances: 1,
         }
     }
 }
@@ -1100,7 +1129,8 @@ pub fn spec(
         Some(t) => absolute(t)?,
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram })
+    let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, instances: opts.instances.max(1) })
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1266,6 +1296,8 @@ pub fn holds(
     if plan.regions.get(usize::from(region)).is_some_and(|r| matches!(r.backing, Backing::File { .. })) {
         return vec![Holds::Weights];
     }
+    // Another instance's copy of a region holds what instance 0's does.
+    let region = plan.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == region).map_or(region, |(of, _)| *of);
     let mut out = Vec::new();
     for e in plan.entries.iter().filter(|e| e.region == region || e.spill.is_some_and(|s| s.region == region)) {
         let h = match e.role {
@@ -1422,6 +1454,9 @@ mod pure_tests {
             cpu: true,
             vram_only: false,
             vram: None,
+            offload_experts: 0.25,
+            expert_order: Some(PathBuf::from("/m/order.json")),
+            instances: 2,
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

@@ -37,12 +37,19 @@ fn setup_help() -> String
     format!(
         "\
 usage: dovata setup
+       sudo dovata setup huge-pages
 
 Install llama.cpp's build {LLAMA_BUILD} into ~/.dovata/llama.cpp. dovata quantizes a model
 by running its llama-quantize program. The download is llama.cpp's own release, checked
 against its SHA-256 before anything is installed. The install script and `dovata
 upgrade` run this for you, and dovata runs it itself the first time it quantizes.
-"
+
+huge-pages turns on 2 MB pages for the RAM dovata holds models in, which a GPU reads much
+better than 4 KB ones: Linux's transparent huge pages for shared memory (within_size) and
+for what asks (madvise), now and at every boot, through {}. It takes root.
+`dovata start` turns them on until the next reboot when it may.
+",
+        dovata::host::huge::TMPFILES
     )
 }
 
@@ -94,8 +101,11 @@ pub(crate) fn setup(
         out(&setup_help());
         return Ok(());
     }
+    if args.len() == 1 && args[0] == "huge-pages" {
+        return setup_huge_pages();
+    }
     if !args.is_empty() {
-        return Err(Fail::Usage(format!("`dovata setup` takes no arguments\n\n{}", setup_help())));
+        return Err(Fail::Usage(format!("`dovata setup` takes no arguments but huge-pages\n\n{}", setup_help())));
     }
     refuse_sudo("setup")?;
     if install::archive_for(std::env::consts::OS, std::env::consts::ARCH).is_none() {
@@ -110,6 +120,35 @@ pub(crate) fn setup(
         .ok_or_else(|| Fail::Run("HOME is not set, so there is no ~/.dovata to install llama.cpp in".into()))?;
     let program = install::install(&root).map_err(|e| Fail::Run(e.to_string()))?;
     out(&format!("llama.cpp {LLAMA_BUILD} is installed; dovata quantizes with {}\n", program.display()));
+    Ok(())
+}
+
+/// Purpose: This function runs `dovata setup huge-pages`: it turns on 2 MB pages for
+/// dovata's RAM now and at every boot. It takes root, as writing Linux's settings does.
+///
+/// Outputs: `Ok(())` once they are on, or a [`Fail`] saying what to do.
+fn setup_huge_pages() -> Result<(), Fail>
+{
+    use dovata::host::huge::{self, HugePages};
+    match huge::enable() {
+        Ok(HugePages::Unavailable) => {
+            return Err(Fail::Run(
+                "this Linux was built without transparent huge pages, so dovata keeps its RAM on 4 KB pages. A \
+                 kernel built with CONFIG_TRANSPARENT_HUGEPAGE=y gives them"
+                    .into(),
+            ));
+        }
+        Ok(now) => out(&format!("{}\n", now.text())),
+        Err(e) => {
+            return Err(Fail::Run(format!(
+                "turning huge pages on writes Linux's settings, which takes root: run `sudo dovata setup huge-pages` ({e})"
+            )));
+        }
+    }
+    match huge::persist() {
+        Ok(path) => out(&format!("They stay on after a reboot: {} sets them at boot.\n", path.display())),
+        Err(e) => out(&format!("They are on until the next reboot. {e}.\n")),
+    }
     Ok(())
 }
 

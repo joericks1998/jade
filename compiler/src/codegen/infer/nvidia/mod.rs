@@ -21,6 +21,7 @@
 //! The current context is a thread's, and a program's tasks run on threads of
 //! their own, so every entry point makes the model's context current first.
 
+mod experts;
 pub(crate) mod kernels;
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,7 @@ use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerVa
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, OP_WORDS, threads};
+use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, threads};
 use crate::mir::Ty;
 use kernels::abi;
 
@@ -62,6 +63,10 @@ const DRIVER: &[&str] = &[
     "cuMemHostRegister_v2",
     "cuMemHostGetDevicePointer_v2",
     "cuMemcpyDtoDAsync_v2",
+    "cuMemsetD32_v2",
+    "cuEventCreate",
+    "cuEventRecord",
+    "cuStreamWaitEvent",
 ];
 
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
@@ -207,6 +212,10 @@ impl<'ctx> Cx<'ctx> {
             }
             "cuGetErrorString" => vec![i32t.into(), ptr.into()],
             "cuMemAlloc_v2" => vec![ptr.into(), i64t.into()],
+            "cuMemsetD32_v2" => vec![i64t.into(), i32t.into(), i64t.into()],
+            "cuEventCreate" => vec![ptr.into(), i32t.into()],
+            "cuEventRecord" => vec![ptr.into(), ptr.into()],
+            "cuStreamWaitEvent" => vec![ptr.into(), ptr.into(), i32t.into()],
             "cuStreamCreate" => vec![ptr.into(), i32t.into()],
             "cuStreamSynchronize" => vec![ptr.into()],
             "cuMemcpyHtoDAsync_v2" => vec![i64t.into(), ptr.into(), i64t.into(), ptr.into()],
@@ -387,23 +396,46 @@ impl<'ctx> Cx<'ctx> {
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
 
+            // The instance of the model this program runs: its KV cache, spilled
+            // cells and scratch are mapped where instance 0's would be.
+            let inst = cx.infer_claim_instance(f);
+            let copies: Vec<i64> = plan.instances.iter().flatten().map(|(_, c)| *c).collect();
+
             // Every region, by the handle dovata made for it, or by the name
             // of its shared memory.
             let dptr = f.var(f.i64(0));
-            for (id, r) in plan.regions.iter().enumerate() {
+            let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
                 if r.handle.is_empty() {
                     cx.cu_map_host(f, id, r);
-                    continue;
+                    return;
                 }
-                let handle = cx.cu_handle(id, &r.handle);
+                let handle = cx.cu_handle(which, &r.handle);
                 cx.cu_check(
                     f,
                     "cuIpcOpenMemHandle_v2",
                     &[dptr.into(), handle.into(), f.i32(LAZY_ENABLE_PEER_ACCESS).into()],
-                    &format!("the VRAM of {model}'s region {id} could not be opened; add the model to dovata again: "),
+                    &format!("the VRAM of {model}'s region {which} could not be opened; add the model to dovata again: "),
                 );
                 let p = f.b.build_int_to_ptr(f.load_i64(dptr), ptr, "").expect("positioned");
                 f.store(f.elem(ptr, cx.infer_regions("base"), f.i64(id as i64)), p);
+            };
+            for (id, r) in plan.regions.iter().enumerate() {
+                if copies.contains(&(id as i64)) {
+                    continue;
+                }
+                let shared = !plan.instances.iter().flatten().any(|(of, _)| *of == id as i64);
+                if shared {
+                    map_one(f, id, r, id);
+                    continue;
+                }
+                f.if_(f.eq(inst, f.i64(0)), |f| map_one(f, id, r, id));
+                // Another instance maps its own copy in this one's place.
+                for (n, pairs) in plan.instances.iter().enumerate() {
+                    if let Some((_, copy)) = pairs.iter().find(|(of, _)| *of == id as i64) {
+                        let c = *copy as usize;
+                        f.if_(f.eq(inst, f.i64(n as i64 + 1)), |f| map_one(f, id, &plan.regions[c], c));
+                    }
+                }
             }
             let _ = i64t;
             f.store(mapped, f.i64(1));
@@ -720,9 +752,55 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's state could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.cells", Slot::Word(0)), f.load_i64(cells));
+            // A mixture of experts' pick counts, from zero.
+            let (layers, experts) = cx.plan().expert_picks;
+            let n = (layers * experts).max(1);
+            let picks = f.var(f.i64(0));
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[picks.into(), f.i64(n * 4).into()],
+                "VRAM for the experts' pick counts could not be allocated: ",
+            );
+            cx.cu_check(
+                f,
+                "cuMemsetD32_v2",
+                &[f.load_i64(picks).into(), f.i32(0).into(), f.i64(n).into()],
+                "the experts' pick counts could not be cleared: ",
+            );
+            f.store(cx.infer_global("jade.cu.picks", Slot::Word(0)), f.load_i64(picks));
+            // A mixture of experts' VRAM slots, and where every expert is.
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            cx.cu_experts_setup(f, stream);
             f.store(cx.infer_ready(), f.i64(1));
             f.ret_void();
         })
+    }
+
+    /// Purpose: This function copies the experts' pick counts from VRAM to
+    /// `host`, `layers * experts` i32 values, for `dovata::experts`. Called
+    /// with the lock held; copies nothing before the model is set up, and
+    /// gives whether it copied.
+    pub(super) fn cu_read_picks(
+        &self,
+        f: &F<'_, 'ctx>,
+        host: PointerValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let (layers, experts) = self.plan().expert_picks;
+        let ready = f.ne(f.load_i64(self.infer_ready()), f.i64(0));
+        let done = f.var(f.i64(0));
+        f.if_(f.and(ready, f.bool(layers * experts > 0)), |f| {
+            self.cu_current(f);
+            let picks = f.load_i64(self.infer_global("jade.cu.picks", Slot::Word(0)));
+            self.cu_check(
+                f,
+                "cuMemcpyDtoH_v2",
+                &[host.into(), picks.into(), f.i64(layers * experts * 4).into()],
+                "the experts' pick counts could not be read from the GPU: ",
+            );
+            f.store(done, f.i64(1));
+        });
+        f.load_i64(done)
     }
 
     /// Purpose: This function returns `jade.cu.shift(keep, drop, held)`: it
@@ -1018,6 +1096,7 @@ impl<'ctx> Cx<'ctx> {
                     "the GPU would not run the model's step: ",
                 );
                 sync(f);
+                cx.cu_after_step(f, n);
                 f.ret_void();
             });
             // A step of one token with no graph yet is captured as it is made.
@@ -1088,6 +1167,24 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.at_c(extra, 32), f.null());
             let table = cx.op_table();
             let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
+            // A step of more tokens stages its first two layers' experts not in
+            // slots before it starts; each layer's last expert matmul stages
+            // the layer two on.
+            if cx.cu_stages() {
+                f.if_(f.sgt(n, f.i64(1)), |f| {
+                    let copy = f.load_ptr(cx.infer_global("jade.cu.ex.copy", Slot::Ptr));
+                    for r in 0..cx.plan().expert_picks.0.min(2) {
+                        cx.cu_stage_row(f, f.i64(r));
+                        let ready = cx.cu_stage_event(f, f.i64(r));
+                        checked(
+                            f,
+                            "cuEventRecord",
+                            &[ready.into(), copy.into()],
+                            "the step could not mark its experts staged: ",
+                        );
+                    }
+                });
+            }
             let word_at = |i: usize| (i * 8) as i64;
             let i32t = cx.i32t();
             f.for_range(f.i64(0), f.i64(p.ops.len() as i64), |f, op, _| {
@@ -1123,6 +1220,42 @@ impl<'ctx> Cx<'ctx> {
                     f.store(f.at_c(params, word_at(abi::INTS + k)), word(f, 65 + k as i64));
                 }
                 f.store(f.at_c(params, word_at(abi::INTS + 6)), cells);
+                // A layer's first mul_mat_id counts its picks: int 0 is where
+                // its layer's row of counts is, from the plan's place in the
+                // table plus one.
+                // A mul_mat_id over experts split between VRAM and host memory
+                // finds them through its table: int 1 is where the table starts.
+                let table = word(f, 66);
+                f.if_(f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(table, f.i64(0))), |f| {
+                    let mut all =
+                        f.load_i64(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)));
+                    if cx.cu_stages() {
+                        // A step of more tokens reads the experts not in slots
+                        // from where they are staged.
+                        let staged =
+                            f.load_i64(cx.infer_global("jade.cu.ex.prompt_addrs", Slot::Word(0)));
+                        all = f.select_int(f.sgt(n, f.i64(1)), staged, all);
+                        // Wait for this layer's staging before its first.
+                        let first = word(f, 67);
+                        f.if_(f.and(f.sgt(n, f.i64(1)), f.sgt(first, f.i64(0))), |f| {
+                            let ev = cx.cu_stage_event(f, f.srem(f.sub(first, f.i64(1)), f.i64(2)));
+                            checked(
+                                f,
+                                "cuStreamWaitEvent",
+                                &[stream.into(), ev.into(), f.i32(0).into()],
+                                "the step could not wait for its experts: ",
+                            );
+                        });
+                    }
+                    let at = f.add(all, f.mul(f.sub(table, f.i64(1)), f.i64(8)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 1)), at);
+                });
+                let row = word(f, 65);
+                f.if_(f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(row, f.i64(0))), |f| {
+                    let picks = f.load_i64(cx.infer_global("jade.cu.picks", Slot::Word(0)));
+                    let at = f.add(picks, f.mul(f.sub(row, f.i64(1)), f.i64(4)));
+                    f.store(f.at_c(params, word_at(abi::INTS)), at);
+                });
                 // A cache that spills: the record gives where its cells past the
                 // split are as a region and an offset, ints 1 and 2, and for V 3 and
                 // 4; the kernel takes them as addresses, ints 1 and 2.
@@ -1270,7 +1403,10 @@ impl<'ctx> Cx<'ctx> {
                     f.select_int(tiled_id, f.i64(MUL_MM_ID), word(f, 0)),
                 );
                 let tiled = f.or(tiled, tiled_id);
+                // A norm has a block for every row, as wide as the plan says.
+                let norm = f.eq(kernel, f.i64(NORM));
                 let own = f.or(f.or(f.or(f.or(tiled, attention), fa_tile), tensor), split_attn);
+                let own = f.or(own, norm);
                 let threads = f.mul(count, word(f, 74));
                 let blocks = f.select_int(
                     own,
@@ -1292,7 +1428,13 @@ impl<'ctx> Cx<'ctx> {
                 let slices = f.select_int(chosen, slices, f.i64(1));
                 let per_block = f.mul(mv_rows, f.sdiv(f.i64(kernels::MV_WARPS), slices));
                 let wt = ne(f, 0, 8);
-                let wide = f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13)));
+                let wide = f.or(
+                    f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13))),
+                    f.or(
+                        f.eq(wt, f.i64(dovata::repack::Q6_K_R as i64)),
+                        f.eq(wt, f.i64(dovata::repack::Q4_K_R as i64)),
+                    ),
+                );
                 let mask = f.select_int(wide, f.i64(15), f.i64(1));
                 let w_addr = f.load_i64(f.at_c(params, word_at(0)));
                 let aligned = f.and(
@@ -1332,6 +1474,7 @@ impl<'ctx> Cx<'ctx> {
                     ),
                 );
                 let width = f.select_int(mv, f.i64(kernels::MV_WARPS * 32), width);
+                let width = f.select_int(norm, word(f, 74), width);
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
                 let mut func = func;
                 for (name, rows, n_slices) in kernels::MV_KERNELS {
@@ -1384,6 +1527,41 @@ impl<'ctx> Cx<'ctx> {
                         "the GPU would not run a kernel of the model's step: ",
                     );
                 });
+                // After a layer's last expert matmul its staging buffer is
+                // free: stage layer + 2 in it.
+                if cx.cu_stages() {
+                    let last = word(f, 68);
+                    let is_last = f.and(f.eq(word(f, 0), f.i64(16)), f.sgt(last, f.i64(0)));
+                    f.if_(f.and(f.sgt(n, f.i64(1)), is_last), |f| {
+                        let row = f.sub(last, f.i64(1));
+                        let par = f.srem(row, f.i64(2));
+                        let done = cx.cu_stage_event(f, f.add(par, f.i64(2)));
+                        checked(
+                            f,
+                            "cuEventRecord",
+                            &[done.into(), stream.into()],
+                            "the step could not mark its experts used: ",
+                        );
+                        let next = f.add(row, f.i64(2));
+                        f.if_(f.slt(next, f.i64(cx.plan().expert_picks.0)), |f| {
+                            let copy = f.load_ptr(cx.infer_global("jade.cu.ex.copy", Slot::Ptr));
+                            checked(
+                                f,
+                                "cuStreamWaitEvent",
+                                &[copy.into(), done.into(), f.i32(0).into()],
+                                "the experts' copies could not wait for the step: ",
+                            );
+                            cx.cu_stage_row(f, next);
+                            let ready = cx.cu_stage_event(f, par);
+                            checked(
+                                f,
+                                "cuEventRecord",
+                                &[ready.into(), copy.into()],
+                                "the step could not mark its experts staged: ",
+                            );
+                        });
+                    });
+                }
                 // The split attention's second half: a block for every query
                 // head, the token's one.
                 f.if_(split_attn, |f| {
@@ -1449,6 +1627,7 @@ impl<'ctx> Cx<'ctx> {
             // Waits for the step, the logits' copy last: a kernel that failed
             // fails it.
             sync(f);
+            cx.cu_after_step(f, n);
             f.ret_void();
         })
     }

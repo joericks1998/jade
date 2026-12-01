@@ -513,3 +513,182 @@ fn a_one_token_matmul_takes_the_layout_its_shape_wants() {
         assert_eq!(mv_layout(k, m), want, "K {k}, M {m}");
     }
 }
+
+/// Purpose: This function reads a test's plan as a model held on an NVIDIA
+/// GPU: the weights in host memory, the step's tensors in VRAM.
+fn read_nvidia(p: &Plan) -> Result<InferPlan, String> {
+    let mut h = held();
+    h.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
+    h.regions[0].kind = RegionKind::Host;
+    h.regions[1].open = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    h.regions[1].kind = RegionKind::Vram;
+    read(&h, p, Path::new("/c"))
+}
+
+#[test]
+fn on_nvidia_a_norm_takes_in_the_add_before_it_and_the_weight_after_it() {
+    let e = |name: &str, kind: &str, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": 0, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    let extra = vec![
+        e("norm.weight", "weight", json!([4]), 0, 48),
+        e("res", "scratch", json!([4, 8]), 1, 2304),
+        e("sum", "scratch", json!([4, 8]), 1, 2560),
+        e("normed", "scratch", json!([4, 8]), 1, 2816),
+        e("out", "scratch", json!([4, 8]), 1, 3072),
+        e("next", "scratch", json!([4, 8]), 1, 3328),
+    ];
+    let op = |op: &str, inputs: serde_json::Value, output: &str| json!({"op": op, "inputs": inputs, "outputs": [output], "params": {"eps": 1e-6}});
+    // A block's norm, then a later residual add that reads the sum again.
+    let ops = json!([
+        op("add", json!(["inpL", "res"]), "sum"),
+        op("rms_norm", json!(["sum"]), "normed"),
+        op("mul", json!(["normed", "norm.weight"]), "out"),
+        op("add", json!(["out", "sum"]), "next"),
+    ]);
+    let r = read_nvidia(&plan(ops.clone(), extra.clone())).unwrap();
+    assert_eq!(r.ops.len(), 2, "add, norm and mul are one launch");
+    let norm = &r.ops[0];
+    assert_eq!(norm[0], NORM);
+    let at = |slot: usize| (norm[1 + slot * 12], norm[1 + slot * 12 + 1]);
+    assert_eq!(at(0), (1, 2048), "src0, the add's first source");
+    assert_eq!(at(1), (0, 48), "src1, the weight");
+    assert_eq!(at(2), (1, 2304), "src2, the add's second source");
+    assert_eq!(at(3), (1, 2560), "src3, the sum, which the last add reads");
+    assert_eq!(at(4), (1, 3072), "the mul's destination");
+    assert_eq!(norm[74], 32, "a block of one warp for a row of four");
+    assert_eq!(r.ops[1][0], 3);
+
+    // Apple's kernels run each op as it is.
+    let apple = read_test(&plan(ops, extra.clone())).unwrap();
+    assert_eq!(apple.ops.len(), 4);
+
+    // A norm whose output another op reads too keeps its mul.
+    let ops = json!([
+        op("rms_norm", json!(["inpL"]), "normed"),
+        op("mul", json!(["normed", "norm.weight"]), "out"),
+        op("add", json!(["out", "normed"]), "next"),
+    ]);
+    let r = read_nvidia(&plan(ops, extra)).unwrap();
+    assert_eq!(r.ops.iter().map(|o| o[0]).collect::<Vec<_>>(), vec![NORM, 2, 3]);
+    assert_eq!(r.ops[0][1 + 12], -1, "no weight");
+}
+
+#[test]
+fn a_norm_block_has_about_four_values_a_thread() {
+    use super::norm_threads;
+    assert_eq!(norm_threads(4), 32);
+    assert_eq!(norm_threads(128), 32);
+    assert_eq!(norm_threads(1024), 256);
+    assert_eq!(norm_threads(5120), 1024);
+    assert_eq!(norm_threads(8192), 1024);
+}
+
+#[test]
+fn on_nvidia_each_layers_first_expert_matmul_counts_its_picks() {
+    let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    // Two layers of 3 experts, 2 picked; each layer's gate, up and down
+    // projections read the same picks.
+    let mut extra = Vec::new();
+    let mut ops = Vec::new();
+    for l in 0..2i64 {
+        extra.push(e(&format!("picks{l}"), "scratch", 26, json!([2, 8]), 1, 2304 + l * 64));
+        for (j, m) in ["gate", "up", "down"].iter().enumerate() {
+            let w = format!("{m}{l}.weight");
+            extra.push(e(&w, "weight", 0, json!([4, 4, 3]), 0, 0));
+            let out = format!("{m}{l}");
+            extra.push(e(&out, "scratch", 0, json!([4, 2, 8]), 1, 2560 + (l * 3 + j as i64) * 256));
+            ops.push(json!({"op": "mul_mat_id", "inputs": [w, "inpL", format!("picks{l}")],
+                            "outputs": [out], "params": {}}));
+        }
+    }
+    let p = plan(json!(ops), extra);
+    let r = read_nvidia(&p).unwrap();
+    let rows: Vec<i64> = r.ops.iter().map(|o| o[65]).collect();
+    assert_eq!(rows, vec![1, 0, 0, 4, 0, 0], "each layer's gate counts, into its row");
+    assert_eq!(r.expert_picks, (2, 3));
+    assert_eq!(read_test(&p).unwrap().expert_picks, (0, 0), "Apple's kernels count nothing");
+}
+
+#[test]
+fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
+    let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    // Three experts of 64 bytes, whole in host memory, most picked first 2, 0, 1, one
+    // kept in VRAM; the gate and up projections share the layer's picks.
+    let split = |name: &str, offset: i64| {
+        let mut w = e(name, "weight", 0, json!([4, 4, 3]), 0, offset);
+        w["bytes"] = json!(192);
+        w["experts"] = json!({"order": [2, 0, 1], "resident": 1, "stride": 64});
+        w
+    };
+    let extra = vec![
+        split("gate.weight", 0),
+        split("up.weight", 192),
+        e("down.weight", "weight", 0, json!([4, 4, 3]), 1, 4096),
+        e("picks", "scratch", 26, json!([2, 8]), 1, 2304),
+        e("g", "scratch", 0, json!([4, 2, 8]), 1, 2560),
+        e("u", "scratch", 0, json!([4, 2, 8]), 1, 2816),
+        e("d", "scratch", 0, json!([4, 2, 8]), 1, 3072),
+    ];
+    let op = |w: &str, x: &str, out: &str| json!({"op": "mul_mat_id", "inputs": [w, x, "picks"], "outputs": [out], "params": {}});
+    let ops = json!([
+        op("gate.weight", "inpL", "g"),
+        op("up.weight", "inpL", "u"),
+        op("down.weight", "g", "d")
+    ]);
+    let r = read_nvidia(&plan(ops, extra)).unwrap();
+    let tables: Vec<i64> = r.ops.iter().map(|o| o[66]).collect();
+    assert_eq!(
+        tables,
+        vec![1, 4, 0],
+        "gate's table first, up's after its three experts; down is read where it is"
+    );
+    let t = &r.expert_tensors;
+    assert_eq!(t.len(), 2);
+    assert_eq!(
+        (t[0].host, t[0].stride, t[0].n, t[0].slots),
+        (Addr { region: 0, offset: 0 }, 64, 3, 1)
+    );
+    assert_eq!((t[1].host.offset, t[1].table), (192, 3));
+    assert_eq!(t[0].order, vec![2, 0, 1]);
+    assert_eq!((t[0].row, t[1].row), (0, 0), "both move with the layer's picks");
+    // A step of more tokens stages the layer before its first expert matmul and
+    // frees the buffer after its last: ints 2 and 3, the row plus one.
+    let marks: Vec<(i64, i64)> = r.ops.iter().map(|o| (o[67], o[68])).collect();
+    assert_eq!(marks, vec![(1, 0), (0, 1), (0, 0)]);
+    // Two experts of each tensor not in slots, each on 64 KB.
+    assert_eq!(super::stage_bytes(t), 2 * 2 * 65536);
+}
+
+#[test]
+fn a_repacked_q6k_row_takes_its_padded_bytes() {
+    assert_eq!(super::row_bytes(1014, 768), Some(640));
+    assert_eq!(super::row_bytes(1014, 5120), Some(4208));
+    assert_eq!(super::row_bytes(14, 768), None, "q6_K's rows are whole blocks");
+    assert_eq!(super::block(1014), Some((256, 210)));
+}
+
+#[test]
+fn a_plan_with_instances_names_each_ones_regions_and_the_lock_directory() {
+    let mut p = plan(json!([]), Vec::new());
+    p.regions.push(p.regions[1].clone());
+    p.regions[2].id = 2;
+    p.instances = vec![dovata::memplan::InstanceRegions { regions: vec![(1, 2)] }];
+    let mut h = held();
+    let mut copy = h.regions[1].clone();
+    copy.id = 2;
+    copy.open = Open::Shared { name: "/dovata.0123456789abcdef.2".into() };
+    h.regions.push(copy);
+    let r = read(&h, &p, Path::new("/run/models/m/clients")).unwrap();
+    assert_eq!(r.instances, vec![vec![(1, 2)]], "the second instance uses region 2 for region 1");
+    assert_eq!(r.lock_dir, "/run/models/m");
+    let one = read_test(&plan(json!([]), Vec::new())).unwrap();
+    assert!(one.instances.is_empty());
+}

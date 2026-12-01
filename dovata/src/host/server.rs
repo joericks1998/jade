@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::{self, Layout};
 use crate::load::Model as GgufModel;
-use crate::memplan::{AddressEntry, Backing, Plan, Role, Source};
+use crate::memplan::{Backing, Piece, Plan};
 use crate::quantize::Ftype;
 use crate::target::{RegionKind, Target};
 
@@ -812,11 +812,14 @@ fn plan(
         if let Some(cap) = spec.vram {
             *vram_bytes = (*vram_bytes).min(cap);
         }
+        // Room for each instance's program: its CUDA context, kernels and buffers.
         if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
-            *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE));
+            *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE * u64::from(spec.instances.max(1))));
         }
     }
-    let plan = crate::memplan::plan_to_fit(&model, &layout, &spec.step, &target, Some(&tokenizer)).map_err(|e| bad(&e))?;
+    let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;
+    let placement = crate::memplan::Placement { experts, instances: spec.instances.max(1) };
+    let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), &placement).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
         name: meta.name().map(str::to_owned),
@@ -824,6 +827,30 @@ fn plan(
         file_type: meta.file_type().and_then(Ftype::from_file_type).map(|f| f.to_string()),
     };
     Ok((plan, info))
+}
+
+/// Purpose: This function reads how to place a MoE model's experts: the share of each
+/// layer's to offload, and the model's `expert_order` asset when given.
+///
+/// Outputs: `None` when nothing is offloaded, the placement, or a message saying what is
+/// wrong.
+pub(crate) fn experts_of(
+    offload: f64,
+    order: Option<&std::path::Path>,
+) -> Result<Option<crate::memplan::Experts>, String>
+{
+    if offload <= 0.0 {
+        return Ok(None);
+    }
+    #[cfg(feature = "moe")]
+    {
+        crate::moe::placement(order, offload).map(Some)
+    }
+    #[cfg(not(feature = "moe"))]
+    {
+        let _ = order;
+        Err("offloading experts needs dovata built with the `moe` feature".into())
+    }
 }
 
 /// Purpose: This function takes the run directory for this process: its lock, then the
@@ -938,7 +965,10 @@ impl Held {
                     if r.align > page {
                         return Err(bad(format!("it needs alignment {}, more than the {page}-byte pages shared memory starts on", r.align)));
                     }
-                    let len = r.bytes.max(1).div_ceil(page) * page;
+                    // A region of a huge page or more is a whole number of them, so the
+                    // last gets one too where Linux gives shared memory huge pages.
+                    let unit = if r.bytes >= super::huge::HUGE as u64 { super::huge::HUGE as u64 } else { page };
+                    let len = r.bytes.max(1).div_ceil(unit) * unit;
                     let name = state::shared_name(dir, name, &plan.table_hash, r.id);
                     let io = |e: io::Error| HostError::Io(format!("shared memory {name} of {len} bytes for region {}: {e}", r.id));
                     // A failure removes the names made so far, this one included.
@@ -956,7 +986,10 @@ impl Held {
                         }
                     };
                     match Map::new(fd.as_fd(), 0, len as usize, true) {
-                        Ok(map) => Some(Alloc::Shared { name, _fd: fd, map, grows }),
+                        Ok(map) => {
+                            super::huge::advise(map.as_ptr().as_ptr(), len as usize);
+                            Some(Alloc::Shared { name, _fd: fd, map, grows })
+                        }
                         Err(e) => {
                             memory::unlink_shared(&name);
                             held.unlink();
@@ -1049,10 +1082,12 @@ impl Held {
                 p.map.touch(&mut progress);
             }
         }
+        // Each region's pieces of weight, by offset: a weight is one piece, and an expert
+        // tensor split between VRAM and host memory one per expert.
+        let pieces = plan.weight_pieces();
         let weights_in = |id: usize| {
-            let mut w: Vec<&AddressEntry> =
-                plan.entries.iter().filter(|e| usize::from(e.region) == id && e.role == Role::Weight && matches!(e.source, Source::File { .. })).collect();
-            w.sort_by_key(|e| e.offset);
+            let mut w: Vec<Piece<'_>> = pieces.iter().filter(|p| usize::from(p.region) == id).copied().collect();
+            w.sort_by_key(|p| p.offset);
             w
         };
         for (id, a) in self.allocs.iter().enumerate() {
@@ -1102,15 +1137,28 @@ impl Held {
     fn read_in(
         &self,
         map: &Map,
-        weights: &[&AddressEntry],
+        weights: &[Piece<'_>],
         cancelled: &AtomicBool,
         progress: &mut impl FnMut(u64),
     ) -> Result<u64, String>
     {
         let mut read = 0u64;
         for e in weights {
-            let Source::File { part, file_offset } = e.source else { continue };
+            let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
+            if let Some((layout, k)) = e.repack {
+                if e.offset + e.bytes > map.len() as u64 {
+                    return Err(format!("{} runs past the end of its region", e.tensor));
+                }
+                read += repacked(p, e, layout, k, cancelled, progress, |off, bytes| {
+                    // SAFETY: inside the mapping, checked above, which is read-write and
+                    // stays mapped while `self` lives, and only this thread writes it.
+                    let to = unsafe { std::slice::from_raw_parts_mut(map.as_ptr().as_ptr().add((e.offset + off) as usize), bytes.len()) };
+                    to.copy_from_slice(bytes);
+                    Ok(())
+                })?;
+                continue;
+            }
             let end = e.offset.checked_add(e.bytes).filter(|end| *end <= map.len() as u64).ok_or_else(|| format!("{} runs past the end of its region", e.tensor))?;
             let mut at = e.offset;
             while at < end {
@@ -1148,7 +1196,7 @@ impl Held {
     fn copy_in(
         &self,
         mem: &Vram,
-        weights: &[&AddressEntry],
+        weights: &[Piece<'_>],
         cancelled: &AtomicBool,
         progress: &mut impl FnMut(u64),
     ) -> Result<u64, String>
@@ -1162,8 +1210,16 @@ impl Held {
             if cancelled.load(Ordering::Acquire) {
                 return Err("the model was removed while it loaded".into());
             }
-            let Source::File { part, file_offset } = e.source else { continue };
+            let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
+            if let Some((layout, k)) = e.repack {
+                flush(mem, &mut stage, start, &mut used, &mut copied, progress)?;
+                copied += repacked(p, e, layout, k, cancelled, progress, |off, bytes| {
+                    stage.bytes()[..bytes.len()].copy_from_slice(bytes);
+                    mem.write(e.offset + off, &stage.bytes()[..bytes.len()])
+                })?;
+                continue;
+            }
             let read = |to: &mut [u8], at: u64| p.file.read_exact_at(to, at).map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor));
             let bytes = usize::try_from(e.bytes).map_err(|_| format!("{} is too large for this machine", e.tensor))?;
             if bytes > STAGE_BYTES {
@@ -1237,6 +1293,54 @@ fn vram_gpu(
 /// - `progress`: called with the bytes copied.
 ///
 /// Outputs: `Ok(())`, or the driver's error.
+/// Purpose: This function reads a piece's rows from its file and repacks them into
+/// `layout`, one of `crate::repack`'s, a batch of rows at a time, handing each batch to
+/// `put` with where it goes in the piece.
+///
+/// Inputs:
+/// - `p`: the part file.
+/// - `e`: the piece: its bytes are `layout` rows of `k` values.
+/// - `cancelled`, `progress`: as the loads take them.
+/// - `put`: writes a batch at a byte offset into the piece.
+///
+/// Outputs: the bytes written, or a message saying what failed.
+#[allow(clippy::too_many_arguments)]
+fn repacked(
+    p: &Part,
+    e: &Piece<'_>,
+    layout: u32,
+    k: u64,
+    cancelled: &AtomicBool,
+    progress: &mut impl FnMut(u64),
+    mut put: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<u64, String>
+{
+    let (src_row, dst_row) = crate::repack::rows_of(layout, k).ok_or_else(|| format!("{} names layout {layout}, which dovata cannot repack", e.tensor))?;
+    let rows = e.bytes / dst_row;
+    let batch = ((STAGE_BYTES as u64) / dst_row).max(1);
+    let mut src = vec![0u8; (batch * src_row) as usize];
+    let mut dst = vec![0u8; (batch * dst_row) as usize];
+    let mut r0 = 0u64;
+    while r0 < rows {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("the model was removed while it loaded".into());
+        }
+        let n = batch.min(rows - r0);
+        let (s, d) = ((n * src_row) as usize, (n * dst_row) as usize);
+        p.file
+            .read_exact_at(&mut src[..s], e.file_offset + r0 * src_row)
+            .map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor))?;
+        for r in 0..n as usize {
+            let (sr, dr) = (src_row as usize, dst_row as usize);
+            crate::repack::repack_row(layout, &src[r * sr..(r + 1) * sr], k as usize, &mut dst[r * dr..(r + 1) * dr]);
+        }
+        put(r0 * dst_row, &dst[..d])?;
+        progress(d as u64);
+        r0 += n;
+    }
+    Ok(rows * dst_row)
+}
+
 fn flush(
     mem: &Vram,
     stage: &mut cuda::Pinned,

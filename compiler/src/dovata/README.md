@@ -7,6 +7,7 @@ Each `.jde` file here is a package of the dovata library, which a program import
 | File | Package | What it asks of `__infer` |
 |---|---|---|
 | `kv.jde` | `dovata::kv`, and its `Signal` class | `kv`: the tokens the cache holds, its capacity, emptying it, and the slides a handler asked for |
+| `experts.jde` | `dovata::experts` | `kv` ops 10 to 13: a mixture of experts' pick counts, which each layer's first `mul_mat_id` adds up in VRAM on NVIDIA (`infer::plan::InferPlan::expert_picks`) |
 
 ## How `dovata::kv` works
 

@@ -109,6 +109,32 @@ impl ExpertOrder {
     }
 }
 
+/// Purpose: This function turns the share of each layer's experts to offload, and
+/// optionally an `expert_order` asset, into how the planner places a MoE model's experts.
+/// With no asset the program starts from id order and learns which experts its tokens
+/// pick as it runs.
+///
+/// Inputs:
+/// - `path`: the asset file, or `None`.
+/// - `offload`: the share of each layer's experts not kept in VRAM, from 0 to 1.
+///
+/// Outputs: the [`crate::memplan::Experts`], or a message saying what is wrong.
+pub fn placement(
+    path: Option<&std::path::Path>,
+    offload: f64,
+) -> Result<crate::memplan::Experts, String>
+{
+    if !(0.0..=1.0).contains(&offload) {
+        return Err(format!("the share of experts to offload is {offload}, and must be from 0 to 1"));
+    }
+    let Some(path) = path else {
+        return Ok(crate::memplan::Experts { order: Vec::new(), offload });
+    };
+    let o = ExpertOrder::load(&path.to_string_lossy()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let order = (0..o.n_layers).map(|l| o.layer(l).iter().map(|e| *e as u16).collect()).collect();
+    Ok(crate::memplan::Experts { order, offload })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -150,5 +150,18 @@ if [ "$OS" = "Linux" ] && ! { ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/de
   echo "         On Debian or Ubuntu: sudo apt-get install libgomp1"
 fi
 
+# A GPU reads the RAM dovata holds models in far better on 2 MB pages, so dovata wants
+# Linux's transparent huge pages on. Setting them takes root: this asks sudo once, and
+# `dovata setup huge-pages` keeps them on at every boot. A Linux built without them is
+# left as it is, and dovata runs on 4 KB pages there.
+THP=/sys/kernel/mm/transparent_hugepage/shmem_enabled
+if [ "$OS" = "Linux" ] && [ -e "$THP" ] && ! grep -Eq '\[(always|within_size|advise|force)\]' "$THP"; then
+  echo ""
+  echo "Turning on huge pages for dovata's RAM (sudo dovata setup huge-pages):"
+  if ! sudo "$INSTALL_DIR/dovata" setup huge-pages; then
+    echo "Warning: huge pages are off; run 'sudo dovata setup huge-pages' to turn them on."
+  fi
+fi
+
 echo ""
 echo "Run 'dovata --help' to get started. 'dovata upgrade' installs newer releases."

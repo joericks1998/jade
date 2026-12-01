@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::address::{place, Plan, PlanError, PlanTensor, Role};
+use super::address::{place_with, Placement, Plan, PlanError, PlanTensor, Role};
 use crate::layout::{BindOptions, BoundGraph, Layout, Param, TensorKind};
 use crate::load::Model;
 use crate::target::Target;
@@ -68,9 +68,23 @@ pub fn plan(
     tokenizer: Option<&TokenizerPlan>,
 ) -> Result<Plan, PlanError>
 {
+    plan_with(model, layout, opts, target, tokenizer, &Placement::default())
+}
+
+/// Purpose: This function plans a model as [`plan`] does, with a MoE model's experts
+/// placed as `experts` says (see [`super::address::place_with`]).
+pub fn plan_with(
+    model: &Model,
+    layout: &Layout,
+    opts: &BindOptions,
+    target: &Target,
+    tokenizer: Option<&TokenizerPlan>,
+    placement: &Placement,
+) -> Result<Plan, PlanError>
+{
     let opts = BindOptions { n_ctx: if opts.n_ctx == 0 { trained_ctx(model) } else { opts.n_ctx }, ..*opts };
     let graph = layout.bind(model, &opts).map_err(PlanError::Layout)?;
-    plan_graph(model, &graph, target, tokenizer)
+    plan_graph_with(model, &graph, target, tokenizer, placement)
 }
 
 /// The cache length a plan falls back to for a model whose GGUF does not give
@@ -123,13 +137,27 @@ pub fn plan_to_fit(
     tokenizer: Option<&TokenizerPlan>,
 ) -> Result<Plan, PlanError>
 {
+    plan_to_fit_with(model, layout, opts, target, tokenizer, &Placement::default())
+}
+
+/// Purpose: This function plans a model as [`plan_to_fit`] does, with a MoE model's
+/// experts and instances placed as `placement` says (see [`super::address::place_with`]).
+pub fn plan_to_fit_with(
+    model: &Model,
+    layout: &Layout,
+    opts: &BindOptions,
+    target: &Target,
+    tokenizer: Option<&TokenizerPlan>,
+    placement: &Placement,
+) -> Result<Plan, PlanError>
+{
     let trained = trained_ctx(model);
     let cap = if opts.n_ctx == 0 { trained } else { opts.n_ctx };
     // A cache shorter than a step shortens the step: a step writes at most a cache's
     // worth of tokens.
     let n_tokens = opts.n_tokens.min(cap);
     let opts = &BindOptions { n_tokens, n_outputs: opts.n_outputs.min(n_tokens), ..*opts };
-    let at = |n: u32| plan(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer);
+    let at = |n: u32| plan_with(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer, placement);
     // Weights in host memory: a longer cache may not push more of them there. Its own
     // cells past the VRAM it is given go to host memory instead.
     let host = |p: &Plan| -> u64 {
@@ -186,9 +214,22 @@ pub fn plan_graph(
     tokenizer: Option<&TokenizerPlan>,
 ) -> Result<Plan, PlanError>
 {
+    plan_graph_with(model, graph, target, tokenizer, &Placement::default())
+}
+
+/// Purpose: This function plans a bound layout as [`plan_graph`] does, with a MoE model's
+/// experts and instances placed as `placement` says (see [`super::address::place_with`]).
+pub fn plan_graph_with(
+    model: &Model,
+    graph: &BoundGraph,
+    target: &Target,
+    tokenizer: Option<&TokenizerPlan>,
+    placement: &Placement,
+) -> Result<Plan, PlanError>
+{
     check_weights(model, graph)?;
     let others = tensors_to_place(graph)?;
-    let mut plan = place(model, &others, target)?;
+    let mut plan = place_with(model, &others, target, placement)?;
     let name = |id: &crate::layout::TensorId| graph.tensor(*id).name.clone();
     plan.step = Some(Step {
         arch: graph.arch.clone(),

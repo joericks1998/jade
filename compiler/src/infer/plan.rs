@@ -56,6 +56,11 @@ pub const KERNELS: &[&str] = &[
 /// in [`KERNELS`]. No op record names it; the step picks it.
 pub const MUL_MM: i64 = 10;
 
+/// The norm kernel, `k_rms_norm`, by its place in [`KERNELS`]. On NVIDIA it
+/// has a block for every row, word 74 of its record wide, and may hold the ops
+/// [`fuse_norms`] folds into it.
+pub const NORM: i64 = 1;
+
 /// The kernel a `mul_mat_id` runs in a step of more than one token, by its
 /// place in [`KERNELS`]. No op record names it; the step picks it.
 pub const MUL_MM_ID: i64 = 17;
@@ -257,6 +262,46 @@ pub struct InferPlan {
     /// A quantized cache's rotations, inputs the step fills with an n by n
     /// Hadamard matrix: where each is, and n.
     pub rot: Vec<(Addr, i64)>,
+    /// A mixture of experts' pick counts: the layers whose picks are counted
+    /// and each layer's experts, or (0, 0) for a dense model. On NVIDIA each
+    /// layer's first `mul_mat_id` adds the experts its tokens picked to a
+    /// table of `layers * experts` counts in VRAM, which `dovata::experts`
+    /// reads, to rank them for offloading (`design/dovata-vram-cache.md`).
+    pub expert_picks: (i64, i64),
+    /// Each MoE expert tensor dovata keeps whole in host memory with some of its
+    /// experts offloaded, which the program keeps the rest of in VRAM slots of its own
+    /// (`design/dovata-vram-cache.md`). A `mul_mat_id` over one finds its experts
+    /// through a table of their addresses, slot or host memory, by expert id: int 1 of
+    /// its record is the table's first place, plus one.
+    pub expert_tensors: Vec<ExpertTensor>,
+    /// The second instance of the model on: for each, the regions it uses in place of
+    /// instance 0's, as (instance 0's, its own). A program claims an instance when it
+    /// maps the model and maps its regions in place of instance 0's; empty for one.
+    pub instances: Vec<Vec<(i64, i64)>>,
+    /// The model's directory in dovata's run directory, where each instance's lock and
+    /// claim files are: the parent of `clients`.
+    pub lock_dir: String,
+}
+
+/// Purpose: This struct holds one MoE expert tensor whose experts the program keeps in
+/// VRAM slots by how often tokens pick them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertTensor {
+    /// The whole tensor, in host memory.
+    pub host: Addr,
+    /// The bytes of one expert.
+    pub stride: i64,
+    /// Its experts.
+    pub n: i64,
+    /// How many of them the program keeps in VRAM.
+    pub slots: i64,
+    /// Its layer's expert ids, most picked first, to fill the slots from at first.
+    pub order: Vec<i64>,
+    /// Where its table starts among all the tables' addresses.
+    pub table: i64,
+    /// Its layer's row of pick counts ([`InferPlan::expert_picks`]), whose counts move
+    /// its experts in and out of the slots, or -1 when none counts its picks.
+    pub row: i64,
 }
 
 /// Purpose: This function gives a ggml type's block: how many values, and how
@@ -278,8 +323,20 @@ pub fn block(t: i64) -> Option<(i64, i64)> {
         12 => (256, 144), // q4_K
         13 => (256, 176), // q5_K
         14 => (256, 210), // q6_K
+        // q6_K repacked by dovata (`dovata::repack`): q6_K's blocks, rows padded
+        // to 16 bytes, so a row's bytes come from `row_bytes`, not the block.
+        1014 => (256, 210),
+        // q4_K repacked: the same bytes a block, in another order.
+        1012 => (256, 144),
         _ => return None,
     })
+}
+
+/// Purpose: This function gives the bytes of a row of `k` values of a layout whose rows
+/// are not a whole number of its blocks, or `None` for a type whose are.
+pub fn row_bytes(t: i64, k: i64) -> Option<i64> {
+    (t == i64::from(dovata::repack::Q6_K_R))
+        .then(|| dovata::repack::q6k_r_row_bytes(k as u64) as i64)
 }
 
 /// Purpose: This struct holds one tensor as a kernel sees it.
@@ -509,6 +566,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         .map(|d| d.join("model"))
         .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
         .ok_or_else(|| fail(format!("{} is not a path a program can carry", clients.display())))?;
+    let lock_dir = clients
+        .parent()
+        .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
+        .unwrap_or_default();
     let clients = clients
         .to_str()
         .filter(|t| !t.contains('\0'))
@@ -529,7 +590,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         let nb = match &e.role {
             Role::View { nb, .. } => nb.map(|x| x as i64),
             _ => {
-                let row = ne[0] / blk * bytes;
+                let row = row_bytes(ty, ne[0]).unwrap_or(ne[0] / blk * bytes);
                 [bytes, row, row * ne[1], row * ne[1] * ne[2]]
             }
         };
@@ -577,6 +638,15 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         Some((sp.cells as i64, i64::from(sp.region), sp.offset as i64 + within))
     };
     let mut ops = Vec::new();
+    // Each record's op, sources and destination, by name, for fuse_norms.
+    let mut named: Vec<(&str, Vec<&str>, &str)> = Vec::new();
+    // The picks each counted layer's mul_mat_ids read, in layer order, and
+    // the experts a layer has.
+    let mut picked: Vec<&str> = Vec::new();
+    let mut n_expert = 0i64;
+    // Each offloaded expert tensor's place in expert_tensors, by its name.
+    let mut tables: HashMap<String, usize> = HashMap::new();
+    let mut expert_tensors: Vec<ExpertTensor> = Vec::new();
     // Every rope's head width, heads, packed floats, dimensions and mode.
     let mut ropes: Vec<(i64, i64, [i64; 4], i64, i64)> = Vec::new();
     for op in &step.ops {
@@ -737,6 +807,38 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     ints[2] = o;
                 }
             }
+            // A layer's first mul_mat_id counts its picks, into the layer's
+            // row of the table: int 0 is that row's first count, plus one.
+            "mul_mat_id" if gpu == Gpu::Nvidia => {
+                let ids = inputs.get(2).copied().unwrap_or("");
+                let experts = rec[1 + 4];
+                if !picked.contains(&ids) && (n_expert == 0 || n_expert == experts) {
+                    n_expert = experts;
+                    ints[0] = 1 + picked.len() as i64 * experts;
+                    picked.push(ids);
+                }
+                // Experts kept in slots by use: found through a table.
+                let w = inputs.first().copied().unwrap_or("");
+                if let Some(e) = entries.get(w)
+                    && let Some(x) = &e.experts
+                {
+                    let row = picked.iter().position(|p| *p == ids).map_or(-1, |r| r as i64);
+                    let at = *tables.entry(w.to_string()).or_insert_with(|| {
+                        let table = expert_tensors.last().map_or(0, |t| t.table + t.n);
+                        expert_tensors.push(ExpertTensor {
+                            host: Addr { region: i64::from(e.region), offset: e.offset as i64 },
+                            stride: x.stride as i64,
+                            n: x.order.len() as i64,
+                            slots: i64::from(x.resident),
+                            order: x.order.iter().map(|id| i64::from(*id)).collect(),
+                            table,
+                            row,
+                        });
+                        expert_tensors.len() - 1
+                    });
+                    ints[1] = expert_tensors[at].table + 1;
+                }
+            }
             // How a step of one token works the matmul on NVIDIA: the rows a
             // group of warps reads at once and the warps of a group.
             "mul_mat" if gpu == Gpu::Nvidia => {
@@ -764,7 +866,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         rec[65..73].copy_from_slice(&ints);
         rec[73] = rule;
-        rec[74] = width;
+        rec[74] =
+            if kind == "rms_norm" && gpu == Gpu::Nvidia { norm_threads(rec[1 + 2]) } else { width };
         if kind == "rope" {
             // The attention factor scales a key once, as it is cached; turning a
             // cached key does not scale it again.
@@ -781,7 +884,20 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             ));
         }
         ops.push(rec);
+        named.push((kind, inputs.clone(), output));
     }
+    if gpu == Gpu::Nvidia {
+        // How many ops read each tensor, views among them.
+        let mut readers: HashMap<&str, usize> = HashMap::new();
+        for op in &step.ops {
+            for i in &op.inputs {
+                *readers.entry(i.as_str()).or_default() += 1;
+            }
+        }
+        ops = fuse_norms(ops, &named, &readers);
+    }
+    let expert_tensors = tie_rows(expert_tensors);
+    mark_stages(&mut ops, &expert_tensors);
     let mut shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
     let spill_addr =
         |name: &str| spill_of(name).map(|(c, r, o)| (c, Addr { region: r, offset: o }));
@@ -903,6 +1019,14 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         shift,
         spill,
         rot,
+        expert_picks: (picked.len() as i64, n_expert),
+        expert_tensors,
+        instances: plan
+            .instances
+            .iter()
+            .map(|i| i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect())
+            .collect(),
+        lock_dir,
     })
 }
 
@@ -911,6 +1035,172 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
 /// `bench_mul_mat_layouts` in `codegen/infer/nvidia/tests.rs`.
 const MV_WARPS_WANTED: i64 = 1024;
 const MV_WARPS_FLOOR: i64 = 512;
+
+/// Purpose: This function marks, among the `mul_mat_id`s over offloaded expert tensors,
+/// each layer's first and last: int 2 of the first and int 3 of the last are the layer's
+/// row plus one. A step of more than one token copies a layer's experts not in its slots
+/// into a staging buffer before the first, and may reuse the buffer after the last.
+fn mark_stages(ops: &mut [[i64; OP_WORDS]], tensors: &[ExpertTensor]) {
+    let row_of = |rec: &[i64; OP_WORDS]| -> Option<i64> {
+        if rec[0] != 16 || rec[65 + 1] <= 0 {
+            return None;
+        }
+        let table = rec[65 + 1] - 1;
+        tensors.iter().find(|t| t.table == table).map(|t| t.row).filter(|r| *r >= 0)
+    };
+    let mut first: HashMap<i64, usize> = HashMap::new();
+    let mut last: HashMap<i64, usize> = HashMap::new();
+    for (i, rec) in ops.iter().enumerate() {
+        if let Some(r) = row_of(rec) {
+            first.entry(r).or_insert(i);
+            last.insert(r, i);
+        }
+    }
+    for (r, i) in first {
+        ops[i][65 + 2] = r + 1;
+    }
+    for (r, i) in last {
+        ops[i][65 + 3] = r + 1;
+    }
+}
+
+/// Purpose: This function gives the bytes of one layer's experts not in its slots, the
+/// most any layer has, each expert of each tensor on 64 KB: the size of each of the two
+/// buffers a step of more than one token stages them in.
+pub fn stage_bytes(tensors: &[ExpertTensor]) -> i64 {
+    let mut by_row: HashMap<i64, i64> = HashMap::new();
+    for t in tensors.iter().filter(|t| t.row >= 0) {
+        *by_row.entry(t.row).or_default() += (t.n - t.slots) * align_to(t.stride, STAGE_ALIGN);
+    }
+    by_row.values().copied().max().unwrap_or(0)
+}
+
+/// The alignment of each expert in a staging buffer: 64 KB, so a copy into it starts on
+/// a GPU large page.
+pub const STAGE_ALIGN: i64 = 65536;
+
+/// Purpose: This function rounds `v` up to a multiple of `a`.
+pub fn align_to(v: i64, a: i64) -> i64 {
+    (v + a - 1) / a * a
+}
+
+/// Purpose: This function keeps a layer's offloaded expert tensors moving together: the
+/// program moves an expert of a layer into a slot in every tensor of the layer at once,
+/// so a layer's tensors must agree on their experts, slots and starting order. A tensor
+/// that does not, or whose layer counts no picks, keeps its slots as they start.
+fn tie_rows(mut tensors: Vec<ExpertTensor>) -> Vec<ExpertTensor> {
+    let first: Vec<Option<(i64, i64, Vec<i64>)>> = tensors
+        .iter()
+        .map(|t| tensors.iter().find(|u| u.row == t.row).map(|u| (u.n, u.slots, u.order.clone())))
+        .collect();
+    for (t, f) in tensors.iter_mut().zip(first) {
+        if t.row < 0 || f != Some((t.n, t.slots, t.order.clone())) {
+            t.row = -1;
+        }
+    }
+    tensors
+}
+
+/// Purpose: This function gives the threads of a norm's block on NVIDIA,
+/// for rows of `n` values: about four values a thread, a whole number of
+/// warps, at most [`NORM_MAX_THREADS`].
+pub fn norm_threads(n: i64) -> i64 {
+    let warps = (n + 127) / 128;
+    (warps * 32).clamp(32, NORM_MAX_THREADS)
+}
+
+/// The most threads a norm's block has on NVIDIA. The kernel's shared memory
+/// holds a sum for each of its warps, so it is the same number.
+pub const NORM_MAX_THREADS: i64 = 1024;
+
+/// Purpose: This function folds into each norm, on NVIDIA, the ops next to it
+/// that only feed it or only use it, so a step launches fewer kernels:
+/// - an `add` just before it, whose sum it normalizes: the norm adds the two
+///   itself, its src0 and src2, and writes the sum, which later ops read, as
+///   its src3;
+/// - a `mul` just after it by a weight of one row, its only reader: the norm
+///   multiplies by the weight, its src1, and writes the `mul`'s destination.
+///
+/// A transformer runs each of its norms so, `add`, `rms_norm`, `mul`, and
+/// both folds drop three launches to one.
+///
+/// Inputs:
+/// - `ops`: the records, in run order.
+/// - `named`: each record's op, sources and destination, by name.
+/// - `readers`: how many of the step's ops read each tensor.
+///
+/// Outputs: the records with the folded ones gone.
+fn fuse_norms(
+    ops: Vec<[i64; OP_WORDS]>,
+    named: &[(&str, Vec<&str>, &str)],
+    readers: &HashMap<&str, usize>,
+) -> Vec<[i64; OP_WORDS]> {
+    let slot = |rec: &[i64; OP_WORDS], s: usize| -> [i64; 12] {
+        let b = 1 + s * 12;
+        rec[b..b + 12].try_into().expect("twelve words")
+    };
+    let put = |rec: &mut [i64; OP_WORDS], s: usize, words: [i64; 12]| {
+        let b = 1 + s * 12;
+        rec[b..b + 12].copy_from_slice(&words);
+    };
+    // ne, nb, type and token axis: the same tensor shape and layout.
+    let same_shape = |a: [i64; 12], b: [i64; 12]| a[2..12] == b[2..12];
+    let f32_row = |t: [i64; 12]| t[10] == 0 && t[6] == 4;
+    let mut out: Vec<[i64; OP_WORDS]> = Vec::with_capacity(ops.len());
+    // The record each of `out`'s came from, by its place in `ops`.
+    let mut from: Vec<usize> = Vec::with_capacity(ops.len());
+    let mut i = 0;
+    while i < ops.len() {
+        let (kind, inputs, output) = &named[i];
+        if *kind != "rms_norm" {
+            out.push(ops[i]);
+            from.push(i);
+            i += 1;
+            continue;
+        }
+        let mut rec = ops[i];
+        let x = slot(&rec, 0);
+        // The add just before, whose sum this norm reads, both its sources
+        // the sum's shape.
+        if let Some(&p) = from.last()
+            && p + 1 == i
+            && named[p].0 == "add"
+            && inputs.first() == Some(&named[p].2)
+        {
+            let add = ops[p];
+            let (a, b, sum) = (slot(&add, 0), slot(&add, 1), slot(&add, 4));
+            if a[2..6] == sum[2..6] && b[2..6] == sum[2..6] && same_shape(sum, x) {
+                out.pop();
+                from.pop();
+                put(&mut rec, 0, a);
+                put(&mut rec, 2, b);
+                put(&mut rec, 3, sum);
+            }
+        }
+        // The mul just after, by a weight of one row, the norm's only reader.
+        if let Some((nk, nin, _)) = named.get(i + 1)
+            && *nk == "mul"
+            && nin.first() == Some(output)
+            && readers.get(output) == Some(&1)
+        {
+            let mul = ops[i + 1];
+            let (w, dst) = (slot(&mul, 1), slot(&mul, 4));
+            let one_row = w[3..6] == [1, 1, 1] && w[2] == x[2];
+            if one_row && f32_row(w) && dst[2..6] == slot(&rec, 4)[2..6] {
+                put(&mut rec, 1, w);
+                put(&mut rec, 4, dst);
+                out.push(rec);
+                from.push(i);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(rec);
+        from.push(i);
+        i += 1;
+    }
+    out
+}
 
 /// Purpose: This function chooses how NVIDIA's `k_mul_mv` kernels work a
 /// `mul_mat` for one token of K values a row and M rows: the rows a group of

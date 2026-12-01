@@ -393,6 +393,10 @@ fn info_text(
     for g in &m.nvidia {
         s += &format!("  NVIDIA {:<4} {}, {}\n", g.index, g.name, size(g.memory_total_bytes));
     }
+    #[cfg(target_os = "linux")]
+    {
+        s += &format!("  pages       {}\n", dovata::host::huge::state().text());
+    }
     let target = m.target(false);
     s += &format!("  planner     {}\n", target_text(&target));
     s
