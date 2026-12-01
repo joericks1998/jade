@@ -666,3 +666,11 @@ fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
     // Two experts of each tensor not in slots, each on 64 KB.
     assert_eq!(super::stage_bytes(t), 2 * 2 * 65536);
 }
+
+#[test]
+fn a_repacked_q6k_row_takes_its_padded_bytes() {
+    assert_eq!(super::row_bytes(1014, 768), Some(640));
+    assert_eq!(super::row_bytes(1014, 5120), Some(4208));
+    assert_eq!(super::row_bytes(14, 768), None, "q6_K's rows are whole blocks");
+    assert_eq!(super::block(1014), Some((256, 210)));
+}

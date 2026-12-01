@@ -516,6 +516,25 @@ pub fn place_with(
             Target::Cuda { vram_bytes, ram_bytes } => (vram_bytes, ram_bytes),
             _ => unreachable!("only CUDA copies weights"),
         };
+        // q6_K weights are repacked to q6_K_r as they are copied in, which NVIDIA's
+        // kernels read in a quarter of the loads (`crate::repack`); a weight a view reads
+        // keeps the file's layout, which the view's strides describe.
+        let viewed: std::collections::HashSet<&str> =
+            others.iter().filter_map(|t| if let Role::View { of, .. } = &t.role { Some(of.as_str()) } else { None }).collect();
+        let repacks = |t: &crate::load::TensorRef<'_>| {
+            t.info.kind == crate::repack::Q6_K && !viewed.contains(t.info.name.as_str()) && t.info.dims.first().is_some_and(|k| k % 256 == 0)
+        };
+        let weights: Vec<(crate::load::TensorRef<'_>, u64)> = weights
+            .iter()
+            .map(|(t, b)| {
+                if repacks(t) {
+                    let rows: u64 = t.info.dims.iter().skip(1).product();
+                    (*t, rows * crate::repack::q6k_r_row_bytes(t.info.dims[0]))
+                } else {
+                    (*t, *b)
+                }
+            })
+            .collect();
         // A MoE expert tensor with experts offloaded is whole in host memory: the copy each
         // expert is read from, or brought into VRAM from. The program keeps `resident` of
         // its experts in VRAM slots of its own, which it fills and refills as their use
@@ -581,6 +600,11 @@ pub fn place_with(
                 at += b;
             }
             regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align });
+        }
+        for e in entries.iter_mut().filter(|e| e.role == Role::Weight) {
+            if weights.iter().any(|(t, _)| t.info.name == e.tensor && repacks(t)) {
+                e.ggml_type = crate::repack::Q6_K_R;
+            }
         }
         let mut offloaded = 0u64;
         for (t, _, order, resident, stride) in splits {
@@ -1018,6 +1042,9 @@ pub struct Piece<'a> {
     /// The part file they come from, and where in it.
     pub part: u16,
     pub file_offset: u64,
+    /// When the file's bytes are q6_K rows of this many values that go in as
+    /// `crate::repack`'s q6_K_r: the load repacks them, a row at a time.
+    pub repack_k: Option<u64>,
 }
 
 impl Plan {
@@ -1032,7 +1059,8 @@ impl Plan {
         let mut out = Vec::new();
         for e in self.entries.iter().filter(|e| e.role == Role::Weight) {
             let Source::File { part, file_offset } = e.source else { continue };
-            out.push(Piece { tensor: &e.tensor, region: e.region, offset: e.offset, bytes: e.bytes, part, file_offset });
+            let repack_k = (e.ggml_type == crate::repack::Q6_K_R).then(|| e.dims.first().copied().unwrap_or(0));
+            out.push(Piece { tensor: &e.tensor, region: e.region, offset: e.offset, bytes: e.bytes, part, file_offset, repack_k });
         }
         out
     }
@@ -1553,6 +1581,37 @@ mod tests {
         assert!(p.entries.iter().all(|e| e.experts.is_none()));
         let p = place_with(&m, &others(), &Target::cuda(1 << 30, 0), Some(&experts)).unwrap();
         assert!(p.entries.iter().all(|e| e.experts.is_none()));
+    }
+
+    #[test]
+    fn on_cuda_q6k_weights_are_repacked_and_elsewhere_kept()
+    {
+        // One q6_K weight of 512 values a row by 3 rows, and one f32.
+        let tensors: [(&str, u32, Vec<u64>); 2] = [("w.q6", 14, vec![512, 3]), ("w.f32", 0, vec![8])];
+        let mut b = header_with("llama", None, &[]);
+        b[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let mut at = 0u64;
+        for (name, kind, dims) in &tensors {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b.extend_from_slice(&kind.to_le_bytes());
+            b.extend_from_slice(&at.to_le_bytes());
+            at += 4096;
+        }
+        let m = Model::from_headers(&[("m.gguf".into(), b)]).unwrap();
+        let p = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
+        let e = p.entry("w.q6").unwrap();
+        assert_eq!(e.ggml_type, crate::repack::Q6_K_R);
+        assert_eq!(e.bytes, 3 * crate::repack::q6k_r_row_bytes(512), "three padded rows");
+        let piece = p.weight_pieces().into_iter().find(|q| q.tensor == "w.q6").unwrap();
+        assert_eq!(piece.repack_k, Some(512));
+        assert_eq!(p.entry("w.f32").unwrap().ggml_type, 0);
+        let apple = place(&m, &others(), &Target::apple(1 << 30, 1 << 30)).unwrap();
+        assert_eq!(apple.entry("w.q6").unwrap().ggml_type, 14, "a mapped file keeps its layout");
     }
 
     #[test]

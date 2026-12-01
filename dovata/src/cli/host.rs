@@ -362,6 +362,29 @@ pub(crate) fn check(
             kinds.push(k);
         }
         let len = usize::try_from(e.bytes).map_err(|_| Fail::Run(format!("{} is too large for this machine", e.tensor)))?;
+        // q6_K rows dovata repacked as it loaded them: each compared with its file row
+        // repacked the same way.
+        if let Some(k) = e.repack_k {
+            let (src_row, dst_row) = ((k / 256 * 210) as usize, dovata::repack::q6k_r_row_bytes(k) as usize);
+            let mut src = vec![0u8; src_row];
+            let mut want_row = vec![0u8; dst_row];
+            for r in 0..len / dst_row {
+                file.read_exact_at(&mut src, file_offset + (r * src_row) as u64)
+                    .map_err(|err| Fail::Run(format!("{}: {err}", held.files[usize::from(part)].path.display())))?;
+                dovata::repack::q6k_to_r(&src, k as usize, &mut want_row);
+                let at = usize::try_from(e.offset).ok().and_then(|o| o.checked_add(r * dst_row));
+                let got = at.and_then(|at| region.read(at, dst_row)).ok_or_else(|| Fail::Run(format!("{} cannot be read back from dovata's memory", e.tensor)))?;
+                if let Some(i) = got.iter().zip(&want_row).position(|(a, b)| a != b) {
+                    return Err(Fail::Run(format!("{} differs from its file, repacked, at byte {} of row {r}", e.tensor, i)));
+                }
+            }
+            if !matches!(last, Some(t) if t == e.tensor) {
+                tensors += 1;
+            }
+            last = Some(e.tensor);
+            bytes += e.bytes;
+            continue;
+        }
         let mut done = 0;
         while done < len {
             let n = (len - done).min(CHECK_CHUNK);

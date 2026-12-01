@@ -1144,6 +1144,19 @@ impl Held {
         for e in weights {
             let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
+            if let Some(k) = e.repack_k {
+                if e.offset + e.bytes > map.len() as u64 {
+                    return Err(format!("{} runs past the end of its region", e.tensor));
+                }
+                read += repacked(p, e, k, cancelled, progress, |off, bytes| {
+                    // SAFETY: inside the mapping, checked above, which is read-write and
+                    // stays mapped while `self` lives, and only this thread writes it.
+                    let to = unsafe { std::slice::from_raw_parts_mut(map.as_ptr().as_ptr().add((e.offset + off) as usize), bytes.len()) };
+                    to.copy_from_slice(bytes);
+                    Ok(())
+                })?;
+                continue;
+            }
             let end = e.offset.checked_add(e.bytes).filter(|end| *end <= map.len() as u64).ok_or_else(|| format!("{} runs past the end of its region", e.tensor))?;
             let mut at = e.offset;
             while at < end {
@@ -1197,6 +1210,14 @@ impl Held {
             }
             let (part, file_offset) = (e.part, e.file_offset);
             let p = self.parts.get(usize::from(part)).ok_or_else(|| format!("{} is in part {}, and the model has {}", e.tensor, part + 1, self.parts.len()))?;
+            if let Some(k) = e.repack_k {
+                flush(mem, &mut stage, start, &mut used, &mut copied, progress)?;
+                copied += repacked(p, e, k, cancelled, progress, |off, bytes| {
+                    stage.bytes()[..bytes.len()].copy_from_slice(bytes);
+                    mem.write(e.offset + off, &stage.bytes()[..bytes.len()])
+                })?;
+                continue;
+            }
             let read = |to: &mut [u8], at: u64| p.file.read_exact_at(to, at).map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor));
             let bytes = usize::try_from(e.bytes).map_err(|_| format!("{} is too large for this machine", e.tensor))?;
             if bytes > STAGE_BYTES {
@@ -1270,6 +1291,52 @@ fn vram_gpu(
 /// - `progress`: called with the bytes copied.
 ///
 /// Outputs: `Ok(())`, or the driver's error.
+/// Purpose: This function reads a piece of q6_K rows from its file and repacks them into
+/// `crate::repack`'s q6_K_r, a batch of rows at a time, handing each batch to `put` with
+/// where it goes in the piece.
+///
+/// Inputs:
+/// - `p`: the part file.
+/// - `e`: the piece: its bytes are q6_K_r rows of `k` values.
+/// - `cancelled`, `progress`: as the loads take them.
+/// - `put`: writes a batch at a byte offset into the piece.
+///
+/// Outputs: the bytes written, or a message saying what failed.
+fn repacked(
+    p: &Part,
+    e: &Piece<'_>,
+    k: u64,
+    cancelled: &AtomicBool,
+    progress: &mut impl FnMut(u64),
+    mut put: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<u64, String>
+{
+    let (src_row, dst_row) = (k / 256 * 210, crate::repack::q6k_r_row_bytes(k));
+    let rows = e.bytes / dst_row;
+    let batch = ((STAGE_BYTES as u64) / dst_row).max(1);
+    let mut src = vec![0u8; (batch * src_row) as usize];
+    let mut dst = vec![0u8; (batch * dst_row) as usize];
+    let mut r0 = 0u64;
+    while r0 < rows {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("the model was removed while it loaded".into());
+        }
+        let n = batch.min(rows - r0);
+        let (s, d) = ((n * src_row) as usize, (n * dst_row) as usize);
+        p.file
+            .read_exact_at(&mut src[..s], e.file_offset + r0 * src_row)
+            .map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor))?;
+        for r in 0..n as usize {
+            let (sr, dr) = (src_row as usize, dst_row as usize);
+            crate::repack::q6k_to_r(&src[r * sr..(r + 1) * sr], k as usize, &mut dst[r * dr..(r + 1) * dr]);
+        }
+        put(r0 * dst_row, &dst[..d])?;
+        progress(d as u64);
+        r0 += n;
+    }
+    Ok(rows * dst_row)
+}
+
 fn flush(
     mem: &Vram,
     stage: &mut cuda::Pinned,

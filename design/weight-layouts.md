@@ -145,12 +145,40 @@ GB/s, before and after.
 
 ## Order
 
-1. q6_K first, the worst: its layout and its two kernels, measured against today's at
+1. q6_K first, the worst (built, above): its layout and its two kernels, measured against today's at
    Qwen3-30B-A3B's and Qwen3-14B's shapes, from VRAM and from RAM.
 2. q4_K and q5_K, then q8_0 and q4_0.
 3. The PTX cleanup with each.
 4. Huge pages for host regions (built).
 5. Every model measured end to end against the numbers above.
+
+## q6_K, built (2026-12-01)
+
+`dovata::repack` defines `q6_K_r`: each row's low nibbles, high bits, scales and factors
+in parts of their own, every 32 values' share at a fixed place, rows on 16 bytes (padding
+0 to 1.6%). 32 values take 4 loads, 16, 8, 2 and 2 bytes, rather than 35. The prompt
+kernels' tiles are staged: every 256 values of K a block's threads copy the tile's raw
+rows into shared memory together, each part as whole runs, and each row's thread decodes
+from there. On CUDA dovata repacks every q6_K weight as it loads it (a weight a view reads
+keeps the file's layout), the plan names it, type 1014, and `dovata check` compares with
+the file repacked.
+
+Kernels against q6_K (`bench_q6k_layouts`): one token 1.2 to 1.6x, to 851 GB/s of 936; a
+512-token prompt on the tensor cores 3.4x; Qwen3-30B-A3B's down experts over a prompt from
+RAM 10.6x, for one token from RAM 1.6x.
+
+End to end, replies unchanged:
+
+| | before | q6_K_r |
+|---|---|---|
+| Qwen3-14B, reply at 720 cells | 19.0 ms a token | 17.8 |
+| Qwen3-14B, reply at 7,920 cells | 21.7 | 20.4 |
+| Qwen3-14B, prompt of 7,920 tokens | 11.8 s | 9.9 s |
+| Qwen3-30B-A3B, half offloaded, reply at 720 cells | 15.9 | 15.6 |
+| Qwen3-30B-A3B, half offloaded, prompt of 7,920 tokens | 20.4 s | 18.5 s |
+
+The expert prompt kernel from VRAM gains only 1.1x: it multiplies its tile with plain FMAs
+where the dense one uses the tensor cores, and that is what bounds it now.
 
 ## Questions for Joe
 

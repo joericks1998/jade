@@ -316,8 +316,18 @@ pub fn block(t: i64) -> Option<(i64, i64)> {
         12 => (256, 144), // q4_K
         13 => (256, 176), // q5_K
         14 => (256, 210), // q6_K
+        // q6_K repacked by dovata (`dovata::repack`): q6_K's blocks, rows padded
+        // to 16 bytes, so a row's bytes come from `row_bytes`, not the block.
+        1014 => (256, 210),
         _ => return None,
     })
+}
+
+/// Purpose: This function gives the bytes of a row of `k` values of a layout whose rows
+/// are not a whole number of its blocks, or `None` for a type whose are.
+pub fn row_bytes(t: i64, k: i64) -> Option<i64> {
+    (t == i64::from(dovata::repack::Q6_K_R))
+        .then(|| dovata::repack::q6k_r_row_bytes(k as u64) as i64)
 }
 
 /// Purpose: This struct holds one tensor as a kernel sees it.
@@ -567,7 +577,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         let nb = match &e.role {
             Role::View { nb, .. } => nb.map(|x| x as i64),
             _ => {
-                let row = ne[0] / blk * bytes;
+                let row = row_bytes(ty, ne[0]).unwrap_or(ne[0] / blk * bytes);
                 [bytes, row, row * ne[1], row * ne[1] * ne[2]]
             }
         };
