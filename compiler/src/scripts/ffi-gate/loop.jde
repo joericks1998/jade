@@ -17,7 +17,7 @@ use gate
 let iters = 100000
 let from_env = env.get("JADE_FFI_LOOP_ITERS")
 if (from_env != nil) {
-    iters = from_env |> toInt
+    iters = toInt(from_env)
 }
 
 let word = "jade"
