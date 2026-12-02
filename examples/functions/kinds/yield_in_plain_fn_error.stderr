@@ -1,0 +1,1 @@
+examples/functions/kinds/yield_in_plain_fn_error.jde: [2:1] 'numbers' yields, so it is a pipe function: declare it `pipe fn numbers(...)`

@@ -1,0 +1,1 @@
+examples/functions/kinds/positional_decorator_error.jde: parse error: [5:8] a decorator's own arguments are keyword arguments, since the value it decorates is its one positional argument: write `@fence(name = ...)`

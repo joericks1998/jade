@@ -1,0 +1,1 @@
+examples/streams/yield_toplevel_error.jde: parse error: [7:1] 'yield' outside a function — it appends to the stream a function produces, so there must be one

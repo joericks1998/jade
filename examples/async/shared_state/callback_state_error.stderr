@@ -1,0 +1,3 @@
+examples/async/shared_state/callback_state_error.jde: [14:5] async function 'run' calls `record`, which writes a global
+  tasks run concurrently on a shared heap, so this is a data race
+  help: pass the value in as a parameter and return the result instead

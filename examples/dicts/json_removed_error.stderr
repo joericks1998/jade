@@ -1,0 +1,1 @@
+examples/dicts/json_removed_error.jde: [3:1] std::json was removed in 2.0.7; read JSON text into a dict with toDict(text), and write a dict as JSON with toString(d)

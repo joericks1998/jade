@@ -1,0 +1,1 @@
+examples/classes/visibility/constructor_required_error.jde: [13:9] type error: Account's private field 'balance' has no default, so a literal outside the class cannot build it; give Account a constructor, `fn new(…)`, to build it from inside the class

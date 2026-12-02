@@ -1,0 +1,1 @@
+examples/control_flow/conditions/bare_while_error.jde: parse error: [9:7] syntax error: a while condition goes in parentheses: write 'while (running) {', or run 'jade fmt' to add them

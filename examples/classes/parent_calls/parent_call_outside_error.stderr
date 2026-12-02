@@ -1,0 +1,1 @@
+examples/classes/parent_calls/parent_call_outside_error.jde: [13:7] type error: Animal::speak(…) calls Animal's version of a method on the same object, so it works only inside a method of Animal or of a class that inherits from it

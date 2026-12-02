@@ -1,0 +1,1 @@
+examples/promptkit/model_not_literal_error.jde: [5:12] type error: promptkit.model takes the model's name as a literal, as dovata knows it: promptkit.model("qwen3-14b")

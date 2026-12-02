@@ -1,0 +1,1 @@
+examples/pipe/deref_type_check_error.jde: [9:7] type error: int() needs an int, got str; convert one with toInt()

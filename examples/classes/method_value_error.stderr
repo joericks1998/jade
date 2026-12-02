@@ -1,0 +1,1 @@
+examples/classes/method_value_error.jde: [20:12] type error: a method is called, not passed: write `x.bump(…)` where it is needed, or pass `x` to the function that calls it

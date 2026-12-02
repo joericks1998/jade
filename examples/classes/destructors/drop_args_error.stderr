@@ -1,0 +1,1 @@
+examples/classes/destructors/drop_args_error.jde: [7:1] type error: Resource's destructor `drop` takes no arguments and is not async; the language calls it when the last reference goes

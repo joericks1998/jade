@@ -1,0 +1,1 @@
+examples/control_flow/conditions/partial_parens_error.jde: parse error: [11:4] syntax error: an if condition goes in parentheses: write 'if (x > 0) {', or run 'jade fmt' to add them

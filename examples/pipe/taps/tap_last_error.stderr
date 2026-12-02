@@ -1,0 +1,1 @@
+examples/pipe/taps/tap_last_error.jde: [3:12] a tap passes each piece on, so something has to follow it: a stage, or `print`

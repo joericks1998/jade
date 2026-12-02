@@ -1,0 +1,1 @@
+examples/classes/outside_methods/undeclared_method_error.jde: [14:1] type error: fn Rect::area defines a method class Rect does not declare; add `fn area(…)` to the class body

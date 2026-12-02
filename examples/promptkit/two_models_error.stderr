@@ -1,0 +1,1 @@
+examples/promptkit/two_models_error.jde: [13:9] type error: '+' joins a prompt for qwen3-0.6b and one for smollm2-360m; a prompt goes to one model

@@ -1,0 +1,1 @@
+examples/dicts/dot_access_error.jde: [4:7] type error: a dict has no fields; read it with ["code"], or use a class for named fields

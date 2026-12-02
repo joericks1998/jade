@@ -1,0 +1,1 @@
+examples/classes/inherit_field_clash_error.jde: [11:1] field 'name' comes from both 'Animal' and 'Dog'; a field name may appear once across a class and everything it inherits

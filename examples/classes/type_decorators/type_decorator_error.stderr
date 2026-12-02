@@ -1,0 +1,1 @@
+examples/classes/type_decorators/type_decorator_error.jde: [10:1] type error: int() needs an int, got str; convert one with toInt()

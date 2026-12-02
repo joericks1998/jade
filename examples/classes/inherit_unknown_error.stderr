@@ -1,0 +1,1 @@
+examples/classes/inherit_unknown_error.jde: [3:1] class 'Dog' inherits 'Animal', which is not a class in scope

@@ -647,7 +647,9 @@ fn enter_fill(filling: &mut Vec<String>, class: &str, field: &str, span: Span) -
 /// opaque imports. With `opaque_imports` set, an imported class is deliberately
 /// absent from `struct_defs`, so the name is left for the merge to resolve.
 fn resolve_inheritance(ctx: &mut Names) -> Result<()> {
-    let names: Vec<String> = ctx.struct_parents.keys().cloned().collect();
+    // Sorted, so a cycle is reported from the same class every build.
+    let mut names: Vec<String> = ctx.struct_parents.keys().cloned().collect();
+    names.sort();
     let mut resolved: HashMap<String, Vec<StructFieldDef>> = HashMap::new();
     let mut ancestors: HashMap<String, Vec<String>> = HashMap::new();
     for name in &names {

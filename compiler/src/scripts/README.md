@@ -17,13 +17,14 @@ v2 removed the VM, which leaves nothing to diff against. So before the VM went, 
 - *`golden.sh`* builds every example, runs the binary, and compares its output and exit status to the `<name>.expected` and optional `<name>.expected-exit` beside it. An example with no `.expected` file fails rather than passes. It takes an optional path to a `jade` binary, and keeps a skip list: the examples that reach the real network or a Docker socket, `http/basic`, `uhttp/basic` and `uhttp/stream`, the `*_error.jde` fixtures that `jade check` covers, and the examples that dereference a prompt, whose recorded output came from v1's mock provider; a prompt now runs a real model, which `src/infer/tests.rs` checks against llama.cpp. Read the header before assuming an example is covered. Until 2.0.8 it skipped every example under `http/` and `uhttp/`; `http/local` and `uhttp/local` now drive the same request path against a stand-in for curl the fixture writes itself, so they run. The examples under `examples/ffi/rust_*` call Rust packages, so building them runs cargo.
 
   Until 2.0.5 it also built two C fixtures, a stand-in Jade-ABI package handing out handles and a C library passing structs through a generated shim. Both went with the C path; the Rust packages in `examples/ffi/` cover what crosses now, and they need no step of their own.
+- *`errors.sh`* runs `jade check` on every `*_error.jde` fixture and compares its output with the `<name>.stderr` beside it. A fixture that is accepted, that panics the compiler, or that has no `.stderr` fails. Until 2.0.24 CI asserted only that these fixtures exited non-zero, which a panic or an unrelated error also does. The output is normalized first, so the files hold on any machine: the repository root comes off absolute paths, cargo's first-build note is dropped, and a failed Rust build keeps only rustc's `error` headings, since the rest of a rustc diagnostic changes with the stable toolchain. `--bless`, or `JADE_BLESS=1`, rewrites the files; read the diff before committing it. A short list in the script holds the fixtures whose message changes from run to run to a fragment of it instead; each entry is a compiler bug to fix, not a convention.
 - *`ffi-gate.sh`* and *`ffi-gate/`* are the FFI gate, described below. [`ffi-gate/README.md`](ffi-gate/README.md) says what each of its files is.
 
 ## Who uses it
 
-*Used by:* `.github/workflows/ci.yml` runs `golden.sh` and `ffi-gate.sh` as required steps on every pull request. Run them locally before opening one.
+*Used by:* `.github/workflows/ci.yml` runs `golden.sh`, `errors.sh` and `ffi-gate.sh` as required steps on every pull request. Run them locally before opening one.
 
-*Depends on:* a built `jade` binary, defaulting to `./target/debug/jade`, the fixtures and `.expected` files in `examples/`, and cargo, for the examples and the gate that use Rust packages. A missing cargo makes the FFI gate report a skip rather than a silent pass. Paths are relative to the current directory, so run the scripts from the repository root.
+*Depends on:* a built `jade` binary, defaulting to `./target/debug/jade`, the fixtures and `.expected` and `.stderr` files in `examples/`, and cargo, for the examples and the gate that use Rust packages. A missing cargo makes the FFI gate report a skip rather than a silent pass. Paths are relative to the current directory, so run the scripts from the repository root.
 
 ## Running them
 
@@ -31,6 +32,7 @@ v2 removed the VM, which leaves nothing to diff against. So before the VM went, 
 cargo build
 ./compiler/src/scripts/golden.sh                    # uses ./target/debug/jade
 ./compiler/src/scripts/golden.sh /path/to/jade      # or a specific binary
+./compiler/src/scripts/errors.sh                    # or --bless to rewrite the .stderr files
 ./compiler/src/scripts/ffi-gate.sh
 ```
 

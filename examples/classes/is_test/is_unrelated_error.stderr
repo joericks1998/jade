@@ -1,0 +1,1 @@
+examples/classes/is_test/is_unrelated_error.jde: [17:7] type error: a Dog can never be a Cat, since neither class inherits from the other

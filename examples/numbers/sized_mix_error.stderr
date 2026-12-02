@@ -1,0 +1,1 @@
+examples/numbers/sized_mix_error.jde: [10:7] type error: '+' needs two values of one type, and these are a short and an int; convert one side with toInt() or toShort()

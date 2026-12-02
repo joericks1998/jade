@@ -1,0 +1,1 @@
+examples/collections/self_reference_error.jde: [4:1] type error: a value cannot contain itself (the elements of an array); point back at it through a class field instead

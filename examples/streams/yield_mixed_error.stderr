@@ -1,0 +1,1 @@
+examples/streams/yield_mixed_error.jde: [4:5] type error: type mismatch in this function's yielded values: int and str do not mix

@@ -1,0 +1,1 @@
+examples/functions/return_paths_error.jde: [7:5] type error: type mismatch in this function's return values: str and int do not mix

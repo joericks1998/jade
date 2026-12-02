@@ -1,0 +1,4 @@
+examples/ffi/rust_build_failure/rust_build_error.jde: the project's Rust packages did not build:
+error[E0277]: `HashMap<String, i64>` cannot be returned to Jade
+error[E0277]: `HashMap<String, i64>` cannot be returned to Jade
+error: could not compile `badpkg` (lib) due to 2 previous errors

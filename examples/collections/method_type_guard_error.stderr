@@ -1,0 +1,1 @@
+examples/collections/method_type_guard_error.jde: [6:9] type error: str has no method 'keys'

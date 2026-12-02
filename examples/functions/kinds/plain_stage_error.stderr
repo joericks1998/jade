@@ -1,0 +1,1 @@
+examples/functions/kinds/plain_stage_error.jde: [5:6] type error: '|>' needs a pipe fn on its right, and 'double' is a plain fn: declare it `pipe fn double(src)` and read the stream with `for piece in src { ... yield ... }`

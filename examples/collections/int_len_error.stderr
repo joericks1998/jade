@@ -1,0 +1,1 @@
+examples/collections/int_len_error.jde: [3:7] type error: int has no method 'len'

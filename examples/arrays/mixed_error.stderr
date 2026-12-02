@@ -1,0 +1,1 @@
+examples/arrays/mixed_error.jde: [4:24] type error: type mismatch in the elements of an array: str and bool do not mix

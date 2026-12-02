@@ -1,0 +1,1 @@
+examples/promptkit/one_parameter_two_models_error.jde: [14:12] this dereference sends prompts for more than one model, through one function's parameter; a dereference goes to one model, so give each model's prompts a function of their own
