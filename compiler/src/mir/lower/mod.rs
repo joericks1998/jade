@@ -68,6 +68,9 @@ pub(super) struct Lowerer<'a> {
     /// thinking off, 2 with it on. `__infer.kit` reads it; any other prompt
     /// is 0.
     pub(super) kits: HashMap<(InstKey, usize), i64>,
+    /// The expressions whose value is a prompt, so assigning one to a
+    /// variable hands the variable's KV cache sequence on.
+    pub(super) prompts: std::collections::HashSet<(InstKey, usize)>,
     /// Each expression whose type is a promptkit model, by instance and node,
     /// with the model's name: `dovata::kv`'s `model =` routes by it.
     pub(super) model_args: HashMap<(InstKey, usize), String>,
@@ -253,6 +256,12 @@ impl<'a> Lowerer<'a> {
         for ((k, a), t) in &typed.slots {
             slots.entry(k.clone()).or_default().insert(*a, norm(t));
         }
+        let prompts = typed
+            .types
+            .iter()
+            .filter(|(_, t)| matches!(t, Ty::Prompt(_)))
+            .map(|(k, _)| k.clone())
+            .collect();
         let kits = typed
             .types
             .iter()
@@ -316,6 +325,7 @@ impl<'a> Lowerer<'a> {
             n_instances: typed.instances.len(),
             streams,
             kits,
+            prompts,
             model_args,
             packages: crate::builtins::all_packages()
                 .iter()
@@ -1314,6 +1324,20 @@ impl<'a, 'l> Fx<'a, 'l> {
             ast::Stmt::Let { name, value, span }
             | ast::Stmt::PromptDecl { name, body: value, span } => {
                 let (v, vt) = self.expr(value)?;
+                // A prompt's text is a string of its own, which owns the
+                // prompt's KV cache sequence (codegen/infer/owners.rs).
+                let v = if matches!(s, ast::Stmt::PromptDecl { .. }) {
+                    let t = self.temp(Ty::Str);
+                    let op = Op::Infer(InferFn::Own, None);
+                    let v = match v {
+                        Operand::Move(l) => Operand::Copy(Place::Local(l)),
+                        o => o,
+                    };
+                    self.emit(Stmt::Assign(Place::Local(t), Rvalue::Op(op, vec![v])));
+                    Operand::Move(t)
+                } else {
+                    v
+                };
                 let (place, pt) = if self.is_main && self.scopes.len() == 1 {
                     let (g, t) = self
                         .l
@@ -1333,6 +1357,17 @@ impl<'a, 'l> Fx<'a, 'l> {
                     Some(p) => p,
                     None => self.declare(name, addr(s), *span)?,
                 };
+                // A prompt variable keeps its KV cache sequence through every
+                // assignment: `p = p + reply` extends its conversation in place.
+                if self.l.prompts.contains(&(self.key.clone(), addr(value))) {
+                    let new = match &v {
+                        Operand::Move(l) => Operand::Copy(Place::Local(*l)),
+                        o => o.clone(),
+                    };
+                    let old = Operand::Copy(place);
+                    let op = Op::Infer(InferFn::Adopt, None);
+                    self.emit(Stmt::Eval(Rvalue::Op(op, vec![new, old])));
+                }
                 self.store(place, &pt, v, &vt, *span)
             }
             ast::Stmt::FnDef { decorators, span, .. }

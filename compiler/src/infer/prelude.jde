@@ -583,7 +583,9 @@ fn reply(text, kit) {
     ensure_model()
     let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
-    let seq = __infer.conversation()
+    // The sequence the prompt's text owns, so its conversation stays in its
+    // pages between replies (codegen/infer/owners.rs).
+    let seq = __infer.seq(text)
     let limit = max_tokens()
     let out = []
     while (len(out) < limit) {
@@ -602,7 +604,8 @@ fn reply(text, kit) {
         ids.push(next)
         out.push(next)
     }
-    // Its pages stay cached for the next prompt that starts the same way.
+    // A literal's sequence ends here, its pages cached for the next prompt
+    // that starts the same way; a prompt's lives until its text is freed.
     __infer.kv(14, 0, 0, seq)
     let r = decode(out)
     if (kit > 0 and len(out) < limit) {
@@ -619,7 +622,9 @@ pipe fn reply_pieces(text = "", kit = 0) {
     ensure_model()
     let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
-    let seq = __infer.conversation()
+    // The sequence the prompt's text owns, so its conversation stays in its
+    // pages between replies (codegen/infer/owners.rs).
+    let seq = __infer.seq(text)
     let limit = max_tokens()
     let made = 0
     let pending = []
@@ -659,8 +664,8 @@ pipe fn reply_pieces(text = "", kit = 0) {
             pending = []
         }
     }
-    // Its pages stay cached for the next prompt that starts the same way. A
-    // consumer that stops early leaves it live, until the model needs the slot.
+    // A literal's sequence ends here, as in `reply`. A consumer that stops
+    // early leaves it live, until the model needs the slot.
     __infer.kv(14, 0, 0, seq)
     if (kit > 0 and made < limit) {
         yield __infer.taint(__infer.data(13))

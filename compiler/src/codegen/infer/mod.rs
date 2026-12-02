@@ -39,6 +39,7 @@ mod map;
 mod metal;
 mod next;
 mod nvidia;
+mod owners;
 mod pages;
 mod scripted;
 mod tables;
@@ -125,13 +126,14 @@ impl<'ctx> Cx<'ctx> {
         // The model's plan is the program's.
         self.mark_program_dependent();
         let t = match m {
-            InferFn::Data | InferFn::Taint | InferFn::Text => Ty::Str,
+            InferFn::Data | InferFn::Taint | InferFn::Text | InferFn::Own => Ty::Str,
             InferFn::Config | InferFn::CharClass | InferFn::MaxTokens | InferFn::SetMaxTokens => {
                 Ty::Int
             }
             InferFn::Ready => Ty::Bool,
             InferFn::Map | InferFn::Setup => Ty::Nil,
-            InferFn::Next | InferFn::Conversation | InferFn::Kv => Ty::Int,
+            InferFn::Next | InferFn::Conversation | InferFn::Kv | InferFn::SeqOf => Ty::Int,
+            InferFn::Adopt => Ty::Nil,
         };
         // The reply's length is the one setting a program without a model has.
         let limit = self.infer_global("jade.infer.max_tokens", Slot::Word(0));
@@ -400,10 +402,9 @@ impl<'ctx> Cx<'ctx> {
                         f.if_(f.eq(op, f.i64(9)), |f| f.ret(pin_now));
                         // The program is done with the sequence: its pages stay
                         // cached for another to take until the pool needs them.
+                        // A sequence a string owns lives until the string does.
                         f.if_(f.eq(op, f.i64(14)), |f| {
-                            f.if_(f.ne(h, f.load_i64(cx.kv_pin())), |f| {
-                                cx.kv_set(f, slot, SeqWord::State, f.i64(pages::ENDED));
-                            });
+                            f.if_(f.not(cx.owned(f, h)), |f| cx.kv_end(f, h));
                             f.ret(f.i64(0));
                         });
                         f.ret(held);
@@ -416,6 +417,31 @@ impl<'ctx> Cx<'ctx> {
                     f.ret(r);
                 });
                 f.callv(fun, args)
+            }
+            InferFn::SeqOf => {
+                let (i64t, ptr) = (self.i64t().into(), self.ptrt().into());
+                let fun = self.infer_locked_fn("seq", Some(i64t), &[ptr], |f, ps| {
+                    let h = f.call_int(f.cx.seq_of_fn(), ps);
+                    f.ret(h);
+                });
+                f.callv(fun, args)
+            }
+            InferFn::Own => {
+                let s = args[0].into_pointer_value();
+                let out = f.var(s);
+                f.if_else(
+                    f.slt(f.load_i64(s), f.i64(0)),
+                    |f| {
+                        let copy = f.str_from_trust(f.str_data(s), f.str_len(s), f.str_trust(s));
+                        f.store(out, copy);
+                    },
+                    |f| f.retain(&Ty::Str, s.into()),
+                );
+                f.load_ptr(out).into()
+            }
+            InferFn::Adopt => {
+                self.infer_adopt(f, args);
+                f.i8(0).into()
             }
             InferFn::Conversation => {
                 // A new sequence for a conversation (see pages.rs).

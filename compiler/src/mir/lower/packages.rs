@@ -87,6 +87,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                     "setup" => (InferFn::Setup, Ty::Nil),
                     "next" => (InferFn::Next, Ty::Int),
                     "conversation" => (InferFn::Conversation, Ty::Int),
+                    "seq" => (InferFn::SeqOf, Ty::Int),
                     "kv" => (InferFn::Kv, Ty::Int),
                     other => {
                         return Err(internal(

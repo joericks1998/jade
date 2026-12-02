@@ -22,7 +22,8 @@
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::memory::layout::{
-    ARR_DATA, CHAR_TAINT, LEN, STR_ASCII, STR_COUNT_SHIFT, STR_DATA, STR_SCANNED, STR_TRUST,
+    ARR_DATA, CHAR_TAINT, LEN, STR_ASCII, STR_COUNT_SHIFT, STR_DATA, STR_OWNS_SEQ, STR_SCANNED,
+    STR_TRUST,
 };
 use crate::codegen::{Cx, F};
 
@@ -208,7 +209,8 @@ impl<'ctx> Cx<'ctx> {
             // ASCII when no byte has its top bit.
             let ascii = f.sge(f.load_i8(high), f.i8(0));
             let ascii = f.select_int(ascii, f.i64(STR_ASCII), f.i64(0));
-            let filled = f.or(f.and(word, f.i64(1)), f.or(f.i64(STR_SCANNED), ascii));
+            let kept = f.and(word, f.i64(1 | STR_OWNS_SEQ));
+            let filled = f.or(kept, f.or(f.i64(STR_SCANNED), ascii));
             let filled = f.or(filled, f.shl(f.load_i64(n), f.i64(STR_COUNT_SHIFT)));
             let immortal = f.eq(f.load_i64(s), f.i64(-1));
             f.if_(f.not(immortal), |f| f.store_i64_atomic(at, filled));
@@ -222,6 +224,7 @@ impl<'ctx> Cx<'ctx> {
         self.support("jade.str.charlen", Some(self.i64t().into()), &[self.ptrt().into()], |f| {
             let s = f.param_ptr(0);
             let meta = f.call_int(f.cx.str_meta_fn(), &[s.into()]);
+            let meta = f.and(meta, f.i64(!STR_OWNS_SEQ));
             f.ret(f.lshr(meta, f.i64(STR_COUNT_SHIFT)));
         })
     }

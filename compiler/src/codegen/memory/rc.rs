@@ -17,7 +17,7 @@ use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::libcache::shared::SharedFn;
 use crate::codegen::memory::layout::{
-    ARR_DATA, DICT_INDEX, DICT_KEYS, DICT_VALS, DROPPED, LEN, TYPE_ID,
+    ARR_DATA, DICT_INDEX, DICT_KEYS, DICT_VALS, DROPPED, LEN, STR_OWNS_SEQ, STR_TRUST, TYPE_ID,
 };
 use crate::codegen::{Cx, F};
 use crate::mir::{Ty, is_heap};
@@ -175,6 +175,17 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         let free = self.cx.libc("free");
         match t {
             Ty::Str | Ty::Bytes => {
+                // A string a prompt dereferenced ends its KV cache sequence,
+                // through the hook a program that runs a model installs.
+                let word = self.load_i64(self.at_c(p, STR_TRUST));
+                let owns = self.ne(self.and(word, self.i64(STR_OWNS_SEQ)), self.i64(0));
+                self.if_(owns, |f| {
+                    let hook = f.load_ptr(f.cx.prompt_hook());
+                    f.if_(f.not(f.is_null(hook)), |f| {
+                        let ty = f.cx.ctx.void_type().fn_type(&[f.cx.ptrt().into()], false);
+                        f.b.build_indirect_call(ty, hook, &[p.into()], "").expect("positioned");
+                    });
+                });
                 self.call(free, &[p.into()]);
             }
             Ty::Array(el) => {

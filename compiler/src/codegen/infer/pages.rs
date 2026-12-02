@@ -412,6 +412,17 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
+    /// Purpose: This function ends sequence `handle`, unless it holds the
+    /// pinned prefix: its pages stay cached for another to take until the
+    /// pool needs them.
+    pub(super) fn kv_end(&self, f: &F<'_, 'ctx>, handle: IntValue<'ctx>) {
+        let slot = f.call_int(self.kv_slot_of_fn(), &[handle.into()]);
+        let keep = f.or(f.slt(slot, f.i64(0)), f.eq(handle, f.load_i64(self.kv_pin())));
+        f.if_(f.not(keep), |f| {
+            f.store(self.kv_word(f, slot, STATE), f.i64(ENDED));
+        });
+    }
+
     /// Purpose: This function forgets what every sequence holds, when another
     /// program used the model's instance since this one last did: its pages
     /// stay its own, but their cells must be read again.
@@ -480,7 +491,6 @@ impl<'ctx> Cx<'ctx> {
 /// A sequence's words the operations read and write.
 #[derive(Clone, Copy)]
 pub(super) enum SeqWord {
-    State,
     Len,
     Pure,
     Pinned,
@@ -490,7 +500,6 @@ pub(super) enum SeqWord {
 impl SeqWord {
     fn at(self) -> i64 {
         match self {
-            SeqWord::State => STATE,
             SeqWord::Len => LEN,
             SeqWord::Pure => PURE,
             SeqWord::Pinned => PINNED,

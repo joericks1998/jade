@@ -140,6 +140,30 @@ sequences leave it. Both are explicit.
   255 tokens of the pinned prefix per new prompt. Copying that page on write
   would remove it.
 
+## As built: step 3, a prompt owns its sequence
+
+- A prompt is still its text at runtime, a string, so every string operation
+  works on it unchanged. The string object owns the sequence:
+  `codegen/infer/owners.rs` keeps a table per model, a string's address and its
+  sequence's handle, guarded by the model's lock. `__infer.seq(text)` gives the
+  prelude the sequence, a new one the first time.
+- The string carries `STR_OWNS_SEQ`, bit 62 of its trust word. Freeing it calls
+  `jade.prompt.hook`, which the program installs at startup, and the sequence
+  ends: its pages stay cached for another prompt until the pool needs them.
+- `prompt p = ...` gives `p` a string of its own (`__infer.own`), since a
+  literal is never freed and could not own one.
+- Assigning a prompt variable emits `__infer.adopt(new, old)`: the new string
+  takes the old one's sequence. `p = p + r` then continues the same sequence;
+  the reply's cells are already there.
+- A string dereferenced as it is, `?("...")`, gets a sequence for that reply,
+  ended with it.
+- The table only says where a conversation is likely cached. `next` keeps only
+  cells whose ids match, so a sequence given to the wrong string costs reading
+  again, never a wrong answer.
+- Measured on the RTX 3090 with qwen3-0.6b: asking a 700-token prompt again
+  after another reads only its reply, 30 tokens; a chat loop reads only each new
+  turn; text identical to the single cache.
+
 ## Layout
 
 ```

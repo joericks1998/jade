@@ -33,6 +33,19 @@ print(?p)        // error: prompt 'p' is used after it moved into q
 
 Reading a prompt doesn't move it: `?p` in any form, `p + "more"` (which makes a new prompt), an f-string, or a builtin such as `print(p)`. To keep both, build the second one from the first's text: `prompt q = p + ""`. Giving a moved name a new prompt, `p = prompt "..."`, makes it usable again.
 
+The cache is real: each prompt owns a sequence of KV cache pages, which hold its conversation between replies and are freed with it. Asking `?p` again reads only its reply, even after other prompts ran on the same model, and the usual chat loop extends the same pages in place, reading only the new turn:
+
+```jade
+prompt chat = "User: Name a fruit.\nAssistant:"
+while (true) {
+    let r = ?chat
+    print(r)
+    chat = chat + r + "\nUser: " + input("> ") + "\nAssistant:"
+}
+```
+
+Assigning a prompt variable keeps its pages, whatever the new text, and the model keeps only the cells whose tokens still match. A string dereferenced as it is, `?("...")`, has a sequence for that reply alone, which starts from whole pages another holds with the same tokens. See [dovata](dovata.md#what-a-prompt-reads-again-and-what-stays).
+
 The check follows control flow. A prompt moved on one branch of an `if` counts as moved after it, and one moved inside a loop is moved on the loop's next turn. A top-level prompt that a function reads can't move at all, since the function might run after the move.
 
 Only prompts move. Every other value keeps ordinary assignment: strings, arrays, dicts and objects are reference-counted, so `let b = a` never copies their memory.

@@ -607,6 +607,7 @@ impl<'a> Checker<'a> {
                     "setup" | "map" => (Vec::new(), Ty::Nil),
                     "next" => (vec![Ty::Array(Box::new(Ty::Int)), Ty::Int, Ty::Int], Ty::Int),
                     "conversation" => (Vec::new(), Ty::Int),
+                    "seq" => (vec![Ty::Str], Ty::Int),
                     "kv" => (vec![Ty::Int, Ty::Int, Ty::Int, Ty::Int], Ty::Int),
                     // A prompt's text, from a prompt or a string.
                     "text" => {

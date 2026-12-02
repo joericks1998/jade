@@ -1,20 +1,30 @@
-// Each prompt's conversation has a KV cache of its own, in pages from one
-// pool (design/dovata-paged-kv.md). A prompt asked again after another ran
-// starts from the pages its first asking left, so only its last few tokens
-// are read again; with one cache for the model, the other prompt would have
-// pushed it out and all of it would be read again.
+// Each prompt owns a KV cache sequence of its own, in pages from one pool
+// (design/dovata-paged-kv.md), which lives as long as the prompt's text.
 use dovata::kv
 
 prompt about_tea = "Tell me, in one short word, which leaf a cup of green tea is brewed from."
 prompt about_sea = "Tell me, in one short word, what colour the open sea looks on a clear day."
 
-print(?about_tea)
+let tea = ?about_tea
+print(tea)
 print(?about_sea)
 
+// Asked again after another prompt ran, the prompt's sequence still holds
+// it: only the reply is read, a token a step.
 let before = kv.tokens_read()
 print(?about_tea)
-let again = kv.tokens_read() - before
+print(kv.tokens_read() - before - len(tea))
 
-// The prompt is about 80 tokens; its whole pages were not read again.
-print(again < 40)
-print(again > 0)
+// Extending a prompt with its reply keeps its sequence, which holds the reply
+// already: only the new question is read.
+about_tea = about_tea + tea + " And which country grows the most?"
+let before_more = kv.tokens_read()
+let more = ?about_tea
+print(more)
+print(kv.tokens_read() - before_more - len(more) < 40)
+
+// A string that is not a prompt variable starts from whole pages another
+// sequence holds with the same tokens.
+let before_temp = kv.tokens_read()
+let temp = ?("Tell me, in one short word, which leaf a cup of green tea is brewed from. Please.")
+print(kv.tokens_read() - before_temp - len(temp) < 40)
