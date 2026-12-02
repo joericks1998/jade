@@ -1,0 +1,1 @@
+examples/llm/double_deref/double_deref_error.jde: parse error: [5:7] '?' applied to another '?': this sends the model's reply back to it as a new prompt; if that is what you mean, name the reply first: 'let r = ?p' then '?r'

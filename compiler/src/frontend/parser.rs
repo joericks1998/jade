@@ -2151,6 +2151,12 @@ impl Parser {
                         span: *fspan,
                     });
                 }
+                // `??p` would send the reply back as a new prompt, which nobody
+                // means by writing two marks; naming the reply says it. A `?`
+                // inside an operand, as `?(?a + ?b)`, is not this and stands.
+                if matches!(expr.kind, ExprKind::PromptDeref { .. }) {
+                    return Err(JadeError::DoubleDeref { span });
+                }
                 // A trailing `|> …` is left for `parse_pipe`, so `?p |> f`
                 // is a pipe over the reply like any other.
                 Ok(Expr::new(

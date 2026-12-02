@@ -1,0 +1,5 @@
+// `??p` would send the model's reply back to it as a new prompt. Two marks do
+// not say that, so it is refused; `let r = ?p` then `?r` does.
+
+prompt p = "Name a color."
+print(??p)

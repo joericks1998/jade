@@ -241,6 +241,10 @@ pub enum JadeError {
     /// bare prompts only; dereferencing a prompt held in a field uses a postfix form.
     PrefixDerefOnField { field: String, span: Span },
 
+    /// `??p`: a dereference of a dereference, which would send the model's
+    /// reply back to it as a new prompt.
+    DoubleDeref { span: Span },
+
     /// Dict lookup used a key that does not exist.
     KeyNotFound { key: String, span: Span },
 
@@ -563,6 +567,11 @@ impl std::fmt::Display for JadeError {
                 f,
                 "[{}:{}] prefix '?' cannot be applied to a field — write 'obj.(?{})' or 'obj~>{}' instead",
                 span.line, span.col, field, field
+            ),
+            JadeError::DoubleDeref { span } => write!(
+                f,
+                "[{}:{}] '?' applied to another '?': this sends the model's reply back to it as a new prompt; if that is what you mean, name the reply first: 'let r = ?p' then '?r'",
+                span.line, span.col
             ),
             JadeError::KeyNotFound { key, span } => {
                 write!(f, "[{}:{}] key '{}' not found in dict", span.line, span.col, key)

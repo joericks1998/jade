@@ -4,6 +4,17 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.24
+
+*A regression suite for the compiler.* Rejected-program fixtures are held to their diagnostics, prompt examples run in CI on a scripted model, every golden example runs under AddressSanitizer, `jade check` and the command line are fuzzed, the compiler is tested on macOS, and each pull request is timed against its merge base. The bugs these found are fixed.
+
+- *`??p` is a parse error.* It sent the model's reply back to it as a new prompt, which two marks do not say; `let r = ?p` then `?r` does. A `?` inside an operand, as `?(?a + " and " + ?b)`, stands, and no longer grows the rewritten program twofold per level.
+- *A plain function may return a pipe's output,* and `?` reads its call, or a name bound to it, as it reads a pipe function's. Its setup is done before it returns.
+- *`sh.signals` routes its signals before it returns.* As an `async pipe fn` it routed them when its task first ran, so a signal sent straight after could end the program.
+- *A file that imports itself,* directly or round a cycle, is the circular-import error rather than a compiler crash.
+- *The command line:* `jade new ""` is refused instead of scaffolding into the current directory; an unknown `--template` is an error instead of `basic`; `jade fmt --check` fails on a directory it cannot read; `jade build -o` names a bad output path before compiling; `jade cache clean --older-than` with a huge number no longer crashes.
+- *Two leaks* of the text in an error message, for a bad shift amount and for `toChar` refusing an int, are fixed.
+
 ## v2.0.23
 
 *A function says what it is for, all output goes through one `print`, and prompts can be written in the model's own chat format.* `decorator fn`, `pipe fn` and `async pipe fn` mark the functions that go after `@` and `|>`; a pipe compiles into one loop; `print` takes `end`, `to` and `flush`; and with dovata 3.4.0, `use dovata::promptkit` wraps prompts in the turns of the model's chat template.
