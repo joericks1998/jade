@@ -44,7 +44,32 @@ pub fn describe(
         .and_then(|t| t.info.dims.get(1).copied())
         .and_then(|r| u32::try_from(r).ok())
         .unwrap_or(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
-    Ok(TokenizerPlan { kind, tokens: defined, embedding_rows: rows, bos, eos, stop, sha256: sha256_hex(&definition), definition })
+    let turns = turns_of(meta, &tokenizer, bos, eos);
+    Ok(TokenizerPlan { kind, tokens: defined, embedding_rows: rows, bos, eos, stop, sha256: sha256_hex(&definition), turns, definition })
+}
+
+/// Purpose: This function finds the model's turn format from its GGUF's chat template.
+///
+/// Outputs: the turn format, why there is none, or [`Turns::None`] with no template or
+/// without the `template` feature.
+fn turns_of(
+    meta: &crate::gguf::Gguf,
+    tokenizer: &tokenizers::Tokenizer,
+    bos: Option<u32>,
+    eos: Option<u32>,
+) -> super::Turns
+{
+    #[cfg(feature = "template")]
+    {
+        let Some(t) = meta.string("tokenizer.chat_template") else { return super::Turns::None };
+        let text = |id: Option<u32>| id.and_then(|i| tokenizer.id_to_token(i));
+        crate::template::turns::find(t, text(bos).as_deref(), text(eos).as_deref())
+    }
+    #[cfg(not(feature = "template"))]
+    {
+        let _ = (meta, tokenizer, bos, eos);
+        super::Turns::None
+    }
 }
 
 /// Purpose: This function parses a `tokenizer.json`.

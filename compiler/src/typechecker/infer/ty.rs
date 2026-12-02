@@ -191,12 +191,29 @@ pub enum Ty {
     Func(FuncRef),
     Future(Box<Ty>),
     Stream(Box<Ty>),
-    Prompt,
+    /// The running output of an `async pipe fn`: a producer on its own thread
+    /// filling a bounded channel, which `?h` reads. In MIR, a pointer to the
+    /// channel.
+    Handle(Box<Ty>),
+    /// A prompt. `Some` for one built with `dovata::promptkit`, which says
+    /// the model it is for and whether `?` turns the model's thinking on.
+    Prompt(Option<Box<Kit>>),
+    /// What `promptkit.model("name")` gives: the model, by the literal name.
+    Model(String),
     Grammar,
     /// The value a catch-all `catch e` binds.
     Error,
     /// A slot in the [`Store`].
     Var(u32),
+}
+
+/// Purpose: This struct holds what a promptkit prompt's type says.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Kit {
+    /// The model's name, as `promptkit.model` was given it.
+    pub model: String,
+    /// Whether `?` opens the assistant's turn with thinking on.
+    pub think: bool,
 }
 
 /// Purpose: This struct holds the shape of a function value.
@@ -352,6 +369,7 @@ impl Store {
             Ty::Map(a) => Ty::Map(Box::new(self.resolve(&a))),
             Ty::Future(a) => Ty::Future(Box::new(self.resolve(&a))),
             Ty::Stream(a) => Ty::Stream(Box::new(self.resolve(&a))),
+            Ty::Handle(a) => Ty::Handle(Box::new(self.resolve(&a))),
             Ty::Fn(f) => Ty::Fn(Box::new(FnTy {
                 params: f.params.iter().map(|p| self.resolve(p)).collect(),
                 ret: self.resolve(&f.ret),
@@ -487,12 +505,22 @@ impl Store {
             (Ty::Array(x), Ty::Array(y)) => {
                 Ty::Array(Box::new(self.join(x, y).map_err(|_| mismatch())?))
             }
+            // Two prompts for one model: thinking is on if either asks.
+            (Ty::Prompt(Some(x)), Ty::Prompt(Some(y))) if x.model == y.model => {
+                Ty::Prompt(Some(Box::new(Kit {
+                    model: x.model.clone(),
+                    think: x.think || y.think,
+                })))
+            }
             (Ty::Map(x), Ty::Map(y)) => Ty::Map(Box::new(self.join(x, y).map_err(|_| mismatch())?)),
             (Ty::Future(x), Ty::Future(y)) => {
                 Ty::Future(Box::new(self.join(x, y).map_err(|_| mismatch())?))
             }
             (Ty::Stream(x), Ty::Stream(y)) => {
                 Ty::Stream(Box::new(self.join(x, y).map_err(|_| mismatch())?))
+            }
+            (Ty::Handle(x), Ty::Handle(y)) => {
+                Ty::Handle(Box::new(self.join(x, y).map_err(|_| mismatch())?))
             }
             (Ty::Struct(x), Ty::Struct(y)) => {
                 Ty::Struct(self.common_ancestor(x, y).ok_or_else(mismatch)?)
@@ -584,9 +612,12 @@ impl Store {
                     None => false,
                 }
             }
-            Ty::Opt(a) | Ty::Array(a) | Ty::Map(a) | Ty::Future(a) | Ty::Stream(a) => {
-                self.occurs(x, a)
-            }
+            Ty::Opt(a)
+            | Ty::Array(a)
+            | Ty::Map(a)
+            | Ty::Future(a)
+            | Ty::Stream(a)
+            | Ty::Handle(a) => self.occurs(x, a),
             Ty::Fn(f) => f.params.iter().any(|p| self.occurs(x, p)) || self.occurs(x, &f.ret),
             _ => false,
         }
@@ -678,7 +709,9 @@ impl Store {
 fn contains_var(t: &Ty) -> bool {
     match t {
         Ty::Var(_) => true,
-        Ty::Opt(a) | Ty::Array(a) | Ty::Map(a) | Ty::Future(a) | Ty::Stream(a) => contains_var(a),
+        Ty::Opt(a) | Ty::Array(a) | Ty::Map(a) | Ty::Future(a) | Ty::Stream(a) | Ty::Handle(a) => {
+            contains_var(a)
+        }
         Ty::Fn(f) => f.params.iter().any(contains_var) || contains_var(&f.ret),
         _ => false,
     }
@@ -714,7 +747,10 @@ impl fmt::Display for Ty {
             Ty::Func(FuncRef::Builtin(n)) => write!(f, "builtin {n}"),
             Ty::Future(t) => write!(f, "future of {t}"),
             Ty::Stream(t) => write!(f, "stream of {t}"),
-            Ty::Prompt => write!(f, "prompt"),
+            Ty::Handle(t) => write!(f, "pipe handle of {t}"),
+            Ty::Prompt(None) => write!(f, "prompt"),
+            Ty::Prompt(Some(k)) => write!(f, "prompt for {}", k.model),
+            Ty::Model(m) => write!(f, "promptkit model {m:?}"),
             Ty::Grammar => write!(f, "grammar"),
             Ty::Error => write!(f, "error"),
             Ty::Var(_) => write!(f, "an unknown type"),

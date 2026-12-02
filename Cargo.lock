@@ -454,10 +454,12 @@ dependencies = [
 
 [[package]]
 name = "dovata"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "hf-hub",
  "libc",
+ "minijinja",
+ "minijinja-contrib",
  "objc2-metal",
  "serde",
  "serde_json",
@@ -959,7 +961,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jade"
-version = "2.0.22"
+version = "2.0.23"
 dependencies = [
  "bincode",
  "cc",

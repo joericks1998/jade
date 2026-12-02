@@ -1544,6 +1544,7 @@ mod tests {
             eos: Some(2),
             stop: vec![2],
             sha256: crate::tokenize::sha256_hex(&definition),
+            turns: Default::default(),
             definition,
         };
         let mut with = bare.clone();

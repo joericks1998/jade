@@ -177,6 +177,11 @@ pub enum JadeError {
     /// or a member decorator was given arguments.
     MisplacedDecorator { reason: String, span: Span },
 
+    /// A rule of `decorator fn`, `pipe fn` or `async pipe fn` broken: what a
+    /// definition of that kind may take or do, or where one may be used
+    /// (`design/v2-pipe-fns-and-processes.md`).
+    FnKindRule { reason: String, span: Span },
+
     /// `|x| expr` used a closure, which 2.0.1 removed. Named functions are
     /// values, and the pipe passes a value as a function's first argument.
     ClosureRemoved { span: Span },
@@ -477,7 +482,8 @@ impl std::fmt::Display for JadeError {
             JadeError::ClassNotAtTopLevel { span } => {
                 write!(f, "[{}:{}] define classes at the top level of a file", span.line, span.col)
             }
-            JadeError::MisplacedDecorator { reason, span } => {
+            JadeError::MisplacedDecorator { reason, span }
+            | JadeError::FnKindRule { reason, span } => {
                 write!(f, "[{}:{}] {}", span.line, span.col, reason)
             }
             JadeError::ClosureRemoved { span } => write!(

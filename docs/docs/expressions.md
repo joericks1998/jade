@@ -227,25 +227,33 @@ See [Functions](functions) for the full reference.
 
 ## Pipe Operator
 
-The `|>` operator passes the value on its left as the first argument to the function on its right. Pipes chain from left to right.
+The `|>` operator sends each piece of the value on its left through the `pipe fn` on its right. Pipes chain from left to right, and a pipe's value is a stream of what its last stage yielded.
 
 ```jade
-fn double(x) { return x * 2 }
-let n = 5 |> double            // double(5) → 10
-let m = 3 |> double |> double  // double(double(3)) → 12
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
+}
+print(5 |> double)               // [10]
+print(3 |> double |> double)     // [12]
 ```
 
-When the right side is already a call, the left value goes in as the first argument, before the ones you wrote:
+A stage's own arguments are keyword arguments, because the stream coming in is its one positional argument:
 
 ```jade
-fn add(a, b) { return a + b }
-let r = 5 |> add(3)           // add(5, 3) → 8
+pipe fn add(src, n = 0) {
+    for x in src {
+        yield x + n
+    }
+}
+print(5 |> add(n = 3))           // [8]
 ```
 
-A pipe calls its stage once per piece of the value on its left, as each piece arrives. A plain value is one piece, so `5 |> add(3)` is one call; a generator's values and a model's reply arrive in pieces. A typed dereference is one piece, so the stage after it gets the converted value. See [Operators](operators#pipe) for the full rule.
+A plain value is one piece; a source's values and a model's reply arrive in pieces. A typed dereference is one piece, so the stage after it gets the converted value. `print` is the built-in sink. See [Operators](operators#pipe) for the full rule.
 
 ```jade
 prompt p = "What is 21 + 21? Respond with only the number."
-let n = toInt(?p) |> double   // 84
-?p |> write                   // the reply, as the model writes it
+toInt(?p) |> double |> print     // 84
+?p |> print                      // the reply, as the model writes it
 ```

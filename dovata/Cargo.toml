@@ -1,6 +1,6 @@
 [package]
 name = "dovata"
-version = "3.3.0"
+version = "3.4.0"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -47,7 +47,7 @@ required-features = ["machine", "host"]
 # Every capability is on by default, so a plain `cargo build` is the whole library.
 # The features exist to make each capability's boundary explicit and checkable: if a
 # capability can't be switched off, its edges aren't real.
-default = ["moe", "quantize", "hf-hub", "machine", "host", "tokenize"]
+default = ["moe", "quantize", "hf-hub", "machine", "host", "tokenize", "template"]
 
 # MoE expert ranking: the `expert_order` loader that says which experts are hot. The
 # planner will use it to decide which experts stay resident in VRAM.
@@ -82,7 +82,14 @@ tokenize = ["dep:tokenizers"]
 # for its plan, so it turns on `machine` and `tokenize`. Unix only. Off, every call that
 # starts, signals or maps returns an error naming this feature; reading the run
 # directory's records, which is all the Jade compiler does, works in every build.
-host = ["machine", "tokenize", "dep:libc"]
+host = ["machine", "tokenize", "template", "dep:libc"]
+
+# Rendering a GGUF's Jinja chat template, as Hugging Face's `transformers` does:
+# `template::environment`, and `template::turns`, which finds the fixed text each role's
+# turn is wrapped in, so a plan records it and Jade's `promptkit` builds prompts by
+# joining strings. dovata-chat-template renders with the same environment. Off, a plan's
+# tokenizer records no turn format.
+template = ["dep:minijinja", "dep:minijinja-contrib"]
 
 [dependencies]
 # `float_roundtrip` reads every float back exactly as it was written: the process writes
@@ -111,6 +118,12 @@ ureq = { version = "2", optional = true }
 # them off, `fancy-regex` is its pure-Rust regex backend. The same pin and features as
 # dovata-chat-template, so a build with both has one copy.
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
+
+# Jinja, for chat templates, with the features dovata-chat-template had: `{% break %}`,
+# a map's keys kept in the order they were serialized, and Python's string and dict
+# methods, which Qwen and DeepSeek templates call.
+minijinja = { version = "3.0.5", features = ["loop_controls", "preserve_order", "serde"], optional = true }
+minijinja-contrib = { version = "3.0.5", features = ["pycompat"], optional = true }
 
 # mmap, named shared memory, mincore and signal handlers, for the `host` capability.
 # Already in the build through other crates.

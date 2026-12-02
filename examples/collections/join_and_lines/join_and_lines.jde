@@ -33,7 +33,7 @@ print("a\nb\n".split("\n"))
 // Which is what makes reading a file back sane — `fs.read` hands over content
 // ending in a newline, and this composes to exactly what `read_lines` would be.
 let path = "/tmp/jade_eval_join_lines.txt"
-fs.write(path, "one\ntwo\nthree\n")
+fs.write_bytes(path, "one\ntwo\nthree\n".encode())
 print(fs.read(path).lines())
 print(fs.read(path).lines().len())
 fs.delete(path)

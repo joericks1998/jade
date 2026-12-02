@@ -4,27 +4,30 @@
 // characters — it is that the wrapping sits above the declaration instead of
 // around the thing being declared, so what the value actually *is* stays
 // readable at a glance.
+//
+// Only a `decorator fn` goes after `@`: one parameter without a default, the
+// value it decorates, and every other with a default.
 
-fn fence(s, tag) {
+decorator fn fence(s, tag = "div") {
     return f"<{tag}>{s}</{tag}>"
 }
 
-fn shout(s) {
+decorator fn shout(s) {
     return s.upper()
 }
 
 @shout
 let greeting = "hello"
 
-// A decorator may take its own arguments; the decorated value goes first.
-@fence("note")
+// A decorator's own arguments are keyword arguments.
+@fence(tag = "note")
 let body = "keep it short"
 
 // Two decorators. The one written first is applied first, so `shout` runs on
 // the bare text and `fence` wraps the result — the same nesting order a `fn`
 // decorator uses.
 @shout
-@fence("p")
+@fence(tag = "p")
 let loud = "hello"
 
 print(greeting)

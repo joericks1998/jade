@@ -319,12 +319,15 @@ impl<'a> Pass<'a> {
             ExprKind::Await { expr } => self.expr(expr, inside),
             ExprKind::Is { value, .. } => self.expr(value, inside),
             ExprKind::PromptLiteral { body } => self.expr(body, inside),
-            ExprKind::Pipe { source, hoisted, body, .. } => {
+            ExprKind::Pipe { source, stages } => {
                 self.expr(source, inside)?;
-                for (_, v) in hoisted {
-                    self.expr(v, inside)?;
+                for st in stages {
+                    self.expr(&st.callee, inside)?;
+                    for (_, v) in &st.kwargs {
+                        self.expr(v, inside)?;
+                    }
                 }
-                self.expr(body, inside)
+                Ok(())
             }
             _ => Ok(()),
         }

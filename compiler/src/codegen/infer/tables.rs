@@ -12,6 +12,8 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns an immortal string object for a large
     /// constant, built in one piece rather than byte by byte.
     fn big_lit(&self, name: &str, s: &str) -> PointerValue<'ctx> {
+        let name = &self.scoped(name);
+        let name = name.as_str();
         if let Some(g) = self.module.get_global(name) {
             return g.as_pointer_value();
         }
@@ -53,6 +55,11 @@ impl<'ctx> Cx<'ctx> {
             ];
             for (i, t) in tables.iter().enumerate() {
                 f.if_(f.eq(k, f.i64(i as i64)), |f| f.ret(*t));
+            }
+            // The turn format, for dovata::promptkit, from 3 on.
+            let turns: Vec<_> = p.turns.iter().map(|t| f.cx.lit(t)).collect();
+            for (i, t) in turns.iter().enumerate() {
+                f.if_(f.eq(k, f.i64(3 + i as i64)), |f| f.ret(*t));
             }
             f.ret(f.cx.lit(""));
         })

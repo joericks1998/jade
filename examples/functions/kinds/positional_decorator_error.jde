@@ -1,0 +1,6 @@
+// A decorator's own arguments are keyword arguments: `@fence(tag = "p")`.
+decorator fn fence(s, tag = "div") {
+    return f"<{tag}>{s}</{tag}>"
+}
+@fence("p")
+let x = "hi"

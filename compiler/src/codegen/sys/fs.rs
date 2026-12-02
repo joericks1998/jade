@@ -107,6 +107,40 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
+    /// Purpose: This function returns `jade.sys.open_file(path, append, sink)
+    /// -> int`: a file opened for writing, made when it is not there and
+    /// emptied unless `append`; its descriptor, or -1. A tainted path is
+    /// refused.
+    pub fn sys_open_file_fn(&self) -> FunctionValue<'ctx> {
+        let (p, i1) = (self.ptrt(), self.i1t());
+        self.support(
+            "jade.sys.open_file",
+            Some(self.i64t().into()),
+            &[p.into(), i1.into(), p.into()],
+            |f| {
+                let (path, append, sink) = (f.param_ptr(0), f.param_int(1), f.param_ptr(2));
+                f.refuse_tainted_in(path, sink, "path");
+                f.os_ok();
+                let (wronly, creat, trunc, app, cloexec) = if cfg!(target_os = "macos") {
+                    (0x1, 0x200, 0x400, 0x8, 0x0100_0000)
+                } else {
+                    (0o1, 0o100, 0o1000, 0o2000, 0o2000000)
+                };
+                let flags = f.select_int(
+                    append,
+                    f.i32(wronly | creat | app | cloexec),
+                    f.i32(wronly | creat | trunc | cloexec),
+                );
+                let fd = f.call_int(
+                    f.cx.objc_fn("open"),
+                    &[f.str_data(path).into(), flags.into(), f.i32(0o644).into()],
+                );
+                f.if_(f.slt(fd, f.i32(0)), |f| f.os_fail());
+                f.ret(f.sext(fd, f.cx.i64t()));
+            },
+        )
+    }
+
     /// Purpose: This function returns `jade.sys.stat(path) -> [int]`: the
     /// mode and the size, or zeros when `stat` fails.
     pub fn sys_stat_fn(&self) -> FunctionValue<'ctx> {

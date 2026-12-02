@@ -1,0 +1,13 @@
+// A prompt goes to one model: joining prompts for two is a compile error.
+use dovata::promptkit
+
+let qwen = promptkit.model("qwen3-0.6b")
+let smol = promptkit.model("smollm2-360m")
+
+@promptkit.system_prompt(model = qwen)
+prompt rules = "Be brief."
+
+@promptkit.user(model = smol)
+prompt ask = "Hi"
+
+print(?(rules + ask))

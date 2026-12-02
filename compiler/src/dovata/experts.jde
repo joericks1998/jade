@@ -8,37 +8,41 @@
 // least picked experts to RAM (design/dovata-vram-cache.md). A dense model,
 // or one on Apple's GPU, counts nothing, and every function here says so with
 // zeros and empty lists.
+//
+// In a program whose prompts go to several models, each function takes
+// `model = m`, with `m` from `promptkit.model`; without it, it reads the
+// program's own model.
 
 use std::__infer
 
 // Purpose: This function gives the layers whose picks are counted: the
 // model's layers with experts, or 0.
-fn layers() {
-    return __infer.kv(10, 0, 0)
+fn layers(model = "") {
+    return __infer.kv(10, 0, 0, model)
 }
 
 // Purpose: This function gives the experts of each such layer, or 0.
-fn count() {
-    return __infer.kv(11, 0, 0)
+fn count(model = "") {
+    return __infer.kv(11, 0, 0, model)
 }
 
 // Purpose: This function gives every layer's pick counts so far, a list per
 // layer with a count per expert, by expert id. Empty when nothing is counted
 // or the model is not set up yet.
-fn picks() {
+fn picks(model = "") {
     let out = [[0]]
     out.pop()
-    if (__infer.kv(12, 0, 0) == 0) {
+    if (__infer.kv(12, 0, 0, model) == 0) {
         return out
     }
-    let n = count()
+    let n = count(model = model)
     let l = 0
-    while (l < layers()) {
+    while (l < layers(model = model)) {
         let row = [0]
         row.pop()
         let e = 0
         while (e < n) {
-            row.push(__infer.kv(13, l * n + e, 0))
+            row.push(__infer.kv(13, l * n + e, 0, model))
             e = e + 1
         }
         out.push(row)
@@ -50,10 +54,10 @@ fn picks() {
 // Purpose: This function gives every layer's expert ids, most picked first,
 // fewer ids first among equal counts: the order dovata offloads from the end
 // of.
-fn order() {
+fn order(model = "") {
     let out = [[0]]
     out.pop()
-    for row in picks() {
+    for row in picks(model = model) {
         let ids = [0]
         ids.pop()
         let taken = [false]
@@ -84,9 +88,9 @@ fn order() {
 // `expert_order` asset: `n_layers`, `n_experts`, and `expert_order`, a list of
 // ids per layer, most picked first. `tokens` says how much text the counts
 // came from, for the asset's provenance.
-fn order_json(tokens) {
+fn order_json(tokens, model = "") {
     let rows = ""
-    for ids in order() {
+    for ids in order(model = model) {
         let row = ""
         for e in ids {
             if (row != "") {
@@ -101,6 +105,6 @@ fn order_json(tokens) {
     }
     let head = "{\"_provenance\":{\"source\":\"dovata::experts pick counts\",\"n_tokens\":" + f"{tokens}"
     head = head + ",\"ranking\":\"descending pick count, tie-break ascending expert id\"}"
-    head = head + ",\"n_layers\":" + f"{layers()}" + ",\"n_experts\":" + f"{count()}"
+    head = head + ",\"n_layers\":" + f"{layers(model = model)}" + ",\"n_experts\":" + f"{count(model = model)}"
     return head + ",\"expert_order\":[" + rows + "]}"
 }

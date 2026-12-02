@@ -45,6 +45,18 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
+    /// Purpose: This function returns `jade.print_to(fd, text)`, which writes
+    /// the text to a file descriptor: `print(x, to = f)` and a `print` sink.
+    pub fn print_to_fn(&self) -> FunctionValue<'ctx> {
+        let ptr = self.ptrt();
+        self.support("jade.print_to", None, &[self.i64t().into(), ptr.into()], |f| {
+            let (fd, s) = (f.param_int(0), f.param_ptr(1));
+            let fd = f.trunc(fd, f.cx.i32t());
+            f.call(f.cx.write_fn(), &[fd.into(), f.str_data(s).into(), f.str_len(s).into()]);
+            f.ret_void();
+        })
+    }
+
     /// Purpose: This function returns `jade.print(text, end)`.
     pub fn print_fn(&self) -> FunctionValue<'ctx> {
         let ptr = self.ptrt();
@@ -190,6 +202,7 @@ impl<'ctx> Cx<'ctx> {
                     f.load_ptr(out)
                 }
                 Ty::Future(_) => f.cx.lit("<future>"),
+                Ty::Handle(_) => f.cx.lit("<pipe handle>"),
                 Ty::Bytes => f.call_ptr(f.cx.bytes_render_fn(), &[v]),
                 _ => f.cx.lit("<value>"),
             };

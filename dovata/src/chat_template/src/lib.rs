@@ -16,7 +16,8 @@ mod header;
 #[cfg(feature = "hf-hub")]
 mod hf_hub;
 mod message;
-mod template;
+/// The Jinja environment, which dovata keeps so its plans and this package render alike.
+use dovata::template;
 pub mod vocab;
 
 pub use error::{ChatError, Mismatch};
@@ -38,7 +39,7 @@ pub type Result<T> = std::result::Result<T, ChatError>;
 /// The name the chat template is registered under. It has no extension on purpose:
 /// minijinja turns on HTML escaping for names ending in `.html`, and a prompt must
 /// never be escaped.
-const TEMPLATE_NAME: &str = "chat";
+use dovata::template::TEMPLATE_NAME;
 
 /// Purpose: This struct holds a model's chat template and tokenizer.
 #[derive(Clone)]

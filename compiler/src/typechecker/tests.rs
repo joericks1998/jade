@@ -265,11 +265,11 @@ mod resolve {
     // whole reply instead, `toInt(?p)`. See `design/v2-pipes.md`.
 
     /// The pipe a `let` holds, with its parts.
-    fn pipe_of(value: &Expr) -> (&Expr, &Vec<(String, Expr)>, &str, &Expr) {
-        let ExprKind::Pipe { source, hoisted, piece, body } = &value.kind else {
+    fn pipe_of(value: &Expr) -> (&Expr, &Vec<crate::frontend::ast::PipeStage>) {
+        let ExprKind::Pipe { source, stages } = &value.kind else {
             panic!("expected Pipe, got {:?}", value.kind)
         };
-        (source, hoisted, piece, body)
+        (source, stages)
     }
 
     /// A converter around a whole dereference asks the model for that type, so
@@ -350,86 +350,89 @@ mod resolve {
         }
     }
 
-    /// A function after a dereference runs on each piece of the reply: the
-    /// piece is the stage's first argument.
+    /// A stage after a dereference is kept as written, with the reply as the
+    /// pipe's source.
     #[test]
-    fn a_function_piped_after_a_deref_runs_per_piece() {
-        let p = resolve_ok("fn shout(s) { return s }\nprompt p = \"x\"\nlet r = ?p |> shout");
-        let (source, _, piece, body) = pipe_of(let_value(&p, 2));
+    fn a_stage_after_a_deref_is_kept() {
+        let p = resolve_ok(
+            "pipe fn shout(src) { for s in src { yield s } }\nprompt p = \"x\"\nlet r = ?p |> shout",
+        );
+        let (source, stages) = pipe_of(let_value(&p, 2));
         assert!(matches!(source.kind, ExprKind::PromptDeref { output_type: None, .. }));
-        let ExprKind::Call { args, .. } = &body.kind else { panic!("expected Call") };
-        assert!(matches!(&args[0].kind, ExprKind::Identifier(n) if n == piece));
+        assert_eq!(stages.len(), 1);
+        assert!(matches!(&stages[0].callee.kind, ExprKind::Identifier(n) if n == "shout"));
     }
 
     /// A typed dereference is one piece, so it is the pipe's source whole.
     #[test]
-    fn a_function_piped_after_a_typed_deref_receives_the_converted_value() {
+    fn a_typed_deref_heads_a_pipe_whole() {
         let p = resolve_ok(
-            "fn double(x) { return x * 2 }\nprompt p = \"x\"\nlet n = toInt(?p) |> double",
+            "pipe fn double(src) { for x in src { yield x * 2 } }\nprompt p = \"x\"\nlet n = toInt(?p) |> double",
         );
-        let (source, _, _, body) = pipe_of(let_value(&p, 2));
+        let (source, _) = pipe_of(let_value(&p, 2));
         assert!(matches!(
             &source.kind,
             ExprKind::PromptDeref { output_type: Some(t), .. } if t == "int"
         ));
-        let ExprKind::Call { args, .. } = &body.kind else { panic!("expected Call") };
-        assert_eq!(args.len(), 1, "the piece is the sole argument");
     }
 
-    /// A plain value is one piece, and the pipe gives back the stage's result.
+    /// A stage's own arguments are keyword arguments, kept with the stage.
     #[test]
-    fn a_function_stage_on_an_ordinary_value_is_one_call() {
-        let p = resolve_ok("fn double(x) { return x * 2 }\nlet n = 5 |> double");
-        let (source, hoisted, _, body) = pipe_of(let_value(&p, 1));
-        assert!(matches!(source.kind, ExprKind::Integer(5)));
-        assert!(hoisted.is_empty());
-        let ExprKind::Call { args, .. } = &body.kind else { panic!("expected Call") };
-        assert_eq!(args.len(), 1);
-    }
-
-    /// The piece goes in front of the stage's own arguments, and a literal
-    /// argument stays where it is, so it still takes the type it meets.
-    #[test]
-    fn a_call_stage_takes_the_piece_as_its_first_argument() {
-        let p = resolve_ok("fn add(a, b) { return a + b }\nlet n = 5 |> add(3)");
-        let (_, hoisted, piece, body) = pipe_of(let_value(&p, 1));
-        assert!(hoisted.is_empty());
-        let ExprKind::Call { args, .. } = &body.kind else { panic!("expected Call") };
-        assert_eq!(args.len(), 2);
-        assert!(matches!(&args[0].kind, ExprKind::Identifier(n) if n == piece));
-        assert!(matches!(args[1].kind, ExprKind::Integer(3)));
-    }
-
-    /// A stage argument that is neither a literal nor a name is worked out
-    /// once, before the first piece, not once per piece.
-    #[test]
-    fn a_stage_argument_is_worked_out_once() {
+    fn a_stage_keeps_its_keyword_arguments() {
         let p = resolve_ok(
-            "fn add(a, b) { return a + b }\nfn ten() { return 10 }\nlet n = 5 |> add(ten())",
+            "pipe fn add(src, n = 1) { for x in src { yield x + n } }\nlet n = 5 |> add(n = 3)",
         );
-        let (_, hoisted, _, body) = pipe_of(let_value(&p, 2));
-        assert_eq!(hoisted.len(), 1);
-        assert!(matches!(hoisted[0].1.kind, ExprKind::Call { .. }));
-        let ExprKind::Call { args, .. } = &body.kind else { panic!("expected Call") };
-        assert!(matches!(&args[1].kind, ExprKind::Identifier(n) if *n == hoisted[0].0));
+        let (source, stages) = pipe_of(let_value(&p, 1));
+        assert!(matches!(source.kind, ExprKind::Integer(5)));
+        assert_eq!(stages[0].kwargs.len(), 1);
+        assert_eq!(stages[0].kwargs[0].0, "n");
+        assert!(matches!(stages[0].kwargs[0].1.kind, ExprKind::Integer(3)));
     }
 
-    /// A chain is one pipe, so each piece goes through every stage before the
-    /// next piece is made.
+    /// A positional stage argument is refused, naming keywords.
+    #[test]
+    fn a_positional_stage_argument_is_an_error() {
+        let err = resolve_err(
+            "pipe fn add(src, n = 1) { for x in src { yield x + n } }\nlet n = 5 |> add(3)",
+        );
+        assert!(err.to_string().contains("keyword"), "got {err}");
+    }
+
+    /// A chain is one pipe, its stages in order.
     #[test]
     fn a_chain_is_one_pipe() {
         let p = resolve_ok(
-            "fn double(x) { return x * 2 }\nfn inc(x) { return x + 1 }\nlet n = 5 |> double |> inc",
+            "pipe fn double(src) { for x in src { yield x * 2 } }\n\
+             pipe fn inc(src) { for x in src { yield x + 1 } }\nlet n = 5 |> double |> inc",
         );
-        let (source, _, piece, body) = pipe_of(let_value(&p, 2));
+        let (source, stages) = pipe_of(let_value(&p, 2));
         assert!(matches!(source.kind, ExprKind::Integer(5)));
-        let ExprKind::Call { callee, args, .. } = &body.kind else { panic!("expected Call") };
-        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "inc"));
-        let ExprKind::Call { callee, args: inner, .. } = &args[0].kind else {
-            panic!("expected the inner stage to be a Call")
-        };
-        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "double"));
-        assert!(matches!(&inner[0].kind, ExprKind::Identifier(n) if n == piece));
+        let names: Vec<_> = stages
+            .iter()
+            .map(|s| match &s.callee.kind {
+                ExprKind::Identifier(n) => n.as_str(),
+                _ => "?",
+            })
+            .collect();
+        assert_eq!(names, ["double", "inc"]);
+    }
+
+    /// The function kinds' rules are settled in the per-file pass.
+    #[test]
+    fn function_kind_rules() {
+        for (src, says) in [
+            ("fn g() { yield 1 }", "pipe fn"),
+            ("decorator fn d(a, b) { return a }", "one"),
+            ("pipe fn s(src) { yield 1 }", "for"),
+            ("pipe fn s(src) { for x in src { yield x }\nfor y in src { yield y } }", "one"),
+            ("pipe fn n() { return 1 }", "yield"),
+        ] {
+            let err = resolve_err(src);
+            assert!(err.to_string().contains(says), "for {src}: got {err}");
+        }
+        resolve_ok("decorator fn d(a, tag = 1) { return a }");
+        resolve_ok("pipe fn sink(src) { for x in src { print(x) } }");
+        resolve_ok("async pipe fn tail(path) { yield path }");
     }
 
     /// A stage this file can see is not a function is refused here: a literal,
@@ -462,10 +465,12 @@ mod resolve {
                     args.iter().for_each(walk);
                     kwargs.iter().for_each(|(_, v)| walk(v));
                 }
-                ExprKind::Pipe { source, hoisted, body, .. } => {
+                ExprKind::Pipe { source, stages } => {
                     walk(source);
-                    hoisted.iter().for_each(|(_, v)| walk(v));
-                    walk(body);
+                    for st in stages {
+                        walk(&st.callee);
+                        st.kwargs.iter().for_each(|(_, v)| walk(v));
+                    }
                 }
                 ExprKind::BinOp { left, right, .. } => {
                     walk(left);
@@ -513,10 +518,10 @@ mod resolve {
     /// two things. A *bare* return is fine — it stops the generator early.
     #[test]
     fn a_generator_cannot_also_return_a_value() {
-        let err = resolve_err("fn g() {\n    yield 1\n    return 2\n}");
+        let err = resolve_err("pipe fn g() {\n    yield 1\n    return 2\n}");
         assert!(matches!(err, JadeError::YieldAndReturn { .. }), "got {err:?}");
         resolve_ok(
-            "fn g(n) {\n    yield 1\n    if (n > 0) {\n        return\n    }\n    yield 2\n}",
+            "pipe fn g(n = 0) {\n    yield 1\n    if (n > 0) {\n        return\n    }\n    yield 2\n}",
         );
     }
 }
@@ -862,35 +867,44 @@ mod types {
     /// and the pipe is a stream of what it gives.
     #[test]
     fn a_pipe_after_a_deref_is_a_stream() {
-        let t = ok("fn shout(s) { return s }\nprompt p = \"x\"\nlet r = ?p |> shout");
+        let t = ok(
+            "pipe fn shout(src) { for s in src { yield s } }\nprompt p = \"x\"\nlet r = ?p |> shout",
+        );
         assert_eq!(global(&t, "r"), stream(Ty::Str));
     }
+
+    const DOUBLE: &str = "pipe fn double(src) { for x in src { yield x * 2 } }\n";
 
     /// A typed dereference is one piece, so the stage gets the int.
     #[test]
     fn a_pipe_after_a_typed_deref_gets_the_converted_value() {
-        let t = ok("fn double(x) { return x * 2 }\nprompt p = \"x\"\nlet n = toInt(?p) |> double");
-        assert_eq!(global(&t, "n"), Ty::Int);
+        let t = ok(&format!("{DOUBLE}prompt p = \"x\"\nlet n = toInt(?p) |> double"));
+        assert_eq!(global(&t, "n"), stream(Ty::Int));
     }
 
-    /// A plain value is one piece, and the pipe gives back the stage's result.
+    /// A plain value is one piece; a pipe's value is a stream all the same.
     #[test]
-    fn a_pipe_over_a_plain_value_is_not_a_stream() {
-        assert_eq!(global(&ok("fn double(x) { return x * 2 }\nlet n = 5 |> double"), "n"), Ty::Int);
+    fn a_pipe_over_a_plain_value_is_a_stream() {
+        assert_eq!(global(&ok(&format!("{DOUBLE}let n = 5 |> double")), "n"), stream(Ty::Int));
     }
 
     #[test]
     fn a_pipe_over_a_stream_gives_a_stream() {
-        let t =
-            ok("fn g() {\n    yield 1\n}\nfn double(x) { return x * 2 }\nlet s = g() |> double");
+        let t = ok(&format!("pipe fn g() {{\n    yield 1\n}}\n{DOUBLE}let s = g() |> double"));
         assert_eq!(global(&t, "s"), stream(Ty::Int));
     }
 
-    /// A stage bound to a value that is not a function is refused once its
-    /// type is known, in the pipe's words.
+    /// Only a `pipe fn` follows `|>`, and a sink ends the pipe.
     #[test]
-    fn a_stage_holding_an_int_is_an_error() {
-        rejects("let n = 1\nlet x = 5 |> n", "'|>' needs a function on its right");
+    fn a_stage_that_is_not_a_pipe_fn_is_an_error() {
+        rejects("let n = 1\nlet x = 5 |> n", "pipe fn");
+        rejects("fn d(x) { return x }\nlet x = 5 |> d", "pipe fn");
+        rejects(
+            &format!(
+                "pipe fn sink(src) {{ for x in src {{ print(x) }} }}\n5 |> sink |> double\n{DOUBLE}"
+            ),
+            "last",
+        );
     }
 
     // ── char ──────────────────────────────────────────────────────────────────
@@ -935,32 +949,34 @@ mod types {
 
     #[test]
     fn a_function_that_yields_returns_a_stream() {
-        assert_eq!(global(&ok("fn g() {\n    yield 1\n}\nlet s = g()"), "s"), stream(Ty::Int));
+        assert_eq!(global(&ok("pipe fn g() {\n    yield 1\n}\nlet s = g()"), "s"), stream(Ty::Int));
     }
 
     /// A `yield` anywhere in the body counts, not just at the top level.
     #[test]
     fn a_yield_inside_a_loop_still_makes_a_generator() {
-        let t = ok("fn g(n) {\n    while (n > 0) {\n        yield n\n    }\n}\nlet s = g(3)");
+        let t = ok(
+            "pipe fn g(n = 0) {\n    while (n > 0) {\n        yield n\n    }\n}\nlet s = g(n = 3)",
+        );
         assert_eq!(global(&t, "s"), stream(Ty::Int));
     }
 
     /// A stream holds one kind of value, as an array does.
     #[test]
     fn yielded_types_that_disagree_are_an_error() {
-        rejects("fn g() {\n    yield 1\n    yield \"two\"\n}\nprint(g())", "do not mix");
+        rejects("pipe fn g() {\n    yield 1\n    yield \"two\"\n}\nprint(g())", "do not mix");
     }
 
     #[test]
     fn iterating_a_stream_binds_its_element_type() {
-        let t = ok("fn g() {\n    yield 1\n}\nlet last = 0\nfor x in g() {\n    last = x\n}");
+        let t = ok("pipe fn g() {\n    yield 1\n}\nlet last = 0\nfor x in g() {\n    last = x\n}");
         assert_eq!(global(&t, "last"), Ty::Int);
     }
 
     #[test]
     fn a_generator_may_return_bare_to_stop_early() {
         let t = ok(
-            "fn g(n) {\n    yield 1\n    if (n > 0) {\n        return\n    }\n    yield 2\n}\nlet s = g(0)",
+            "pipe fn g(n = 0) {\n    yield 1\n    if (n > 0) {\n        return\n    }\n    yield 2\n}\nlet s = g()",
         );
         assert_eq!(global(&t, "s"), stream(Ty::Int));
     }
@@ -1019,7 +1035,7 @@ mod tree {
     /// cache writes, the per-file pass's shapes included.
     #[test]
     fn a_resolved_tree_round_trips_through_bincode() {
-        let src = "fn double(x) { return x * 2 }\nprompt p = \"x\"\n\
+        let src = "pipe fn double(src) { for x in src { yield x * 2 } }\nprompt p = \"x\"\n\
                    let n = toInt(?p) |> double |> double\nlet s = f\"{n}!\"";
         let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");

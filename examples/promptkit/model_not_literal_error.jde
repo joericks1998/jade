@@ -1,0 +1,10 @@
+// The model is part of a prompt's type, so its name is a literal.
+use dovata::promptkit
+
+let name = "qwen3-0.6b"
+let qwen = promptkit.model(name)
+
+@promptkit.user(model = qwen)
+prompt ask = "Hi"
+
+print(?ask)

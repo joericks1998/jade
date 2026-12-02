@@ -1,0 +1,18 @@
+// A dereference goes to one model: a function that dereferences its
+// parameter can't be called with prompts for two.
+use dovata::promptkit
+
+let qwen = promptkit.model("qwen3-0.6b")
+let smol = promptkit.model("smollm2-360m")
+
+@promptkit.user(model = qwen)
+prompt a = "hi"
+@promptkit.user(model = smol)
+prompt b = "hi"
+
+fn ask(p) {
+    return ?p
+}
+
+print(ask(a))
+print(ask(b))

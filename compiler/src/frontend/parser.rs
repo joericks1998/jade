@@ -1,7 +1,7 @@
 use super::{
     ast::{
-        BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, Program, Stmt,
-        StructFieldDef, UnaryOpKind,
+        BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Program,
+        Stmt, StructFieldDef, UnaryOpKind,
     },
     error::{JadeError, Result, Span},
     lexer::{RawFStrPart, Token, TokenKind, token_kind_desc},
@@ -19,6 +19,9 @@ struct Parser {
     pos: usize,
     /// Depth of nested `fn` definitions. Used to detect and reject nested fns.
     fn_depth: usize,
+    /// The kind a `decorator` or `pipe` in front of the `fn` being parsed
+    /// asked for, taken by the definition.
+    fn_kind: FnKind,
     /// How many loops enclose the statement being parsed, so `break` and
     /// `continue` can be refused where there is nothing to leave. Reset — not
     /// merely saved — across a function boundary: a loop outside a `fn` is not
@@ -46,6 +49,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
         tokens,
         pos: 0,
         fn_depth: 0,
+        fn_kind: FnKind::Plain,
         loop_depth: 0,
         async_fn_depth: 0,
         struct_literal_allowed: true,
@@ -244,10 +248,11 @@ impl Parser {
         while self.peek().kind == TokenKind::At {
             self.advance(); // consume `@`
             let mut name = self.expect_ident("decorator name")?;
-            // Support namespaced decorator names: @tools::register → "tools.register".
+            // Support namespaced decorator names: @tools::register and
+            // @promptkit.user → "tools.register", "promptkit.user".
             // The `::` separator is normalized to a dot internally so downstream
             // resolution (emit/vm) can keep splitting on `.`.
-            while self.peek().kind == TokenKind::ColonColon {
+            while matches!(self.peek().kind, TokenKind::ColonColon | TokenKind::Dot) {
                 self.advance();
                 let part = self.expect_ident("decorator field")?;
                 name = format!("{}.{}", name, part);
@@ -307,7 +312,7 @@ impl Parser {
     /// first is applied first. That is the reverse of Python's rule, and
     /// matching `fn` matters more than matching Python — two decorators on a
     /// `let` and two on a `fn` in the same file have to nest the same way.
-    fn apply_decorators(value: Expr, decorators: Decorators, span: Span) -> Expr {
+    fn apply_decorators(value: Expr, decorators: Decorators, span: Span) -> Result<Expr> {
         let mut acc = value;
         for (name, dec_args) in decorators {
             // `@tools::register` arrived here normalized to "tools.register".
@@ -324,23 +329,53 @@ impl Parser {
             }
             // The decorated value is the first argument; the decorator's own
             // arguments follow, keeping positional and keyword forms apart.
-            let mut args = vec![acc];
+            let args = vec![acc];
             let mut kwargs = Vec::new();
             for (kw, arg) in dec_args {
                 match kw {
                     Some(k) => kwargs.push((k, arg)),
-                    None => args.push(arg),
+                    None => {
+                        return Err(JadeError::FnKindRule {
+                            reason: format!(
+                                "a decorator's own arguments are keyword arguments, since the \
+                                 value it decorates is its one positional argument: write \
+                                 `@{}(name = ...)`",
+                                name.replace('.', "::")
+                            ),
+                            span: arg.span,
+                        });
+                    }
                 }
             }
+            kwargs.push((
+                super::ast::DECORATOR_MARK.to_string(),
+                Expr::new(ExprKind::Bool(true), span),
+            ));
             acc = Expr::new(ExprKind::Call { callee: Box::new(callee), args, kwargs }, span);
         }
-        acc
+        Ok(acc)
+    }
+
+    /// Purpose: This function reads a `decorator` or `pipe` in front of `fn`,
+    /// which are keywords only there, so a variable may still be called
+    /// `pipe`. It leaves the kind for the definition to take.
+    fn take_fn_kind(&mut self) {
+        let kind = match &self.peek().kind {
+            TokenKind::Identifier(w) if w == "decorator" => FnKind::Decorator,
+            TokenKind::Identifier(w) if w == "pipe" => FnKind::Pipe,
+            _ => return,
+        };
+        if self.peek_ahead(1).kind == TokenKind::Fn {
+            self.advance();
+            self.fn_kind = kind;
+        }
     }
 
     /// Parse a single statement.
     fn parse_stmt(&mut self) -> Result<Stmt> {
         let dec_span = self.peek().span;
         let decorators = self.parse_decorators()?;
+        self.take_fn_kind();
         if decorators.iter().any(|(n, _)| n == "public") {
             return Err(JadeError::MisplacedDecorator {
                 reason: "@public marks a class member; a top-level name is already visible to \
@@ -484,7 +519,7 @@ impl Parser {
         let value = self.parse_pipe()?;
         self.consume_semicolon()?;
 
-        let value = Self::apply_decorators(value, decorators, span);
+        let value = Self::apply_decorators(value, decorators, span)?;
         Ok(Stmt::Let { name, value, span })
     }
 
@@ -566,7 +601,8 @@ impl Parser {
         // Body block
         let body = self.parse_fn_body(false)?;
 
-        Ok(Stmt::FnDef { name, params, body, decorators, span })
+        let kind = std::mem::take(&mut self.fn_kind);
+        Ok(Stmt::FnDef { name, params, body, decorators, kind, span })
     }
 
     /// Parse the rest of `fn Type::method(…) { … }`, a method defined outside
@@ -640,6 +676,14 @@ impl Parser {
         let span = self.peek().span;
         self.advance(); // consume `async`
 
+        // `async pipe fn`: a source on its own task.
+        if self.peek().kind == TokenKind::Identifier("pipe".to_string())
+            && self.peek_ahead(1).kind == TokenKind::Fn
+        {
+            self.advance(); // consume `pipe`
+            self.fn_kind = FnKind::Pipe;
+        }
+
         // Must be followed by `fn`
         if self.peek().kind != TokenKind::Fn {
             let t = self.peek().clone();
@@ -678,7 +722,8 @@ impl Parser {
         self.async_fn_depth -= 1;
         self.fn_depth -= 1;
 
-        Ok(Stmt::AsyncFnDef { name, params, body, decorators, span })
+        let kind = std::mem::take(&mut self.fn_kind);
+        Ok(Stmt::AsyncFnDef { name, params, body, decorators, kind, span })
     }
 
     /// Parse `return <expr> ;` or `return ;`
@@ -1016,7 +1061,7 @@ impl Parser {
         self.expect(&TokenKind::Equals)?;
         let body = self.parse_pipe()?;
         self.consume_semicolon()?;
-        let body = Self::apply_decorators(body, decorators, span);
+        let body = Self::apply_decorators(body, decorators, span)?;
         Ok(Stmt::PromptDecl { name, body, span })
     }
 
@@ -1251,9 +1296,16 @@ impl Parser {
             (mname.to_string(), all)
         };
         if is_async {
-            Stmt::AsyncFnDef { name, params, body, decorators: Vec::new(), span }
+            Stmt::AsyncFnDef {
+                name,
+                params,
+                body,
+                decorators: Vec::new(),
+                kind: FnKind::Plain,
+                span,
+            }
         } else {
-            Stmt::FnDef { name, params, body, decorators: Vec::new(), span }
+            Stmt::FnDef { name, params, body, decorators: Vec::new(), kind: FnKind::Plain, span }
         }
     }
 
@@ -1392,6 +1444,7 @@ impl Parser {
             tokens: sub_tokens,
             pos: 0,
             fn_depth,
+            fn_kind: FnKind::Plain,
             loop_depth: 0,
             async_fn_depth: 0,
             struct_literal_allowed: true,

@@ -405,7 +405,7 @@ fn rvalue(
             // Nothing is known of the callee, so its result may be any argument.
             None => all(t, args),
         },
-        Rvalue::Spawn(_, args) => {
+        Rvalue::Spawn(_, args) | Rvalue::Produce(_, args) => {
             all(t, args);
             Marks::default()
         }
@@ -568,7 +568,7 @@ fn spawner(p: &Program, f: &Func, an: &[Analysis]) -> Result<(), JadeError> {
             match s {
                 Stmt::Assign(dest, rv) => {
                     match rv {
-                        Rvalue::Spawn(task, args) => {
+                        Rvalue::Spawn(task, args) | Rvalue::Produce(task, args) => {
                             // The task, and any function handed to it, must be
                             // clean: a callback is the other way a task reaches
                             // shared state.

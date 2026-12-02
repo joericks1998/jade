@@ -1,0 +1,55 @@
+// Three kinds of function: `fn`, `decorator fn` and `pipe fn`.
+//
+// The keyword says what a function is for. A `decorator fn` goes after `@`, a
+// `pipe fn` after `|>`, and each is still an ordinary function to call. See
+// design/v2-pipe-fns-and-processes.md.
+
+// A decorator: one parameter without a default, the decorated value.
+decorator fn tagged(body, tag = "note") {
+    return f"<{tag}>{body}</{tag}>"
+}
+
+@tagged(tag = "p")
+let para = "hello"
+print(para)
+print(tagged("called", tag = "b"))
+
+// A source: no parameter without a default.
+pipe fn count(to = 3) {
+    let i = 1
+    while (i <= to) {
+        yield i
+        i = i + 1
+    }
+}
+
+// A stage: one stream parameter, read in one `for` loop. It may yield any
+// number of values per piece, none included, and keep state between pieces.
+pipe fn running_total(src) {
+    let total = 0
+    for x in src {
+        total = total + x
+        yield total
+    }
+}
+
+pipe fn odd_only(src) {
+    for x in src {
+        if (x % 2 == 1) {
+            yield x
+        }
+    }
+}
+
+// A sink yields nothing, so it ends a pipe.
+pipe fn show(src, label = "") {
+    for x in src {
+        print(f"{label}{x}")
+    }
+}
+
+count(to = 5) |> running_total |> odd_only |> show(label = "odd total: ")
+
+// Called as a function, a pipe fn runs to the end and gives a stream.
+print(count())
+print(running_total([1, 2, 3]))

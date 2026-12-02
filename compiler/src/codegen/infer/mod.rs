@@ -64,6 +64,44 @@ const DEFAULT_MAX_TOKENS: i64 = 256;
 const KV_SLIDES: i64 = 32;
 
 impl<'ctx> Cx<'ctx> {
+    /// Purpose: This function performs one of the prelude's operations on a
+    /// model: the program's own for `None`, or the one `promptkit.model`
+    /// named, each with a runtime of its own (`Cx::scoped`).
+    ///
+    /// Inputs:
+    /// - `f`: the function being written.
+    /// - `m`: the operation.
+    /// - `model`: the model's name.
+    /// - `args`: its operands.
+    ///
+    /// Outputs: its value and type.
+    pub fn infer_op_on(
+        &self,
+        f: &F<'_, 'ctx>,
+        m: InferFn,
+        model: Option<&str>,
+        args: &[BasicValueEnum<'ctx>],
+    ) -> (BasicValueEnum<'ctx>, Ty) {
+        let i = match model {
+            None | Some("*") => 0,
+            Some(name) if self.infer.as_ref().is_some_and(|p| p.model == name) => 0,
+            Some(name) => match self.more.iter().position(|p| p.model == name) {
+                Some(k) => k + 1,
+                None if self.infer.is_none() => 0,
+                None => {
+                    f.raise(&format!(
+                        "internal compiler error: the program runs model {name} without its plan"
+                    ));
+                    0
+                }
+            },
+        };
+        let before = self.model.replace(i);
+        let out = self.infer_op(f, m, args);
+        self.model.set(before);
+        out
+    }
+
     /// Purpose: This function performs one of the prelude's operations.
     ///
     /// Inputs:
@@ -461,7 +499,8 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns the op table, a constant array of
     /// [`OP_WORDS`] words per op.
     fn op_table(&self) -> PointerValue<'ctx> {
-        if let Some(g) = self.module.get_global("jade.infer.ops") {
+        let name = self.scoped("jade.infer.ops");
+        if let Some(g) = self.module.get_global(&name) {
             return g.as_pointer_value();
         }
         let vals: Vec<_> = self
@@ -472,16 +511,20 @@ impl<'ctx> Cx<'ctx> {
             .map(|w| self.i64t().const_int(*w as u64, true))
             .collect();
         let arr = self.i64t().const_array(&vals);
-        let g = self.module.add_global(arr.get_type(), None, "jade.infer.ops");
+        let g = self.module.add_global(arr.get_type(), None, &name);
         g.set_initializer(&arr);
         g.set_constant(true);
         g.set_linkage(Linkage::Private);
         g.as_pointer_value()
     }
 
-    /// Purpose: This function gives the plan of the model the program runs.
+    /// Purpose: This function gives the plan of the model the inference code
+    /// being written is for.
     fn plan(&self) -> &InferPlan {
-        self.infer.as_ref().expect("checked by infer_op")
+        match self.model.get() {
+            0 => self.infer.as_ref().expect("checked by infer_op"),
+            i => &self.more[i - 1],
+        }
     }
 
     /// Purpose: This function returns a zeroed global for the model's state,
@@ -519,7 +562,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function declares the C and Objective-C runtime functions
     /// inference calls that the backend's table does not.
-    fn objc_fn(&self, name: &str) -> FunctionValue<'ctx> {
+    pub(crate) fn objc_fn(&self, name: &str) -> FunctionValue<'ctx> {
         let (i32t, i64t, ptr) = (self.i32t(), self.i64t(), self.ptrt());
         let void = self.ctx.void_type();
         let ty = match name {

@@ -54,7 +54,9 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             return self.method(m, r, &rt, argv, et, span, addr_of(e));
         }
-        if let Some((pkg, f)) = name.split_once('.') {
+        // A model's name may hold a dot, `__infer@qwen3-0.6b.data`; a
+        // function's never does.
+        if let Some((pkg, f)) = name.rsplit_once('.') {
             return self.package_fn(pkg, f, args, et, span);
         }
         if name == "as" {
@@ -108,6 +110,32 @@ impl<'a, 'l> Fx<'a, 'l> {
                 Ty::Int,
             ));
         }
+        if name == "print" {
+            // `print(x, end = "", to = f)`: one write of the text and its end.
+            let first = args.first().ok_or_else(|| internal("print with no argument", span))?;
+            let (v, t) = self.expr(first)?;
+            let text = self.text_of(v, &t);
+            let mut fd = Operand::Const(Const::Int(1));
+            let mut end = Operand::Const(Const::Str("\n".to_string()));
+            for (k, v) in kwargs {
+                match k.as_str() {
+                    "end" => {
+                        let (o, t) = self.expr(v)?;
+                        end = self.coerce(o, &t, &Ty::Str, span)?;
+                    }
+                    "to" => {
+                        let (o, t) = self.expr(v)?;
+                        fd = self.file_fd(o, &t, span)?;
+                    }
+                    _ => {
+                        self.expr(v)?;
+                    }
+                }
+            }
+            let whole = self.assign_temp(Ty::Str, Rvalue::Op(Op::StrCat, vec![text, end]));
+            self.emit(Stmt::Eval(Rvalue::Op(Op::PrintTo, vec![fd, whole])));
+            return Ok((Operand::Const(Const::Nil(Ty::Nil)), Ty::Nil));
+        }
         let mut argv = Vec::new();
         for a in args {
             let (v, t) = self.expr(a)?;
@@ -159,17 +187,12 @@ impl<'a, 'l> Fx<'a, 'l> {
             return Ok((r, want));
         }
         match name {
-            "print" | "write" => {
+            // `print` passed as a value: one argument, then a newline.
+            "print" => {
                 let mut it = argv.into_iter();
                 let (v, t) = it.next().ok_or_else(|| internal("print with no argument", span))?;
                 let s = self.text_of(v, &t);
-                let end = match it.next() {
-                    Some((v, _)) => v,
-                    None => {
-                        let text = if name == "print" { "\n" } else { "" };
-                        Operand::Const(Const::Str(text.to_string()))
-                    }
-                };
+                let end = Operand::Const(Const::Str("\n".to_string()));
                 self.emit(Stmt::Eval(Rvalue::Op(Op::Print, vec![s, end])));
                 Ok(nil())
             }
@@ -276,12 +299,15 @@ impl<'a, 'l> Fx<'a, 'l> {
                 Ok((self.assign_temp(Ty::Int, Rvalue::Op(Op::SetMaxTasks, vec![v])), Ty::Int))
             }
             "max_tokens" => Ok((
-                self.assign_temp(Ty::Int, Rvalue::Op(Op::Infer(InferFn::MaxTokens), Vec::new())),
+                self.assign_temp(
+                    Ty::Int,
+                    Rvalue::Op(Op::Infer(InferFn::MaxTokens, None), Vec::new()),
+                ),
                 Ty::Int,
             )),
             "set_max_tokens" => {
                 let (v, _) = one(argv, span)?;
-                let op = Op::Infer(InferFn::SetMaxTokens);
+                let op = Op::Infer(InferFn::SetMaxTokens, None);
                 Ok((self.assign_temp(Ty::Int, Rvalue::Op(op, vec![v])), Ty::Int))
             }
             other => {
@@ -343,7 +369,10 @@ impl<'a, 'l> Fx<'a, 'l> {
     fn is_package(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Identifier(n) => {
-                self.lookup(n).is_none() && (self.l.packages.contains(n) || n == "Grammar")
+                self.lookup(n).is_none()
+                    && (self.l.packages.contains(n)
+                        || n == "Grammar"
+                        || crate::typechecker::infer::check::is_model_infer(n))
             }
             _ => false,
         }
@@ -493,6 +522,16 @@ impl<'a, 'l> Fx<'a, 'l> {
                     Ok(nil)
                 }
                 other => Err(internal(format!("an unknown future method '{other}'"), span)),
+            },
+            Ty::Handle(_) => match m {
+                "running" => {
+                    Ok((self.assign_temp(Ty::Bool, Rvalue::Op(Op::ChanRunning, ops)), Ty::Bool))
+                }
+                "stop" => {
+                    self.emit(Stmt::Eval(Rvalue::Op(Op::ChanStop, ops)));
+                    Ok(nil)
+                }
+                other => Err(internal(format!("an unknown handle method '{other}'"), span)),
             },
             other => Err(internal(format!("a method '{m}' on {other}"), span)),
         }

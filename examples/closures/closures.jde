@@ -1,8 +1,8 @@
 // What closures did, written without them.
 //
 // Closures were removed in 2.0.1. A named function is a value that can be
-// passed and stored, and the pipe passes a value as a function's first
-// argument, so `5 |> scale(3)` is `scale(5, 3)`. State a closure would have
+// passed and stored, and a pipe stage takes keyword arguments, so
+// `5 |> scale(by = 3)` scales each piece by 3. State a closure would have
 // captured becomes an argument. closure_error.jde shows the refusal.
 
 // An inline function becomes a named one.
@@ -16,9 +16,13 @@ fn greet() { "hello" }
 print(greet())
 
 // A captured variable becomes an argument, and the pipe supplies the value.
-fn scale(x, by) { x * by }
+pipe fn scale(src, by = 1) {
+    for x in src {
+        yield x * by
+    }
+}
 let multiplier = 3
-print(5 |> scale(multiplier))
+5 |> scale(by = multiplier) |> print
 
 // A block body is an ordinary function body.
 fn abs_val(x) {

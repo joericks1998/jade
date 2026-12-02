@@ -10,6 +10,7 @@ The dovata library is how a program that runs a model reaches the model's memory
 |--------|-------|----------------|
 | `use dovata::kv` | `kv` | The model's KV cache, and what happens when a conversation no longer fits in it |
 | `use dovata::experts` | `experts` | A mixture-of-experts model's experts: how often each was picked, and their order for offloading |
+| `use dovata::promptkit` | `promptkit` | Prompts in the model's own chat format: system and user turns, conversations, and a mask for the reply |
 
 ## `dovata::kv`
 
@@ -113,7 +114,7 @@ use std::fs
 set_max_tokens(1)
 prompt p = fs.read("sample.txt")
 ?p
-fs.write("qwen3-30b-a3b.order.json", experts.order_json(0))
+print(experts.order_json(0), to = fs.open("qwen3-30b-a3b.order.json"), end = "")
 ```
 
 | Name | What it does |
@@ -132,3 +133,84 @@ dovata add Qwen3-30B-A3B-Q4_K_M.gguf --offload-experts 0.5
 
 dovata keeps every expert in RAM, and the program keeps the rest in VRAM: as it runs, it moves the experts its tokens pick most into VRAM and reads the others over PCIe when a token picks one. Any MoE model can be added this way. An order, from `--expert-order`, is only where the program starts, before it has counted any picks. A program runs the same either way, and its answers are the same: only where the experts are changes, and how fast a token is when it picks one in RAM. On an RTX 3090, Qwen3-30B-A3B writes a reply at 15.9 ms a token with half its experts offloaded, against 14.5 with all of them in VRAM.
 
+## `dovata::promptkit`
+
+A chat model is trained on turns wrapped in the text of its chat template, the Jinja template its GGUF carries: Qwen's `<|im_start|>user\n ... <|im_end|>\n`, Llama 3's headers. `dovata::promptkit` wraps a program's prompts in that text, from decorators, without a template engine in the program.
+
+```jade
+use dovata::promptkit
+
+let qwen = promptkit.model("qwen3-0.6b")
+
+@promptkit.system_prompt(model = qwen)
+prompt rules = "Be brief."
+
+@promptkit.user(model = qwen)
+prompt ask = "What is 17 * 3? Answer with the number."
+
+?(rules + ask) |> promptkit.mask |> print   // 17 × 3 = 51.
+```
+
+### The turn format
+
+When `dovata add` adds a model, dovata renders its chat template with marker messages and keeps a *turn format* in the plan's tokenizer section:
+
+- the text that starts every prompt, such as Llama 3's `<|begin_of_text|>`;
+- each role's prefix and suffix, for system, user and assistant turns;
+- the assistant's opening, with thinking off and on;
+- the end-of-turn text, such as `<|im_end|>`;
+- the tags around the model's thinking, such as `<think>` and `</think>`;
+- what the template puts first when a prompt has no system turn, its *implicit* system prompt. SmolLM2's template adds a default system prompt, and most add nothing.
+
+dovata checks what it found by rendering a sample three-turn conversation both with the template and from the turn format, and the two must match. A template that does more than wrap each turn in fixed text, one that prints a message twice or wraps the last user turn differently from the first, is recorded as such, with the reason, and a program that uses `promptkit` with that model is refused at build with it. A GGUF with no chat template has no turn format either. Checked on Qwen3 0.6B, Qwen3 30B-A3B and SmolLM2 360M.
+
+A model added before dovata 3.4 has no turn format in its plan. Remove it and add it again.
+
+The compiler writes the turn format into the program, so a decorator's work at run time is joining strings, and `?` adds the start of the conversation, the implicit system prompt when the prompt has no system turn, and the assistant's opening.
+
+### Functions
+
+| Name | Description |
+|------|-------------|
+| `promptkit.model(name)` | Name the model a prompt goes to. `name` is a literal, as dovata knows the model: it becomes the prompt's type, `prompt for qwen3-0.6b` |
+| `@promptkit.system_prompt(model = m)` | A `decorator fn` that wraps a prompt's text as a system turn. With a literal text, the build pins the turn in the model's KV cache |
+| `@promptkit.user(model = m, think = false)` | A `decorator fn` that wraps a prompt's text as a user turn. `think = true`, a literal, has `?` open the assistant's turn with thinking on |
+| `promptkit.turn(text, role = "user", model = m)` | One turn of a conversation, `role` `"system"`, `"user"` or `"assistant"`, for building a whole conversation in a loop |
+| `promptkit.mask(tokens = false, think = false)` | A `pipe fn` that drops the model's special tokens and its thinking section from what goes on. `tokens = true` keeps the special tokens, and `think = true` the thinking |
+
+`+` joins prompts for one model, and text into a prompt. Joining prompts for two models, or a promptkit prompt and an undecorated one, is a compile error.
+
+### The reply is raw
+
+`?p` on a promptkit prompt gives everything the model wrote, the thinking section and its tags and the end-of-turn marker included, and `?p |> print` streams every token. `promptkit.mask` shields those from what is printed; the model samples the same tokens either way. With a [tap](operators.md#taps--x) before the mask, one pipe keeps the raw reply and prints the clean one:
+
+```jade
+let raw = ""
+?(rules + ask) |> ?raw |> promptkit.mask |> print   // 17 × 3 = 51.
+print(raw)                                          // 17 × 3 = 51.<|im_end|>
+```
+
+### Several models in one program
+
+Every model a program names with `promptkit.model` runs in it, each with a runtime of its own (its KV cache, tokenizer, turn format and lock) in one GPU context. dovata must hold each one, and each plan must have a turn format. An undecorated prompt goes to the program's own model, the one dovata holds or the one `[model] name` in `jade.toml` picks; a program whose prompts all name a model needs no `jade.toml` model.
+
+```jade
+use dovata::promptkit
+use dovata::kv
+
+let qwen = promptkit.model("qwen3-0.6b")
+let smol = promptkit.model("smollm2-360m")
+
+@promptkit.user(model = qwen)
+prompt q = "What is the capital of France? One word."
+@promptkit.user(model = smol)
+prompt s = "What is the capital of Italy? One word."
+
+?q |> promptkit.mask |> print        // Paris.
+?s |> promptkit.mask |> print        // goes to SmolLM2, with its own chat format
+print(kv.held(model = qwen))         // each model's cache is its own
+```
+
+`dovata::kv` and `dovata::experts` take `model = m`; without it they read the program's own model. `promptkit.mask` reads the tags of the model whose prompt heads its pipe. A function that dereferences its parameter sends each call's prompt to one model, so the build refuses one called with prompts for two models; give each model's prompts a function of their own. Handlers installed with `kv.handle` serve every model.
+
+See [LLM Integration](llm.md#promptkit-the-models-chat-format) for thinking, conversations and the errors.

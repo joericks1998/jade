@@ -114,6 +114,12 @@ pub struct Cx<'ctx> {
     pub drops: HashMap<String, Vec<FunctionValue<'ctx>>>,
     /// The model the program runs, when it dereferences a prompt.
     pub infer: Option<crate::infer::plan::InferPlan>,
+    /// The models past it, for a program whose prompts go to several.
+    pub more: Vec<crate::infer::plan::InferPlan>,
+    /// Which model the inference code being written is for: 0 for `infer`,
+    /// `i + 1` for `more[i]`. Each model's globals and functions carry its
+    /// number (`Cx::scoped`), so each has a runtime of its own.
+    pub model: Cell<usize>,
     /// Which kind of module this is: the program's, or a cached library
     /// instance's; see `shared.rs`.
     role: libcache::shared::Role,
@@ -148,6 +154,8 @@ impl<'ctx> Cx<'ctx> {
             lits: RefCell::new(HashMap::new()),
             drops: HashMap::new(),
             infer: prog.infer.clone(),
+            more: prog.more.clone(),
+            model: Cell::new(0),
             role,
             refs: RefCell::new(BTreeMap::new()),
             dependent: Cell::new(false),
@@ -174,6 +182,8 @@ impl<'ctx> Cx<'ctx> {
             lits: RefCell::new(HashMap::new()),
             drops: HashMap::new(),
             infer: None,
+            more: Vec::new(),
+            model: Cell::new(0),
             role: libcache::shared::Role::Library,
             refs: RefCell::new(BTreeMap::new()),
             dependent: Cell::new(false),
@@ -230,10 +240,24 @@ impl<'ctx> Cx<'ctx> {
         params: &[BasicTypeEnum<'ctx>],
         build: impl FnOnce(&F<'_, 'ctx>),
     ) -> FunctionValue<'ctx> {
-        if let Some(f) = self.support.borrow().get(name) {
+        let name = &self.scoped(name);
+        if let Some(f) = self.support.borrow().get(name.as_str()) {
             return *f;
         }
         self.define_fn(name, ret, params, Linkage::Internal, build)
+    }
+
+    /// Purpose: This function gives the name a model's inference global or
+    /// function has: as written for model 0, and with `.m<i>` after it for
+    /// model `i`, so each model a program runs has a runtime of its own. The
+    /// reply length and the slides a handler asks for are the program's, and
+    /// shared.
+    pub(crate) fn scoped(&self, name: &str) -> String {
+        let i = self.model.get();
+        let per_model = name.starts_with("jade.infer.") || name.starts_with("jade.cu.");
+        let shared =
+            matches!(name, "jade.infer.max_tokens" | "jade.infer.slides" | "jade.infer.slides.n");
+        if i == 0 || !per_model || shared { name.to_string() } else { format!("{name}.m{i}") }
     }
 
     /// Purpose: This function adds a support function with a linkage and
@@ -353,6 +377,11 @@ impl<'ctx> Cx<'ctx> {
             "close" => i32t.fn_type(&[i32t.into()], false),
             "poll" => i32t.fn_type(&[ptr.into(), i64t.into(), i32t.into()], false),
             "waitpid" => i32t.fn_type(&[i32t.into(), ptr.into(), i32t.into()], false),
+            "fork" | "getppid" => i32t.fn_type(&[], false),
+            "prctl" => i32t.fn_type(&[i32t.into()], true),
+            "dup2" => i32t.fn_type(&[i32t.into(), i32t.into()], false),
+            "execve" => i32t.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
+            "_exit" => void.fn_type(&[i32t.into()], false),
             other => panic!("the static backend declares no C function named {other}"),
         };
         self.module.add_function(sym, ty, Some(Linkage::External))
@@ -594,7 +623,11 @@ fn emit_c_main<'ctx>(cx: &Cx<'ctx>, top: FunctionValue<'ctx>) {
     }
     // So is the model's, when the program runs one.
     if cx.infer.is_some() {
-        f.call(cx.infer_init_fn(), &[]);
+        for i in 0..=cx.more.len() {
+            cx.model.set(i);
+            f.call(cx.infer_init_fn(), &[]);
+        }
+        cx.model.set(0);
     }
     // A pthread_attr_t and a pthread_t are opaque; 128 bytes holds either on
     // every Unix this targets.

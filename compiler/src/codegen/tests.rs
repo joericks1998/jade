@@ -18,6 +18,8 @@ fn mir_of(src: &str) -> mir::Program {
     // A std package written in Jade is loaded the way a build loads it.
     tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
     crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    // `?s` on a deferred pipe is rewritten as a build rewrites it.
+    tree.stmts = crate::infer::rewrite::inject(tree.stmts).expect("rewrite");
     let typed = crate::typechecker::infer::check_program(&tree).expect("check");
     mir::lower_program(&tree, &typed).expect("lowers")
 }
@@ -480,21 +482,86 @@ fn paths_follow_rusts_components() {
 #[test]
 fn a_pipe_calls_its_stages_as_each_value_is_yielded() {
     let (out, err, rc) = run(concat!(
-        "fn two() {\n    print(\"a\")\n    yield 1\n    print(\"b\")\n    yield 2\n}\n",
-        "fn add(x, y) { return x + y }\n",
+        "pipe fn two() {\n    print(\"a\")\n    yield 1\n    print(\"b\")\n    yield 2\n}\n",
+        "pipe fn add(src, y = 0) {\n    for x in src {\n        yield x + y\n    }\n}\n",
         "let n = 0\nfn once() {\n    n = n + 1\n    return n * 10\n}\n",
-        "two() |> add(once()) |> print\n",
+        // Each piece goes all the way through before the next is made.
+        "two() |> add(y = once()) |> print\n",
         "print(n)\n",
-        "print(two() |> add(1))\n",
-        "let held = two()\n",
-        "print(held |> add(5))\n",
-        "fn guarded() {\n    try {\n        yield 1\n        yield 2\n    } catch e {\n        print(\"inner\")\n    }\n}\n",
-        "fn no_two(x) {\n    if (x == 2) {\n        raise \"two\"\n    }\n    return x\n}\n",
+        "print(two() |> add(y = 1))\n",
+        "fn grab() {\n    return two()\n}\nlet held = grab()\n",
+        "print(held |> add(y = 5))\n",
+        // A raise in a stage is not caught by a `try` in the source.
+        "pipe fn guarded() {\n    try {\n        yield 1\n        yield 2\n    } catch e {\n        print(\"inner\")\n    }\n}\n",
+        "pipe fn no_two(src) {\n    for x in src {\n        if (x == 2) {\n            raise \"two\"\n        }\n        yield x\n    }\n}\n",
         "try {\n    guarded() |> no_two |> print\n} catch e {\n    print(f\"outer {e}\")\n}\n",
-        "fn down(k) {\n    if (k > 0) {\n        down(k - 1) |> print\n    }\n    yield k\n}\n",
-        "print(down(2))\n",
+        // A `break` in a stage ends its input; upstream stops there.
+        "pipe fn first(src) {\n    for x in src {\n        yield x\n        break\n    }\n    yield 99\n}\n",
+        "two() |> first |> print\n",
+        // A deferred pipe runs where it is used, fresh each time.
+        "let d = two() |> add(y = 100)\n",
+        "print(\"before\")\n",
+        "?d |> print(end = \";\\n\")\n",
+        "print(d)\n",
     ));
     assert_eq!(err, "");
     assert_eq!(rc, 0);
-    assert_eq!(out, "a\n11\nb\n12\n1\na\nb\n[2, 3]\na\nb\n[6, 7]\n1\nouter two\n0\n1\n[2]\n");
+    assert_eq!(
+        out,
+        "a\n11b\n12\n1\na\nb\n[2, 3]\na\nb\n[6, 7]\n1outer two\na\n199\nbefore\na\n101b\n102;\na\nb\n[101, 102]\n"
+    );
+}
+
+/// Purpose: This function checks a program as a build does, up to MIR, and
+/// gives the checker's error.
+fn check_err(src: &str) -> String {
+    let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
+    let program = crate::frontend::parser::parse(tokens).expect("parse");
+    let mut tree = crate::typechecker::resolve::resolve(program).expect("resolve");
+    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
+    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    tree.stmts = crate::infer::rewrite::inject(tree.stmts).expect("rewrite");
+    match crate::typechecker::infer::check_program(&tree) {
+        Ok(_) => panic!("the program checks"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn a_promptkit_prompt_carries_its_model_to_the_build_and_its_opening_to_the_prelude() {
+    let src = "use dovata::promptkit\n\
+               let q = promptkit.model(\"qwen3-0.6b\")\n\
+               @promptkit.system_prompt(model = q)\nprompt rules = \"Be brief.\"\n\
+               @promptkit.user(model = q)\nprompt ask = \"Hi\"\n\
+               @promptkit.user(model = q, think = true)\nprompt deep = \"Why?\"\n\
+               print(?(rules + ask))\nprint(?(rules + deep))\n\
+               prompt plain = \"x\"\nprint(?plain)\n";
+    let mir = mir_of(src);
+    assert_eq!(mir.models, vec!["qwen3-0.6b".to_string()]);
+    let text = mir.to_string();
+    let main = text.split("\nfn ").find(|f| f.contains("main() -> nil (main)")).expect("main");
+    // reply(text, kit): thinking off, on, and a plain prompt.
+    let kits: Vec<&str> = main
+        .lines()
+        .filter(|l| l.contains("= call f") && l.contains(", "))
+        .filter_map(|l| l.trim_end().strip_suffix(')').and_then(|l| l.rsplit(", ").next()))
+        .collect();
+    assert!(kits.contains(&"1") && kits.contains(&"2") && kits.contains(&"0"), "{kits:?}\n{main}");
+}
+
+#[test]
+fn promptkit_types_refuse_mixing_models() {
+    let two = "use dovata::promptkit\n\
+               let a = promptkit.model(\"qwen3-0.6b\")\nlet b = promptkit.model(\"smollm2\")\n\
+               @promptkit.user(model = a)\nprompt x = \"hi\"\n\
+               @promptkit.user(model = b)\nprompt y = \"yo\"\nprint(?(x + y))\n";
+    assert!(check_err(two).contains("joins a prompt for qwen3-0.6b and one for smollm2"));
+    let plain = "use dovata::promptkit\nlet a = promptkit.model(\"qwen3-0.6b\")\n\
+                 @promptkit.user(model = a)\nprompt x = \"hi\"\nprompt y = \"yo\"\nprint(?(x + y))\n";
+    assert!(check_err(plain).contains("an undecorated prompt"));
+    let named = "use dovata::promptkit\nlet n = \"q\"\nlet a = promptkit.model(n)\n\
+                 @promptkit.user(model = a)\nprompt x = \"hi\"\nprint(?x)\n";
+    assert!(check_err(named).contains("takes the model's name as a literal"));
+    let no_model = "use dovata::promptkit\n@promptkit.user\nprompt x = \"hi\"\nprint(?x)\n";
+    assert!(check_err(no_model).contains("needs the model the prompt is for"));
 }

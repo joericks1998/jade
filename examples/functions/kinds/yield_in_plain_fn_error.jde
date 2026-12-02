@@ -1,0 +1,5 @@
+// Only a `pipe fn` may yield. The error names the fix, `pipe fn numbers()`.
+fn numbers() {
+    yield 1
+}
+print(numbers())

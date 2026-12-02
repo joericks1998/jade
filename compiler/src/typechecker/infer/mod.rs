@@ -29,7 +29,7 @@
 //! See `design/v2-static-values.md` for the rules it enforces and why.
 
 mod builtins;
-mod check;
+pub(crate) mod check;
 mod members;
 pub mod native;
 mod ty;
@@ -39,7 +39,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::ast::{Expr, ExprKind, Program, Stmt, StructFieldDef};
+use crate::frontend::ast::{Expr, ExprKind, FnKind, Program, Stmt, StructFieldDef};
 use crate::frontend::error::{JadeError, Span};
 
 pub(crate) use builtins::canonical;
@@ -83,6 +83,8 @@ struct FnInfo<'a> {
     body: &'a [Stmt],
     is_async: bool,
     is_generator: bool,
+    /// `fn`, `decorator fn` or `pipe fn`.
+    kind: FnKind,
 }
 
 /// Purpose: This struct holds what the checker knows about one struct type.
@@ -152,6 +154,8 @@ pub struct Typed {
     /// when a value of it is freed: its own first, then its ancestors', nearest
     /// first, a shared ancestor's once and last.
     pub drops: HashMap<String, Vec<InstKey>>,
+    /// Every model `promptkit.model` names.
+    pub models: Vec<String>,
 }
 
 /// Purpose: This struct holds one struct type's layout as the backend needs it.
@@ -188,9 +192,6 @@ pub struct Checker<'a> {
     /// Each field's declared default, by class and field. A copy-with literal
     /// whose base's class lacks a field takes the field's default instead.
     default_exprs: HashMap<(String, String), &'a Expr>,
-    /// The address of each call a pipe makes to one of its stages, so a stage
-    /// that turns out not to be a function is reported in the pipe's words.
-    stage_calls: HashSet<usize>,
     /// Global variable slots.
     globals: HashMap<String, Ty>,
     /// Each class member's decorators, with whether the member is a field and
@@ -212,6 +213,9 @@ pub struct Checker<'a> {
     /// so it waits for the rest of the program to fill the slot first. Rebuilt
     /// each pass; see `Checker::accept`.
     pending_literals: Vec<(Ty, Ty)>,
+    /// Every model `promptkit.model` names, which the build checks against
+    /// the model dovata holds.
+    pub(super) kit_models: std::collections::BTreeSet<String>,
     /// The value slot of each dict `toDict` returns, and of each dict or array
     /// nested in one. A use fills one, and once the passes settle, one nothing
     /// filled is a str; see `builtins.rs`. Kept across passes, since each slot
@@ -281,7 +285,6 @@ impl<'a> Checker<'a> {
             constructed: HashSet::new(),
             field_defaults: Vec::new(),
             default_exprs: HashMap::new(),
-            stage_calls: HashSet::new(),
             globals: HashMap::new(),
             decorated: HashMap::new(),
             member_decorators: Vec::new(),
@@ -293,6 +296,7 @@ impl<'a> Checker<'a> {
             pass: 0,
             final_pass: false,
             pending_literals: Vec::new(),
+            kit_models: Default::default(),
             todict_slots: Vec::new(),
             deferred_eq: false,
             force_eq: false,
@@ -322,9 +326,10 @@ impl<'a> Checker<'a> {
         self.packages.insert(crate::stdlib::SYS.to_string());
         for s in stmts {
             match s {
-                Stmt::FnDef { name, params, body, decorators, .. }
-                | Stmt::AsyncFnDef { name, params, body, decorators, .. } => {
+                Stmt::FnDef { name, params, body, decorators, kind, .. }
+                | Stmt::AsyncFnDef { name, params, body, decorators, kind, .. } => {
                     let is_async = matches!(s, Stmt::AsyncFnDef { .. });
+                    let kind = *kind;
                     self.store
                         .arities
                         .insert(FuncRef::Named(name.clone()), (params.len(), is_async));
@@ -336,6 +341,7 @@ impl<'a> Checker<'a> {
                             body,
                             is_async,
                             is_generator: body_yields(body),
+                            kind,
                         },
                     );
                     if !decorators.is_empty() {
@@ -414,6 +420,7 @@ impl<'a> Checker<'a> {
                                     body,
                                     is_async: matches!(m, Stmt::AsyncFnDef { .. }),
                                     is_generator: body_yields(body),
+                                    kind: FnKind::Plain,
                                 },
                             );
                         }
@@ -634,6 +641,7 @@ impl<'a> Checker<'a> {
             return Err(e);
         }
         self.finish();
+        self.out.models = self.kit_models.iter().cloned().collect();
         Ok(self.out)
     }
 
@@ -802,6 +810,9 @@ impl<'a> Checker<'a> {
     fn instance_result(&mut self, key: &InstKey) -> Ty {
         let inst = &self.instances[key];
         let base = match &inst.elem {
+            // An `async pipe fn` runs on its own thread; its call gives a
+            // handle to what it yields.
+            Some(e) if self.is_async(&key.func) => return Ty::Handle(Box::new(e.clone())),
             Some(e) => Ty::Stream(Box::new(e.clone())),
             None => inst.ret.clone(),
         };
@@ -912,7 +923,7 @@ impl<'a> Checker<'a> {
             let mut fields = Vec::with_capacity(info.fields.len());
             for f in &info.fields {
                 let t = if info.prompt_fields.contains(f) {
-                    Ty::Prompt
+                    Ty::Prompt(None)
                 } else {
                     match self.field_slot(&n, f) {
                         Some(slot) => self.store.resolve(&slot),

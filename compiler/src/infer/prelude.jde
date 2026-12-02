@@ -550,11 +550,34 @@ fn context_full(ids, prompt_len, out, signal) {
     }
 }
 
+// Purpose: This function opens a promptkit prompt in the model's chat format,
+// from the turn format dovata found in its template (see dovata::promptkit):
+// the BOS, the template's default system turn when the prompt starts with no
+// system turn, then the assistant's opening, with thinking on when `kit` is
+// 2. A plain prompt, `kit` 0, is sent as it is.
+fn open_prompt(text, kit) {
+    if (kit == 0) {
+        return text
+    }
+    let t = text
+    let system = __infer.data(5)
+    if (len(system) == 0 or not t.starts_with(system)) {
+        t = __infer.data(4) + t
+    }
+    t = __infer.data(3) + t
+    if (kit == 2) {
+        return t + __infer.data(12)
+    }
+    return t + __infer.data(11)
+}
+
 // Purpose: This function sends a prompt's text to the model and returns its
-// reply, tainted, since the program did not write it.
-fn reply(text) {
+// reply, tainted, since the program did not write it. A promptkit prompt's
+// reply is raw: when the model ends its turn, the end-of-turn text is part of
+// it.
+fn reply(text, kit) {
     ensure_model()
-    let ids = encode(text)
+    let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
     let conversation = __infer.conversation()
     let limit = max_tokens()
@@ -575,16 +598,20 @@ fn reply(text) {
         ids.push(next)
         out.push(next)
     }
-    return __infer.taint(decode(out))
+    let r = decode(out)
+    if (kit > 0 and len(out) < limit) {
+        r = r + __infer.data(13)
+    }
+    return __infer.taint(r)
 }
 
 // Purpose: This function sends a prompt's text to the model and yields its
 // reply a piece at a time, as the model writes it, each piece tainted. A piece
 // is the text of the tokens since the last one; a character split across two
 // tokens waits for the token that finishes it. `?p |> f` pipes these.
-fn reply_pieces(text) {
+pipe fn reply_pieces(text = "", kit = 0) {
     ensure_model()
-    let ids = encode(text)
+    let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
     let conversation = __infer.conversation()
     let limit = max_tokens()
@@ -626,6 +653,9 @@ fn reply_pieces(text) {
             pending = []
         }
     }
+    if (kit > 0 and made < limit) {
+        yield __infer.taint(__infer.data(13))
+    }
 }
 
 // Purpose: This function returns the first number a reply holds, as text.
@@ -654,8 +684,8 @@ fn first_number(text) {
 }
 
 // Purpose: This function asks for an int: the first number in the reply.
-fn reply_int(text) {
-    let n = first_number(reply(text))
+fn reply_int(text, kit) {
+    let n = first_number(reply(text, kit))
     let dot = n.index_of(".")
     if (dot >= 0) {
         n = n.slice(0, dot)
@@ -664,13 +694,13 @@ fn reply_int(text) {
 }
 
 // Purpose: This function asks for a float: the first number in the reply.
-fn reply_float(text) {
-    return toFloat(first_number(reply(text)))
+fn reply_float(text, kit) {
+    return toFloat(first_number(reply(text, kit)))
 }
 
 // Purpose: This function asks for a bool: the first yes, no, true or false.
-fn reply_bool(text) {
-    let r = reply(text).lower()
+fn reply_bool(text, kit) {
+    let r = reply(text, kit).lower()
     for word in r.split(" ") {
         let w = word.trim()
         if (w.starts_with("true") or w.starts_with("yes")) {
@@ -685,8 +715,8 @@ fn reply_bool(text) {
 
 // Purpose: This function asks for a char: the reply's first one that is not
 // space.
-fn reply_char(text) {
-    for c in reply(text) {
+fn reply_char(text, kit) {
+    for c in reply(text, kit) {
         if (not is_space(c)) {
             return c
         }

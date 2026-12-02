@@ -77,10 +77,10 @@ print(value)        // 7
 
 ## Decorators
 
-A `let` may carry a decorator, which wraps the value in a function call:
+A `let` may carry a decorator, which wraps the value in a function call. Only a [`decorator fn`](functions.md#decorator-fn) goes after `@`: one parameter without a default, the value it decorates, and a default for every other.
 
 ```jade
-fn shout(s) {
+decorator fn shout(s) {
     return s.upper()
 }
 
@@ -92,32 +92,49 @@ print(greeting)            // HELLO
 
 The point is not to save keystrokes. The wrapper sits above the declaration instead of around it, which keeps the value itself easy to read.
 
-A decorator may take its own arguments. The decorated value goes first:
+A decorator may take its own arguments. They are keyword arguments, and the decorated value goes first:
 
 ```jade
-fn fence(s, tag) {
+decorator fn fence(s, tag = "div") {
     return f"<{tag}>{s}</{tag}>"
 }
 
-@fence("note")
-let body = "keep it short"    // same as: let body = fence("keep it short", "note")
+@fence(tag = "note")
+let body = "keep it short"    // same as: let body = fence("keep it short", tag = "note")
 ```
+
+`@fence("note")` is refused, and the error names the fix, `@fence(tag = ...)`. A plain `fn` after `@` is refused with the fix too, `decorator fn shout(value, ...)`.
 
 Decorators stack, and the one written *first* is applied first:
 
 ```jade
 @shout
-@fence("p")
-let loud = "hello"            // fence(shout("hello"), "p")  →  <p>HELLO</p>
+@fence(tag = "p")
+let loud = "hello"            // fence(shout("hello"), tag = "p")  →  <p>HELLO</p>
 ```
 
 That is the same order `fn` decorators use, and the reverse of Python's.
 
-A decorator can also be namespaced, using `::` like an import:
+A decorator from another package is named with a dot, or with `::` like an import:
 
 ```jade
-@style::tagged
+@style.tagged
 let body = "keep it short"
+
+@promptkit.user(model = qwen)
+prompt ask = "Explain PCIe lanes."
 ```
 
 The same syntax works on a `prompt` declaration, which is where decorators are most useful. See [Prompts and Inference](llm.md#decorating-a-prompt).
+
+## A `let` of a pipe is deferred
+
+A `let` bound to a pipe runs nothing. The pipe runs when `?` heads a pipe with it, fresh each time:
+
+```jade
+let doubled = numbers() |> double
+print("nothing made yet")
+?doubled |> add(n = 10) |> print   // runs numbers() now
+```
+
+Read any other way, printed, passed or returned, it runs to the end at that point and is its stream. See [Pipe](operators.md#-heads-a-pipe).

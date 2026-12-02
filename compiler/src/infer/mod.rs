@@ -44,6 +44,7 @@ pub static INFER_PKG: Package = Package {
         "next",
         "conversation",
         "kv",
+        "kit",
     ],
 };
 

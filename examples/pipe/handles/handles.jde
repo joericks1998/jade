@@ -1,0 +1,64 @@
+// `async pipe fn`: a source on a thread of its own.
+//
+// Calling one starts it at once and gives a handle; the producer runs ahead
+// into a bounded buffer while the program does other work. `?h` attaches to
+// its output, one consumer at a time. A raise in the producer arrives at the
+// consumer's `?`, after the values before it. `h.stop()` cancels it: its next
+// `yield` raises `Cancelled` inside it. See design/v2-pipe-fns-and-processes.md.
+
+async pipe fn count(to) {
+    let i = 1
+    while (i <= to) {
+        yield i
+        i = i + 1
+    }
+}
+
+pipe fn squared(src) {
+    for x in src {
+        yield x * x
+    }
+}
+
+pipe fn lines(src) {
+    for x in src {
+        print(x)
+    }
+}
+
+let h = count(4)
+?h |> squared |> lines
+// The producer has finished, so a second `?h` gives nothing.
+?h |> lines
+
+// A stage that stops early lets go of the handle; the producer is still
+// running until it is stopped.
+pipe fn first(src, n = 1) {
+    let k = 0
+    for x in src {
+        yield x
+        k = k + 1
+        if (k == n) {
+            break
+        }
+    }
+}
+let big = count(1000000)
+?big |> first(n = 3) |> lines
+print(big.running())
+big.stop()
+
+// A raise in the producer reaches the consumer.
+async pipe fn flaky() {
+    yield "ok"
+    raise "the producer failed"
+}
+let f = flaky()
+try {
+    ?f |> lines
+} catch e {
+    print(f"caught: {e}")
+}
+
+// With no stages, `?h` waits for everything.
+print(?count(3))

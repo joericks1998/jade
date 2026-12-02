@@ -324,6 +324,7 @@ fn rvalue_ok(rv: &Rvalue) -> bool {
         | Rvalue::TypeId(_)
         | Rvalue::IsA(..)
         | Rvalue::Spawn(..)
+        | Rvalue::Produce(..)
         | Rvalue::FnAddr(_)
         | Rvalue::CallIndirect(..)
         | Rvalue::TakeErr => false,
@@ -358,7 +359,15 @@ fn op_ok(op: &Op) -> bool {
         | Op::DictMerge(t) => portable(t),
         Op::Convert { to, from } => portable(to) && portable(from),
         Op::Sys(h) => portable(&h.result()) && h.params().iter().all(portable),
+        Op::ChanSend(_) | Op::ChanTake(_) => false,
+        Op::ChanNext
+        | Op::ChanAttach
+        | Op::ChanDetach
+        | Op::ChanFinish
+        | Op::ChanStop
+        | Op::ChanRunning => false,
         Op::Print
+        | Op::PrintTo
         | Op::Input
         | Op::StrCat
         | Op::CharToStr
@@ -390,7 +399,7 @@ fn op_ok(op: &Op) -> bool {
         | Op::Cancelled
         | Op::MaxTasks
         | Op::SetMaxTasks
-        | Op::Infer(_)
+        | Op::Infer(..)
         | Op::Native(_) => false,
     }
 }

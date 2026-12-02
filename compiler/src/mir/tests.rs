@@ -151,7 +151,7 @@ fn a_catch_arm_tests_the_raised_class() {
 
 #[test]
 fn a_generator_fills_an_array() {
-    let t = text("fn g(n) {\n    yield n\n    yield n + 1\n}\nprint(g(1))\n");
+    let t = text("pipe fn g(n = 0) {\n    yield n\n    yield n + 1\n}\nprint(g(n = 1))\n");
     assert!(t.contains("g(int)(_0: int) -> [int]"), "a stream is an array in MIR: {t}");
     assert!(t.contains("array.push.int"), "{t}");
 }

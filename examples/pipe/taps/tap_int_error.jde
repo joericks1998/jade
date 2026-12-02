@@ -1,0 +1,3 @@
+pipe fn words() { yield "a" }
+let n = 3
+words() |> ?n |> print

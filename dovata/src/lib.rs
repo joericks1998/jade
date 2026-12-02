@@ -35,6 +35,11 @@ pub mod repack;
 /// Describes a model's tokenizer for its plan, and turns text into its token ids and back.
 pub mod tokenize;
 
+/// Renders chat templates the way Hugging Face's `transformers` does, and finds the fixed
+/// pieces a model's turns are made of, for `promptkit`.
+#[cfg(feature = "template")]
+pub mod template;
+
 /// Reads the current machine's memory capacity, its GPUs and their use.
 pub mod machine;
 
@@ -120,6 +125,7 @@ mod capabilities {
             eos: None,
             stop: vec![],
             sha256: crate::tokenize::sha256_hex("{"),
+            turns: Default::default(),
             definition: "{".into(),
         };
         assert!(matches!(Tokenizer::from_plan(&t), Err(TokenizeError::Unreadable(_))));

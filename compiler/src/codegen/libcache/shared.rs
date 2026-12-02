@@ -198,6 +198,8 @@ impl<'ctx> Cx<'ctx> {
     ///
     /// Outputs: the global.
     pub fn state(&self, name: &str, st: State) -> GlobalValue<'ctx> {
+        let name = &self.scoped(name);
+        let name = name.as_str();
         if let Some(g) = self.module.get_global(name) {
             return g;
         }

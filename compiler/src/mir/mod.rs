@@ -85,6 +85,11 @@ pub struct Program {
     /// when the program is built into a binary. `None` until then, and for a
     /// program that runs no model.
     pub infer: Option<crate::infer::plan::InferPlan>,
+    /// Every model the program names with `dovata::promptkit`.
+    pub models: Vec<String>,
+    /// The plans of the models past `infer`, for a program whose prompts go
+    /// to several: model `i + 1` of the runtime.
+    pub more: Vec<crate::infer::plan::InferPlan>,
 }
 
 impl Program {
@@ -93,13 +98,51 @@ impl Program {
     /// Inputs: none.
     ///
     /// Outputs: whether any function asks `__infer` for anything.
+    /// Purpose: This function says which models the program runs: whether
+    /// it runs its own, the one jade.toml names, and each model
+    /// `promptkit.model` named that it runs.
+    pub fn models_run(&self) -> (bool, Vec<String>) {
+        let mut own = false;
+        let mut named: Vec<String> = Vec::new();
+        for f in &self.funcs {
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    let (m, model) = match s {
+                        Stmt::Assign(_, Rvalue::Op(Op::Infer(m, model), _))
+                        | Stmt::Eval(Rvalue::Op(Op::Infer(m, model), _)) => (*m, model),
+                        _ => continue,
+                    };
+                    // These read no model.
+                    if matches!(
+                        m,
+                        InferFn::MaxTokens
+                            | InferFn::SetMaxTokens
+                            | InferFn::Text
+                            | InferFn::Taint
+                            | InferFn::CharClass
+                    ) {
+                        continue;
+                    }
+                    match model {
+                        None => own = true,
+                        Some(n) if n == "*" => {}
+                        Some(n) if !named.contains(n) => named.push(n.clone()),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        named.sort();
+        (own, named)
+    }
+
     pub fn runs_a_model(&self) -> bool {
         self.funcs.iter().any(|f| {
             f.blocks.iter().any(|b| {
                 b.stmts.iter().any(|s| {
                     let op = match s {
-                        Stmt::Assign(_, Rvalue::Op(Op::Infer(m), _))
-                        | Stmt::Eval(Rvalue::Op(Op::Infer(m), _)) => Some(*m),
+                        Stmt::Assign(_, Rvalue::Op(Op::Infer(m, _), _))
+                        | Stmt::Eval(Rvalue::Op(Op::Infer(m, _), _)) => Some(*m),
                         _ => None,
                     };
                     // Setting the reply's length runs nothing.
@@ -284,6 +327,9 @@ pub enum Rvalue {
     /// Start an async function as a task: `-> future of T`, where `T` is the
     /// function's return type. Arguments are kept by the task.
     Spawn(FuncId, Vec<Operand>),
+    /// Start an `async pipe fn` on a thread of its own: `-> handle of T`. The
+    /// function's first parameter is the channel; the arguments are the rest.
+    Produce(FuncId, Vec<Operand>),
     /// A pointer to a function, for a value of a joined function type.
     FnAddr(FuncId),
     /// A call through a function pointer whose type is the callee operand's.
@@ -386,6 +432,9 @@ pub enum Op {
     // ── output and input ─────────────────────────────────────────────────
     /// `(text: str, end: str) -> nil`: write both to standard output.
     Print,
+    /// `(fd: int, text: str) -> nil`: write the text to a file descriptor,
+    /// standard output for 1; what `print(x, to = f)` and a `print` sink do.
+    PrintTo,
     /// `(prompt: str) -> str`: write the prompt, read one line.
     Input,
 
@@ -491,6 +540,24 @@ pub enum Op {
     Cancel,
     /// `() -> bool`: whether the running task was asked to stop.
     Cancelled,
+
+    // ── handles: the channel an `async pipe fn` fills (codegen/tasks/chan.rs)
+    /// `(chan, v: T) -> bool`: a producer's `yield`; false once stopped.
+    ChanSend(Ty),
+    /// `(chan) -> bool`: wait for a value; false at the end.
+    ChanNext,
+    /// `(chan) -> T`: the oldest value, after `ChanNext`.
+    ChanTake(Ty),
+    /// `(chan) -> nil`: become the one consumer, or raise `PipeBusy`.
+    ChanAttach,
+    /// `(chan) -> nil`: stop being the consumer.
+    ChanDetach,
+    /// `(chan) -> nil`: after the last value, raise what the producer raised.
+    ChanFinish,
+    /// `(chan) -> nil`: `h.stop()`.
+    ChanStop,
+    /// `(chan) -> bool`: `h.running()`.
+    ChanRunning,
     /// `() -> int`: the concurrency limit.
     MaxTasks,
     /// `(n: int) -> int`: set the concurrency limit, clamped to 1..=512.
@@ -522,8 +589,10 @@ pub enum Op {
     Sys(SysFn),
 
     // ── inference ────────────────────────────────────────────────────────
-    /// What the inference prelude asks of the backend; see [`InferFn`].
-    Infer(InferFn),
+    /// What the inference prelude asks of the backend; see [`InferFn`]. The
+    /// name is the model it runs on, by the name `promptkit.model` gave it;
+    /// `None` is the program's own model, the one jade.toml names.
+    Infer(InferFn, Option<String>),
     /// `(b: bytes) -> [int]`: each octet, for a `for` loop over bytes.
     BytesInts,
 
@@ -724,6 +793,11 @@ pub enum SysFn {
     /// `(path: str, data: bytes, append: bool) -> nil`: write a file, or add
     /// to its end, making it when it is not there. Fallible.
     WriteFile,
+    /// `(path: str, append: bool, sink: str) -> int`: open a file for
+    /// writing, made when it is not there and emptied unless `append`, giving
+    /// its descriptor, or -1. A tainted path is refused, naming `sink`, such
+    /// as `fs.open`. Fallible.
+    OpenFile,
     /// `(path: str) -> [int]`: `stat`'s mode and size. Fallible.
     Stat,
     /// `(path: str) -> nil`: `unlink`. Fallible.
@@ -776,6 +850,25 @@ pub enum SysFn {
     Wait,
     /// `(pid: int) -> nil`: send a child `SIGTERM`.
     Kill,
+    /// `(cmd: str, sink: str) -> [int]`: start `/bin/sh -c cmd` with its
+    /// standard output a pipe and its standard error the program's, refusing
+    /// a tainted command and naming `sink`. On Linux the child gets
+    /// `PR_SET_PDEATHSIG`, so it does not outlive the thread reading it.
+    /// Gives the pid and the read end. Fallible.
+    ShellStream,
+    /// `(pid: int, grace: float) -> int`: send a child `SIGTERM`, then
+    /// `SIGKILL` if it has not exited after `grace` seconds; reap it and give
+    /// its exit code, or -1 when a signal ended it.
+    Terminate,
+    /// `(fd: int, ms: int) -> bool`: whether a descriptor has something to
+    /// read, or has reached its end, within `ms` milliseconds.
+    Ready,
+    /// `(sig: int) -> int`: route a signal to a new pipe instead of its
+    /// default action, giving the read end; each arrival writes one byte, the
+    /// signal's number. -1 for a signal that cannot be caught.
+    SignalPipe,
+    /// `(sig: int) -> nil`: give a signal its default action back.
+    SignalReset,
 
     // ── the random generator ─────────────────────────────────────────────
     /// `(n: int) -> int`: a draw from v1's xoshiro256** generator, which the
@@ -839,6 +932,7 @@ impl SysFn {
         SysFn::ReadText,
         SysFn::ReadFile,
         SysFn::WriteFile,
+        SysFn::OpenFile,
         SysFn::Stat,
         SysFn::Unlink,
         SysFn::Rmdir,
@@ -856,6 +950,11 @@ impl SysFn {
         SysFn::Close,
         SysFn::Wait,
         SysFn::Kill,
+        SysFn::ShellStream,
+        SysFn::Terminate,
+        SysFn::Ready,
+        SysFn::SignalPipe,
+        SysFn::SignalReset,
         SysFn::RandBelow,
         SysFn::RandSeed,
     ];
@@ -912,6 +1011,7 @@ impl SysFn {
             SysFn::ReadText => "read_text",
             SysFn::ReadFile => "read_file",
             SysFn::WriteFile => "write_file",
+            SysFn::OpenFile => "open_file",
             SysFn::Stat => "stat",
             SysFn::Unlink => "unlink",
             SysFn::Rmdir => "rmdir",
@@ -929,6 +1029,11 @@ impl SysFn {
             SysFn::Close => "close",
             SysFn::Wait => "wait",
             SysFn::Kill => "kill",
+            SysFn::ShellStream => "shell_stream",
+            SysFn::Terminate => "terminate",
+            SysFn::Ready => "ready",
+            SysFn::SignalPipe => "signal_pipe",
+            SysFn::SignalReset => "signal_reset",
             SysFn::RandBelow => "rand_below",
             SysFn::RandSeed => "rand_seed",
         }
@@ -949,7 +1054,10 @@ impl SysFn {
             Atan2 | Hypot | Pow | Minnum | Maxnum | Copysign => vec![Ty::Float, Ty::Float],
             Powi => vec![Ty::Float, int],
             FloatBits | Strerror | ReadAll | ReadChunk | Close | Wait | Kill | RandBelow
-            | RandSeed => vec![int],
+            | RandSeed | SignalPipe | SignalReset => vec![int],
+            ShellStream => vec![str.clone(), str.clone()],
+            Terminate => vec![int.clone(), Ty::Float],
+            Ready => vec![int.clone(), int.clone()],
             AddSat | MulSat | WrapAdd | WrapSub | WrapMul | Drain => vec![int.clone(), int],
             Now | NowMs | Monotonic | OsError | Args | Cwd => Vec::new(),
             LocalOffset | LocalZone => vec![Ty::opt(str), int],
@@ -959,6 +1067,7 @@ impl SysFn {
             Setenv | Rename | CopyFile => vec![str.clone(), str],
             ReadText | ReadFile => vec![str.clone(), bool, str],
             WriteFile => vec![str, bytes, bool],
+            OpenFile => vec![str.clone(), bool, str],
             Shell => vec![str.clone(), str, bool],
             Spawn => vec![Ty::Array(Box::new(str)), bool],
             WriteFd | WriteChild => vec![int, bytes],
@@ -970,15 +1079,16 @@ impl SysFn {
         use SysFn::*;
         match self {
             ToInt | AddSat | MulSat | WrapAdd | WrapSub | WrapMul | Now | NowMs | LocalOffset
-            | OsError | Wait | RandBelow => Ty::Int,
+            | OsError | Wait | RandBelow | OpenFile | Terminate | SignalPipe => Ty::Int,
+            Ready => Ty::Bool,
             Sleep | Setenv | WriteFile | Unlink | Rmdir | Mkdir | Rename | CopyFile | WriteFd
-            | WriteChild | Close | Kill | RandSeed => Ty::Nil,
+            | WriteChild | Close | Kill | RandSeed | SignalReset => Ty::Nil,
             After => Ty::Future(Box::new(Ty::Nil)),
             LocalZone | Cwd | Strerror | Lossy => Ty::Str,
             Getenv | ReadText => Ty::opt(Ty::Str),
             ReadFile | ReadAll | ReadChunk => Ty::Bytes,
             KeysInOrder | Args | ReadDir => Ty::Array(Box::new(Ty::Str)),
-            Stat | Shell | Spawn => Ty::Array(Box::new(Ty::Int)),
+            Stat | Shell | Spawn | ShellStream => Ty::Array(Box::new(Ty::Int)),
             Drain => Ty::Array(Box::new(Ty::Bytes)),
             Floor | Ceil | Round | Trunc | Sqrt | Ln | Log2 | Log10 | Exp | Sin | Cos | Tan
             | Asin | Acos | Atan | Fabs | Atan2 | Hypot | Pow | Minnum | Maxnum | Copysign
@@ -990,7 +1100,15 @@ impl SysFn {
     /// refuses tainted text does; every other failure is left in the error
     /// slot for library code to raise.
     pub fn may_raise(self) -> bool {
-        matches!(self, SysFn::ReadText | SysFn::ReadFile | SysFn::Shell | SysFn::Spawn)
+        matches!(
+            self,
+            SysFn::ReadText
+                | SysFn::ReadFile
+                | SysFn::Shell
+                | SysFn::Spawn
+                | SysFn::OpenFile
+                | SysFn::ShellStream
+        )
     }
 }
 
@@ -1065,6 +1183,8 @@ impl Op {
                 | Op::DictGet(_)
                 | Op::Fail(_)
                 | Op::Await(_)
+                | Op::ChanAttach
+                | Op::ChanFinish
                 | Op::Join(_)
                 | Op::BytesGet
                 | Op::BytesSet
@@ -1073,7 +1193,7 @@ impl Op {
                 | Op::BytesFromInts
                 | Op::BytesConcat
                 | Op::ToDict(_)
-                | Op::Infer(InferFn::Map | InferFn::Setup | InferFn::Next)
+                | Op::Infer(InferFn::Map | InferFn::Setup | InferFn::Next, _)
                 | Op::Native(_)
                 | Op::Str(StrMethod::Repeat | StrMethod::PadStart | StrMethod::PadEnd)
         )
@@ -1165,7 +1285,8 @@ pub fn is_heap(t: &Ty) -> bool {
         | Ty::Map(_)
         | Ty::Struct(_)
         | Ty::Error
-        | Ty::Future(_) => true,
+        | Ty::Future(_)
+        | Ty::Handle(_) => true,
         Ty::Opt(inner) => is_heap(inner),
         _ => false,
     }

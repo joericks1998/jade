@@ -123,7 +123,6 @@ pub(super) fn is_builtin_value(name: &str) -> bool {
                 | "toChar"
                 | "toDict"
                 | "print"
-                | "write"
                 | "input"
                 | "max_tasks"
                 | "set_max_tasks"
@@ -229,7 +228,6 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
             }
             Ok(Ty::Nil)
         }
-        "write" => arity(1).map(|_| Ty::Nil),
         "input" => {
             if tys.len() > 1 {
                 return Err(format!(
@@ -427,6 +425,7 @@ pub(super) fn primitive_has_method(t: &Ty, name: &str) -> bool {
         Ty::Map(_) => crate::dict::DICT_METHODS,
         Ty::Bytes => crate::bytes::BYTES_METHODS,
         Ty::Future(_) => crate::future::FUTURE_METHODS,
+        Ty::Handle(_) => &["stop", "running"],
         _ => &[],
     };
     table.contains(&name) || (matches!(t, Ty::Map(_)) && name == "merge")
@@ -504,6 +503,10 @@ impl<'a> Checker<'a> {
         f: &mut Frame,
         node: usize,
     ) -> Ty {
+        // A model's copy of the prelude asks the same of the backend; the
+        // target keeps the model, which MIR routes by.
+        let named = pkg;
+        let pkg = if super::check::is_model_infer(pkg) { "__infer" } else { pkg };
         let mut tys = Vec::new();
         for a in args {
             tys.push(self.check_expr(a, f));
@@ -512,7 +515,7 @@ impl<'a> Checker<'a> {
             self.check_expr(v, f);
             self.report(v.span, format!("{pkg}.{name} has no parameter named '{k}'"));
         }
-        self.record_target(f, node, Target::Builtin(format!("{pkg}.{name}")));
+        self.record_target(f, node, Target::Builtin(format!("{named}.{name}")));
 
         // The receiver-first spellings of the primitive methods.
         let receiver_first = matches!(
@@ -581,6 +584,19 @@ impl<'a> Checker<'a> {
                 h.result()
             }
             // ── the inference prelude's own package; see src/infer/ ─────────
+            // `dovata::kv` and `dovata::experts` add the model they were
+            // given, `model = m`: a promptkit model, or "" for the program's
+            // own. MIR routes the call by its type.
+            ("__infer", "data") if r.len() == 2 => {
+                want!(0, Ty::Int, "argument");
+                Ty::Str
+            }
+            ("__infer", "kv") if r.len() == 4 => {
+                for i in 0..3 {
+                    want!(i, Ty::Int, "argument");
+                }
+                Ty::Int
+            }
             ("__infer", _) => {
                 let (params, ret): (Vec<Ty>, Ty) = match name {
                     "data" => (vec![Ty::Int], Ty::Str),
@@ -598,11 +614,20 @@ impl<'a> Checker<'a> {
                             return bad_count(self, "a prompt");
                         }
                         let t = self.store.shallow(&tys[0]);
-                        if !matches!(t, Ty::Prompt | Ty::Str | Ty::Var(_)) {
+                        if !matches!(t, Ty::Prompt(_) | Ty::Str | Ty::Var(_)) {
                             let t = self.store.resolve(&t);
                             self.report(span, format!("'?' dereferences a prompt, got {t}"));
                         }
                         return Ty::Str;
+                    }
+                    // How `?` opens a prompt: 0 as it is, 1 a promptkit
+                    // prompt with thinking off, 2 with it on. MIR writes the
+                    // number from the prompt's type.
+                    "kit" => {
+                        if !count(1..=1) {
+                            return bad_count(self, "a prompt");
+                        }
+                        return Ty::Int;
                     }
                     other => {
                         self.report(span, format!("__infer has no function '{other}'"));
@@ -835,6 +860,10 @@ pub(super) fn primitive_method(
         Ty::Future(_) => match name {
             "ready" => Ty::Bool,
             "cancel" => Ty::Nil,
+            _ => Ty::Nil,
+        },
+        Ty::Handle(_) => match name {
+            "running" => Ty::Bool,
             _ => Ty::Nil,
         },
         _ => {

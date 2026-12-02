@@ -25,7 +25,7 @@ print(fs.is_dir(dir + "/a/b/c"))
 
 // A file where the directory should be is an error, and so is a path that
 // runs through a file.
-fs.write(dir + "/file", "echo from a file")
+fs.write_bytes(dir + "/file", "echo from a file".encode())
 try {
     fs.mkdir(dir + "/file")
 } catch e {
@@ -65,23 +65,23 @@ try {
 }
 
 // An empty file reads as empty, either way.
-fs.write(dir + "/empty", "")
+fs.write_bytes(dir + "/empty", "".encode())
 print(len(fs.read(dir + "/empty")))
 print(len(fs.read_bytes(dir + "/empty")))
 
 // A file larger than one read of the C library's comes back whole.
-fs.write(dir + "/big", "0123456789".repeat(20000))
+fs.write_bytes(dir + "/big", "0123456789".repeat(20000).encode())
 print(len(fs.read(dir + "/big")))
 
 // ── Writing ──────────────────────────────────────────────────────────────────
 
 try {
-    fs.write(dir + "/nope/x.txt", "x")
+    fs.open(dir + "/nope/x.txt")
 } catch e {
     print(e.message)
 }
 try {
-    fs.append(dir + "/nope/x.txt", "x")
+    fs.open(dir + "/nope/x.txt", append = true)
 } catch e {
     print(e.message)
 }
@@ -97,8 +97,12 @@ try {
 }
 
 // Appending to a file that is not there makes it.
-fs.append(dir + "/new.txt", "one")
-fs.append(dir + "/new.txt", " two")
+let one = fs.open(dir + "/new.txt", append = true)
+print("one", to = one, end = "")
+one.close()
+let two = fs.open(dir + "/new.txt", append = true)
+print(" two", to = two, end = "")
+two.close()
 print(fs.read(dir + "/new.txt"))
 
 // ── Everything else ──────────────────────────────────────────────────────────

@@ -1,14 +1,19 @@
 //! Author: Joe Ricks
-//! File: src/chat_template/src/template/mod.rs
-//! Description: Builds the Jinja environment that chat templates render in.
+//! File: src/template/mod.rs
+//! Description: Builds the Jinja environment that chat templates render in, and finds a
+//! model's turn format from its template (`turns.rs`).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, Value};
 
-pub(crate) mod clock;
-pub(crate) mod pyjson;
+pub mod clock;
+pub mod pyjson;
+pub mod turns;
+
+/// The name a chat template is added to an environment under.
+pub const TEMPLATE_NAME: &str = "chat";
 
 /// Purpose: This function builds the template environment and adds one chat template to
 /// it.
@@ -18,7 +23,7 @@ pub(crate) mod pyjson;
 /// - `now`: the time `strftime_now` reports, or `None` for the system clock.
 ///
 /// Outputs: the environment, or an error if the template does not compile.
-pub(crate) fn environment(
+pub fn environment(
     template: String,
     now: Option<SystemTime>,
 ) -> Result<Environment<'static>, Error>
@@ -33,7 +38,7 @@ pub(crate) fn environment(
     env.add_test("iterable", is_iterable);
     env.add_function("raise_exception", raise_exception);
     set_clock(&mut env, now);
-    env.add_template_owned(crate::TEMPLATE_NAME, template)?;
+    env.add_template_owned(TEMPLATE_NAME, template)?;
     Ok(env)
 }
 
@@ -44,7 +49,7 @@ pub(crate) fn environment(
 /// - `now`: the time to report, or `None` for the system clock.
 ///
 /// Outputs: none.
-pub(crate) fn set_clock(
+pub fn set_clock(
     env: &mut Environment<'static>,
     now: Option<SystemTime>,
 )
@@ -85,7 +90,7 @@ fn is_iterable(
 
 /// Purpose: This struct holds the message a template passed to `raise_exception`.
 #[derive(Debug)]
-pub(crate) struct Raised(pub(crate) String);
+pub struct Raised(pub String);
 
 impl std::fmt::Display for Raised {
     /// Purpose: This function prints a template's `raise_exception` message.

@@ -4,6 +4,39 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.23
+
+*A function says what it is for, all output goes through one `print`, and prompts can be written in the model's own chat format.* `decorator fn`, `pipe fn` and `async pipe fn` mark the functions that go after `@` and `|>`; a pipe compiles into one loop; `print` takes `end`, `to` and `flush`; and with dovata 3.4.0, `use dovata::promptkit` wraps prompts in the turns of the model's chat template.
+
+- *Three kinds of function.* A `decorator fn` has one parameter without a default, the value it decorates, and only it goes after `@`. A `pipe fn` yields, and only it goes after `|>`: a stage takes one stream parameter and reads it in one top-level `for` loop, a source takes none, and a sink, a stage that never yields, can only be last. Decorator and stage arguments are keyword arguments: `@fence(tag = "p")`, `x |> add(n = 3)`. Only a `pipe fn` may yield. Each rule broken is a compile error naming the fix. See [Functions](functions.md#three-kinds-of-function).
+- *A chain is one loop.* `src |> f |> g |> print` compiles into one loop nest in the function that writes it, with no threads, closures or buffers between stages, and a stage can yield any number of values per piece, none included, keeping its locals from piece to piece. A pipe's value is a stream.
+- *`?` heads a pipe,* on a prompt, a deferred pipe, a source call, a handle or a held stream. `let s = numbers() |> double` runs nothing until `?s` heads a pipe, fresh each time.
+- *Taps.* `|> ?x` appends each piece to a str, or writes it to a `File`, and passes it on, so `?p |> ?raw |> promptkit.mask |> print` keeps the raw reply and prints the clean one. A tap can't end a pipe.
+- *`async pipe fn`* starts on its own thread at once and gives a handle. The producer runs ahead into a bounded buffer; `?h` attaches to it, one consumer at a time, and a second raises `PipeBusy`. A raise in the producer arrives at the consumer's `?`. `h.stop()` cancels it at its next `yield`, and `h.running()` says whether it is still going.
+- *One `print`.* `print(x, end = "\n", to = io.stdout, flush = false)` writes to standard output, standard error or a `File`. `use std::io` gives `File`, `io.stdout` and `io.stderr`, and `fs.open(path, append = false)` gives a `File`, refusing a tainted path. `write`, `fs.write` and `fs.append` are removed, each with an error naming the fix; `fs.write_bytes` and `fs.append_bytes` stay.
+- *`sh.spawn(cmd)`* starts a child process and gives a handle to its standard output, a line a piece. A child is reaped when it exits, gets SIGTERM on Linux if the program ends first, and is sent SIGTERM, then SIGKILL a second later, by `proc.stop()` or at exit. A code other than 0 raises `ProcessFailed` after the last line.
+- *`sh.signals(names)`* routes signals to a handle, built on a self-pipe, instead of their default action, until `stop()`.
+- *`dovata::promptkit`.* `promptkit.model("qwen3-0.6b")` names the model, which becomes part of the prompt's type, so joining prompts for two models is a compile error. `@promptkit.system_prompt(model = m)` and `@promptkit.user(model = m, think = false)` wrap a prompt as a turn, `promptkit.turn` builds conversations in a loop, and `?` adds the assistant's opening, thinking off unless asked. The reply is raw, the end-of-turn marker included; `promptkit.mask` hides the special tokens and the thinking section from what goes on. A literal system prompt is pinned in the KV cache. See [promptkit](dovata.md#dovatapromptkit).
+- *Several models in one program.* Each model a program names with `promptkit.model` runs in it on a runtime of its own, its KV cache, tokenizer and lock, in one GPU context, and an undecorated prompt goes to the `jade.toml` model. `dovata::kv` and `dovata::experts` take `model = m`.
+- *`@pkg.name`* is accepted as a decorator name, as `@pkg::name` was.
+
+What stops working:
+
+| Before | Now |
+|---|---|
+| `@f` with a plain `fn f` | `decorator fn f` |
+| `@fence("p")` | `@fence(tag = "p")` |
+| `x \|> f` with a plain `fn f` | `pipe fn f(src) { for x in src { yield ... } }` |
+| `x \|> add(3)` | `x \|> add(n = 3)` |
+| `fn g() { yield 1 }` | `pipe fn g() { yield 1 }` |
+| `write(x)`, `?p \|> write` | `print(x, end = "")`, `?p \|> print` |
+| `fs.write(p, s)`, `fs.append(p, s)` | `print(s, to = fs.open(p), end = "")`, with `append = true` |
+| a pipe's value over one piece is the last stage's result | a pipe's value is a stream |
+
+## dovata v3.4.0
+
+*A plan records the model's turn format.* `dovata add` renders the GGUF's Jinja chat template with marker messages, finds the fixed text each role's turn is wrapped in, the assistant's opening with thinking off and on, the end-of-turn text, the thinking tags and any default system prompt, checks it against a sample conversation rendered both ways, and keeps it in the plan's tokenizer section, or the reason the template does not reduce to it. Checked on Qwen3 0.6B, Qwen3 30B-A3B and SmolLM2 360M; a model added before 3.4 needs adding again for `promptkit`. *The Jinja environment moved into dovata,* behind the `template` feature, and dovata-chat-template renders with it.
+
 ## v2.0.22
 
 *A mixture of experts runs with most of its experts in RAM.* With dovata 3.3.0, `dovata add <model> --offload-experts P` keeps every expert in RAM and only the share 1 - P of each layer's in VRAM, and the program keeps there the experts its tokens pick most as it runs, so any MoE model can be offloaded with no order given. On an RTX 3090, Qwen3-30B-A3B writes a reply at 14.8 ms a token with half its experts in RAM, against 14.5 with all of them in VRAM, and at 24 with three quarters in RAM.

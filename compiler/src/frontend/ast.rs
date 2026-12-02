@@ -11,6 +11,49 @@ use serde::{Deserialize, Serialize};
 /// reads it.
 pub type DecoratorList = Vec<(String, Vec<(Option<String>, Expr)>)>;
 
+/// The keyword argument the parser adds, last, to a call it builds from a
+/// decorator, `@f let x = v` becoming `f(v, $decorator = true)`, so the
+/// checker can require `f` to be a `decorator fn`. No source can write the
+/// name. The checker and MIR read a call's arguments through [`split_marker`].
+pub const DECORATOR_MARK: &str = "$decorator";
+
+/// Purpose: This function splits a call's keyword arguments into the ones the
+/// source wrote and whether the parser marked the call as a decorator's.
+pub fn split_marker(kwargs: &[(String, Expr)]) -> (&[(String, Expr)], bool) {
+    match kwargs.last() {
+        Some((k, _)) if k == DECORATOR_MARK => (&kwargs[..kwargs.len() - 1], true),
+        _ => (kwargs, false),
+    }
+}
+
+/// Purpose: This enum holds which kind of function a definition declares, by
+/// the keyword in front of its `fn` (`design/v2-pipe-fns-and-processes.md`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FnKind {
+    /// `fn`: an ordinary function.
+    #[default]
+    Plain,
+    /// `decorator fn`: one parameter without a default, the decorated value;
+    /// the only kind that goes after `@`.
+    Decorator,
+    /// `pipe fn`: a source (no parameter without a default) or a stage (one,
+    /// the stream coming in); the only kind that follows `|>`, and the only
+    /// kind that may `yield`.
+    Pipe,
+}
+
+impl FnKind {
+    /// Purpose: This function gives the keyword a definition of this kind
+    /// writes before `fn`, empty for a plain one.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            FnKind::Plain => "",
+            FnKind::Decorator => "decorator ",
+            FnKind::Pipe => "pipe ",
+        }
+    }
+}
+
 /// A field declaration inside a `struct` body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StructFieldDef {
@@ -101,6 +144,9 @@ pub enum Stmt {
         body: Vec<Stmt>,
         /// Each entry is `(decorator_name, positional_args)`.
         decorators: DecoratorList,
+        /// `fn`, `decorator fn` or `pipe fn`.
+        #[serde(default)]
+        kind: FnKind,
         span: Span,
     },
 
@@ -258,7 +304,7 @@ pub enum Stmt {
         span: Span,
     },
 
-    /// `async fn name(param, param = default, ...) { body }`
+    /// `async fn name(param, param = default, ...) { body }`, or `async pipe fn`.
     AsyncFnDef {
         name: String,
         /// Each entry is `(param_name, default_expr)`. Required params have `None`.
@@ -266,6 +312,9 @@ pub enum Stmt {
         body: Vec<Stmt>,
         /// Each entry is `(decorator_name, positional_args)`.
         decorators: DecoratorList,
+        /// `Plain` for `async fn`, `Pipe` for `async pipe fn`.
+        #[serde(default)]
+        kind: FnKind,
         span: Span,
     },
 
@@ -412,17 +461,17 @@ pub enum ExprKind {
     /// `await expr`
     Await { expr: Box<Expr> },
 
-    /// `source |> f |> g(a)`, a whole chain: `body` runs once per piece of
-    /// `source` as each piece arrives, with `piece` naming the piece in hand.
+    /// `source |> f |> g(n = 2)`, a whole chain
+    /// (`design/v2-pipe-fns-and-processes.md`).
     ///
-    /// `body` is the stages applied to the piece, `g(f(piece), a)`. A stage
-    /// argument that is not a literal or a name is worked out once, before the
-    /// first piece: it is in `hoisted`, bound to the name `body` uses. A source
-    /// whose type is a stream gives its values as pieces, a call to a generator
-    /// at the moment each is yielded; any other source is one piece. The
-    /// per-file pass builds this from the parser's `RawPipe`. See
-    /// `design/v2-pipes.md`.
-    Pipe { source: Box<Expr>, hoisted: Vec<(String, Expr)>, piece: String, body: Box<Expr> },
+    /// Each stage is a `pipe fn` called with the stream coming in as its one
+    /// positional argument and its own keyword arguments, worked out once
+    /// before the first piece; it yields what goes on. A source whose type is
+    /// a stream gives its values as pieces, a call to a source at the moment
+    /// each is yielded; any other source is one piece. The whole chain
+    /// compiles into one loop nest. The per-file pass builds this from the
+    /// parser's `RawPipe`.
+    Pipe { source: Box<Expr>, stages: Vec<PipeStage> },
 
     /// `value |> stage`, one pipe stage as the parser reads it: `a |> f |> g`
     /// nests as `RawPipe(RawPipe(a, f), g)`.
@@ -434,6 +483,21 @@ pub enum ExprKind {
     /// pass replaces every `RawPipe` with a `Pipe`, so no later stage sees
     /// one; a stage that does reports an internal error at its span.
     RawPipe { value: Box<Expr>, stage: Box<Expr> },
+}
+
+/// Purpose: This struct holds one stage of a pipe: the `pipe fn` it calls and
+/// its keyword arguments. The stream coming in is its positional argument.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeStage {
+    /// The function, a name or `pkg.name`.
+    pub callee: Expr,
+    /// Its keyword arguments, worked out once before the first piece.
+    pub kwargs: Vec<(String, Expr)>,
+    pub span: Span,
+    /// A tap, `|> ?x`: each piece is appended to `x`, a `str` variable or a
+    /// `File`, and passed on unchanged. `callee` is `x`.
+    #[serde(default)]
+    pub tap: bool,
 }
 
 /// All binary operators Jade supports.

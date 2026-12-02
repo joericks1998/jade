@@ -84,6 +84,8 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function gives a constant global of i64s, made once.
     fn cu_const_words(&self, name: &str, words: &[i64]) -> PointerValue<'ctx> {
+        let name = &self.scoped(name);
+        let name = name.as_str();
         if let Some(g) = self.module.get_global(name) {
             return g.as_pointer_value();
         }

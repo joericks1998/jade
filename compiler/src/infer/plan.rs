@@ -253,6 +253,12 @@ pub struct InferPlan {
     pub added: String,
     /// Which pre-tokenizer splits text: 1 Qwen 2's, 2 Llama 3's, 3 GPT-2's.
     pub split: i64,
+    /// The model's turn format, for `dovata::promptkit`: `__infer.data(3)` to
+    /// `data(16)`, in the order `dovata::promptkit` lists them, the last the
+    /// special tokens, one per line. Empty when the plan has none.
+    pub turns: Vec<String>,
+    /// Why the model has no turn format, when it has none.
+    pub turns_why: Option<String>,
     /// How to slide the KV cache in place, or `None` when this model's cache
     /// is not one a shift can move, and `kv.slide` reads the rest again.
     pub shift: Option<KvShift>,
@@ -1016,6 +1022,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         merges: tok.merges,
         added: tok.added,
         split: tok.split,
+        turns: tok.turns,
+        turns_why: tok.turns_why,
         shift,
         spill,
         rot,
@@ -1289,6 +1297,8 @@ struct Tokenizer {
     merges: String,
     added: String,
     split: i64,
+    turns: Vec<String>,
+    turns_why: Option<String>,
 }
 
 /// Purpose: This function reads the plan's tokenizer into the prelude's tables.
@@ -1322,11 +1332,16 @@ fn read_tokenizer(model: &str, plan: &Plan) -> Result<Tokenizer, String> {
         }
     }
     let mut added = String::new();
+    let mut special = String::new();
     let mut endoftext = None;
     for a in def["added_tokens"].as_array().into_iter().flatten() {
         let (Some(id), Some(text)) = (a["id"].as_i64(), a["content"].as_str()) else { continue };
         by_id.insert(id, text.to_string());
         added.push_str(&format!("{id} {text}\n"));
+        if a["special"].as_bool() == Some(true) && !text.contains('\n') {
+            special.push_str(text);
+            special.push('\n');
+        }
         if text == "<|endoftext|>" {
             endoftext = Some(id);
         }
@@ -1377,7 +1392,37 @@ fn read_tokenizer(model: &str, plan: &Plan) -> Result<Tokenizer, String> {
     {
         stops.push(id);
     }
-    Ok(Tokenizer { stops, pieces, merges, added, split })
+    let (turns, turns_why) = match &t.turns {
+        dovata::tokenize::Turns::Fixed(f) => (
+            vec![
+                f.bos.clone(),
+                f.implicit.clone(),
+                f.system.0.clone(),
+                f.system.1.clone(),
+                f.user.0.clone(),
+                f.user.1.clone(),
+                f.assistant.0.clone(),
+                f.assistant.1.clone(),
+                f.open.clone(),
+                f.open_think.clone(),
+                f.end.clone(),
+                f.think.0.clone(),
+                f.think.1.clone(),
+                special,
+            ],
+            None,
+        ),
+        dovata::tokenize::Turns::Unsupported(why) => (Vec::new(), Some(why.clone())),
+        dovata::tokenize::Turns::None => (
+            Vec::new(),
+            Some(
+                "its plan has no turn format: its GGUF has no chat template, or dovata added \
+                 it before 3.4; remove it and add it again"
+                    .to_string(),
+            ),
+        ),
+    };
+    Ok(Tokenizer { stops, pieces, merges, added, split, turns, turns_why })
 }
 
 /// Purpose: This function works out which split a pre-tokenizer makes.

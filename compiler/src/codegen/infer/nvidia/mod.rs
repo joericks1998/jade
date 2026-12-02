@@ -609,7 +609,7 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns region `id`'s IPC handle, a constant of
     /// the program.
     fn cu_handle(&self, id: usize, bytes: &[u8]) -> PointerValue<'ctx> {
-        let name = format!("jade.cu.handle.{id}");
+        let name = self.scoped(&format!("jade.cu.handle.{id}"));
         if let Some(g) = self.module.get_global(&name) {
             return g.as_pointer_value();
         }

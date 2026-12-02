@@ -153,12 +153,11 @@ fn ast_cache_miss_for_unknown_hash() {
 // ── A tree the per-file pass rewrote ──────────────────────────────────────
 
 /// The cache holds the per-file pass's output, so what comes back must be the
-/// rewritten tree: a pipe flattened, with its piece name, rather than the
-/// parser's raw stages.
+/// rewritten tree: a pipe with its stages, rather than the parser's raw pipe.
 #[test]
 fn ast_cache_round_trips_a_resolved_tree() {
     with_temp_home(|_home| {
-        let src = "fn double(x) { return x * 2 }\nlet n = 5 |> double";
+        let src = "pipe fn double(src) { for x in src { yield x * 2 } }\nlet n = 5 |> double";
         let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");
         let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
@@ -168,10 +167,10 @@ fn ast_cache_round_trips_a_resolved_tree() {
         let loaded = read_ast_cache(&hash).expect("should hit after write");
         assert_eq!(loaded.stmts.len(), 2);
         let Stmt::Let { value, .. } = &loaded.stmts[1] else { panic!("expected Let") };
-        let ExprKind::Pipe { piece, .. } = &value.kind else {
-            panic!("expected a flattened Pipe, got {:?}", value.kind)
+        let ExprKind::Pipe { stages, .. } = &value.kind else {
+            panic!("expected a Pipe, got {:?}", value.kind)
         };
-        assert!(piece.starts_with("$piece"));
+        assert_eq!(stages.len(), 1);
     });
 }
 

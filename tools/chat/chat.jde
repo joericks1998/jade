@@ -1,6 +1,8 @@
 // A chat REPL over the model dovata holds, for trying the model and its KV
 // cache by hand. It keeps the conversation, renders it with the ChatML
-// template Qwen and SmolLM2 use, streams each reply as the model writes it,
+// template Qwen and SmolLM2 use (by hand, so it runs on whichever model
+// dovata holds; dovata::promptkit does this for a model a program names),
+// streams each reply as the model writes it,
 // and shows what happens when the conversation outgrows the cache.
 //
 //   dovata start
@@ -59,13 +61,6 @@ fn render() {
     return out + "<|im_start|>assistant\n"
 }
 
-// Purpose: This function prints one piece of the reply as it arrives and
-// keeps it.
-fn show(piece) {
-    reply = reply + piece
-    write(piece)
-}
-
 // Purpose: This function drops what Qwen3 thought before it answered, which
 // the next turn does not need.
 fn answer_only(text) {
@@ -103,15 +98,15 @@ fn ask() {
         prompt p = render()
         let t0 = time.now_ms()
         try {
-            ?p |> show
+            // The tap keeps the reply while print shows it as it arrives.
+            ?p |> ?reply |> print(end = "\n")
             last_ms = time.now_ms() - t0
             last_chars = len(reply)
-            write("\n")
             roles.push("assistant")
             texts.push(answer_only(reply))
             return nil
         } catch ContextFull e {
-            write("\n")
+            print("")
             print(f"[context full: needed {e.held} tokens, the cache holds {e.capacity}]")
             if (mode != "compact") {
                 return nil

@@ -1865,7 +1865,9 @@ mod parser {
         );
         assert_eq!(args.len(), 1);
         assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        assert!(kwargs.is_empty());
+        // Only the marker that says it was written after `@`.
+        let (rest, marked) = crate::frontend::ast::split_marker(kwargs);
+        assert!(rest.is_empty() && marked);
     }
 
     #[test]
@@ -1883,17 +1885,23 @@ mod parser {
     }
 
     #[test]
-    fn decorator_arguments_follow_the_decorated_value() {
-        let p = parse_src("@fence(\"p\", cls = \"lead\")\nlet x = \"hi\"");
+    fn decorator_arguments_are_keywords_after_the_decorated_value() {
+        let p = parse_src("@fence(tag = \"p\", cls = \"lead\")\nlet x = \"hi\"");
         let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
         let Expr { kind: ExprKind::Call { args, kwargs, .. }, .. } = value else { panic!() };
-        // The decorated value is first; the decorator's own arguments follow,
-        // with keyword arguments kept apart from positional ones.
-        assert_eq!(args.len(), 2);
+        // The decorated value is the one positional argument; the decorator's
+        // own arguments are keywords.
+        assert_eq!(args.len(), 1);
         assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        assert!(matches!(&args[1], Expr { kind: ExprKind::Str(value), .. } if value == "p"));
-        assert_eq!(kwargs.len(), 1);
-        assert_eq!(kwargs[0].0, "cls");
+        let (rest, marked) = crate::frontend::ast::split_marker(kwargs);
+        assert!(marked);
+        assert_eq!(rest.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["tag", "cls"]);
+    }
+
+    #[test]
+    fn a_positional_decorator_argument_is_refused() {
+        let err = parse_src_err("@fence(\"p\")\nlet x = \"hi\"");
+        assert!(matches!(err, JadeError::FnKindRule { .. }), "got {err}");
     }
 
     #[test]

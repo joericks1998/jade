@@ -4,20 +4,23 @@
 // stages after it run once, on the int. A pipe straight after `?p` would run
 // once per piece of the reply's text instead.
 
-fn double(x) {
-    return x * 2
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
 }
 
-fn describe(n) {
-    return f"got {n}"
+pipe fn describe(src) {
+    for n in src {
+        yield f"got {n}"
+    }
 }
 
 prompt p = "What is 21 + 21? Respond with only the number."
 
 // The model is asked for an integer, and `double` receives a real int rather
 // than a string.
-let n = toInt(?p) |> double
-print(n)
+toInt(?p) |> double |> print
 
 // Chains keep going, left to right.
-print(toInt(?p) |> double |> describe)
+toInt(?p) |> double |> describe |> print

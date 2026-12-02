@@ -28,6 +28,7 @@
 //! `await`, `join`, `wait` and `after`. This file has the job's layout, the
 //! lock, cancelling and the concurrency limit.
 
+mod chan;
 mod spawn;
 mod wait;
 

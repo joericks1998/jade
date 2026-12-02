@@ -497,13 +497,14 @@ fn a_task_storing_a_scalar_parameter_is_allowed() {
 #[test]
 fn a_pipe_whose_stage_writes_a_global_is_rejected_in_a_task() {
     let msg = rejection(concat!(
-        "fn two() {\n    yield 1\n}\n",
+        "pipe fn two() {\n    yield 1\n}\n",
         "let total = 0\n",
-        "fn bump(x) {\n    total = total + x\n    return total\n}\n",
+        "pipe fn bump(src) {\n    for x in src {\n        total = total + x\n        yield total\n    }\n}\n",
         "async fn work() {\n    two() |> bump\n    return 1\n}\n",
         "print(await work())\n",
     ));
-    assert!(msg.contains("`two |> bump`, which writes a global"), "{msg}");
+    // The chain is fused into the task, so the write is the task's own.
+    assert!(msg.contains("'work' writes to the global `total`"), "{msg}");
 }
 
 /// `random.shuffle` is Jade since 2.0.8, and the check reads library code like

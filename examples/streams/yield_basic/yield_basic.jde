@@ -1,12 +1,12 @@
 // yield — a function that produces a sequence instead of a value.
 //
-// A function whose body contains a `yield` returns a *stream*: the body runs to
+// A `pipe fn` — only a pipe fn may yield — returns a *stream*: the body runs to
 // completion filling a buffer, and the caller gets the buffer. That is the
 // whole model. A stream is a buffer, not a one-shot channel, which is why
 // reading one twice below gives the same values twice and why there is no
 // "already consumed" error to learn.
 
-fn doubles(n) {
+pipe fn doubles(n = 0) {
     let i = 0
     while (i < n) {
         yield i * 2
@@ -32,10 +32,10 @@ for x in s {
 // Printing one shows its contents.
 print(s)
 
-// A bare `return` stops a generator early. It carries no value — a function
+// A bare `return` stops a pipe fn early. It carries no value — a function
 // that yields produces a stream, so returning a value as well would ask it to
 // be two things at once, and that is a compile error.
-fn upto(limit) {
+pipe fn upto(limit = 0) {
     let i = 0
     while (true) {
         if (i >= limit) {
@@ -52,7 +52,7 @@ print(upto(3))
 // different kinds are a compile error; yield_mixed_error.jde pins that.
 
 // A generator calling a generator keeps their yields apart.
-fn outer() {
+pipe fn outer() {
     yield 0
     let inner = doubles(2)
     yield len(inner)

@@ -248,7 +248,209 @@ impl<'ctx> Cx<'ctx> {
     }
 }
 
+impl<'ctx> Cx<'ctx> {
+    /// Purpose: This function returns `jade.sys.shell_stream(cmd, sink) ->
+    /// [int]`: `/bin/sh -c cmd` with its standard output a pipe and its
+    /// standard error the program's. Gives the pid and the read end, or -1s
+    /// with the reason in the error slot. On Linux the child is forked by hand
+    /// so it can ask for `SIGTERM` when the thread that started it ends,
+    /// which `posix_spawn` cannot; between `fork` and `execve` it makes only
+    /// calls that are safe in a child of a threaded program.
+    pub fn sys_shell_stream_fn(&self) -> FunctionValue<'ctx> {
+        let p = self.ptrt();
+        self.support("jade.sys.shell_stream", Some(p.into()), &[p.into(), p.into()], |f| {
+            let (cmd, sink) = (f.param_ptr(0), f.param_ptr(1));
+            f.refuse_tainted_in(cmd, sink, "cmd");
+            f.os_ok();
+            let none = f.i64(-1);
+            let (out_r, out_w) = f.pipe();
+            if cfg!(target_os = "linux") {
+                let argv = f.alloca(p.array_type(4));
+                let slot = |i: i64| f.elem(p, argv, f.i64(i));
+                f.store(slot(0), f.cx.cstr("sh"));
+                f.store(slot(1), f.cx.cstr("-c"));
+                f.store(slot(2), f.str_data(cmd));
+                f.store(slot(3), f.null());
+                let env = f.load_ptr(f.cx.environ());
+                let pid = f.call_int(f.cx.libc("fork"), &[]);
+                f.if_(f.eq(pid, f.i32(0)), |f| {
+                    // PR_SET_PDEATHSIG.
+                    f.call(f.cx.libc("prctl"), &[f.i32(1).into(), f.i64(SIGTERM).into()]);
+                    f.call(f.cx.libc("dup2"), &[out_w.into(), f.i32(1).into()]);
+                    f.call(
+                        f.cx.libc("execve"),
+                        &[f.cx.cstr("/bin/sh").into(), argv.into(), env.into()],
+                    );
+                    f.call(f.cx.libc("_exit"), &[f.i32(127).into()]);
+                    f.unreachable();
+                });
+                f.close(out_w);
+                f.if_(f.slt(pid, f.i32(0)), |f| {
+                    f.close(out_r);
+                    f.os_fail_with(f.load_i32(f.call_ptr(f.cx.libc("errno"), &[])));
+                    f.ret(f.int_array(&[none, none]));
+                });
+                f.ret(f.int_array(&[f.to_i64(pid), f.to_i64(out_r)]));
+            } else {
+                let p = f.cx.ptrt();
+                let argv = f.alloca(p.array_type(4));
+                let slot = |i: i64| f.elem(p, argv, f.i64(i));
+                f.store(slot(0), f.cx.cstr("sh"));
+                f.store(slot(1), f.cx.cstr("-c"));
+                f.store(slot(2), f.str_data(cmd));
+                f.store(slot(3), f.null());
+                let io = Stdio { stdin: None, stdout: Some(out_w), stderr: None, quiet: false };
+                let (pid, err) = f.spawn(f.cx.cstr("/bin/sh"), argv, false, io);
+                f.close(out_w);
+                f.if_(f.ne(err, f.i32(0)), |f| {
+                    f.close(out_r);
+                    f.os_fail_with(err);
+                    f.ret(f.int_array(&[none, none]));
+                });
+                f.ret(f.int_array(&[f.to_i64(pid), f.to_i64(out_r)]));
+            }
+        })
+    }
+
+    /// Purpose: This function returns `jade.sys.terminate(pid, grace) -> int`:
+    /// `SIGTERM`, then `SIGKILL` if the child has not exited within `grace`
+    /// seconds, then reap it.
+    pub fn sys_terminate_fn(&self) -> FunctionValue<'ctx> {
+        let i = self.i64t();
+        self.support("jade.sys.terminate", Some(i.into()), &[i.into(), self.f64t().into()], |f| {
+            let pid = f.trunc(f.param_int(0), f.cx.i32t());
+            let grace = f.param(1).into_float_value();
+            f.call(f.cx.libc("kill"), &[pid.into(), f.i32(SIGTERM).into()]);
+            let status = f.alloca(f.cx.i32t());
+            f.store(status, f.i32(0));
+            // Every 10 ms, up to the grace period.
+            let tries = f.float_to_int_sat(f.fmul(grace, f.f64(100.0)));
+            let left = f.var(tries);
+            f.while_(
+                |f| f.sgt(f.load_i64(left), f.i64(0)),
+                |f, exit| {
+                    // WNOHANG.
+                    let r = f.call_int(
+                        f.cx.libc("waitpid"),
+                        &[pid.into(), status.into(), f.i32(1).into()],
+                    );
+                    f.if_(f.ne(r, f.i32(0)), |f| {
+                        let st = f.sext(f.load_i32(status), f.cx.i64t());
+                        let exited = f.eq(f.and(st, f.i64(0x7f)), f.i64(0));
+                        let code = f.and(f.ashr(st, f.i64(8)), f.i64(0xff));
+                        let _ = exit;
+                        f.ret(f.select_int(exited, code, f.i64(-1)));
+                    });
+                    f.call(f.cx.sleep_fn(), &[f.f64(0.01).into()]);
+                    f.store(left, f.sub(f.load_i64(left), f.i64(1)));
+                },
+            );
+            // SIGKILL.
+            f.call(f.cx.libc("kill"), &[pid.into(), f.i32(9).into()]);
+            f.ret(f.wait_child(pid));
+        })
+    }
+
+    /// Purpose: This function returns `jade.sys.ready(fd, ms) -> bool`: one
+    /// `poll` for input, or the end, within `ms` milliseconds.
+    pub fn sys_ready_fn(&self) -> FunctionValue<'ctx> {
+        let i = self.i64t();
+        self.support("jade.sys.ready", Some(self.i1t().into()), &[i.into(), i.into()], |f| {
+            let fd = f.trunc(f.param_int(0), f.cx.i32t());
+            let ms = f.trunc(f.param_int(1), f.cx.i32t());
+            // `struct pollfd { int fd; short events; short revents; }`.
+            let pfd = f.alloca(f.cx.i64t());
+            f.store(pfd, fd);
+            f.store(f.at_c(pfd, 4), f.cx.i16t().const_int(POLLIN as u64, false));
+            f.store(f.at_c(pfd, 6), f.cx.i16t().const_int(0, false));
+            let n = f.call_int(f.cx.libc("poll"), &[pfd.into(), f.i64(1).into(), ms.into()]);
+            f.ret(f.sgt(n, f.i32(0)));
+        })
+    }
+
+    /// Purpose: This function returns the table of each signal's pipe write
+    /// end, which the handler writes to: 65 descriptors, -1 for none.
+    fn signal_table(&self) -> PointerValue<'ctx> {
+        use crate::codegen::libcache::shared::{Slot, State};
+        self.state("jade.sig.fds", State::aligned(Slot::Bytes(65 * 4))).as_pointer_value()
+    }
+
+    /// Purpose: This function returns the table of the number library code
+    /// knows each signal by, Linux's, by the signal's number here.
+    fn signal_codes(&self) -> PointerValue<'ctx> {
+        use crate::codegen::libcache::shared::{Slot, State};
+        self.state("jade.sig.codes", State::aligned(Slot::Bytes(65))).as_pointer_value()
+    }
+
+    /// Purpose: This function returns `jade.sig.handler(sig)`, the handler a
+    /// routed signal runs: one `write` of the signal's number to its pipe,
+    /// which is all a handler may safely do.
+    fn signal_handler_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.sig.handler", None, &[self.i32t().into()], |f| {
+            let sig = f.param_int(0);
+            let idx = f.sext(sig, f.cx.i64t());
+            let fd = f.load_i32(f.elem(f.cx.i32t(), f.cx.signal_table(), idx));
+            let byte = f.alloca(f.cx.i8t());
+            let code = f.load(f.cx.i8t(), f.elem(f.cx.i8t(), f.cx.signal_codes(), idx));
+            f.store(byte, code);
+            f.call(f.cx.libc("write"), &[fd.into(), byte.into(), f.i64(1).into()]);
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns `jade.sys.signal_pipe(sig) -> int`:
+    /// route a signal to a new pipe, giving its read end, or -1 for a signal
+    /// number out of range.
+    pub fn sys_signal_pipe_fn(&self) -> FunctionValue<'ctx> {
+        let i = self.i64t();
+        self.support("jade.sys.signal_pipe", Some(i.into()), &[i.into()], |f| {
+            let sig = f.param_int(0);
+            let bad = f.or(f.slt(sig, f.i64(1)), f.sgt(sig, f.i64(64)));
+            f.if_(bad, |f| f.ret(f.i64(-1)));
+            let code = sig;
+            let sig = f.native_signal(sig);
+            let (r, w) = f.pipe();
+            f.store(f.elem(f.cx.i32t(), f.cx.signal_table(), sig), w);
+            f.store(f.elem(f.cx.i8t(), f.cx.signal_codes(), sig), f.trunc(code, f.cx.i8t()));
+            let handler = f.cx.signal_handler_fn().as_global_value().as_pointer_value();
+            f.call(f.cx.libc("signal"), &[f.trunc(sig, f.cx.i32t()).into(), handler.into()]);
+            f.ret(f.to_i64(r));
+        })
+    }
+
+    /// Purpose: This function returns `jade.sys.signal_reset(sig)`: the
+    /// signal's default action back, and its pipe's write end closed.
+    pub fn sys_signal_reset_fn(&self) -> FunctionValue<'ctx> {
+        let i = self.i64t();
+        self.support("jade.sys.signal_reset", None, &[i.into()], |f| {
+            let sig = f.param_int(0);
+            let bad = f.or(f.slt(sig, f.i64(1)), f.sgt(sig, f.i64(64)));
+            f.if_(bad, |f| f.ret_void());
+            let sig = f.native_signal(sig);
+            // SIG_DFL is a null handler.
+            f.call(f.cx.libc("signal"), &[f.trunc(sig, f.cx.i32t()).into(), f.null().into()]);
+            let slot = f.elem(f.cx.i32t(), f.cx.signal_table(), sig);
+            f.close(f.load_i32(slot));
+            f.store(slot, f.i32(-1));
+            f.ret_void();
+        })
+    }
+}
+
 impl<'a, 'ctx> F<'a, 'ctx> {
+    /// Purpose: This function maps a signal's Linux number, which library code
+    /// uses, to its number here: on macOS USR1, USR2 and CHLD differ.
+    fn native_signal(&self, sig: IntValue<'ctx>) -> IntValue<'ctx> {
+        if !cfg!(target_os = "macos") {
+            return sig;
+        }
+        let mut v = sig;
+        for (linux, mac) in [(10, 30), (12, 31), (17, 20)] {
+            v = self.select_int(self.eq(sig, self.i64(linux)), self.i64(mac), v);
+        }
+        v
+    }
+
     /// Purpose: This function closes a descriptor held in an int.
     pub fn close_fd(&self, fd: IntValue<'ctx>) {
         self.close(self.trunc(fd, self.cx.i32t()));

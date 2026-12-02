@@ -25,7 +25,7 @@ for a in [1, 2] {
 }
 
 // Inside a function, and inside a stream.
-fn firstUnder(xs, limit) {
+pipe fn firstUnder(xs, limit = 0) {
     for x in xs {
         if (x >= limit) { break }
         yield x

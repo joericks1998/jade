@@ -6,9 +6,16 @@
 //! module is, and replaces each dereference with a call into it:
 //!
 //! ```text
-//! ?p          →  reply$N(__infer.text(p))
-//! toInt(?p)   →  reply_int$N(__infer.text(p))
-//! ?p |> f     →  reply_pieces$N(__infer.text(p)) |> f
+//! ?p          →  reply$N(__infer.text(p), __infer.kit(p))
+//! toInt(?p)   →  reply_int$N(__infer.text(p), __infer.kit(p))
+//! ?p |> f     →  reply_pieces$N(__infer.text(p), kit = __infer.kit(p)) |> f
+//! ```
+//!
+//! `__infer.kit(p)` is 0 for a plain prompt and 1 or 2 for one built with
+//! `dovata::promptkit`, thinking off or on: MIR writes it from `p`'s type, and
+//! the prelude opens such a prompt in the model's chat format.
+//!
+//! ```text
 //! ```
 //!
 //! The checker then checks the prelude's functions at the types they are called
@@ -21,7 +28,9 @@
 //! A dereference into a class, `City(?p)`, or through a grammar, `g(?p)`, is
 //! left as it is, and MIR names it as not compiled yet.
 
-use crate::frontend::ast::{CatchArm, Expr, ExprKind, FStrPart, Stmt, StructFieldDef};
+use std::collections::HashSet;
+
+use crate::frontend::ast::{CatchArm, Expr, ExprKind, FStrPart, FnKind, Stmt, StructFieldDef};
 use crate::frontend::error::Span;
 
 /// The namespace id the prelude's names are mangled with, as `reply$<id>`.
@@ -39,25 +48,43 @@ pub const PRELUDE: &str = include_str!("prelude.jde");
 ///
 /// Outputs: the program, unchanged when it dereferences no prompt, or a message
 /// when the prelude does not compile, which is a compiler bug.
-pub fn inject(mut stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
-    let mut found = Seen::default();
+pub fn inject(stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
+    inject_routed(stmts).map(|(s, _)| s)
+}
+
+/// Purpose: This function is [`inject`], also giving the start each
+/// promptkit model's prompts share, as Jade, which [`route`] pins in that
+/// model's copy of the prelude.
+pub fn inject_routed(
+    mut stmts: Vec<Stmt>,
+) -> Result<(Vec<Stmt>, std::collections::HashMap<String, String>), String> {
+    note_model_vars(&stmts);
+    let mut found = Seen::for_program(&stmts);
     for s in &mut stmts {
         stmt(s, &mut found)?;
     }
     if !found.any {
-        return Ok(stmts);
+        return Ok((stmts, Default::default()));
+    }
+    let mut per_model = std::collections::HashMap::new();
+    for (m, _) in &found.starts {
+        if let Some(m) = m
+            && !m.is_empty()
+        {
+            per_model.insert(m.clone(), jade_text(&found.pinned_for(Some(m))));
+        }
     }
     // The text every prompt starts with, which the prelude reads into the KV
     // cache once and pins there, as a function of the prelude's own.
     let source = format!(
-        "{PRELUDE}\n// The text every prompt of this program starts with, which\n// src/infer/rewrite.rs found; the prelude pins it in the KV cache.\nfn pinned_text() {{\n    return \"{}\"\n}}\n",
-        literal(&found.pinned())
+        "{PRELUDE}\n// The text every prompt of this program starts with, which\n// src/infer/rewrite.rs found; the prelude pins it in the KV cache.\nfn pinned_text() {{\n    return {}\n}}\n",
+        jade_text(&found.pinned())
     );
     let mut prelude =
         crate::mir::imports::namespace_source(&source, "the inference prelude", PRELUDE_ID)
             .map_err(|e| format!("internal compiler error in the inference prelude: {e}"))?;
     prelude.extend(stmts);
-    Ok(prelude)
+    Ok((prelude, per_model))
 }
 
 /// Purpose: This function says whether a program dereferences a prompt.
@@ -68,7 +95,7 @@ pub fn inject(mut stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
 /// Outputs: whether any `?p` appears in it.
 pub fn dereferences(stmts: &[Stmt]) -> bool {
     let mut copy = stmts.to_vec();
-    let mut found = Seen::default();
+    let mut found = Seen::for_program(stmts);
     for s in &mut copy {
         if stmt(s, &mut found).is_err() {
             return found.any;
@@ -87,29 +114,311 @@ struct Seen {
     /// `prompt` declaration, `prompt` expression and prompt field's default,
     /// and each dereference of something other than a name, which those
     /// already cover.
-    starts: Vec<String>,
+    starts: Vec<(Option<String>, Vec<Seg>)>,
+    /// What each top-level prompt declaration's text starts with, by name,
+    /// which a dereference of the name reads.
+    decls: std::collections::HashMap<String, Start>,
+    /// Every `pipe fn` and `async pipe fn` in the program, by name.
+    pipe_fns: HashSet<String>,
+    /// The names bound to a pipe's output where the walk is: the program's
+    /// globals, then the function being walked's own.
+    pipe_vars: Vec<HashSet<String>>,
 }
 
 impl Seen {
-    /// Purpose: This function notes the fixed text a prompt's text starts with.
+    /// Purpose: This function starts a walk of a program: its pipe functions,
+    /// and the globals bound to a pipe's output.
+    fn for_program(stmts: &[Stmt]) -> Seen {
+        let mut seen = Seen::default();
+        for s in stmts {
+            if let Stmt::FnDef { name, kind: FnKind::Pipe, .. }
+            | Stmt::AsyncFnDef { name, kind: FnKind::Pipe, .. } = s
+            {
+                seen.pipe_fns.insert(name.clone());
+            }
+        }
+        for s in stmts {
+            if let Stmt::PromptDecl { name, body, .. } = s {
+                let st = start(body, &seen.decls);
+                seen.decls.insert(name.clone(), st);
+            }
+        }
+        let mut globals = HashSet::new();
+        seen.collect_pipe_vars(stmts, &mut globals, false);
+        seen.pipe_vars.push(globals);
+        seen
+    }
+
+    /// Purpose: This function notes each name a block binds to a pipe's
+    /// output, `let s = numbers() |> double` or `let h = tail("log")`.
+    fn collect_pipe_vars(&self, stmts: &[Stmt], out: &mut HashSet<String>, deep: bool) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } if self.is_pipe_value(value) => {
+                    out.insert(name.clone());
+                }
+                Stmt::If { then_body, else_body, .. } if deep => {
+                    self.collect_pipe_vars(then_body, out, deep);
+                    if let Some(e) = else_body {
+                        self.collect_pipe_vars(e, out, deep);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::For { body, .. } if deep => {
+                    self.collect_pipe_vars(body, out, deep)
+                }
+                Stmt::TryCatch { body, arms, .. } if deep => {
+                    self.collect_pipe_vars(body, out, deep);
+                    for a in arms {
+                        self.collect_pipe_vars(&a.body, out, deep);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Purpose: This function says whether an expression is a pipe's output:
+    /// a pipe, or a call to a pipe function.
+    fn is_pipe_value(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Pipe { .. } => true,
+            ExprKind::Call { callee, .. } => {
+                matches!(&callee.kind, ExprKind::Identifier(n) if self.pipe_fns.contains(n))
+            }
+            _ => false,
+        }
+    }
+
+    /// Purpose: This function says whether `?x` heads a pipe's output rather
+    /// than a prompt: `x` a call to a pipe function, or a name bound to one.
+    fn derefs_pipe(&self, x: &Expr) -> bool {
+        match &x.kind {
+            ExprKind::Identifier(n) => self.pipe_vars.iter().any(|vs| vs.contains(n)),
+            _ => self.is_pipe_value(x),
+        }
+    }
+
+    /// Purpose: This function notes the fixed text a prompt declaration's
+    /// text starts with. A promptkit prompt is noted where it is
+    /// dereferenced instead, since `?` adds the start of the conversation.
     fn prompt(&mut self, body: &Expr) {
-        self.starts.push(fixed_start(body).0);
+        let st = start(body, &self.decls);
+        if st.kit.is_none() {
+            self.starts.push((None, st.segs));
+        }
+    }
+
+    /// Purpose: This function notes what a dereferenced prompt's text starts
+    /// with, as `?` sends it. A name of a plain prompt is left to its
+    /// declaration; a name it cannot trace is left out.
+    fn deref(&mut self, inner: &Expr) {
+        let st = start(inner, &self.decls);
+        let named = matches!(inner.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. });
+        match st.kit {
+            // A promptkit prompt goes to its model's copy of the prelude,
+            // which pins what that model's prompts share. One whose model
+            // cannot be traced pins nothing.
+            Some(system) => {
+                let mut segs = vec![Seg::Data(3)];
+                if !system {
+                    segs.push(Seg::Data(4));
+                }
+                segs.extend(st.segs);
+                if let Some(m) = st.model {
+                    self.starts.push((Some(m), segs));
+                }
+            }
+            None if !named => self.starts.push((None, st.segs)),
+            None => {}
+        }
     }
 
     /// Purpose: This function gives the text every prompt the program builds
     /// starts with: the longest common start of them all, "" when one starts
     /// with nothing fixed.
-    fn pinned(&self) -> String {
-        let mut it = self.starts.iter();
-        let Some(first) = it.next() else { return String::new() };
-        let mut common: &str = first;
-        for s in it {
-            let n = common.char_indices().zip(s.chars()).take_while(|((_, a), b)| a == b).count();
-            let end = common.char_indices().nth(n).map_or(common.len(), |(i, _)| i);
-            common = &common[..end];
-        }
-        common.to_string()
+    fn pinned(&self) -> Vec<Seg> {
+        self.pinned_for(None)
     }
+
+    /// Purpose: This function gives the text every prompt for one model
+    /// starts with, `None` for the program's own model's prompts.
+    fn pinned_for(&self, model: Option<&str>) -> Vec<Seg> {
+        let mut it = self.starts.iter().filter(|(m, _)| m.as_deref() == model).map(|(_, s)| s);
+        let Some(first) = it.next() else { return Vec::new() };
+        let mut common: Vec<Seg> = first.clone();
+        for s in it {
+            let mut out = Vec::new();
+            for (a, b) in common.iter().zip(s) {
+                match (a, b) {
+                    _ if a == b => out.push(a.clone()),
+                    (Seg::Lit(x), Seg::Lit(y)) => {
+                        let n = x
+                            .char_indices()
+                            .zip(y.chars())
+                            .take_while(|((_, p), q)| p == q)
+                            .count();
+                        let end = x.char_indices().nth(n).map_or(x.len(), |(i, _)| i);
+                        out.push(Seg::Lit(x[..end].to_string()));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            common = out;
+        }
+        common
+    }
+}
+
+/// Purpose: This enum holds one piece of a prompt's fixed start: text, or a
+/// piece of the model's turn format, `__infer.data(k)`.
+#[derive(Debug, Clone, PartialEq)]
+enum Seg {
+    Lit(String),
+    Data(u8),
+}
+
+/// Purpose: This struct holds what a prompt expression starts with.
+#[derive(Debug, Clone, Default)]
+struct Start {
+    /// The fixed start.
+    segs: Vec<Seg>,
+    /// Whether it is the whole expression.
+    whole: bool,
+    /// `Some` for a promptkit prompt: whether it starts with a system turn.
+    kit: Option<bool>,
+    /// A promptkit prompt's model, when its `model =` names a top-level
+    /// `let m = promptkit.model("name")`.
+    model: Option<String>,
+}
+
+/// Purpose: This function names the promptkit function a callee is, after
+/// the import pass: `system_prompt`, `user` or `turn`.
+fn promptkit_fn(callee: &Expr) -> Option<&str> {
+    match &callee.kind {
+        ExprKind::Identifier(n) => match crate::stdlib::owner(n) {
+            Some((lib, short)) if lib.root == "dovata" && lib.name == "promptkit" => Some(short),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Purpose: This function works out the fixed start of a prompt expression,
+/// through promptkit's turns and the names of top-level prompts.
+fn start(e: &Expr, decls: &std::collections::HashMap<String, Start>) -> Start {
+    MODEL_VARS.with(|m| start_in(e, decls, &m.borrow()))
+}
+
+std::thread_local! {
+    /// The program's top-level `let m = promptkit.model("name")`s, by name,
+    /// while a rewrite runs.
+    static MODEL_VARS: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Purpose: This function notes the program's promptkit model variables, for
+/// [`start`].
+fn note_model_vars(stmts: &[Stmt]) {
+    let mut out = std::collections::HashMap::new();
+    for s in stmts {
+        if let Stmt::Let { name, value, .. } = s
+            && let ExprKind::Call { callee, args, .. } = &value.kind
+            && promptkit_fn(callee) == Some("model")
+            && let Some(ExprKind::Str(m)) = args.first().map(|a| &a.kind)
+        {
+            out.insert(name.clone(), m.clone());
+        }
+    }
+    MODEL_VARS.with(|m| *m.borrow_mut() = out);
+}
+
+/// Purpose: This function is [`start`], with the model variables.
+fn start_in(
+    e: &Expr,
+    decls: &std::collections::HashMap<String, Start>,
+    vars: &std::collections::HashMap<String, String>,
+) -> Start {
+    let start = |e: &Expr, d: &std::collections::HashMap<String, Start>| start_in(e, d, vars);
+    match &e.kind {
+        ExprKind::Str(_) | ExprKind::FStr { .. } => {
+            let (t, whole) = fixed_start(e);
+            Start {
+                segs: if t.is_empty() { Vec::new() } else { vec![Seg::Lit(t)] },
+                whole,
+                kit: None,
+                model: None,
+            }
+        }
+        ExprKind::PromptLiteral { body } => start(body, decls),
+        ExprKind::Identifier(n) => decls.get(n).cloned().unwrap_or_default(),
+        ExprKind::BinOp { left, op: crate::frontend::ast::BinOpKind::Add, right } => {
+            let l = start(left, decls);
+            if !l.whole {
+                return l;
+            }
+            let r = start(right, decls);
+            let kit = if l.segs.is_empty() { r.kit.or(l.kit) } else { l.kit.or(r.kit) };
+            let model = l.model.or(r.model);
+            let mut segs = l.segs;
+            segs.extend(r.segs);
+            Start { segs, whole: r.whole, kit, model }
+        }
+        ExprKind::Call { callee, args, kwargs } => {
+            let Some(f) = promptkit_fn(callee) else { return Start::default() };
+            let role = match f {
+                "system_prompt" => "system",
+                "user" => "user",
+                "turn" => match kwargs.iter().find(|(k, _)| k == "role").map(|(_, v)| &v.kind) {
+                    None => "user",
+                    Some(ExprKind::Str(r)) => r.as_str(),
+                    Some(_) => return Start::default(),
+                },
+                _ => return Start::default(),
+            };
+            let (pre, post) = match role {
+                "system" => (5, 6),
+                "user" => (7, 8),
+                "assistant" => (9, 10),
+                _ => return Start::default(),
+            };
+            let kit = Some(role == "system");
+            let model = match kwargs.iter().find(|(k, _)| k == "model").map(|(_, v)| &v.kind) {
+                Some(ExprKind::Identifier(v)) => vars.get(v).cloned(),
+                _ => None,
+            };
+            let mut segs = vec![Seg::Data(pre)];
+            let Some(body) = args.first() else {
+                return Start { segs, whole: false, kit, model };
+            };
+            let b = start(body, decls);
+            segs.extend(b.segs);
+            if b.whole {
+                segs.push(Seg::Data(post));
+            }
+            Start { segs, whole: b.whole, kit, model }
+        }
+        _ => Start::default(),
+    }
+}
+
+/// Purpose: This function writes a fixed start as a Jade expression, for
+/// `pinned_text`. Text a literal cannot carry ends it there.
+fn jade_text(segs: &[Seg]) -> String {
+    let mut parts = vec!["\"\"".to_string()];
+    for s in segs {
+        match s {
+            Seg::Data(k) => parts.push(format!("__infer.data({k})")),
+            Seg::Lit(t) => {
+                let l = literal(t);
+                if l.is_empty() && !t.is_empty() {
+                    break;
+                }
+                parts.push(format!("\"{l}\""));
+            }
+        }
+    }
+    parts.join(" + ")
 }
 
 /// Purpose: This function works out the text a string expression starts with,
@@ -191,10 +500,17 @@ fn node(kind: ExprKind, span: Span) -> Expr {
 /// not flatten.
 fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
     match &mut e.kind {
+        // `?s` on a pipe's output with no stages: a pipe of none, which runs it
+        // and gives what it made.
+        ExprKind::PromptDeref { expr: inner, output_type: None, grammar_expr: None, .. }
+            if found.derefs_pipe(inner) =>
+        {
+            expr(inner, found)?;
+            let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
+            e.kind = ExprKind::Pipe { source: Box::new(inner), stages: Vec::new() };
+        }
         ExprKind::PromptDeref { expr: inner, output_type, grammar_expr, .. } => {
-            if !matches!(inner.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. }) {
-                found.prompt(inner);
-            }
+            found.deref(inner);
             expr(inner, found)?;
             if let Some(g) = grammar_expr {
                 expr(g, found)?;
@@ -208,7 +524,7 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
             let text = text_of(inner, span);
             e.kind = ExprKind::Call {
                 callee: Box::new(node(ExprKind::Identifier(format!("{f}${PRELUDE_ID}")), span)),
-                args: vec![text],
+                args: vec![text, kit_of(inner, span)],
                 kwargs: Vec::new(),
             };
         }
@@ -265,18 +581,27 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         }
         // `?p |> f`: the source becomes the prelude's generator of the reply's
         // pieces, so the pipe calls `f` on each as the model writes it.
-        ExprKind::Pipe { source, hoisted, body, .. } => {
+        ExprKind::Pipe { source, stages } => {
             match &mut source.kind {
+                // `?s |> f` on a pipe's output: `s` is the source.
+                ExprKind::PromptDeref {
+                    expr: inner,
+                    output_type: None,
+                    grammar_expr: None,
+                    ..
+                } if found.derefs_pipe(inner) => {
+                    expr(inner, found)?;
+                    let inner =
+                        std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
+                    *source = Box::new(inner);
+                }
                 ExprKind::PromptDeref {
                     expr: inner,
                     output_type: None,
                     grammar_expr: None,
                     ..
                 } => {
-                    if !matches!(inner.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. })
-                    {
-                        found.prompt(inner);
-                    }
+                    found.deref(inner);
                     expr(inner, found)?;
                     found.any = true;
                     let span = source.span;
@@ -286,15 +611,17 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                             span,
                         )),
                         args: vec![text_of(inner, span)],
-                        kwargs: Vec::new(),
+                        kwargs: vec![("kit".to_string(), kit_of(inner, span))],
                     };
                 }
                 _ => expr(source, found)?,
             }
-            for (_, v) in hoisted {
-                expr(v, found)?;
+            for st in stages {
+                expr(&mut st.callee, found)?;
+                for (_, v) in &mut st.kwargs {
+                    expr(v, found)?;
+                }
             }
-            expr(body, found)?;
         }
         ExprKind::RawPipe { .. } => {
             return Err(format!(
@@ -336,6 +663,18 @@ fn text_of(prompt: &Expr, span: Span) -> Expr {
     )
 }
 
+/// Purpose: This function builds `__infer.kit(p)`: how `?` opens the
+/// prompt, which MIR writes from its type.
+fn kit_of(prompt: &Expr, span: Span) -> Expr {
+    let mut call = text_of(prompt, span);
+    if let ExprKind::Call { callee, .. } = &mut call.kind
+        && let ExprKind::FieldAccess { field, .. } = &mut callee.kind
+    {
+        *field = "kit".into();
+    }
+    call
+}
+
 /// Purpose: This function rewrites every expression in a block.
 fn block(stmts: &mut [Stmt], found: &mut Seen) -> Result<(), String> {
     for s in stmts {
@@ -371,7 +710,12 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
                     expr(d, found)?;
                 }
             }
-            block(body, found)
+            let mut own = HashSet::new();
+            found.collect_pipe_vars(body, &mut own, true);
+            found.pipe_vars.push(own);
+            let r = block(body, found);
+            found.pipe_vars.pop();
+            r
         }
         Stmt::If { condition, then_body, else_body, .. } => {
             expr(condition, found)?;
@@ -418,6 +762,321 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
     }
 }
 
+/// Purpose: This function calls `f` on every expression in a block, each
+/// before the expressions inside it.
+fn each_expr_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
+    for s in stmts {
+        each_in_stmt(s, f);
+    }
+}
+
+/// Purpose: This function calls `f` on every expression in one statement.
+fn each_in_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    match s {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Yield { value, .. }
+        | Stmt::FieldAssign { value, .. }
+        | Stmt::Raise { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::PromptDecl { body: value, .. } => each_in_expr(value, f),
+        Stmt::Return { value: Some(v), .. } => each_in_expr(v, f),
+        Stmt::IndexAssign { index, value, .. } => {
+            each_in_expr(index, f);
+            each_in_expr(value, f);
+        }
+        Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } => {
+            for (_, d) in params.iter_mut() {
+                if let Some(d) = d {
+                    each_in_expr(d, f);
+                }
+            }
+            each_expr_mut(body, f);
+        }
+        Stmt::If { condition, then_body, else_body, .. } => {
+            each_in_expr(condition, f);
+            each_expr_mut(then_body, f);
+            if let Some(b) = else_body {
+                each_expr_mut(b, f);
+            }
+        }
+        Stmt::While { condition: x, body, .. } | Stmt::For { iterable: x, body, .. } => {
+            each_in_expr(x, f);
+            each_expr_mut(body, f);
+        }
+        Stmt::ExtendBlock { methods, .. } => each_expr_mut(methods, f),
+        Stmt::TryCatch { body, arms, .. } => {
+            each_expr_mut(body, f);
+            for CatchArm { body, .. } in arms {
+                each_expr_mut(body, f);
+            }
+        }
+        Stmt::StructDef { fields, .. } => {
+            for fd in fields {
+                if let StructFieldDef::Let { default, .. }
+                | StructFieldDef::Prompt { default, .. } = fd
+                {
+                    each_in_expr(default, f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Purpose: This function calls `f` on an expression, then on every one
+/// inside it.
+fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    f(e);
+    match &mut e.kind {
+        ExprKind::Is { value: x, .. }
+        | ExprKind::UnaryOp { operand: x, .. }
+        | ExprKind::FieldAccess { object: x, .. }
+        | ExprKind::Await { expr: x }
+        | ExprKind::PromptLiteral { body: x } => each_in_expr(x, f),
+        ExprKind::Call { callee, args, kwargs } => {
+            each_in_expr(callee, f);
+            for a in args {
+                each_in_expr(a, f);
+            }
+            for (_, v) in kwargs {
+                each_in_expr(v, f);
+            }
+        }
+        ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
+            each_in_expr(left, f);
+            each_in_expr(right, f);
+        }
+        ExprKind::RawPipe { value, stage } => {
+            each_in_expr(value, f);
+            each_in_expr(stage, f);
+        }
+        ExprKind::StructLiteral { base, fields, .. } => {
+            if let Some(b) = base {
+                each_in_expr(b, f);
+            }
+            for (_, v, _) in fields {
+                each_in_expr(v, f);
+            }
+        }
+        ExprKind::Array { elements } => {
+            for x in elements {
+                each_in_expr(x, f);
+            }
+        }
+        ExprKind::FStr { parts } => {
+            for p in parts {
+                if let FStrPart::Expr(x) = p {
+                    each_in_expr(x, f);
+                }
+            }
+        }
+        ExprKind::Dict { entries } => {
+            for (k, v) in entries {
+                each_in_expr(k, f);
+                each_in_expr(v, f);
+            }
+        }
+        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
+            each_in_expr(expr, f);
+            if let Some(g) = grammar_expr {
+                each_in_expr(g, f);
+            }
+        }
+        ExprKind::Pipe { source, stages } => {
+            each_in_expr(source, f);
+            for st in stages {
+                each_in_expr(&mut st.callee, f);
+                for (_, v) in &mut st.kwargs {
+                    each_in_expr(v, f);
+                }
+            }
+        }
+        ExprKind::Integer(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Identifier(_) => {}
+    }
+}
+
+/// The prelude's entry points, which a dereference becomes.
+const ENTRIES: &[&str] =
+    &["reply", "reply_int", "reply_float", "reply_bool", "reply_char", "reply_pieces"];
+
+/// Purpose: This function sends each dereference of a promptkit prompt to
+/// the prelude's copy for the prompt's model, which the checker's types say,
+/// and adds those copies, each calling `__infer@<model>` so the backend runs
+/// it on that model. The program's own copy goes when nothing calls it.
+///
+/// Inputs:
+/// - `stmts`: the checked program, which this changes.
+/// - `types`: the checker's types, by node address, of every instance.
+/// - `pinned`: the start each model's prompts share, from [`inject_routed`].
+///
+/// Outputs: whether anything changed, so the program is checked again, or a
+/// message: a function that dereferences prompts for two models through one
+/// parameter.
+pub fn route(
+    stmts: &mut Vec<Stmt>,
+    types: &std::collections::HashMap<usize, Vec<crate::typechecker::infer::Ty>>,
+    pinned: &std::collections::HashMap<String, String>,
+) -> Result<bool, String> {
+    use crate::typechecker::infer::Ty;
+    let suffix = format!("${PRELUDE_ID}");
+    let mut models: Vec<String> = Vec::new();
+    let mut plain = false;
+    let mut err = None;
+    each_expr_mut(stmts, &mut |e| {
+        let ExprKind::Call { callee, args, kwargs } = &mut e.kind else { return };
+        let ExprKind::Identifier(name) = &mut callee.kind else { return };
+        let Some(base) = name.strip_suffix(&suffix) else { return };
+        if !ENTRIES.contains(&base) {
+            return;
+        }
+        let kit = args.get(1).or(kwargs.iter().find(|(k, _)| k == "kit").map(|(_, v)| v));
+        let prompt = match kit.map(|k| &k.kind) {
+            Some(ExprKind::Call { args: a, .. }) => a.first(),
+            _ => None,
+        };
+        // The prelude's calls among its own functions pass `kit` on; only a
+        // dereference asks `__infer.kit(p)`.
+        let Some(p) = prompt else { return };
+        let mut seen: Vec<Option<String>> = Vec::new();
+        {
+            for t in types.get(&(p as *const Expr as usize)).into_iter().flatten() {
+                let m = match t {
+                    Ty::Prompt(Some(k)) => Some(k.model.clone()),
+                    _ => None,
+                };
+                if !seen.contains(&m) {
+                    seen.push(m);
+                }
+            }
+        }
+        match seen.as_slice() {
+            [Some(m)] => {
+                let i = match models.iter().position(|x| x == m) {
+                    Some(i) => i,
+                    None => {
+                        models.push(m.clone());
+                        models.len() - 1
+                    }
+                };
+                *name = format!("{base}${}", copy_id(i));
+            }
+            [] | [None] => plain = true,
+            _ => {
+                err.get_or_insert(format!(
+                    "[{}:{}] this dereference sends prompts for more than one model, through one \
+                     function's parameter; a dereference goes to one model, so give each model's \
+                     prompts a function of their own",
+                    e.span.line, e.span.col
+                ));
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if models.is_empty() {
+        return Ok(false);
+    }
+    if models.len() as u32 >= MAX_MODELS {
+        return Err(format!(
+            "this program's prompts name {} models; a program runs at most {}",
+            models.len(),
+            MAX_MODELS - 1
+        ));
+    }
+    // `promptkit.mask` reads the tags of the model at its pipe's head.
+    let pk = crate::stdlib::by_name("promptkit").map(|l| l.id());
+    each_expr_mut(stmts, &mut |e| {
+        let ExprKind::Pipe { source, stages } = &mut e.kind else { return };
+        let ExprKind::Call { callee, .. } = &source.kind else { return };
+        let ExprKind::Identifier(name) = &callee.kind else { return };
+        let Some(m) = models.iter().enumerate().find_map(|(i, m)| {
+            let base = name.strip_suffix(&format!("${}", copy_id(i)))?;
+            ENTRIES.contains(&base).then_some(m)
+        }) else {
+            return;
+        };
+        let Some(pk) = pk else { return };
+        for st in stages.iter_mut() {
+            let is_mask =
+                matches!(&st.callee.kind, ExprKind::Identifier(n) if *n == format!("mask${pk}"));
+            if is_mask && !st.kwargs.iter().any(|(k, _)| k == "model") {
+                let span = st.span;
+                let call = node(
+                    ExprKind::Call {
+                        callee: Box::new(node(ExprKind::Identifier(format!("model${pk}")), span)),
+                        args: vec![node(ExprKind::Str(m.clone()), span)],
+                        kwargs: Vec::new(),
+                    },
+                    span,
+                );
+                st.kwargs.push(("model".to_string(), call));
+            }
+        }
+    });
+    // The program's own copy, when no dereference is left for it.
+    if !plain {
+        stmts.retain(|s| !defines_prelude_name(s, &suffix));
+    }
+    let mut copies = Vec::new();
+    for (i, m) in models.iter().enumerate() {
+        let start = pinned.get(m).cloned().unwrap_or_else(|| "\"\"".to_string());
+        let source = format!(
+            "{PRELUDE}\n// The text {m}'s prompts start with, which src/infer/rewrite.rs\n// found; the prelude pins it in that model's KV cache.\nfn pinned_text() {{\n    return {start}\n}}\n"
+        );
+        let mut copy =
+            crate::mir::imports::namespace_source(&source, "the inference prelude", copy_id(i))
+                .map_err(|e| format!("internal compiler error in the inference prelude: {e}"))?;
+        let pkg = format!("__infer@{m}");
+        each_expr_mut(&mut copy, &mut |e| {
+            if let ExprKind::FieldAccess { object, .. } = &mut e.kind
+                && let ExprKind::Identifier(n) = &mut object.kind
+                && n == "__infer"
+            {
+                *n = pkg.clone();
+            }
+        });
+        copies.extend(copy);
+    }
+    copies.append(stmts);
+    *stmts = crate::stdlib::dedupe(copies);
+    Ok(true)
+}
+
+/// The most models a program's prompts may name, which the prelude's copies'
+/// namespace ids leave room for.
+const MAX_MODELS: u32 = 64;
+
+/// Purpose: This function says whether a namespace id is the prelude's or one
+/// of its copies'.
+pub fn is_prelude_id(id: u32) -> bool {
+    (PRELUDE_ID - MAX_MODELS..=PRELUDE_ID).contains(&id)
+}
+
+/// Purpose: This function gives the namespace id of the prelude's copy for
+/// the `i`th model a program's prompts name.
+fn copy_id(i: usize) -> u32 {
+    PRELUDE_ID - 1 - i as u32
+}
+
+/// Purpose: This function says whether a statement defines one of the
+/// program's own copy of the prelude's names.
+fn defines_prelude_name(s: &Stmt, suffix: &str) -> bool {
+    match s {
+        Stmt::FnDef { name, .. }
+        | Stmt::AsyncFnDef { name, .. }
+        | Stmt::Let { name, .. }
+        | Stmt::PromptDecl { name, .. } => name.ends_with(suffix),
+        Stmt::StructDef { name, .. } => name.ends_with(suffix),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod pinned_tests {
     use super::*;
@@ -425,15 +1084,94 @@ mod pinned_tests {
     /// Purpose: This function gives the text the rewrite would pin for a
     /// program.
     fn pinned_for(src: &str) -> String {
+        pinned_of(src, None)
+    }
+
+    /// Purpose: This function gives the text the rewrite would pin for one
+    /// model's prompts.
+    fn pinned_of(src: &str, model: Option<&str>) -> String {
         let tokens = crate::frontend::lexer::tokenize(src).unwrap();
         let program = crate::frontend::parser::parse(tokens).unwrap();
-        let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
-        let mut found = Seen::default();
-        for s in &mut tree.stmts {
+        // The per-file pass would refuse `pk_` names it cannot see, and no
+        // test program here has a pipe for it to flatten.
+        let mut stmts = if src.contains("pk_") {
+            program.stmts
+        } else {
+            crate::typechecker::resolve::resolve(program).unwrap().stmts
+        };
+        rename_promptkit(&mut stmts);
+        note_model_vars(&stmts);
+        let mut found = Seen::for_program(&stmts);
+        for s in &mut stmts {
             stmt(s, &mut found).unwrap();
         }
         assert!(found.any, "the program dereferences a prompt");
-        found.pinned()
+        found
+            .pinned_for(model)
+            .iter()
+            .map(|s| match s {
+                Seg::Lit(t) => t.clone(),
+                Seg::Data(k) => format!("<{k}>"),
+            })
+            .collect()
+    }
+
+    /// Purpose: This function names `pk_user` and `pk_system_prompt` calls as
+    /// the import pass names promptkit's, so a test needs no imports.
+    fn rename_promptkit(stmts: &mut [Stmt]) {
+        let id = crate::stdlib::by_name("promptkit").unwrap().id();
+        fn walk(e: &mut Expr, id: u32) {
+            match &mut e.kind {
+                ExprKind::Call { callee, args, .. } => {
+                    if let ExprKind::Identifier(n) = &mut callee.kind
+                        && let Some(f) = n.strip_prefix("pk_")
+                    {
+                        *n = format!("{f}${id}");
+                    }
+                    for a in args {
+                        walk(a, id);
+                    }
+                }
+                ExprKind::BinOp { left, right, .. } => {
+                    walk(left, id);
+                    walk(right, id);
+                }
+                ExprKind::PromptDeref { expr, .. } => walk(expr, id),
+                _ => {}
+            }
+        }
+        for s in stmts {
+            match s {
+                Stmt::PromptDecl { body, .. } => walk(body, id),
+                Stmt::Expr(e) => walk(e, id),
+                Stmt::Let { value, .. } => walk(value, id),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_promptkit_system_prompt_is_pinned_as_the_model_reads_it() {
+        let src = "let q = pk_model(\"qwen\")\n\
+                   prompt rules = pk_system_prompt(\"Be brief.\", model = q)\n\
+                   prompt ask = pk_user(\"Explain PCIe.\", model = q)\n\
+                   prompt other = pk_user(\"Explain NVMe.\", model = q)\n\
+                   prompt plain = \"Plain \"\n\
+                   print(?(rules + ask))\nprint(?(rules + other))\nprint(?plain)\n";
+        assert_eq!(pinned_of(src, Some("qwen")), "<3><5>Be brief.<6><7>Explain ");
+        // The program's own model pins its own prompts' start.
+        assert_eq!(pinned_of(src, None), "Plain ");
+        // A prompt with no system turn starts with the template's default one.
+        let src = "let q = pk_model(\"qwen\")\nprompt ask = pk_user(\"Explain PCIe.\", model = q)\n\
+                   print(?ask)\n";
+        assert_eq!(pinned_of(src, Some("qwen")), "<3><4><7>Explain PCIe.<8>");
+    }
+
+    #[test]
+    fn a_pinned_start_is_written_as_jade() {
+        let segs = vec![Seg::Data(3), Seg::Lit("a \"b\"".into()), Seg::Data(6)];
+        assert_eq!(jade_text(&segs), "\"\" + __infer.data(3) + \"a \\\"b\\\"\" + __infer.data(6)");
+        assert_eq!(jade_text(&[]), "\"\"");
     }
 
     #[test]

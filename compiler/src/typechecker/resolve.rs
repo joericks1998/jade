@@ -29,7 +29,10 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     builtins,
     frontend::{
-        ast::{CatchArm, DecoratorList, Expr, ExprKind, FStrPart, Program, Stmt, StructFieldDef},
+        ast::{
+            CatchArm, DecoratorList, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt,
+            StructFieldDef,
+        },
         error::{FieldOwner, JadeError, Result, Span},
     },
 };
@@ -109,9 +112,6 @@ pub struct Names {
     /// dropped the moment anything else binds the name, so a local that
     /// shadows a package is not checked against it.
     imported_packages: HashSet<String>,
-    /// How many pipes this file has lowered, so each one's piece and hoisted
-    /// arguments get names no other pipe uses: `$piece3`, `$arg3.0`.
-    next_pipe: usize,
     /// The classes whose defaults are being filled in right now, innermost
     /// last, so a default that builds its own class is refused rather than
     /// filled forever.
@@ -142,7 +142,6 @@ impl Names {
             struct_spans: HashMap::new(),
             opaque_imports: false,
             imported_packages: HashSet::new(),
-            next_pipe: 0,
             filling: Vec::new(),
             library: false,
         };
@@ -537,12 +536,13 @@ fn fill_in_expr(
             }
         }
         ExprKind::PromptLiteral { body } => fill_in_expr(body, defs, filling)?,
-        ExprKind::Pipe { source, hoisted, body, .. } => {
+        ExprKind::Pipe { source, stages } => {
             fill_in_expr(source, defs, filling)?;
-            for (_, v) in hoisted.iter_mut() {
-                fill_in_expr(v, defs, filling)?;
+            for st in stages.iter_mut() {
+                for (_, v) in st.kwargs.iter_mut() {
+                    fill_in_expr(v, defs, filling)?;
+                }
             }
-            fill_in_expr(body, defs, filling)?;
         }
         ExprKind::RawPipe { value, stage } => {
             fill_in_expr(value, defs, filling)?;
@@ -994,17 +994,19 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Functions ─────────────────────────────────────────────────────────
-        Stmt::FnDef { name, params, body, decorators, span } => {
+        Stmt::FnDef { name, params, body, decorators, kind, span } => {
+            check_fn_kind(&name, kind, false, &params, &body, span)?;
             let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
-            let kind = if body_yields(&body) { NameKind::Generator } else { NameKind::Function };
-            ctx.define(name.clone(), kind);
-            Stmt::FnDef { name, params, body, decorators, span }
+            let nk = if body_yields(&body) { NameKind::Generator } else { NameKind::Function };
+            ctx.define(name.clone(), nk);
+            Stmt::FnDef { name, params, body, decorators, kind, span }
         }
 
-        Stmt::AsyncFnDef { name, params, body, decorators, span } => {
+        Stmt::AsyncFnDef { name, params, body, decorators, kind, span } => {
+            check_fn_kind(&name, kind, true, &params, &body, span)?;
             let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
             ctx.define(name.clone(), NameKind::AsyncFunction);
-            Stmt::AsyncFnDef { name, params, body, decorators, span }
+            Stmt::AsyncFnDef { name, params, body, decorators, kind, span }
         }
 
         Stmt::Yield { value, span } => Stmt::Yield { value: resolve_expr(value, ctx)?, span },
@@ -1185,6 +1187,275 @@ fn resolve_decorators(decorators: DecoratorList, ctx: &mut Names) -> Result<Deco
         .collect()
 }
 
+/// Purpose: This function checks a definition against the rules of its kind
+/// (`design/v2-pipe-fns-and-processes.md`): what a `decorator fn`, a `pipe fn`
+/// and an `async pipe fn` take, that only a `pipe fn` yields, and that a stage
+/// reads its stream in one `for` loop at the top of its body.
+///
+/// Inputs:
+/// - `name`, `kind`, `is_async`: the definition.
+/// - `params`, `body`: its parameters and body as written.
+/// - `span`: where it starts.
+///
+/// Outputs: `Ok(())`, or the rule it breaks.
+fn check_fn_kind(
+    name: &str,
+    kind: FnKind,
+    is_async: bool,
+    params: &[(String, Option<Expr>)],
+    body: &[Stmt],
+    span: Span,
+) -> Result<()> {
+    let rule = |reason: String| Err(JadeError::FnKindRule { reason, span });
+    let required: Vec<&str> =
+        params.iter().filter(|(_, d)| d.is_none()).map(|(p, _)| p.as_str()).collect();
+    // A method's `self` is the parser's; methods are always plain.
+    if name.contains("::") || required.first() == Some(&"self") {
+        return Ok(());
+    }
+    let yields = body_yields(body);
+    match kind {
+        FnKind::Plain => {
+            if yields {
+                let a = if is_async { "async pipe fn" } else { "pipe fn" };
+                return rule(format!(
+                    "'{name}' yields, so it is a pipe function: declare it `{a} {name}(...)`"
+                ));
+            }
+        }
+        FnKind::Decorator => {
+            if is_async {
+                return rule(format!("'{name}': a decorator cannot be async"));
+            }
+            if required.len() != 1 {
+                return rule(format!(
+                    "decorator fn '{name}' takes exactly one parameter without a default, the \
+                     value it decorates, and gives every other a default; it has {}",
+                    required.len()
+                ));
+            }
+            if yields {
+                return rule(format!(
+                    "decorator fn '{name}' yields; a function that yields is a `pipe fn`"
+                ));
+            }
+        }
+        FnKind::Pipe => {
+            if required.len() > 1 && !is_async {
+                return rule(format!(
+                    "pipe fn '{name}' takes at most one parameter without a default, the stream \
+                     coming in, and gives every other a default; it has {}",
+                    required.len()
+                ));
+            }
+            // An async pipe fn is always a source: its parameters are ordinary
+            // arguments, `tail("app.log")`.
+            if is_async {
+                if !yields {
+                    return rule(format!(
+                        "async pipe fn '{name}' yields nothing, so it has nothing to give a pipe"
+                    ));
+                }
+                return Ok(());
+            }
+            if let Some(src) = required.first() {
+                check_stage_reads(name, src, body, span)?;
+            } else if !yields {
+                return rule(format!(
+                    "pipe fn '{name}' takes no stream and yields nothing, so it has nothing to \
+                     give a pipe"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Purpose: This function checks that a stage reads its stream in exactly one
+/// `for` loop at the top level of its body and names it nowhere else, which is
+/// what lets a chain compile into one loop.
+fn check_stage_reads(name: &str, src: &str, body: &[Stmt], span: Span) -> Result<()> {
+    let mut loops = 0;
+    for st in body {
+        if let Stmt::For { iterable, body: inner, .. } = st
+            && matches!(&iterable.kind, ExprKind::Identifier(n) if n == src)
+        {
+            loops += 1;
+            if stmts_name(inner, src) {
+                return Err(stage_misuse(name, src, span));
+            }
+            continue;
+        }
+        if stmts_name(std::slice::from_ref(st), src) {
+            return Err(stage_misuse(name, src, span));
+        }
+    }
+    if loops != 1 {
+        return Err(stage_misuse(name, src, span));
+    }
+    Ok(())
+}
+
+fn stage_misuse(name: &str, src: &str, span: Span) -> JadeError {
+    JadeError::FnKindRule {
+        reason: format!(
+            "pipe fn '{name}' reads its stream '{src}' in one `for {{piece}} in {src}` loop at the \
+             top of its body and uses it nowhere else, so its pieces can go through as they \
+             arrive"
+        ),
+        span,
+    }
+}
+
+/// Purpose: This function says whether statements name a variable anywhere,
+/// as a read or a write.
+fn stmts_name(stmts: &[Stmt], n: &str) -> bool {
+    let mut found = false;
+    for st in stmts {
+        walk_stmt_exprs(st, &mut |e| {
+            if expr_names(e, n) {
+                found = true;
+            }
+        });
+        match st {
+            Stmt::Assign { name, .. }
+            | Stmt::FieldAssign { object: name, .. }
+            | Stmt::IndexAssign { name, .. }
+                if name == n =>
+            {
+                found = true
+            }
+            Stmt::For { var, .. } if var == n => found = true,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Purpose: This function calls `f` on every expression a statement holds, at
+/// any depth of its nested statements.
+pub(crate) fn walk_stmt_exprs(st: &Stmt, f: &mut dyn FnMut(&Expr)) {
+    match st {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::FieldAssign { value, .. }
+        | Stmt::Yield { value, .. }
+        | Stmt::Raise { value, .. }
+        | Stmt::PromptDecl { body: value, .. } => f(value),
+        Stmt::IndexAssign { index, value, .. } => {
+            f(index);
+            f(value);
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                f(v)
+            }
+        }
+        Stmt::Expr(e) => f(e),
+        Stmt::If { condition, then_body, else_body, .. } => {
+            f(condition);
+            then_body.iter().for_each(|s| walk_stmt_exprs(s, f));
+            if let Some(e) = else_body {
+                e.iter().for_each(|s| walk_stmt_exprs(s, f));
+            }
+        }
+        Stmt::While { condition, body, .. } => {
+            f(condition);
+            body.iter().for_each(|s| walk_stmt_exprs(s, f));
+        }
+        Stmt::For { iterable, body, .. } => {
+            f(iterable);
+            body.iter().for_each(|s| walk_stmt_exprs(s, f));
+        }
+        Stmt::TryCatch { body, arms, .. } => {
+            body.iter().for_each(|s| walk_stmt_exprs(s, f));
+            for a in arms {
+                a.body.iter().for_each(|s| walk_stmt_exprs(s, f));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Purpose: This function says whether an expression names a variable.
+fn expr_names(e: &Expr, n: &str) -> bool {
+    let mut found = false;
+    visit_expr(e, &mut |x| {
+        if matches!(&x.kind, ExprKind::Identifier(i) if i == n) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Purpose: This function calls `f` on an expression and every expression
+/// inside it.
+pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Is { value, .. } => visit_expr(value, f),
+        ExprKind::Call { callee, args, kwargs } => {
+            visit_expr(callee, f);
+            args.iter().for_each(|a| visit_expr(a, f));
+            kwargs.iter().for_each(|(_, a)| visit_expr(a, f));
+        }
+        ExprKind::BinOp { left, right, .. } => {
+            visit_expr(left, f);
+            visit_expr(right, f);
+        }
+        ExprKind::UnaryOp { operand, .. } => visit_expr(operand, f),
+        ExprKind::StructLiteral { base, fields, .. } => {
+            if let Some(b) = base {
+                visit_expr(b, f);
+            }
+            fields.iter().for_each(|(_, v, _)| visit_expr(v, f));
+        }
+        ExprKind::FieldAccess { object, .. } => visit_expr(object, f),
+        ExprKind::Index { object, index } => {
+            visit_expr(object, f);
+            visit_expr(index, f);
+        }
+        ExprKind::Array { elements } => elements.iter().for_each(|a| visit_expr(a, f)),
+        ExprKind::FStr { parts } => {
+            for p in parts {
+                if let FStrPart::Expr(x) = p {
+                    visit_expr(x, f);
+                }
+            }
+        }
+        ExprKind::PromptLiteral { body } => visit_expr(body, f),
+        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
+            visit_expr(expr, f);
+            if let Some(g) = grammar_expr {
+                visit_expr(g, f);
+            }
+        }
+        ExprKind::Dict { entries } => {
+            for (k, v) in entries {
+                visit_expr(k, f);
+                visit_expr(v, f);
+            }
+        }
+        ExprKind::Await { expr } => visit_expr(expr, f),
+        ExprKind::Pipe { source, stages } => {
+            visit_expr(source, f);
+            for st in stages {
+                visit_expr(&st.callee, f);
+                st.kwargs.iter().for_each(|(_, a)| visit_expr(a, f));
+            }
+        }
+        ExprKind::RawPipe { value, stage } => {
+            visit_expr(value, f);
+            visit_expr(stage, f);
+        }
+        ExprKind::Integer(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Identifier(_) => {}
+    }
+}
+
 /// Whether a body yields, at any depth in this function. A nested definition
 /// is the parser's error, so none is looked into.
 fn body_yields(stmts: &[Stmt]) -> bool {
@@ -1315,6 +1586,20 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
                 && !available.contains(&field)
                 && !(field.starts_with('_') && (ctx.library || package.starts_with("dovata::")))
             {
+                if package == "std::fs" && (field == "write" || field == "append") {
+                    let fix = if field == "write" {
+                        "print(text, to = fs.open(path), end = \"\") writes text to a file"
+                    } else {
+                        "print(text, to = fs.open(path, append = true), end = \"\") adds text \
+                         to a file"
+                    };
+                    return Err(JadeError::RemovedPackage {
+                        package: format!("fs.{field}"),
+                        version: "jade 2.0.23".to_string(),
+                        fix: fix.to_string(),
+                        span,
+                    });
+                }
                 return Err(JadeError::UnknownPackageFn { package, name: field, available, span });
             }
             ExprKind::FieldAccess { object: boxed(*object, ctx)?, field }
@@ -1351,21 +1636,25 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
         ExprKind::RawPipe { value, stage } => return resolve_pipe(*value, *stage, span, ctx),
 
         // A pipe already flattened, which a tree this pass has rewritten once
-        // holds; its piece and hoisted names are bound inside its stages.
-        ExprKind::Pipe { source, hoisted, piece, body } => {
+        // holds.
+        ExprKind::Pipe { source, stages } => {
             let source = boxed(*source, ctx)?;
-            let hoisted = hoisted
+            let stages = stages
                 .into_iter()
-                .map(|(n, v)| Ok((n, resolve_expr(v, ctx)?)))
+                .map(|st| {
+                    Ok(PipeStage {
+                        callee: resolve_expr(st.callee, ctx)?,
+                        kwargs: st
+                            .kwargs
+                            .into_iter()
+                            .map(|(k, v)| Ok((k, resolve_expr(v, ctx)?)))
+                            .collect::<Result<Vec<_>>>()?,
+                        span: st.span,
+                        tap: st.tap,
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
-            ctx.push_scope();
-            for (n, _) in &hoisted {
-                ctx.define(n.clone(), NameKind::Value);
-            }
-            ctx.define(piece.clone(), NameKind::Value);
-            let body = boxed(*body, ctx);
-            ctx.pop_scope();
-            ExprKind::Pipe { source, hoisted, piece, body: body? }
+            ExprKind::Pipe { source, stages }
         }
     };
     Ok(Expr::new(kind, span))
@@ -1417,7 +1706,7 @@ fn resolve_call(
     if let ExprKind::Identifier(name) = &callee.kind
         && ctx.struct_defs.contains_key(name)
     {
-        if args.len() == 1 && kwargs.is_empty() {
+        if args.len() == 1 && crate::frontend::ast::split_marker(&kwargs).0.is_empty() {
             let arg = args.into_iter().map(|a| resolve_expr(a, ctx)).collect::<Result<_>>()?;
             return Ok(Expr::new(
                 ExprKind::Call { callee: Box::new(callee), args: arg, kwargs: Vec::new() },
@@ -1492,8 +1781,13 @@ fn resolve_struct_literal(
         Expr::new(ExprKind::StructLiteral { type_name, base, fields, given }, span)
     };
 
+    // A class of a std package written in Jade, `io.File { ... }`, comes in
+    // with the merge, as an imported file's does.
+    let jade_package = type_name.split_once('.').is_some_and(|(pkg, _)| {
+        ctx.imported_packages.contains(pkg) && crate::stdlib::by_name(pkg).is_some()
+    });
     let Some(def_fields) = ctx.struct_defs.get(&type_name).cloned() else {
-        if !ctx.opaque_imports {
+        if !ctx.opaque_imports && !jade_package {
             return Err(JadeError::UndefinedType { name: type_name, span });
         }
         // The class may be defined in an imported file; its fields are checked
@@ -1690,6 +1984,16 @@ fn converter_type(name: &str) -> Option<&'static str> {
 fn whole_reply_stage(stage: &Expr, ctx: &Names) -> Option<(String, String)> {
     use super::infer::SizedNum;
     let name = extract_type_name(stage)?;
+    // A function the program defines shadows a type of the same name, such as
+    // a `pipe fn double`.
+    // A builtin of a type's name is a converter, unless the program's own
+    // `pipe fn`, which yields, takes the name.
+    if ctx.get(&name) == Some(NameKind::Generator)
+        || (ctx.get(&name).is_some_and(NameKind::is_function)
+            && !crate::core::GLOBAL_NAMES.contains(&name.as_str()))
+    {
+        return None;
+    }
     let canon = super::infer::canonical(&name);
     let type_fn_converter = match canon {
         "int" => Some("toInt"),
@@ -1719,21 +2023,19 @@ fn whole_reply_stage(stage: &Expr, ctx: &Names) -> Option<(String, String)> {
     Some((name, format!("{fix}(?p)")))
 }
 
-/// Lower a pipe chain, `source |> f |> g(a)`.
+/// Purpose: This function flattens a pipe chain, `source |> f |> g(n = 2)`.
 ///
-/// The parser nests a chain as `RawPipe(RawPipe(source, f), g(a))`; this
-/// flattens it into one `Pipe`, so each piece goes through every stage before
-/// the next piece is made. The stages become one expression over a name for
-/// the piece in hand, `g(f(piece), a)`. A stage argument that is not a literal
-/// or a name gets a name of its own, so it is worked out once, not once per
-/// piece.
+/// The parser nests a chain as `RawPipe(RawPipe(source, f), g(n = 2))`; this
+/// flattens it into one `Pipe` of stages, each a `pipe fn` with its keyword
+/// arguments. A stage's own arguments must be keywords: the stream coming in
+/// is its one positional argument. `?` may only head a pipe.
 fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result<Expr> {
-    let mut stages = vec![stage];
+    let mut raw = vec![stage];
     let mut source = value;
     loop {
         match source.kind {
             ExprKind::RawPipe { value, stage } => {
-                stages.push(*stage);
+                raw.push(*stage);
                 source = *value;
             }
             kind => {
@@ -1742,101 +2044,85 @@ fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result
             }
         }
     }
-    stages.reverse();
+    raw.reverse();
 
     let from_prompt = matches!(source.kind, ExprKind::PromptDeref { .. });
-    if from_prompt && let Some((stage, fix)) = whole_reply_stage(&stages[0], ctx) {
-        return Err(JadeError::WholeReplyStage { stage, fix, span: stages[0].span });
+    if from_prompt && let Some((stage, fix)) = whole_reply_stage(&raw[0], ctx) {
+        return Err(JadeError::WholeReplyStage { stage, fix, span: raw[0].span });
     }
-    // Reject a stage that plainly cannot be called, so the message names what
-    // it found rather than letting the call path report a mismatched callee.
-    for s in &stages {
-        if let Some(got) = uncallable_stage(s, ctx) {
+    let mut stages = Vec::with_capacity(raw.len());
+    let n = raw.len();
+    for (i, s) in raw.into_iter().enumerate() {
+        // Reject a stage that plainly cannot be called, so the message names
+        // what it found rather than letting the call path report a mismatched
+        // callee.
+        if let Some(got) = uncallable_stage(&s, ctx) {
             return Err(JadeError::InvalidPipeStage { got, span: s.span });
         }
-    }
-
-    let source = boxed(source, ctx)?;
-    let id = ctx.next_pipe;
-    ctx.next_pipe += 1;
-    let piece = format!("$piece{id}");
-    let mut hoisted_src: Vec<(String, Expr)> = Vec::new();
-    let mut body = Expr::new(ExprKind::Identifier(piece.clone()), span);
-    for s in stages {
         let sspan = s.span;
-        body = match s.kind {
-            // A call stage keeps its own span, so `5 |> add(3)` reports errors
-            // against `add(3)`, not against the pipe.
-            ExprKind::Call { callee, args, kwargs } => {
-                let mut with_piece = Vec::with_capacity(args.len() + 1);
-                with_piece.push(body);
-                for a in args {
-                    with_piece.push(hoist_stage_arg(a, id, &mut hoisted_src));
+        let (callee, kwargs) = match s.kind {
+            // A tap: `|> ?x` appends each piece to `x` and passes it on.
+            ExprKind::PromptDeref { expr, output_type: None, grammar_expr: None, .. } => {
+                if !matches!(expr.kind, ExprKind::Identifier(_)) {
+                    return Err(JadeError::FnKindRule {
+                        reason: "a tap after '|>' names a variable, `|> ?x`, which each piece \
+                                 is appended to"
+                            .to_string(),
+                        span: sspan,
+                    });
                 }
-                let kwargs = kwargs
-                    .into_iter()
-                    .map(|(k, v)| (k, hoist_stage_arg(v, id, &mut hoisted_src)))
-                    .collect();
-                Expr::new(ExprKind::Call { callee, args: with_piece, kwargs }, sspan)
+                if i + 1 == n {
+                    return Err(JadeError::FnKindRule {
+                        reason: "a tap passes each piece on, so something has to follow it: \
+                                 a stage, or `print`"
+                            .to_string(),
+                        span: sspan,
+                    });
+                }
+                stages.push(PipeStage {
+                    callee: resolve_expr(*expr, ctx)?,
+                    kwargs: Vec::new(),
+                    span: sspan,
+                    tap: true,
+                });
+                continue;
             }
-            other => Expr::new(
-                ExprKind::Call {
-                    callee: Box::new(Expr::new(other, sspan)),
-                    args: vec![body],
-                    kwargs: vec![],
-                },
-                sspan,
-            ),
+            ExprKind::PromptDeref { .. } => {
+                return Err(JadeError::FnKindRule {
+                    reason: "a tap after '|>' is `?x` alone; a typed dereference only heads a \
+                             pipe"
+                        .to_string(),
+                    span: sspan,
+                });
+            }
+            ExprKind::Call { callee, args, kwargs } => {
+                if let Some(a) = args.first() {
+                    let fname = extract_type_name(&callee).unwrap_or_else(|| "f".to_string());
+                    return Err(JadeError::FnKindRule {
+                        reason: format!(
+                            "a pipe stage's own arguments are keyword arguments, since the \
+                             stream coming in is its one positional argument: write \
+                             `{fname}(name = ...)`"
+                        ),
+                        span: a.span,
+                    });
+                }
+                (*callee, kwargs)
+            }
+            other => (Expr::new(other, sspan), Vec::new()),
         };
+        stages.push(PipeStage {
+            callee: resolve_expr(callee, ctx)?,
+            kwargs: kwargs
+                .into_iter()
+                .map(|(k, v)| Ok((k, resolve_expr(v, ctx)?)))
+                .collect::<Result<Vec<_>>>()?,
+            span: sspan,
+            tap: false,
+        });
     }
-
-    let mut hoisted = Vec::with_capacity(hoisted_src.len());
-    for (name, e) in hoisted_src {
-        hoisted.push((name, resolve_expr(e, ctx)?));
-    }
-    ctx.push_scope();
-    for (name, _) in &hoisted {
-        ctx.define(name.clone(), NameKind::Value);
-    }
-    ctx.define(piece.clone(), NameKind::Value);
-    let body = boxed(body, ctx);
-    ctx.pop_scope();
-    Ok(Expr::new(ExprKind::Pipe { source, hoisted, piece, body: body? }, span))
-}
-
-/// Purpose: This function leaves a pipe stage's argument in place when
-/// working it out once per piece would change nothing, a literal or a name,
-/// and otherwise binds it to a name of its own, worked out once before the
-/// first piece.
-///
-/// A literal stays where it is so it still takes the type it meets: in
-/// `x |> f(5)` with `f` taking a byte, the 5 is a byte.
-///
-/// Inputs:
-/// - `a`: the argument.
-/// - `pipe`: the pipe's number, for a name no other pipe uses.
-/// - `out`: the hoisted arguments so far.
-///
-/// Outputs: the argument, or the name standing for it.
-fn hoist_stage_arg(a: Expr, pipe: usize, out: &mut Vec<(String, Expr)>) -> Expr {
-    let stays = match &a.kind {
-        ExprKind::Integer(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Identifier(_) => true,
-        ExprKind::UnaryOp { op: crate::frontend::ast::UnaryOpKind::Neg, operand } => {
-            matches!(operand.kind, ExprKind::Integer(_) | ExprKind::Float(_))
-        }
-        _ => false,
-    };
-    if stays {
-        return a;
-    }
-    let name = format!("$arg{pipe}.{}", out.len());
-    let span = a.span;
-    out.push((name.clone(), a));
-    Expr::new(ExprKind::Identifier(name), span)
+    let source = boxed(source, ctx)?;
+    Ok(Expr::new(ExprKind::Pipe { source, stages }, span))
 }
 
 /// Type keywords, which a pipe stage may name without being a function in
