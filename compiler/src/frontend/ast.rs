@@ -483,6 +483,15 @@ pub enum ExprKind {
     /// pass replaces every `RawPipe` with a `Pipe`, so no later stage sees
     /// one; a stage that does reports an internal error at its span.
     RawPipe { value: Box<Expr>, stage: Box<Expr> },
+
+    /// `?a, ?b |> foo`: several sources heading one pipe, as the parser reads
+    /// them. Only a pipe's source holds one, and only at a statement, a `let`
+    /// or an assignment, so `f(?a, ?b)` keeps its meaning. The first stage
+    /// must be an `async pipe fn` with one positional parameter per source,
+    /// each of which it reads with `for x in a`; `infer/rewrite.rs` turns the
+    /// whole into `?foo(<a's reply as a handle>, …)` and nothing after it sees
+    /// this node.
+    Sources { items: Vec<Expr> },
 }
 
 /// Purpose: This struct holds one stage of a pipe: the `pipe fn` it calls and

@@ -338,6 +338,7 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             f(value);
             f(stage);
         }
+        ExprKind::Sources { items } => items.iter().for_each(&mut *f),
     }
 }
 

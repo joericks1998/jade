@@ -1500,6 +1500,38 @@ mod parser {
     }
 
     #[test]
+    fn test_several_sources_head_a_pipe_at_a_statement() {
+        for src in ["?a, ?b |> f |> g", "let r = ?a, ?b, ?c |> f", "r = ?a, ?b |> f(n = 2)"] {
+            let p = parse_src(src);
+            let value = match &p.stmts[0] {
+                Stmt::Expr(e) | Stmt::Let { value: e, .. } | Stmt::Assign { value: e, .. } => e,
+                other => panic!("{src}: {other:?}"),
+            };
+            // The parser nests stages around the sources; the first is innermost.
+            let mut e = value;
+            while let ExprKind::RawPipe { value, .. } = &e.kind {
+                e = value;
+            }
+            assert!(
+                matches!(&e.kind, ExprKind::Sources { items } if items.len() >= 2),
+                "{src}: {e:?}"
+            );
+        }
+        // In a call's arguments a comma separates, as it always has.
+        let p = parse_src("print(f(?a, ?b))");
+        let Stmt::Expr(Expr { kind: ExprKind::Call { args, .. }, .. }) = &p.stmts[0] else {
+            panic!("a call")
+        };
+        let ExprKind::Call { args: inner, .. } = &args[0].kind else { panic!("f(...)") };
+        assert_eq!(inner.len(), 2);
+        // Several sources must be `?`s, and must head a pipe.
+        for src in ["?a, ?b", "?a, 5 |> f", "let r = ?a, ?b"] {
+            let err = parse_src_err(src);
+            assert!(matches!(err, JadeError::UnexpectedToken { .. }), "{src}: {err:?}");
+        }
+    }
+
+    #[test]
     fn test_dot_question_without_parens_is_rejected() {
         // `obj.?p` is not one of the two accepted spellings.
         let err = parse_src_err("let x = obj.?p");

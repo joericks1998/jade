@@ -1423,6 +1423,11 @@ impl Renamer {
             }
             // The per-file pass replaces every raw pipe, in an imported file
             // as in the entry file, so meeting one here is a compiler bug.
+            ExprKind::Sources { items } => {
+                for x in items {
+                    self.rename_expr(x);
+                }
+            }
             ExprKind::RawPipe { .. } => self.errors.push(
                 JadeError::TypeError {
                     message: "internal compiler error: a pipe reached the import pass \

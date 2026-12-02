@@ -508,6 +508,29 @@ let h = count(4)
 
 An `async pipe fn` that yields nothing is refused, since it has nothing to give a pipe.
 
+A `for` loop reads a handle too, as the one consumer `?h` would be: `for x in h { ... }` takes each value as the producer sends it, `break` lets go of the handle early, and what the producer raised is raised at the loop's end.
+
+#### Several sources
+
+Several sources can head one pipe: `?a, ?b |> f`. Each source is a `?`, a prompt or a handle, and `f` must be an `async pipe fn` with exactly one positional parameter per source, since it reads them on a thread of its own. Each parameter arrives as a handle, which the body reads with an ordinary `for` loop, in whatever order it likes. A prompt's reply streams on a thread of its own, even when both prompts use the same model.
+
+```jade
+async pipe fn both(a, b, label = "") {
+    for x in a {
+        yield f"{label}A: {x}"
+    }
+    for y in b {
+        yield f"{label}B: {y}"
+    }
+}
+
+prompt color = "Name a color."
+prompt fruit = "Name a fruit."
+?color, ?fruit |> both(label = "> ") |> print
+```
+
+Keyword arguments configure the stage and are never sources, so `both(label = "> ")` still takes two. A body that reads all of `a` before `b`, as this one does, reads them one after the other; the producers still run at once, each up to its buffer. Several sources may head a pipe where a statement, a `let` or an assignment takes its value. In a call's arguments, `f(?a, ?b)` is two whole replies, as it always was.
+
 ### When the rules are broken
 
 `jade check` refuses each of these, and the message names the fix.

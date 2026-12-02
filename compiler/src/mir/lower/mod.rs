@@ -1660,6 +1660,9 @@ impl<'a, 'l> Fx<'a, 'l> {
         span: Span,
     ) -> Result<()> {
         let (it, itt) = self.expr(iterable)?;
+        if let Ty::Handle(el) = &itt {
+            return self.for_handle(s, var, it, itt.clone(), (**el).clone(), body, span);
+        }
         // What is walked is an array, kept in a local of its own so the loop
         // owns it for as long as it runs.
         let (arr, elem) = match &itt {
@@ -1747,6 +1750,75 @@ impl<'a, 'l> Fx<'a, 'l> {
         self.terminate(Term::Goto(head));
 
         self.switch_to(exit);
+        self.emit(Stmt::Drop(Place::Local(held)));
+        if is_heap(&vty) {
+            self.emit(Stmt::Drop(vp));
+        }
+        Ok(())
+    }
+
+    /// Purpose: This function lowers `for x in h` over a pipe handle: the loop
+    /// attaches as the handle's one consumer, takes each value the producer
+    /// sends, and at the end raises what the producer raised. A `break` lets
+    /// go of the handle without waiting for the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn for_handle(
+        &mut self,
+        s: &'a ast::Stmt,
+        var: &str,
+        it: Operand,
+        hty: Ty,
+        elem: Ty,
+        body: &'a [ast::Stmt],
+        span: Span,
+    ) -> Result<()> {
+        let held = self.new_local(hty, None);
+        let it = self.consume(it);
+        self.emit(Stmt::Assign(Place::Local(held), Rvalue::Use(it)));
+        let ch = || Operand::Copy(Place::Local(held));
+        // One consumer at a time: a second raises `PipeBusy`.
+        self.emit(Stmt::Eval(Rvalue::Op(Op::ChanAttach, vec![ch()])));
+        self.check_err();
+        let (head, bb, done, brk, out) = (
+            self.new_block(),
+            self.new_block(),
+            self.new_block(),
+            self.new_block(),
+            self.new_block(),
+        );
+        self.terminate(Term::Goto(head));
+        self.switch_to(head);
+        let more = self.new_local(Ty::Bool, None);
+        self.emit(Stmt::Assign(Place::Local(more), Rvalue::Op(Op::ChanNext, vec![ch()])));
+        self.terminate(Term::If(Operand::Copy(Place::Local(more)), bb, done));
+
+        self.switch_to(bb);
+        self.scopes.push(HashMap::new());
+        let (vp, vty) = self.declare(var, addr(s) + 1, span)?;
+        let mark = self.temps.len();
+        let el = self.assign_temp(elem.clone(), Rvalue::Op(Op::ChanTake(elem.clone()), vec![ch()]));
+        self.store(vp, &vty, el, &elem, span)?;
+        self.drop_temps(mark);
+        self.loops.push((head, brk, self.scopes.len()));
+        for st in body {
+            self.stmt(st)?;
+        }
+        self.loops.pop();
+        self.scopes.pop();
+        self.terminate(Term::Goto(head));
+
+        // The end: what the producer raised is raised here.
+        self.switch_to(done);
+        self.emit(Stmt::Eval(Rvalue::Op(Op::ChanDetach, vec![ch()])));
+        self.emit(Stmt::Eval(Rvalue::Op(Op::ChanFinish, vec![ch()])));
+        self.check_err();
+        self.terminate(Term::Goto(out));
+
+        self.switch_to(brk);
+        self.emit(Stmt::Eval(Rvalue::Op(Op::ChanDetach, vec![ch()])));
+        self.terminate(Term::Goto(out));
+
+        self.switch_to(out);
         self.emit(Stmt::Drop(Place::Local(held)));
         if is_heap(&vty) {
             self.emit(Stmt::Drop(vp));
@@ -1976,6 +2048,10 @@ impl<'a, 'l> Fx<'a, 'l> {
             // The per-file pass replaces every raw pipe with a `Pipe`.
             ExprKind::RawPipe { .. } => {
                 return Err(internal("a pipe the per-file pass did not flatten", span));
+            }
+            // The inference rewrite turns every `?a, ?b |> f` into one source.
+            ExprKind::Sources { .. } => {
+                return Err(internal("several sources the inference rewrite did not join", span));
             }
             ExprKind::Pipe { source, stages } => {
                 return self.pipe(e, &et, source, stages, false);

@@ -7,6 +7,9 @@ sidebar_label: Changelog
 ## v2.0.25
 
 - *A prompt has one owner.* Binding a prompt to another name, passing it to a function, returning it, or storing it moves it, and a later use of the old name is a compile error: after `prompt q = p`, `?p` is refused. Reading a prompt (`?p`, `p + "..."`, an f-string, a builtin) doesn't move it. Only prompts move; every other value keeps ordinary assignment.
+- *Several sources can head one pipe:* `?a, ?b |> f`. The first stage must be an `async pipe fn` with one positional parameter per source; each arrives as a handle, and a prompt's reply streams on its own thread, even on the same model. Keyword arguments are never sources.
+- *A `for` loop reads a pipe handle,* `for x in h`, taking each value as the producer sends it. `break` lets go early, and what the producer raised is raised at the end.
+- *A producer that yields a value it still holds,* such as a loop variable, no longer corrupts the heap: the channel takes its own reference, as `push` does.
 - *dovata CI builds again.* A `refback` test that didn't name `AddressEntry`'s `spill` and `experts` fields had stopped its test step from compiling.
 
 ## v2.0.24
