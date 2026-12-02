@@ -1071,11 +1071,11 @@ impl<'ctx> Cx<'ctx> {
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
             cx.cu_current(f);
-            cx.infer_fill_inputs(f, tokens, n, pos);
+            let hi = cx.infer_fill_inputs(f, tokens, n, pos);
             let s = cx.cu_stage_layout();
             let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
             // The cache cells that hold tokens once this step writes its own.
-            f.store(f.at_c(stage, s.cells), f.add(pos, n));
+            f.store(f.at_c(stage, s.cells), hi);
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
             let graph_at = cx.infer_global("jade.cu.graph", Slot::Ptr);
             let one = f.eq(n, f.i64(1));

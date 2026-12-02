@@ -327,7 +327,7 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
-            cx.infer_fill_inputs(f, tokens, n, pos);
+            let hi = cx.infer_fill_inputs(f, tokens, n, pos);
 
             // One command buffer: every op, in order.
             let queue = f.load_ptr(cx.infer_obj("queue"));
@@ -366,7 +366,7 @@ impl<'ctx> Cx<'ctx> {
                     f.store(f.at_c(args, 512 + k * 8), word(f, 65 + k));
                 }
                 // The cache cells that hold tokens once this step writes its own.
-                f.store(f.at_c(args, 512 + 6 * 8), f.add(pos, n));
+                f.store(f.at_c(args, 512 + 6 * 8), hi);
                 let ne = |f: &F<'_, 'ctx>, slot: i64, d: i64| {
                     f.load_i64(f.at_c(args, slot * 96 + d * 8))
                 };

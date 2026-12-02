@@ -59,25 +59,33 @@ fn handle(signal, handler) {
 
 // Purpose: This function gives the tokens the cache holds now.
 fn held(model = "") {
-    return __infer.kv(0, 0, 0, model)
+    return __infer.kv(0, 0, 0, 0, model)
+}
+
+// Purpose: This function gives how many tokens the model has read since the
+// program started. A prompt's cache keeps what it read, and a new prompt
+// starts from whole pages another holds with the same tokens, so those are not
+// read again: this shows how much was.
+fn tokens_read(model = "") {
+    return __infer.kv(15, 0, 0, 0, model)
 }
 
 // Purpose: This function gives the most tokens the cache can hold.
 fn capacity(model = "") {
-    return __infer.kv(1, 0, 0, model)
+    return __infer.kv(1, 0, 0, 0, model)
 }
 
 // Purpose: This function gives the tokens pinned at the start of the cache:
 // the text every prompt of the program starts with, which the compiler found
 // and the program read in when it set the model up. A slide never drops them.
 fn pinned(model = "") {
-    return __infer.kv(9, 0, 0, model)
+    return __infer.kv(9, 0, 0, 0, model)
 }
 
 // Purpose: This function empties the cache but for the pinned tokens. The
 // next dereference reads its prompt again from there.
 fn clear(model = "") {
-    __infer.kv(2, 0, 0, model)
+    __infer.kv(2, 0, 0, 0, model)
 }
 
 // Purpose: This function drops `drop` tokens of the conversation that ran
@@ -90,7 +98,7 @@ fn slide(keep, drop) {
     if (keep < 0 or drop < 1) {
         raise f"kv.slide: keep ({keep}) must be at least 0 and drop ({drop}) at least 1"
     }
-    return __infer.kv(3, keep, drop, "*")
+    return __infer.kv(3, keep, drop, 0, "*")
 }
 
 // Purpose: This function runs the handler installed for a signal, for the
@@ -106,12 +114,12 @@ fn _raise(signal, held, capacity, partial) {
 fn _take_slides() {
     let out = [0]
     out.pop()
-    let n = __infer.kv(4, 0, 0, "*")
+    let n = __infer.kv(4, 0, 0, 0, "*")
     let k = 0
     while (k < n) {
-        out.push(__infer.kv(5, k, 0, "*"))
+        out.push(__infer.kv(5, k, 0, 0, "*"))
         k = k + 1
     }
-    __infer.kv(6, 0, 0, "*")
+    __infer.kv(6, 0, 0, 0, "*")
     return out
 }

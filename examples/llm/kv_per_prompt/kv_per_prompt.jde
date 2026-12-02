@@ -1,0 +1,20 @@
+// Each prompt's conversation has a KV cache of its own, in pages from one
+// pool (design/dovata-paged-kv.md). A prompt asked again after another ran
+// starts from the pages its first asking left, so only its last few tokens
+// are read again; with one cache for the model, the other prompt would have
+// pushed it out and all of it would be read again.
+use dovata::kv
+
+prompt about_tea = "Tell me, in one short word, which leaf a cup of green tea is brewed from."
+prompt about_sea = "Tell me, in one short word, what colour the open sea looks on a clear day."
+
+print(?about_tea)
+print(?about_sea)
+
+let before = kv.tokens_read()
+print(?about_tea)
+let again = kv.tokens_read() - before
+
+// The prompt is about 80 tokens; its whole pages were not read again.
+print(again < 40)
+print(again > 0)

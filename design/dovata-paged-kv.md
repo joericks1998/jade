@@ -114,6 +114,32 @@ sequences leave it. Both are explicit.
 - Phase 3 of `dovata-kv-cache.md`, scoring pages within an active sequence (attention
   sinks, heavy hitters, the recent window), is a later policy over the same table.
 
+## As built: step 2, sequences on the host
+
+- `codegen/infer/pages.rs` keeps the pool and up to 128 sequences per model, each
+  with its table, length, pure and pinned counts and last tick. Handles carry a
+  generation, so one taken back is caught.
+- Until a prompt carries its sequence (step 3), each reply gets one from
+  `__infer.conversation()` and ends it when done: its pages stay cached, and a new
+  sequence takes whole pure pages from any other whose ids match. A consumer that
+  stops a reply early leaves its sequence live until the slot is needed.
+- When no page is free, the pool takes back a sequence's pages: an ended one's
+  first, then a live one's, least recently run, and the pinned prefix's last. The
+  live one reads its conversation again on its next turn. This is the interim
+  before tiers (step 6), which move pages instead.
+- The kernels are unchanged. Attention reads physical cells up to the highest the
+  sequence uses, and the mask, built from its table, hides every other cell; the
+  flash kernels already handle a block with every cell masked. Answers on the RTX
+  3090 with qwen3-0.6b match the single cache exactly, with gaps between a
+  sequence's pages and with two prompts interleaved. The cost is reading masked
+  cells, which step 4's lookup in `cell_at` removes.
+- A slide moves cells in place only when the sequence's pages lie in order and
+  the pages it moves are its own; otherwise it is read again.
+- The scripted model plans 16-cell pages, so tests reach several pages per prompt.
+- Known cost: the partial page at the end of a shared prefix is read again, up to
+  255 tokens of the pinned prefix per new prompt. Copying that page on write
+  would remove it.
+
 ## Layout
 
 ```

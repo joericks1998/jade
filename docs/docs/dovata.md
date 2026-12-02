@@ -28,9 +28,9 @@ Several programs may run models at once: each gets its own CUDA context, and the
 
 ### What a prompt reads again, and what stays
 
-The cache keeps the token ids it holds. A dereference whose prompt starts with ids the cache already holds keeps those cells and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn.
+The cache is cut into pages of 256 cells, one pool for the model, and each conversation gets a sequence of its own: its pages, in order, and the token ids they hold. Two prompts that take turns on one model, such as the two sources of `?a, ?b |> f`, never push each other out. A dereference keeps the cells of its sequence whose ids start its prompt and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn. A new conversation starts from whole pages another holds with the same ids, an earlier prompt's or the pinned text's, and reads from there; the partial page at the end of what matched is read again. When a reply is done its pages stay cached for the next prompt that starts the same way, until the pool needs them: then the pages used least recently go first, a finished conversation's before a live one's, and a conversation that lost its pages reads them again on its next turn. `kv.tokens_read()` counts the tokens the model has read since the program started, which shows how much the cache saved. design/dovata-paged-kv.md has the design, including what comes next: a cache per prompt variable, and pages that move to RAM and disk rather than being dropped.
 
-The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins it: `kv.pinned()` says how many tokens, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs; it just overwrites it. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
+The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins it: `kv.pinned()` says how many tokens, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs, from the start. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
 
 ### With no handler: `ContextFull`
 
@@ -88,7 +88,8 @@ A handler that returns `kv.RESUME` without making room, such as one that calls n
 | `kv.MEMORY` | The signal raised when the cache cannot get memory to grow: on an NVIDIA GPU, the cells past what VRAM holds live in host memory, which the cache takes as a conversation reaches it, and the machine had none left. With no handler, `ContextFull` with reason `"memory"` |
 | `kv.RESUME`, `kv.STOP` | What a handler returns |
 | `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, or after the pinned tokens when there are more, so the rest fits. Returns `drop` |
-| `kv.held()` | The tokens the cache holds now |
+| `kv.held()` | The tokens the conversation that ran last holds in the cache |
+| `kv.tokens_read()` | The tokens the model has read since the program started: those the cache held already were not read again |
 | `kv.pinned()` | The tokens pinned at the start of the cache: the text every prompt starts with, which a slide never drops |
 | `kv.capacity()` | The most tokens the cache can hold |
 | `kv.clear()` | Empty the cache but for the pinned tokens; the next dereference reads its prompt again from there |

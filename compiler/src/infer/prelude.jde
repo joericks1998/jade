@@ -463,11 +463,14 @@ fn pin_prefix() {
         return nil
     }
     ids.pop()
-    if (len(ids) >= __infer.kv(1, 0, 0)) {
+    if (len(ids) >= __infer.kv(1, 0, 0, 0)) {
         return nil
     }
-    __infer.next(ids, __infer.conversation(), len(ids))
-    __infer.kv(8, len(ids), 0)
+    // A sequence of its own, never ended: every new prompt starts from its
+    // whole pages.
+    let seq = __infer.conversation()
+    __infer.next(ids, seq, len(ids))
+    __infer.kv(8, len(ids), 0, seq)
 }
 
 // Purpose: This function handles a conversation that no longer fits in the
@@ -480,8 +483,8 @@ fn pin_prefix() {
 // cannot, the cache is emptied and the next step reads what is left from the
 // start. This returns the prompt's new length. Otherwise, by default, it raises
 // `ContextFull` with the reply so far. See design/dovata-kv-cache.md.
-fn context_full(ids, prompt_len, out, signal) {
-    let capacity = __infer.kv(1, 0, 0)
+fn context_full(ids, prompt_len, out, signal, seq) {
+    let capacity = __infer.kv(1, 0, 0, seq)
     let partial = __infer.taint(decode(out))
     let disposition = kv._raise(signal, len(ids), capacity, partial)
     let slides = kv._take_slides()
@@ -490,7 +493,7 @@ fn context_full(ids, prompt_len, out, signal) {
     if (disposition == kv.RESUME) {
         let at = 0
         // The pinned prefix is never dropped.
-        let pinned = __infer.kv(9, 0, 0)
+        let pinned = __infer.kv(9, 0, 0, seq)
         while (at + 1 < len(slides)) {
             let keep = slides[at]
             if (keep < pinned) {
@@ -516,7 +519,7 @@ fn context_full(ids, prompt_len, out, signal) {
             }
             p = p - from_prompt
             if (moved) {
-                moved = __infer.kv(7, keep, drop) == 1
+                moved = __infer.kv(7, keep, drop, seq) == 1
             }
             while (len(ids) > 0) {
                 ids.pop()
@@ -533,7 +536,7 @@ fn context_full(ids, prompt_len, out, signal) {
         }
         if (room) {
             if (!moved) {
-                __infer.kv(2, 0, 0)
+                __infer.kv(2, 0, 0, seq)
             }
             return p
         }
@@ -542,6 +545,7 @@ fn context_full(ids, prompt_len, out, signal) {
     if (signal == kv.MEMORY) {
         reason = "memory"
     }
+    __infer.kv(14, 0, 0, seq)
     raise ContextFull {
         held: len(ids),
         capacity: capacity,
@@ -579,17 +583,17 @@ fn reply(text, kit) {
     ensure_model()
     let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
-    let conversation = __infer.conversation()
+    let seq = __infer.conversation()
     let limit = max_tokens()
     let out = []
     while (len(out) < limit) {
-        let next = __infer.next(ids, conversation, prompt_len)
+        let next = __infer.next(ids, seq, prompt_len)
         if (next == -2) {
-            prompt_len = context_full(ids, prompt_len, out, kv.FULL)
+            prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
             continue
         }
         if (next == -3) {
-            prompt_len = context_full(ids, prompt_len, out, kv.MEMORY)
+            prompt_len = context_full(ids, prompt_len, out, kv.MEMORY, seq)
             continue
         }
         if (next < 0) {
@@ -598,6 +602,8 @@ fn reply(text, kit) {
         ids.push(next)
         out.push(next)
     }
+    // Its pages stay cached for the next prompt that starts the same way.
+    __infer.kv(14, 0, 0, seq)
     let r = decode(out)
     if (kit > 0 and len(out) < limit) {
         r = r + __infer.data(13)
@@ -613,19 +619,19 @@ pipe fn reply_pieces(text = "", kit = 0) {
     ensure_model()
     let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
-    let conversation = __infer.conversation()
+    let seq = __infer.conversation()
     let limit = max_tokens()
     let made = 0
     let pending = []
     let out = []
     while (made < limit) {
-        let next = __infer.next(ids, conversation, prompt_len)
+        let next = __infer.next(ids, seq, prompt_len)
         if (next == -2) {
-            prompt_len = context_full(ids, prompt_len, out, kv.FULL)
+            prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
             continue
         }
         if (next == -3) {
-            prompt_len = context_full(ids, prompt_len, out, kv.MEMORY)
+            prompt_len = context_full(ids, prompt_len, out, kv.MEMORY, seq)
             continue
         }
         if (next < 0) {
@@ -653,6 +659,9 @@ pipe fn reply_pieces(text = "", kit = 0) {
             pending = []
         }
     }
+    // Its pages stay cached for the next prompt that starts the same way. A
+    // consumer that stops early leaves it live, until the model needs the slot.
+    __infer.kv(14, 0, 0, seq)
     if (kit > 0 and made < limit) {
         yield __infer.taint(__infer.data(13))
     }

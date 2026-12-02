@@ -39,6 +39,7 @@ mod map;
 mod metal;
 mod next;
 mod nvidia;
+mod pages;
 mod scripted;
 mod tables;
 
@@ -50,6 +51,7 @@ use super::{Cx, F};
 use crate::codegen::libcache::shared::{Slot, State};
 use crate::infer::plan::{Addr, Gpu, InferPlan};
 use crate::mir::{InferFn, Ty};
+use pages::SeqWord;
 
 /// Purpose: This function gives the kernels a program carries for a GPU, as
 /// text: the PTX for NVIDIA, the Metal source for Apple.
@@ -224,30 +226,21 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Kv => {
                 let i64t = self.i64t().into();
                 // The operations, each a turn on the model's instance, which other
-                // programs may share.
+                // programs may share. `seq` is the sequence an operation acts on,
+                // 0 for the one that ran last.
                 let inner =
-                    self.support("jade.infer.kv.ops", Some(i64t), &[i64t, i64t, i64t], |f| {
-                        let ps: Vec<inkwell::values::BasicValueEnum> =
-                            (0..3).map(|i| f.param_int(i).into()).collect();
-                        let (op, a, b) = (
-                            ps[0].into_int_value(),
-                            ps[1].into_int_value(),
-                            ps[2].into_int_value(),
-                        );
-                        let owner = f.cx.infer_global("jade.infer.kv_owner", Slot::Word(0));
-                        let held = f.cx.infer_global("jade.infer.kv_len", Slot::Word(0));
-                        let n_ctx = f.cx.plan().n_ctx;
-                        let kv_ids =
-                            f.cx.infer_global("jade.infer.kv_ids", Slot::Words(n_ctx as u32));
-                        let pure = f.cx.infer_global("jade.infer.kv_pure", Slot::Word(0));
-                        let pinned = f.cx.infer_global("jade.infer.kv_pinned", Slot::Word(0));
+                    self.support("jade.infer.kv.ops", Some(i64t), &[i64t, i64t, i64t, i64t], |f| {
+                        let (op, a, b, seq) =
+                            (f.param_int(0), f.param_int(1), f.param_int(2), f.param_int(3));
+                        let cx = f.cx;
+                        let n_ctx = cx.plan().n_ctx;
+                        let page = cx.plan().page;
                         // The slides handlers asked for and the prelude has not applied
                         // yet, keep then drop, kept here rather than in a Jade global so
                         // a reply, which async functions call, writes no global.
-                        let count = f.cx.infer_global("jade.infer.slides.n", Slot::Word(0));
-                        let words = f
-                            .cx
-                            .infer_global("jade.infer.slides", Slot::Words(KV_SLIDES as u32 * 2));
+                        let count = cx.infer_global("jade.infer.slides.n", Slot::Word(0));
+                        let words =
+                            cx.infer_global("jade.infer.slides", Slot::Words(KV_SLIDES as u32 * 2));
                         let n = f.load_i64(count);
                         f.if_(f.eq(op, f.i64(3)), |f| {
                             f.if_(f.sge(n, f.i64(KV_SLIDES * 2)), |f| {
@@ -255,8 +248,8 @@ impl<'ctx> Cx<'ctx> {
                                     "a handler asked for more than {KV_SLIDES} slides at once"
                                 ));
                             });
-                            f.store(f.elem(f.cx.i64t(), words, n), a);
-                            f.store(f.elem(f.cx.i64t(), words, f.add(n, f.i64(1))), b);
+                            f.store(f.elem(cx.i64t(), words, n), a);
+                            f.store(f.elem(cx.i64t(), words, f.add(n, f.i64(1))), b);
                             f.store(count, f.add(n, f.i64(2)));
                             f.ret(b);
                         });
@@ -265,11 +258,7 @@ impl<'ctx> Cx<'ctx> {
                             let ok = f.and(f.sge(a, f.i64(0)), f.slt(a, n));
                             f.ret(f.select_int(
                                 ok,
-                                f.load_i64(f.elem(
-                                    f.cx.i64t(),
-                                    words,
-                                    f.select_int(ok, a, f.i64(0)),
-                                )),
+                                f.load_i64(f.elem(cx.i64t(), words, f.select_int(ok, a, f.i64(0)))),
                                 f.i64(0),
                             ));
                         });
@@ -277,111 +266,150 @@ impl<'ctx> Cx<'ctx> {
                             f.store(count, f.i64(0));
                             f.ret(f.i64(0));
                         });
-                        // Slide the cache in place: 1 when it moved, 0 when it could
-                        // not, and the prelude reads the rest again instead.
+                        f.if_(f.eq(op, f.i64(1)), |f| f.ret(f.i64(n_ctx)));
+                        // A mixture of experts' pick counts, for dovata::experts:
+                        // 10 the layers counted and 11 each one's experts, 0 for a
+                        // dense model or Apple's GPU, which counts none; 12 reads
+                        // the counts from the GPU into the host's copy, giving
+                        // whether it did; 13 gives count `a` of that copy.
+                        let (layers, experts) = match cx.plan().gpu {
+                            Gpu::Nvidia => cx.plan().expert_picks,
+                            Gpu::Apple | Gpu::Scripted => (0, 0),
+                        };
+                        let picks = layers * experts;
+                        let copy = cx
+                            .infer_global("jade.infer.picks", Slot::Words((picks / 2 + 1) as u32));
+                        f.if_(f.eq(op, f.i64(10)), |f| f.ret(f.i64(layers)));
+                        f.if_(f.eq(op, f.i64(11)), |f| f.ret(f.i64(experts)));
+                        f.if_(f.eq(op, f.i64(12)), |f| {
+                            if picks > 0 {
+                                let done = cx.cu_read_picks(f, copy);
+                                f.ret(done);
+                            }
+                            f.ret(f.i64(0));
+                        });
+                        f.if_(f.eq(op, f.i64(13)), |f| {
+                            let ok = f.and(f.sge(a, f.i64(0)), f.slt(a, f.i64(picks)));
+                            let at = f.select_int(ok, a, f.i64(0));
+                            let v = f.load_i32(f.elem(cx.i32t(), copy, at));
+                            f.ret(f.select_int(ok, f.sext(v, cx.i64t()), f.i64(0)));
+                        });
+                        // 15: the tokens the model has read since the program started.
+                        f.if_(f.eq(op, f.i64(15)), |f| {
+                            f.ret(f.load_i64(cx.infer_global("jade.infer.kv.read", Slot::Word(0))));
+                        });
+                        // The rest act on a sequence; one taken back holds nothing.
+                        let h = f.select_int(f.eq(seq, f.i64(0)), f.load_i64(cx.kv_current()), seq);
+                        let slot = f.call_int(cx.kv_slot_of_fn(), &[h.into()]);
+                        f.if_(f.slt(slot, f.i64(0)), |f| f.ret(f.i64(0)));
+                        let held = cx.kv_get(f, slot, SeqWord::Len);
+                        let pure = cx.kv_get(f, slot, SeqWord::Pure);
+                        let pinned = cx.kv_get(f, slot, SeqWord::Pinned);
+                        let min = |f: &F<'_, 'ctx>, x: IntValue<'ctx>, y: IntValue<'ctx>| {
+                            f.select_int(f.slt(x, y), x, y)
+                        };
+                        // The pinned prefix, while the sequence still holds it whole.
+                        let pin_now = f.select_int(
+                            f.and(f.sge(held, pinned), f.sge(pure, pinned)),
+                            pinned,
+                            f.i64(0),
+                        );
+                        // Slide the sequence in place: 1 when it moved, 0 when it
+                        // could not, and the prelude reads the rest again instead. It
+                        // moves only when its pages lie in order, as a sequence's do
+                        // when it had the pool to itself, and those it moves are its
+                        // own.
                         f.if_(f.eq(op, f.i64(7)), |f| {
-                            let can = f.cx.plan().shift.is_some();
-                            let kept = f.load_i64(held);
                             let fits = f.and(
-                                f.ne(f.load_i64(owner), f.i64(0)),
-                                f.and(
-                                    f.sge(a, f.i64(0)),
-                                    f.and(f.sgt(b, f.i64(0)), f.sge(kept, f.add(a, b))),
-                                ),
+                                f.sge(a, f.i64(0)),
+                                f.and(f.sgt(b, f.i64(0)), f.sge(held, f.add(a, b))),
                             );
-                            if can {
+                            if cx.plan().shift.is_some() {
+                                let ok = f.var(f.zext(fits, cx.i64t()));
+                                let used = f.udiv(f.add(held, f.i64(page - 1)), f.i64(page));
+                                let first = cx.kv_page(f, slot, f.i64(0));
                                 f.if_(fits, |f| {
-                                    let shift = match f.cx.plan().gpu {
-                                        Gpu::Nvidia => f.cx.cu_shift_fn(),
-                                        Gpu::Apple => f.cx.host_shift_fn(),
+                                    f.for_range(f.i64(0), used, |f, i, _| {
+                                        let pg = cx.kv_page(f, slot, i);
+                                        let in_order = f.eq(pg, f.add(first, i));
+                                        let mine = f.or(
+                                            f.slt(i, f.udiv(a, f.i64(page))),
+                                            f.eq(cx.kv_ref(f, pg), f.i64(1)),
+                                        );
+                                        f.if_(f.not(f.and(in_order, mine)), |f| {
+                                            f.store(ok, f.i64(0));
+                                        });
+                                    });
+                                });
+                                f.if_(f.ne(f.load_i64(ok), f.i64(0)), |f| {
+                                    let shift = match cx.plan().gpu {
+                                        Gpu::Nvidia => cx.cu_shift_fn(),
+                                        Gpu::Apple => cx.host_shift_fn(),
                                         Gpu::Scripted => unreachable!("its plan has no shift"),
                                     };
-                                    f.call(shift, &[a.into(), b.into(), kept.into()]);
+                                    let off = f.mul(first, f.i64(page));
+                                    f.call(
+                                        shift,
+                                        &[f.add(a, off).into(), b.into(), f.add(held, off).into()],
+                                    );
                                     // The ids move with their cells, which are no longer
                                     // pure past the kept ones.
-                                    f.for_range(a, f.sub(kept, b), |f, i, _| {
-                                        let src = f.elem(f.cx.i64t(), kv_ids, f.add(i, b));
-                                        f.store(f.elem(f.cx.i64t(), kv_ids, i), f.load_i64(src));
-                                    });
-                                    let p = f.load_i64(pure);
-                                    f.store(pure, f.select_int(f.slt(p, a), p, a));
-                                    let pin = f.load_i64(pinned);
-                                    f.store(pinned, f.select_int(f.slt(pin, a), pin, a));
-                                    f.store(held, f.sub(kept, b));
+                                    let ids = cx.kv_ids();
+                                    f.for_range(
+                                        f.add(a, off),
+                                        f.sub(f.add(held, off), b),
+                                        |f, i, _| {
+                                            let src = f.elem(cx.i64t(), ids, f.add(i, b));
+                                            f.store(f.elem(cx.i64t(), ids, i), f.load_i64(src));
+                                        },
+                                    );
+                                    cx.kv_set(f, slot, SeqWord::Pure, min(f, pure, a));
+                                    cx.kv_set(f, slot, SeqWord::Pinned, min(f, pinned, a));
+                                    let left = f.sub(held, b);
+                                    cx.kv_set(f, slot, SeqWord::Len, left);
+                                    let keep = f.udiv(f.add(left, f.i64(page - 1)), f.i64(page));
+                                    f.call(cx.kv_release_fn(), &[slot.into(), keep.into()]);
                                     f.ret(f.i64(1));
                                 });
                             }
                             let _ = fits;
                             f.ret(f.i64(0));
                         });
-                        // The pinned prefix, while the cache still holds it whole.
-                        let pin_now = |f: &crate::codegen::F<'_, 'ctx>| {
-                            let whole = f.and(
-                                f.ne(f.load_i64(owner), f.i64(0)),
-                                f.sge(f.load_i64(pure), f.load_i64(pinned)),
-                            );
-                            f.select_int(whole, f.load_i64(pinned), f.i64(0))
-                        };
-                        // Emptying it keeps only the pinned prefix, marked as held by
-                        // no conversation, so the next step reads its prompt from
-                        // there, or from the start when nothing is pinned.
+                        // Emptying it keeps only the pinned prefix, so the next step
+                        // reads its prompt from there, or from the start when nothing
+                        // is pinned.
                         f.if_(f.eq(op, f.i64(2)), |f| {
-                            let keep = pin_now(f);
-                            f.store(pinned, keep);
-                            f.store(pure, keep);
-                            f.store(held, keep);
-                            f.store(
-                                owner,
-                                f.select_int(f.sgt(keep, f.i64(0)), f.i64(-1), f.i64(0)),
-                            );
-                        });
-                        // Pin the first `a` cells, which the prelude has just filled
-                        // with the compiler's prefix; 8 gives what is pinned, 9 what
-                        // is pinned and still held.
-                        f.if_(f.eq(op, f.i64(8)), |f| {
-                            let ok = f.and(
-                                f.ne(f.load_i64(owner), f.i64(0)),
-                                f.and(f.sge(f.load_i64(held), a), f.sge(f.load_i64(pure), a)),
-                            );
-                            f.if_(ok, |f| f.store(pinned, a));
-                            f.ret(f.load_i64(pinned));
-                        });
-                        f.if_(f.eq(op, f.i64(9)), |f| f.ret(pin_now(f)));
-                        // A mixture of experts' pick counts, for dovata::experts:
-                        // 10 the layers counted and 11 each one's experts, 0 for a
-                        // dense model or Apple's GPU, which counts none; 12 reads
-                        // the counts from the GPU into the host's copy, giving
-                        // whether it did; 13 gives count `a` of that copy.
-                        let (layers, experts) = match f.cx.plan().gpu {
-                            Gpu::Nvidia => f.cx.plan().expert_picks,
-                            Gpu::Apple | Gpu::Scripted => (0, 0),
-                        };
-                        let n = layers * experts;
-                        let copy =
-                            f.cx.infer_global("jade.infer.picks", Slot::Words((n / 2 + 1) as u32));
-                        f.if_(f.eq(op, f.i64(10)), |f| f.ret(f.i64(layers)));
-                        f.if_(f.eq(op, f.i64(11)), |f| f.ret(f.i64(experts)));
-                        f.if_(f.eq(op, f.i64(12)), |f| {
-                            if n > 0 {
-                                let done = f.cx.cu_read_picks(f, copy);
-                                f.ret(done);
+                            let keep = f.udiv(f.add(pin_now, f.i64(page - 1)), f.i64(page));
+                            f.call(cx.kv_release_fn(), &[slot.into(), keep.into()]);
+                            for w in [SeqWord::Len, SeqWord::Pure, SeqWord::Pinned] {
+                                cx.kv_set(f, slot, w, pin_now);
                             }
                             f.ret(f.i64(0));
                         });
-                        f.if_(f.eq(op, f.i64(13)), |f| {
-                            let ok = f.and(f.sge(a, f.i64(0)), f.slt(a, f.i64(n)));
-                            let at = f.select_int(ok, a, f.i64(0));
-                            let v = f.load_i32(f.elem(f.cx.i32t(), copy, at));
-                            f.ret(f.select_int(ok, f.sext(v, f.cx.i64t()), f.i64(0)));
+                        // Pin the first `a` cells, which the prelude has just filled
+                        // with the compiler's prefix: every new sequence starts from
+                        // its whole pages. 8 gives what is pinned, 9 what is pinned
+                        // and still held.
+                        f.if_(f.eq(op, f.i64(8)), |f| {
+                            f.if_(f.and(f.sge(held, a), f.sge(pure, a)), |f| {
+                                cx.kv_set(f, slot, SeqWord::Pinned, a);
+                                f.store(cx.kv_pin(), h);
+                            });
+                            f.ret(cx.kv_get(f, slot, SeqWord::Pinned));
                         });
-                        let held_now = f.select_int(
-                            f.eq(f.load_i64(owner), f.i64(0)),
-                            f.i64(0),
-                            f.load_i64(held),
-                        );
-                        f.ret(f.select_int(f.eq(op, f.i64(1)), f.i64(n_ctx), held_now));
+                        f.if_(f.eq(op, f.i64(9)), |f| f.ret(pin_now));
+                        // The program is done with the sequence: its pages stay
+                        // cached for another to take until the pool needs them.
+                        f.if_(f.eq(op, f.i64(14)), |f| {
+                            f.if_(f.ne(h, f.load_i64(cx.kv_pin())), |f| {
+                                cx.kv_set(f, slot, SeqWord::State, f.i64(pages::ENDED));
+                            });
+                            f.ret(f.i64(0));
+                        });
+                        f.ret(held);
                     });
-                let fun = self.infer_locked_fn("kv", Some(i64t), &[i64t, i64t, i64t], |f, ps| {
+                let params = [i64t, i64t, i64t, i64t];
+                let fun = self.infer_locked_fn("kv", Some(i64t), &params, |f, ps| {
                     f.cx.infer_turn_begin(f);
                     let r = f.call_int(inner, ps);
                     f.cx.infer_turn_end(f);
@@ -390,12 +418,11 @@ impl<'ctx> Cx<'ctx> {
                 f.callv(fun, args)
             }
             InferFn::Conversation => {
+                // A new sequence for a conversation (see pages.rs).
                 let i64t = self.i64t().into();
                 let fun = self.infer_locked_fn("conversation", Some(i64t), &[], |f, _| {
-                    let at = f.cx.infer_global("jade.infer.conversations", Slot::Word(0));
-                    let id = f.add(f.load_i64(at), f.i64(1));
-                    f.store(at, id);
-                    f.ret(id);
+                    let h = f.call_int(f.cx.kv_new_fn(), &[]);
+                    f.ret(h);
                 });
                 f.callv(fun, args)
             }
@@ -444,14 +471,17 @@ impl<'ctx> Cx<'ctx> {
     /// - `f`: the step being written.
     /// - `tokens`: the ids, an array of ints.
     /// - `n`: how many.
-    /// - `pos`: the first one's position.
+    /// - `pos`: the first one's position, in the sequence `jade.infer.kv.slot`.
+    ///
+    /// Outputs: how many cache cells attention reads, one past the highest the
+    /// sequence uses.
     fn infer_fill_inputs(
         &self,
         f: &F<'_, 'ctx>,
         tokens: PointerValue<'ctx>,
         n: IntValue<'ctx>,
         pos: IntValue<'ctx>,
-    ) {
+    ) -> IntValue<'ctx> {
         let p = self.plan().clone();
         let (i64t, i32t, i16t) = (self.i64t(), self.i32t(), self.ctx.i16_type());
         let (tp, pp, kp, vp) = (
@@ -461,22 +491,38 @@ impl<'ctx> Cx<'ctx> {
             self.gpu_input(f, p.v_cells),
         );
         let mp = self.gpu_input(f, p.mask);
+        // The sequence the step runs on: its cells are where its table puts
+        // them, and attention reads up to the highest of them.
+        let slot = f.load_i64(self.kv_slot());
+        let hi = self.kv_hi(f, slot, f.add(pos, n));
         f.for_range(f.i64(0), n, |f, k, _| {
             let id = f.load_i64(f.elem(i64t, tokens, k));
             f.store(f.elem(i32t, tp, k), f.trunc(id, i32t));
             let at = f.add(pos, k);
             f.store(f.elem(i32t, pp, k), f.trunc(at, i32t));
-            f.store(f.elem(i64t, kp, k), at);
-            f.store(f.elem(i64t, vp, k), at);
-            // Attention reads only the cells in use once this step has written
-            // its own, so only those are filled.
-            let row = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
-            f.for_range(f.i64(0), f.add(pos, n), |f, j, _| {
-                let seen = f.sle(j, at);
-                // f16 zero, or f16 minus infinity.
-                let bits = f.select_int(seen, i16t.const_zero(), i16t.const_int(0xFC00, false));
-                f.store(f.elem(i16t, row, j), bits);
-            });
+            let cell = self.kv_phys(f, slot, at);
+            f.store(f.elem(i64t, kp, k), cell);
+            f.store(f.elem(i64t, vp, k), cell);
+        });
+        // Each row of the mask lets its token see its own sequence's cells up
+        // to itself: f16 zero there, f16 minus infinity at every other cell
+        // attention reads, another sequence's included. The first row is
+        // built cell by cell; each next one is the row before it with one
+        // more cell seen.
+        let row = |k: IntValue<'ctx>| f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
+        let first = row(f.i64(0));
+        f.for_range(f.i64(0), hi, |f, j, _| {
+            f.store(f.elem(i16t, first, j), i16t.const_int(0xFC00, false));
+        });
+        f.for_range(f.i64(0), f.add(pos, f.i64(1)), |f, l, _| {
+            f.store(f.elem(i16t, first, self.kv_phys(f, slot, l)), i16t.const_zero());
+        });
+        f.for_range(f.i64(1), n, |f, k, _| {
+            let this = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
+            let prev = f.at(mp, f.mul(f.sub(k, f.i64(1)), f.i64(p.n_ctx * 2)));
+            f.b.build_memcpy(this, 2, prev, 2, f.mul(hi, f.i64(2))).expect("positioned");
+            let cell = self.kv_phys(f, slot, f.add(pos, k));
+            f.store(f.elem(i16t, this, cell), i16t.const_zero());
         });
         let oi = self.gpu_input(f, p.out_ids);
         f.store(oi, f.trunc(f.sub(n, f.i64(1)), i32t));
@@ -507,6 +553,7 @@ impl<'ctx> Cx<'ctx> {
             f.b.build_memcpy(dst, 4, g.as_pointer_value(), 4, f.i64(size * size * 4))
                 .expect("positioned");
         }
+        hi
     }
 
     /// Purpose: This function returns the op table, a constant array of

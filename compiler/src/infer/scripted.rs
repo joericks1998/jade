@@ -195,6 +195,8 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         clients: String::new(),
         n_tokens: N_TOKENS,
         n_ctx: N_CTX,
+        // Small pages, so a test's few prompts hold several each.
+        page: super::plan::page_cells(N_CTX, 16),
         ops: Vec::new(),
         tokens,
         positions,

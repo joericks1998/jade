@@ -224,6 +224,9 @@ pub struct InferPlan {
     pub n_tokens: i64,
     /// The KV cache's length: the most tokens a prompt and its reply hold.
     pub n_ctx: i64,
+    /// The cells in one page of the KV cache, which sequences take whole
+    /// (codegen/infer/pages.rs): see [`page_cells`].
+    pub page: i64,
     /// One record per op that launches a kernel, in run order. Word 0 is the
     /// kernel, by its place in [`KERNELS`]. Words 1 to 60 are five tensors,
     /// the four sources then the destination, twelve words each: region (-1
@@ -1017,6 +1020,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         clients,
         n_tokens,
         n_ctx,
+        page: page_cells(n_ctx, 256),
         ops,
         tokens,
         positions,
@@ -1470,3 +1474,18 @@ fn pre_tokenizer(p: &serde_json::Value) -> Option<i64> {
 
 #[cfg(test)]
 mod tests;
+
+/// Purpose: This function gives a KV cache's page size: the largest power of
+/// two up to `most` that divides `n_ctx`, so the pages tile the cache, and at
+/// least 16, the attention kernels' smallest tile, or the whole cache as one
+/// page when none is. See design/dovata-paged-kv.md.
+pub fn page_cells(n_ctx: i64, most: i64) -> i64 {
+    let mut p = most;
+    while p >= 16 {
+        if n_ctx % p == 0 {
+            return p;
+        }
+        p /= 2;
+    }
+    n_ctx.max(1)
+}

@@ -100,7 +100,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let mut model = model;
                 let mut args = args;
                 let arity = match m {
-                    InferFn::Kv => 3,
+                    InferFn::Kv => 4,
                     InferFn::Data => 1,
                     _ => usize::MAX,
                 };
