@@ -18,6 +18,8 @@ fn mir_of(src: &str) -> mir::Program {
     // A std package written in Jade is loaded the way a build loads it.
     tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
     crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    // `?s` on a deferred pipe is rewritten as a build rewrites it.
+    tree.stmts = crate::infer::rewrite::inject(tree.stmts).expect("rewrite");
     let typed = crate::typechecker::infer::check_program(&tree).expect("check");
     mir::lower_program(&tree, &typed).expect("lowers")
 }
@@ -480,21 +482,32 @@ fn paths_follow_rusts_components() {
 #[test]
 fn a_pipe_calls_its_stages_as_each_value_is_yielded() {
     let (out, err, rc) = run(concat!(
-        "fn two() {\n    print(\"a\")\n    yield 1\n    print(\"b\")\n    yield 2\n}\n",
-        "fn add(x, y) { return x + y }\n",
+        "pipe fn two() {\n    print(\"a\")\n    yield 1\n    print(\"b\")\n    yield 2\n}\n",
+        "pipe fn add(src, y = 0) {\n    for x in src {\n        yield x + y\n    }\n}\n",
         "let n = 0\nfn once() {\n    n = n + 1\n    return n * 10\n}\n",
-        "two() |> add(once()) |> print\n",
+        // Each piece goes all the way through before the next is made.
+        "two() |> add(y = once()) |> print\n",
         "print(n)\n",
-        "print(two() |> add(1))\n",
-        "let held = two()\n",
-        "print(held |> add(5))\n",
-        "fn guarded() {\n    try {\n        yield 1\n        yield 2\n    } catch e {\n        print(\"inner\")\n    }\n}\n",
-        "fn no_two(x) {\n    if (x == 2) {\n        raise \"two\"\n    }\n    return x\n}\n",
+        "print(two() |> add(y = 1))\n",
+        "fn grab() {\n    return two()\n}\nlet held = grab()\n",
+        "print(held |> add(y = 5))\n",
+        // A raise in a stage is not caught by a `try` in the source.
+        "pipe fn guarded() {\n    try {\n        yield 1\n        yield 2\n    } catch e {\n        print(\"inner\")\n    }\n}\n",
+        "pipe fn no_two(src) {\n    for x in src {\n        if (x == 2) {\n            raise \"two\"\n        }\n        yield x\n    }\n}\n",
         "try {\n    guarded() |> no_two |> print\n} catch e {\n    print(f\"outer {e}\")\n}\n",
-        "fn down(k) {\n    if (k > 0) {\n        down(k - 1) |> print\n    }\n    yield k\n}\n",
-        "print(down(2))\n",
+        // A `break` in a stage ends its input; upstream stops there.
+        "pipe fn first(src) {\n    for x in src {\n        yield x\n        break\n    }\n    yield 99\n}\n",
+        "two() |> first |> print\n",
+        // A deferred pipe runs where it is used, fresh each time.
+        "let d = two() |> add(y = 100)\n",
+        "print(\"before\")\n",
+        "?d |> print(end = \";\\n\")\n",
+        "print(d)\n",
     ));
     assert_eq!(err, "");
     assert_eq!(rc, 0);
-    assert_eq!(out, "a\n11\nb\n12\n1\na\nb\n[2, 3]\na\nb\n[6, 7]\n1\nouter two\n0\n1\n[2]\n");
+    assert_eq!(
+        out,
+        "a\n11b\n12\n1\na\nb\n[2, 3]\na\nb\n[6, 7]\n1outer two\na\n199\nbefore\na\n101b\n102;\na\nb\n[101, 102]\n"
+    );
 }

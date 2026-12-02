@@ -1,5 +1,5 @@
 //! Author: Joe Ricks
-//! File: src/chat_template/src/template/pyjson.rs
+//! File: src/template/pyjson.rs
 //! Description: The `tojson` template filter, which prints JSON the way Python's
 //! `json.dumps` does.
 
@@ -28,7 +28,7 @@ struct Options {
 ///   arguments.
 ///
 /// Outputs: the JSON text, or an error for a bad argument or a value JSON cannot hold.
-pub(crate) fn tojson(
+pub fn tojson(
     value: &Value,
     kwargs: Kwargs,
 ) -> Result<Value, Error>
@@ -80,8 +80,7 @@ pub(crate) fn tojson(
 /// - `ensure_ascii`: whether to escape characters outside ASCII.
 ///
 /// Outputs: the JSON text.
-#[cfg(test)]
-pub(crate) fn dumps(
+pub fn dumps(
     value: &Value,
     indent: Option<&str>,
     sort_keys: bool,

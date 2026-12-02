@@ -582,7 +582,7 @@ fn reply(text) {
 // reply a piece at a time, as the model writes it, each piece tainted. A piece
 // is the text of the tokens since the last one; a character split across two
 // tokens waits for the token that finishes it. `?p |> f` pipes these.
-fn reply_pieces(text) {
+pipe fn reply_pieces(text = "") {
     ensure_model()
     let ids = encode(text)
     let prompt_len = len(ids)

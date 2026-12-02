@@ -250,6 +250,9 @@ struct Registry {
     /// private ones included: another library module that uses it may call
     /// them, as `uhttp.jde` calls `http._fetch`.
     library_values: HashMap<u32, HashSet<String>>,
+    /// Each loaded library package's classes, which another library module
+    /// may build: `std::fs` makes `io.File`s.
+    library_types: HashMap<u32, HashSet<String>>,
 }
 
 /// One decorator on a definition: its name, and its arguments, as one entry
@@ -276,6 +279,7 @@ impl Registry {
             native_symbols: HashMap::new(),
             libraries_loaded: HashSet::new(),
             library_values: HashMap::new(),
+            library_types: HashMap::new(),
         }
     }
 
@@ -429,6 +433,7 @@ fn load_library(
     let stmts = lib.statements().map_err(ResolveError::Program)?;
     let (values, types) = collect_globals(&stmts);
     reg.library_values.insert(id, values.clone());
+    reg.library_types.insert(id, types.clone());
     let mangled = process_file(reg, stmts, Path::new("."), Some(id), values, types)?;
     reg.out.extend(mangled);
     Ok(())
@@ -454,6 +459,7 @@ fn process_file(
     let mut native_from: HashMap<String, u32> = HashMap::new();
     // Alias → the source package and the names it does not export.
     let mut hidden: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+    let mut catchable: HashMap<String, String> = HashMap::new();
     let mut kept: Vec<Stmt> = Vec::new();
 
     for s in stmts {
@@ -476,7 +482,14 @@ fn process_file(
                         Some(all) if from_library => all.clone(),
                         _ => lib.public_names().iter().cloned().collect(),
                     };
-                    aliases.insert(lib.name.to_string(), (lib.id(), names, HashSet::new()));
+                    let types = match reg.library_types.get(&lib.id()) {
+                        Some(all) if from_library => all.clone(),
+                        _ => HashSet::new(),
+                    };
+                    for t in reg.library_types.get(&lib.id()).into_iter().flatten() {
+                        catchable.insert(t.clone(), mangle(t, lib.id()));
+                    }
+                    aliases.insert(lib.name.to_string(), (lib.id(), names, types));
                     continue;
                 }
                 // stdlib: drop the `use`; the `ns.foo` access stays qualified for
@@ -627,6 +640,7 @@ fn process_file(
         native_symbols: reg.native_symbols.clone(),
         errors: Vec::new(),
         locals: Vec::new(),
+        catchable,
     };
     for s in kept.iter_mut() {
         renamer.rename_stmt(s, true);
@@ -869,6 +883,9 @@ struct Renamer {
     errors: Vec<String>,
     /// Lexical local-binding stack; an identifier shadowed here is never mangled.
     locals: Vec<HashSet<String>>,
+    /// The classes of the std packages written in Jade this file uses, which
+    /// a `catch` may name bare: `catch ProcessFailed e` after `use std::sh`.
+    catchable: HashMap<String, String>,
 }
 
 /// The canonical identifier a native function reference is rewritten to. `$` is
@@ -1211,7 +1228,8 @@ impl Renamer {
                 self.block(body);
                 for arm in arms.iter_mut() {
                     if let Some(ct) = arm.catch_type.as_mut()
-                        && let Some(m) = self.ref_type(ct)
+                        && let Some(m) =
+                            self.ref_type(ct).or_else(|| self.catchable.get(ct.as_str()).cloned())
                     {
                         *ct = m;
                     }
@@ -1368,20 +1386,14 @@ impl Renamer {
             }
             ExprKind::Await { expr } => self.rename_expr(expr),
             ExprKind::PromptLiteral { body } => self.rename_expr(body),
-            // The piece and the hoisted arguments are names the pipe binds, so
-            // they shadow any top-level name inside its stages.
-            ExprKind::Pipe { source, hoisted, piece, body } => {
+            ExprKind::Pipe { source, stages } => {
                 self.rename_expr(source);
-                for (_, v) in hoisted.iter_mut() {
-                    self.rename_expr(v);
+                for st in stages.iter_mut() {
+                    self.rename_expr(&mut st.callee);
+                    for (_, v) in st.kwargs.iter_mut() {
+                        self.rename_expr(v);
+                    }
                 }
-                self.push_scope();
-                self.bind_local(piece);
-                for (name, _) in hoisted.iter() {
-                    self.bind_local(name);
-                }
-                self.rename_expr(body);
-                self.pop_scope();
             }
             // The per-file pass replaces every raw pipe, in an imported file
             // as in the entry file, so meeting one here is a compiler bug.
@@ -1452,6 +1464,7 @@ mod tests {
             native_symbols: HashMap::new(),
             errors: Vec::new(),
             locals: Vec::new(),
+            catchable: HashMap::new(),
         }
     }
 
@@ -1563,6 +1576,7 @@ mod rust_symbol_tests {
             native_symbols,
             errors: Vec::new(),
             locals: Vec::new(),
+            catchable: HashMap::new(),
         }
     }
 

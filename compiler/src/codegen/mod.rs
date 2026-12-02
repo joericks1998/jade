@@ -353,6 +353,11 @@ impl<'ctx> Cx<'ctx> {
             "close" => i32t.fn_type(&[i32t.into()], false),
             "poll" => i32t.fn_type(&[ptr.into(), i64t.into(), i32t.into()], false),
             "waitpid" => i32t.fn_type(&[i32t.into(), ptr.into(), i32t.into()], false),
+            "fork" | "getppid" => i32t.fn_type(&[], false),
+            "prctl" => i32t.fn_type(&[i32t.into()], true),
+            "dup2" => i32t.fn_type(&[i32t.into(), i32t.into()], false),
+            "execve" => i32t.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
+            "_exit" => void.fn_type(&[i32t.into()], false),
             other => panic!("the static backend declares no C function named {other}"),
         };
         self.module.add_function(sym, ty, Some(Linkage::External))

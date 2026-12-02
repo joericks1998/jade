@@ -204,6 +204,7 @@ impl Display for Rvalue {
             Rvalue::IsA(o, ids) => write!(f, "isa {o} {ids:?}"),
             Rvalue::FnAddr(id) => write!(f, "fnaddr f{}", id.0),
             Rvalue::Spawn(id, args) => write!(f, "spawn f{}({})", id.0, list(args)),
+            Rvalue::Produce(id, args) => write!(f, "produce f{}({})", id.0, list(args)),
             Rvalue::CallIndirect(c, args) => write!(f, "callindirect {c}({})", list(args)),
             Rvalue::ErrPending => write!(f, "errpending"),
             Rvalue::TakeErr => write!(f, "takeerr"),

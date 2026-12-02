@@ -2,8 +2,10 @@ use std::fs
 
 let path = "/tmp/jade_eval_fs_basic.txt"
 
-// write and read back
-fs.write(path, "jade fs eval")
+// write and read back: print to a file `fs.open` gives
+let f = fs.open(path)
+print("jade fs eval", to = f, end = "")
+f.close()
 let content = fs.read(path)
 print(content)                          // jade fs eval
 
@@ -14,7 +16,9 @@ print(yes)                              // true
 print(no)                               // false
 
 // append
-fs.append(path, " appended")
+let g = fs.open(path, append = true)
+print(" appended", to = g, end = "")
+g.close()
 let content2 = fs.read(path)
 print(content2)                         // jade fs eval appended
 

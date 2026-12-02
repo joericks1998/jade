@@ -228,6 +228,22 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         entry: FunctionValue<'ctx>,
         args: PointerValue<'ctx>,
     ) -> PointerValue<'ctx> {
+        let job = self.new_job_unqueued(ret, entry, args);
+        self.call(self.cx.task_submit_fn(), &[job.into()]);
+        job
+    }
+
+    /// Purpose: This function makes a job without queueing it, for a thread
+    /// of its own to run: a producer's (`chan.rs`).
+    ///
+    /// Outputs: the job, with one reference for the caller and one for
+    /// whoever runs it.
+    pub fn new_job_unqueued(
+        &self,
+        ret: &Ty,
+        entry: FunctionValue<'ctx>,
+        args: PointerValue<'ctx>,
+    ) -> PointerValue<'ctx> {
         let jt = self.cx.job_ty(ret);
         let size = self.size_of(jt.into());
         let job = self.call_ptr(self.cx.libc("malloc"), &[size.into()]);
@@ -242,7 +258,6 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         let free = self.cx.task_free_fn(ret).as_global_value().as_pointer_value();
         self.store(self.at_c(job, FREE), free);
         self.store(self.field(jt, job, VALUE), zero(self.cx.llty(ret)));
-        self.call(self.cx.task_submit_fn(), &[job.into()]);
         job
     }
 }

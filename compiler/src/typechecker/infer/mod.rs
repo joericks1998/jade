@@ -39,7 +39,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::ast::{Expr, ExprKind, Program, Stmt, StructFieldDef};
+use crate::frontend::ast::{Expr, ExprKind, FnKind, Program, Stmt, StructFieldDef};
 use crate::frontend::error::{JadeError, Span};
 
 pub(crate) use builtins::canonical;
@@ -83,6 +83,8 @@ struct FnInfo<'a> {
     body: &'a [Stmt],
     is_async: bool,
     is_generator: bool,
+    /// `fn`, `decorator fn` or `pipe fn`.
+    kind: FnKind,
 }
 
 /// Purpose: This struct holds what the checker knows about one struct type.
@@ -188,9 +190,6 @@ pub struct Checker<'a> {
     /// Each field's declared default, by class and field. A copy-with literal
     /// whose base's class lacks a field takes the field's default instead.
     default_exprs: HashMap<(String, String), &'a Expr>,
-    /// The address of each call a pipe makes to one of its stages, so a stage
-    /// that turns out not to be a function is reported in the pipe's words.
-    stage_calls: HashSet<usize>,
     /// Global variable slots.
     globals: HashMap<String, Ty>,
     /// Each class member's decorators, with whether the member is a field and
@@ -281,7 +280,6 @@ impl<'a> Checker<'a> {
             constructed: HashSet::new(),
             field_defaults: Vec::new(),
             default_exprs: HashMap::new(),
-            stage_calls: HashSet::new(),
             globals: HashMap::new(),
             decorated: HashMap::new(),
             member_decorators: Vec::new(),
@@ -322,9 +320,10 @@ impl<'a> Checker<'a> {
         self.packages.insert(crate::stdlib::SYS.to_string());
         for s in stmts {
             match s {
-                Stmt::FnDef { name, params, body, decorators, .. }
-                | Stmt::AsyncFnDef { name, params, body, decorators, .. } => {
+                Stmt::FnDef { name, params, body, decorators, kind, .. }
+                | Stmt::AsyncFnDef { name, params, body, decorators, kind, .. } => {
                     let is_async = matches!(s, Stmt::AsyncFnDef { .. });
+                    let kind = *kind;
                     self.store
                         .arities
                         .insert(FuncRef::Named(name.clone()), (params.len(), is_async));
@@ -336,6 +335,7 @@ impl<'a> Checker<'a> {
                             body,
                             is_async,
                             is_generator: body_yields(body),
+                            kind,
                         },
                     );
                     if !decorators.is_empty() {
@@ -414,6 +414,7 @@ impl<'a> Checker<'a> {
                                     body,
                                     is_async: matches!(m, Stmt::AsyncFnDef { .. }),
                                     is_generator: body_yields(body),
+                                    kind: FnKind::Plain,
                                 },
                             );
                         }
@@ -802,6 +803,9 @@ impl<'a> Checker<'a> {
     fn instance_result(&mut self, key: &InstKey) -> Ty {
         let inst = &self.instances[key];
         let base = match &inst.elem {
+            // An `async pipe fn` runs on its own thread; its call gives a
+            // handle to what it yields.
+            Some(e) if self.is_async(&key.func) => return Ty::Handle(Box::new(e.clone())),
             Some(e) => Ty::Stream(Box::new(e.clone())),
             None => inst.ret.clone(),
         };

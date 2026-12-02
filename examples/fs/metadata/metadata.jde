@@ -22,7 +22,7 @@ let moved = "/tmp/jade_eval_metadata/c.txt"
 let absent = "/tmp/jade_eval_metadata_absent"
 
 fs.mkdir(dir)
-fs.write(file, "hello")
+fs.write_bytes(file, "hello".encode())
 
 // Telling the three apart, which fs.list_dir alone could not do.
 print(fs.is_file(file))

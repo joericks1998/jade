@@ -1,4 +1,4 @@
-//! The globals every program has without an import: `print`, `len`, `write`,
+//! The globals every program has without an import: `print`, `len`,
 //! `input`, the task controls, the type functions and their converters, and
 //! `Grammar`.
 
@@ -11,6 +11,7 @@ use crate::typechecker::resolve::{NameKind, Names};
 pub const GLOBAL_NAMES: &[&str] = &[
     "print",
     "len",
+    // Removed in 2.0.23; kept as a name so the checker can say what replaced it.
     "write",
     "input",
     "cancelled",

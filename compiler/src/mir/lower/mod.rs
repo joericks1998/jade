@@ -60,10 +60,6 @@ pub(super) struct Lowerer<'a> {
     extra: std::cell::RefCell<Vec<Extra>>,
     /// How many instances there are, so a made function's id follows them.
     n_instances: usize,
-    /// Each pipe over a call to a generator, by the instance it is in and its
-    /// address: the function holding its stages and the generator's copy that
-    /// calls them. Made once, so a generator that pipes itself terminates.
-    pub(super) pipes: std::cell::RefCell<HashMap<(InstKey, usize), (FuncId, FuncId)>>,
     /// Every expression the checker typed as a stream, by instance and
     /// address. MIR's types read a stream as an array, and a pipe needs to
     /// know which it has.
@@ -76,32 +72,6 @@ struct Extra {
     /// behind, so a second request finds it.
     adapter: Option<(String, crate::typechecker::infer::FnTy)>,
     func: Func,
-}
-
-/// Purpose: This struct describes a generator's copy made for a pipe, in
-/// which each `yield` calls the pipe's stages on the value.
-pub(super) struct Sink {
-    /// The copy's name.
-    pub name: String,
-    /// The function holding the stages, called with the piece and then the
-    /// captured values.
-    pub stages: FuncId,
-    /// The piece's type, the stages function's first parameter.
-    pub piece: Ty,
-    /// The captured values' types, passed after the generator's own
-    /// parameters.
-    pub captured: Vec<Ty>,
-    /// What the stages give back, collected into the copy's result.
-    pub out: Ty,
-}
-
-/// Purpose: This struct holds, while a generator's copy is lowered, what each
-/// `yield` hands its value to.
-#[derive(Clone)]
-pub(super) struct FxSink {
-    pub stages: FuncId,
-    pub piece: Ty,
-    pub captured: Vec<Local>,
 }
 
 /// Purpose: This function lowers a whole checked program into MIR.
@@ -206,6 +176,7 @@ pub fn norm(t: &Ty) -> Ty {
         Ty::Array(a) => Ty::Array(Box::new(norm(a))),
         Ty::Map(a) => Ty::Map(Box::new(norm(a))),
         Ty::Future(a) => Ty::Future(Box::new(norm(a))),
+        Ty::Handle(a) => Ty::Handle(Box::new(norm(a))),
         // Calling a generator runs it to the end and buffers what it yields,
         // and a stream reads like an array, so in MIR a stream is an array.
         Ty::Stream(a) => Ty::Array(Box::new(norm(a))),
@@ -318,7 +289,6 @@ impl<'a> Lowerer<'a> {
             structs,
             extra: std::cell::RefCell::new(Vec::new()),
             n_instances: typed.instances.len(),
-            pipes: std::cell::RefCell::new(HashMap::new()),
             streams,
             packages: crate::builtins::all_packages()
                 .iter()
@@ -607,14 +577,23 @@ impl<'a> Lowerer<'a> {
         line(a).into_iter().find(|x| lb.contains(x))
     }
 
-    /// Purpose: This function lowers one instance into a function.
-    ///
-    /// Inputs:
-    /// - `k`: the instance.
-    ///
-    /// Outputs: the function.
-    fn lower_instance(&self, k: &InstKey) -> Result<Func> {
-        self.lower_instance_with(k, None)
+    /// Purpose: This function says whether any function's body names a
+    /// variable, which a global another function reads must hold a value for.
+    pub(super) fn read_in_functions(&self, name: &str) -> bool {
+        let mut found = false;
+        let mut check = |e: &Expr| {
+            crate::typechecker::resolve::visit_expr(e, &mut |x| {
+                if matches!(&x.kind, ExprKind::Identifier(n) if n == name) {
+                    found = true;
+                }
+            })
+        };
+        for d in self.fns.values().chain(self.methods.values()) {
+            for st in d.body {
+                crate::typechecker::resolve::walk_stmt_exprs(st, &mut check);
+            }
+        }
+        found
     }
 
     /// Purpose: This function makes the state for lowering one function body
@@ -650,21 +629,20 @@ impl<'a> Lowerer<'a> {
             handlers: Vec::new(),
             unwind: None,
             stream: None,
-            sink: None,
+            chan: None,
+            runs: Vec::new(),
+            deferred: HashMap::new(),
             span: Span { line: 0, col: 0 },
         }
     }
 
-    /// Purpose: This function lowers one instance's body, or a generator's
-    /// copy made for a pipe.
+    /// Purpose: This function lowers one instance's body into a function.
     ///
     /// Inputs:
     /// - `k`: the instance.
-    /// - `sink`: for a pipe's copy of a generator, the stages each `yield`
-    ///   calls; `None` for the instance itself.
     ///
     /// Outputs: the function.
-    pub(super) fn lower_instance_with(&self, k: &InstKey, sink: Option<Sink>) -> Result<Func> {
+    pub(super) fn lower_instance(&self, k: &InstKey) -> Result<Func> {
         let (params, ret) = self.sigs[k].clone();
         let mut fx = self.new_fx(k, ret);
         let (name, body) = match &k.func {
@@ -683,6 +661,15 @@ impl<'a> Lowerer<'a> {
                 {
                     fx.ret = *inner;
                 }
+                // An `async pipe fn` takes its channel first and sends what it
+                // yields there; it returns nothing.
+                if def.is_async
+                    && let Ty::Handle(el) = fx.ret.clone()
+                {
+                    let ch = fx.new_local(fx.ret.clone(), Some("$chan".to_string()));
+                    fx.chan = Some((ch, *el));
+                    fx.ret = Ty::Nil;
+                }
                 for ((p, _), t) in def.params.iter().zip(&params) {
                     let l = fx.new_local(t.clone(), Some(p.clone()));
                     fx.scopes[0].insert(p.clone(), l);
@@ -691,46 +678,21 @@ impl<'a> Lowerer<'a> {
                 (inst_label(k), def.body)
             }
         };
-        // A pipe's copy takes the values its stages capture after the
-        // generator's own parameters. They have no names, so they shadow
-        // nothing in the generator's body.
-        let captured: Vec<Local> = match &sink {
-            Some(sk) => sk.captured.iter().map(|t| fx.new_local(t.clone(), None)).collect(),
-            None => Vec::new(),
-        };
         let nparams = fx.locals.len() as u32;
-        let name = match &sink {
-            Some(sk) => sk.name.clone(),
-            None => name,
-        };
-        if k.func != FnKey::Main && ops::body_yields(body) {
+        if k.func != FnKey::Main && fx.chan.is_none() && ops::body_yields(body) {
             let Ty::Array(el) = fx.ret.clone() else {
                 return Err(internal(
                     "a generator that does not return a stream",
                     Span { line: 0, col: 0 },
                 ));
             };
-            // The instance collects what it yields; a pipe's copy collects
-            // what its stages give back for each value it yields.
-            let el = match &sink {
-                Some(sk) => {
-                    fx.ret = Ty::Array(Box::new(sk.out.clone()));
-                    fx.sink = Some(FxSink { stages: sk.stages, piece: sk.piece.clone(), captured });
-                    sk.out.clone()
-                }
-                None => *el,
-            };
             let s = fx.new_local(fx.ret.clone(), None);
-            fx.emit(Stmt::Assign(Place::Local(s), Rvalue::Array(el.clone(), Vec::new())));
-            fx.stream = Some((s, el));
-        } else if sink.is_some() {
-            return Err(internal(
-                "a pipe copy of a function that does not yield",
-                Span { line: 0, col: 0 },
-            ));
+            fx.emit(Stmt::Assign(Place::Local(s), Rvalue::Array((*el).clone(), Vec::new())));
+            fx.stream = Some((s, *el));
         }
+        fx.defer_lets(body);
         fx.lower_body(body)?;
-        let library = sink.is_none() && crate::typechecker::infer::is_library_fn(&k.func);
+        let library = crate::typechecker::infer::is_library_fn(&k.func);
         Ok(Func {
             name,
             params: nparams,
@@ -739,6 +701,33 @@ impl<'a> Lowerer<'a> {
             blocks: fx.blocks,
             library,
         })
+    }
+}
+
+/// Purpose: This function notes every name a statement assigns, at any depth.
+fn collect_assigned<'a>(st: &'a ast::Stmt, out: &mut std::collections::HashSet<&'a str>) {
+    match st {
+        ast::Stmt::Assign { name, .. }
+        | ast::Stmt::IndexAssign { name, .. }
+        | ast::Stmt::FieldAssign { object: name, .. } => {
+            out.insert(name.as_str());
+        }
+        ast::Stmt::If { then_body, else_body, .. } => {
+            then_body.iter().for_each(|s| collect_assigned(s, out));
+            if let Some(e) = else_body {
+                e.iter().for_each(|s| collect_assigned(s, out));
+            }
+        }
+        ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } => {
+            body.iter().for_each(|s| collect_assigned(s, out))
+        }
+        ast::Stmt::TryCatch { body, arms, .. } => {
+            body.iter().for_each(|s| collect_assigned(s, out));
+            for a in arms {
+                a.body.iter().for_each(|s| collect_assigned(s, out));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -804,9 +793,14 @@ pub(super) struct Fx<'a, 'l> {
     pub(super) unwind: Option<BlockId>,
     /// For a generator, the array each `yield` appends to, and its element type.
     pub(super) stream: Option<(Local, Ty)>,
-    /// For a generator's copy made for a pipe, the stages each `yield` calls
-    /// before what they give back is appended to `stream`.
-    pub(super) sink: Option<FxSink>,
+    /// For an `async pipe fn`, the channel each `yield` sends to, and its
+    /// element type (`codegen/tasks/chan.rs`).
+    pub(super) chan: Option<(Local, Ty)>,
+    /// The pipes being lowered, innermost last (`pipe.rs`).
+    pub(super) runs: Vec<pipe::Run<'a, 'l>>,
+    /// Each name a `let` bound to a pipe it deferred, with the pipe; the pipe
+    /// runs where the name is used.
+    pub(super) deferred: HashMap<&'a str, &'a Expr>,
     /// The source position of what is being lowered, recorded with each
     /// statement emitted.
     pub(super) span: Span,
@@ -1205,6 +1199,46 @@ impl<'a, 'l> Fx<'a, 'l> {
         Ok(())
     }
 
+    /// Purpose: This function finds the `let`s at the top of a body that defer
+    /// a pipe (`design/v2-pipe-fns-and-processes.md`): `let s = numbers() |>
+    /// double` runs nothing, and each use of `s` runs the pipe there. A name
+    /// assigned again, or a global another function reads, is bound as usual.
+    ///
+    /// Inputs:
+    /// - `body`: the function's statements.
+    ///
+    /// Outputs: none; the names go in `deferred`.
+    pub(super) fn defer_lets(&mut self, body: &'a [ast::Stmt]) {
+        let mut assigned = std::collections::HashSet::new();
+        for st in body {
+            collect_assigned(st, &mut assigned);
+        }
+        for st in body {
+            let ast::Stmt::Let { name, value, .. } = st else { continue };
+            if assigned.contains(name.as_str()) {
+                continue;
+            }
+            if self.is_main && self.l.read_in_functions(name) {
+                continue;
+            }
+            let streams = matches!(self.ty(value), Ok(Ty::Array(_)));
+            let pipe = match &value.kind {
+                ExprKind::Pipe { .. } => true,
+                ExprKind::Call { .. } => match self.targets.get(&addr(value)) {
+                    Some(Target::Instance(k)) => self
+                        .l
+                        .def_of(&k.func)
+                        .is_some_and(|d| !d.is_async && ops::body_yields(d.body)),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if pipe && streams {
+                self.deferred.insert(name.as_str(), value);
+            }
+        }
+    }
+
     /// Purpose: This function lowers a block of statements in a new scope.
     ///
     /// Inputs:
@@ -1279,6 +1313,12 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Outputs: `Ok(())` or the first error.
     fn stmt_inner(&mut self, s: &'a ast::Stmt) -> Result<()> {
         match s {
+            // A deferred pipe runs where its name is used.
+            ast::Stmt::Let { name, value, .. }
+                if self.deferred.get(name.as_str()).is_some_and(|d| std::ptr::eq(*d, value)) =>
+            {
+                Ok(())
+            }
             ast::Stmt::Let { name, value, span }
             | ast::Stmt::PromptDecl { name, body: value, span } => {
                 let (v, vt) = self.expr(value)?;
@@ -1314,6 +1354,10 @@ impl<'a, 'l> Fx<'a, 'l> {
             | ast::Stmt::ExtendBlock { .. }
             | ast::Stmt::Use { .. }
             | ast::Stmt::FromUse { .. } => Ok(()),
+            ast::Stmt::Return { .. } if self.current_link().is_some() => {
+                self.return_in_link();
+                Ok(())
+            }
             ast::Stmt::Return { span, .. } if self.stream.is_some() => {
                 let (s, _) = self.stream.clone().ok_or_else(|| internal("no stream", *span))?;
                 self.terminate(Term::Return(Operand::Copy(Place::Local(s))));
@@ -1379,6 +1423,9 @@ impl<'a, 'l> Fx<'a, 'l> {
                 self.terminate(Term::Goto(head));
                 self.switch_to(exit);
                 Ok(())
+            }
+            ast::Stmt::For { var, iterable, body, .. } if self.reads_stream(iterable) => {
+                self.read_stream(s, var, body)
             }
             ast::Stmt::For { var, iterable, body, span } => {
                 self.for_loop(s, var, iterable, body, *span)
@@ -1450,14 +1497,36 @@ impl<'a, 'l> Fx<'a, 'l> {
                     other => Err(internal(format!("an index assignment into {other}"), *span)),
                 }
             }
+            ast::Stmt::Yield { value, span } if self.current_link().is_some() => {
+                self.yield_in_link(value, *span)
+            }
+            ast::Stmt::Yield { value, span } if self.chan.is_some() => {
+                let (ch, el) = self.chan.clone().expect("checked");
+                let (v, t) = self.expr(value)?;
+                let v = self.coerce(v, &t, &el, *span)?;
+                let v = self.consume(v);
+                let ok = self.assign_temp(
+                    Ty::Bool,
+                    Rvalue::Op(Op::ChanSend(el), vec![Operand::Copy(Place::Local(ch)), v]),
+                );
+                // A stopped handle: the producer's `yield` raises `Cancelled`, so
+                // its own `try` can clean up.
+                let (stop, go) = (self.new_block(), self.new_block());
+                self.terminate(Term::If(ok, go, stop));
+                self.switch_to(stop);
+                self.emit(Stmt::Eval(Rvalue::Op(
+                    Op::Fail("Cancelled: the pipe handle was stopped".to_string()),
+                    Vec::new(),
+                )));
+                self.terminate(Term::Goto(go));
+                self.switch_to(go);
+                Ok(())
+            }
             ast::Stmt::Yield { value, span } => {
                 let (s, el) = self
                     .stream
                     .clone()
                     .ok_or_else(|| internal("yield outside a generator", *span))?;
-                if let Some(sink) = self.sink.clone() {
-                    return self.yield_to_stages(value, &sink, s, &el, *span);
-                }
                 let (v, t) = self.expr(value)?;
                 let v = self.coerce(v, &t, &el, *span)?;
                 let v = self.consume(v);
@@ -1488,6 +1557,12 @@ impl<'a, 'l> Fx<'a, 'l> {
                 Ok(())
             }
             ast::Stmt::TryCatch { body, arms, .. } => self.try_catch(body, arms),
+            // A pipe written as a statement: what it makes is dropped.
+            ast::Stmt::Expr(e @ Expr { kind: ExprKind::Pipe { source, stages }, .. }) => {
+                let et = self.ty(e)?;
+                self.pipe(e, &et, source, stages, true)?;
+                Ok(())
+            }
             ast::Stmt::Expr(e) => {
                 self.expr(e)?;
                 Ok(())
@@ -1749,6 +1824,17 @@ impl<'a, 'l> Fx<'a, 'l> {
                     .collect();
                 self.assign_temp(Ty::Bool, Rvalue::IsA(v, ids))
             }
+            // A deferred pipe read as a value runs here and is its stream.
+            ExprKind::Identifier(name) if self.deferred.contains_key(name.as_str()) => {
+                let d = self.deferred[name.as_str()];
+                return match &d.kind {
+                    ExprKind::Pipe { source, stages } => {
+                        let dt = self.ty(d)?;
+                        self.pipe(d, &dt, source, stages, false)
+                    }
+                    _ => self.expr(d),
+                };
+            }
             ExprKind::Identifier(name) => {
                 if matches!(name.as_str(), "nil" | "None" | "null") {
                     Operand::Const(Const::Nil(et.clone()))
@@ -1764,6 +1850,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 }
             }
             ExprKind::Call { callee, args, kwargs } => {
+                let (kwargs, _) = crate::frontend::ast::split_marker(kwargs);
                 return self.call(e, &et, callee, args, kwargs);
             }
             ExprKind::BinOp { op, left, right } => self.binop(op, left, right, &et, span)?,
@@ -1898,8 +1985,8 @@ impl<'a, 'l> Fx<'a, 'l> {
             ExprKind::RawPipe { .. } => {
                 return Err(internal("a pipe the per-file pass did not flatten", span));
             }
-            ExprKind::Pipe { source, hoisted, piece, body } => {
-                return self.pipe(e, &et, source, hoisted, piece, body);
+            ExprKind::Pipe { source, stages } => {
+                return self.pipe(e, &et, source, stages, false);
             }
         };
         Ok((op, et))
@@ -2391,6 +2478,9 @@ impl<'a, 'l> Fx<'a, 'l> {
     ) -> Result<Operand> {
         let (id, _, ret) = self.l.sig(k, span)?;
         let argv = self.instance_args(k, def, vals, span)?;
+        if def.is_async && matches!(ret, Ty::Handle(_)) {
+            return Ok(self.assign_temp(ret, Rvalue::Produce(id, argv)));
+        }
         if def.is_async {
             return Ok(self.assign_temp(ret, Rvalue::Spawn(id, argv)));
         }

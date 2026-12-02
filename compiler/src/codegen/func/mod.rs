@@ -514,6 +514,29 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
                 let job = f.new_job(&mf.ret, entry, packed);
                 (job.into(), Ty::Future(Box::new(mf.ret.clone())))
             }
+            Rvalue::Produce(id, args) => {
+                let target = self.env.func(*id);
+                let mf = &self.env.prog.funcs[id.0 as usize];
+                let params: Vec<Ty> =
+                    mf.locals[..mf.params as usize].iter().map(|l| l.ty.clone()).collect();
+                let Some(Ty::Handle(el)) = params.first().cloned() else {
+                    return (layout::zero(cx.ptrt().into()), Ty::Nil);
+                };
+                let ch = f.call_ptr(cx.chan_new_fn(&el), &[]);
+                // The producer holds the channel too, as its first argument.
+                f.retain(&params[0], ch.into());
+                let at = cx.args_ty(&params);
+                let size = f.size_of(at.into());
+                let packed = f.call_ptr(cx.libc("malloc"), &[size.into()]);
+                f.store(f.field(at, packed, 0), ch);
+                for (i, a) in args.iter().enumerate() {
+                    let v = self.consume(a);
+                    f.store(f.field(at, packed, i as u32 + 1), v);
+                }
+                let entry = cx.task_entry_fn(target, &params, &mf.ret);
+                f.start_producer(ch, entry, packed);
+                (ch.into(), Ty::Handle(el))
+            }
             Rvalue::FnAddr(id) => {
                 (self.env.func(*id).as_global_value().as_pointer_value().into(), Ty::Nil)
             }
@@ -716,6 +739,24 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
         match op {
             Op::Print => {
                 f.call(cx.print_fn(), &[arg(0), arg(1)]);
+                (self.nil(), Ty::Nil)
+            }
+            Op::ChanSend(t) => (f.callv(cx.chan_send_fn(t), &[arg(0), arg(1)]), Ty::Bool),
+            Op::ChanNext => (f.callv(cx.chan_next_fn(), &[arg(0)]), Ty::Bool),
+            Op::ChanTake(t) => (f.callv(cx.chan_take_fn(t), &[arg(0)]), t.clone()),
+            Op::ChanRunning => (f.callv(cx.chan_running_fn(), &[arg(0)]), Ty::Bool),
+            Op::ChanAttach | Op::ChanDetach | Op::ChanFinish | Op::ChanStop => {
+                let h = match op {
+                    Op::ChanAttach => cx.chan_attach_fn(),
+                    Op::ChanDetach => cx.chan_detach_fn(),
+                    Op::ChanFinish => cx.chan_finish_fn(),
+                    _ => cx.chan_stop_fn(),
+                };
+                f.call(h, &[arg(0)]);
+                (self.nil(), Ty::Nil)
+            }
+            Op::PrintTo => {
+                f.call(cx.print_to_fn(), &[arg(0), arg(1)]);
                 (self.nil(), Ty::Nil)
             }
             Op::Input => (f.callv(cx.input_fn(), &[arg(0)]), Ty::Str),

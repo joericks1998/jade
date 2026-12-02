@@ -21,7 +21,9 @@
 //! A dereference into a class, `City(?p)`, or through a grammar, `g(?p)`, is
 //! left as it is, and MIR names it as not compiled yet.
 
-use crate::frontend::ast::{CatchArm, Expr, ExprKind, FStrPart, Stmt, StructFieldDef};
+use std::collections::HashSet;
+
+use crate::frontend::ast::{CatchArm, Expr, ExprKind, FStrPart, FnKind, Stmt, StructFieldDef};
 use crate::frontend::error::Span;
 
 /// The namespace id the prelude's names are mangled with, as `reply$<id>`.
@@ -40,7 +42,7 @@ pub const PRELUDE: &str = include_str!("prelude.jde");
 /// Outputs: the program, unchanged when it dereferences no prompt, or a message
 /// when the prelude does not compile, which is a compiler bug.
 pub fn inject(mut stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
-    let mut found = Seen::default();
+    let mut found = Seen::for_program(&stmts);
     for s in &mut stmts {
         stmt(s, &mut found)?;
     }
@@ -68,7 +70,7 @@ pub fn inject(mut stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
 /// Outputs: whether any `?p` appears in it.
 pub fn dereferences(stmts: &[Stmt]) -> bool {
     let mut copy = stmts.to_vec();
-    let mut found = Seen::default();
+    let mut found = Seen::for_program(stmts);
     for s in &mut copy {
         if stmt(s, &mut found).is_err() {
             return found.any;
@@ -88,9 +90,80 @@ struct Seen {
     /// and each dereference of something other than a name, which those
     /// already cover.
     starts: Vec<String>,
+    /// Every `pipe fn` and `async pipe fn` in the program, by name.
+    pipe_fns: HashSet<String>,
+    /// The names bound to a pipe's output where the walk is: the program's
+    /// globals, then the function being walked's own.
+    pipe_vars: Vec<HashSet<String>>,
 }
 
 impl Seen {
+    /// Purpose: This function starts a walk of a program: its pipe functions,
+    /// and the globals bound to a pipe's output.
+    fn for_program(stmts: &[Stmt]) -> Seen {
+        let mut seen = Seen::default();
+        for s in stmts {
+            if let Stmt::FnDef { name, kind: FnKind::Pipe, .. }
+            | Stmt::AsyncFnDef { name, kind: FnKind::Pipe, .. } = s
+            {
+                seen.pipe_fns.insert(name.clone());
+            }
+        }
+        let mut globals = HashSet::new();
+        seen.collect_pipe_vars(stmts, &mut globals, false);
+        seen.pipe_vars.push(globals);
+        seen
+    }
+
+    /// Purpose: This function notes each name a block binds to a pipe's
+    /// output, `let s = numbers() |> double` or `let h = tail("log")`.
+    fn collect_pipe_vars(&self, stmts: &[Stmt], out: &mut HashSet<String>, deep: bool) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, value, .. } if self.is_pipe_value(value) => {
+                    out.insert(name.clone());
+                }
+                Stmt::If { then_body, else_body, .. } if deep => {
+                    self.collect_pipe_vars(then_body, out, deep);
+                    if let Some(e) = else_body {
+                        self.collect_pipe_vars(e, out, deep);
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::For { body, .. } if deep => {
+                    self.collect_pipe_vars(body, out, deep)
+                }
+                Stmt::TryCatch { body, arms, .. } if deep => {
+                    self.collect_pipe_vars(body, out, deep);
+                    for a in arms {
+                        self.collect_pipe_vars(&a.body, out, deep);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Purpose: This function says whether an expression is a pipe's output:
+    /// a pipe, or a call to a pipe function.
+    fn is_pipe_value(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Pipe { .. } => true,
+            ExprKind::Call { callee, .. } => {
+                matches!(&callee.kind, ExprKind::Identifier(n) if self.pipe_fns.contains(n))
+            }
+            _ => false,
+        }
+    }
+
+    /// Purpose: This function says whether `?x` heads a pipe's output rather
+    /// than a prompt: `x` a call to a pipe function, or a name bound to one.
+    fn derefs_pipe(&self, x: &Expr) -> bool {
+        match &x.kind {
+            ExprKind::Identifier(n) => self.pipe_vars.iter().any(|vs| vs.contains(n)),
+            _ => self.is_pipe_value(x),
+        }
+    }
+
     /// Purpose: This function notes the fixed text a prompt's text starts with.
     fn prompt(&mut self, body: &Expr) {
         self.starts.push(fixed_start(body).0);
@@ -191,6 +264,15 @@ fn node(kind: ExprKind, span: Span) -> Expr {
 /// not flatten.
 fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
     match &mut e.kind {
+        // `?s` on a pipe's output with no stages: a pipe of none, which runs it
+        // and gives what it made.
+        ExprKind::PromptDeref { expr: inner, output_type: None, grammar_expr: None, .. }
+            if found.derefs_pipe(inner) =>
+        {
+            expr(inner, found)?;
+            let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
+            e.kind = ExprKind::Pipe { source: Box::new(inner), stages: Vec::new() };
+        }
         ExprKind::PromptDeref { expr: inner, output_type, grammar_expr, .. } => {
             if !matches!(inner.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. }) {
                 found.prompt(inner);
@@ -265,8 +347,20 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         }
         // `?p |> f`: the source becomes the prelude's generator of the reply's
         // pieces, so the pipe calls `f` on each as the model writes it.
-        ExprKind::Pipe { source, hoisted, body, .. } => {
+        ExprKind::Pipe { source, stages } => {
             match &mut source.kind {
+                // `?s |> f` on a pipe's output: `s` is the source.
+                ExprKind::PromptDeref {
+                    expr: inner,
+                    output_type: None,
+                    grammar_expr: None,
+                    ..
+                } if found.derefs_pipe(inner) => {
+                    expr(inner, found)?;
+                    let inner =
+                        std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
+                    *source = Box::new(inner);
+                }
                 ExprKind::PromptDeref {
                     expr: inner,
                     output_type: None,
@@ -291,10 +385,12 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 }
                 _ => expr(source, found)?,
             }
-            for (_, v) in hoisted {
-                expr(v, found)?;
+            for st in stages {
+                expr(&mut st.callee, found)?;
+                for (_, v) in &mut st.kwargs {
+                    expr(v, found)?;
+                }
             }
-            expr(body, found)?;
         }
         ExprKind::RawPipe { .. } => {
             return Err(format!(
@@ -371,7 +467,12 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
                     expr(d, found)?;
                 }
             }
-            block(body, found)
+            let mut own = HashSet::new();
+            found.collect_pipe_vars(body, &mut own, true);
+            found.pipe_vars.push(own);
+            let r = block(body, found);
+            found.pipe_vars.pop();
+            r
         }
         Stmt::If { condition, then_body, else_body, .. } => {
             expr(condition, found)?;

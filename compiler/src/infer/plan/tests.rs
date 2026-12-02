@@ -275,8 +275,8 @@ fn a_piped_prompt_compiles_against_a_plan() {
         Vec::new(),
     );
     let plan = read_test(&p).unwrap();
-    let src = "prompt p = \"hi\"\nfn shout(s) { return s.upper() }\n\
-               ?p |> shout |> write\nprint(toInt(?p))\nprint(?p)\n";
+    let src = "prompt p = \"hi\"\npipe fn shout(src) { for s in src { yield s.upper() } }\n\
+               ?p |> shout |> print\nprint(toInt(?p))\nprint(?p)\n";
     let tokens = crate::frontend::lexer::tokenize(src).unwrap();
     let program = crate::frontend::parser::parse(tokens).unwrap();
     let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
@@ -287,7 +287,8 @@ fn a_piped_prompt_compiles_against_a_plan() {
     mir.infer = Some(plan);
     let ir = crate::codegen::ir(&mir).unwrap();
     assert!(ir.contains("jade.infer.next.body"), "the token step is in the program");
-    assert!(ir.contains("piped in main"), "the generator's copy for the pipe is in it");
+    // The chain is fused into main: no copy of the generator is made for it.
+    assert!(!ir.contains("piped in main"), "the pipe is one loop in main");
 }
 
 #[test]

@@ -11,7 +11,9 @@ use std::collections::HashMap;
 
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
 use super::{Checker, FnKey, InstKey, StaticTest, Target, addr, is_nil_literal};
-use crate::frontend::ast::{BinOpKind, Expr, ExprKind, FStrPart, Stmt, UnaryOpKind};
+use crate::frontend::ast::{
+    BinOpKind, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, UnaryOpKind, split_marker,
+};
 use crate::frontend::error::Span;
 
 /// Purpose: This struct holds the state of checking one instance's body.
@@ -254,8 +256,19 @@ impl<'a> Checker<'a> {
                     // decorators return, applied in the order they are written.
                     let mut cur = Ty::Func(FuncRef::Named(name.clone()));
                     for (dec, args) in decorators.iter().rev() {
+                        self.check_decorator_name(dec, *span, f);
                         let mut tys = vec![cur];
-                        for (_, a) in args {
+                        for (k, a) in args {
+                            if k.is_none() {
+                                self.report(
+                                    a.span,
+                                    format!(
+                                        "a decorator's own arguments are keyword arguments: write \
+                                         `@{}(name = ...)`",
+                                        dec.replace('.', "::")
+                                    ),
+                                );
+                            }
                             tys.push(self.check_expr(a, f));
                         }
                         cur = self.call_name_with(dec, tys, *span, f, addr(s));
@@ -830,47 +843,7 @@ impl<'a> Checker<'a> {
                     Some(t) => self.named_type(t, span),
                 }
             }
-            // A pipe binds its piece the way `for` binds its variable: to a
-            // stream's element, or to the whole source when that is one piece.
-            // Its value keeps the source's shape. A source whose type no pass
-            // has settled yet waits for one that has.
-            ExprKind::Pipe { source, hoisted, piece, body } => {
-                let st = self.check_expr(source, f);
-                let mut scope = HashMap::new();
-                for (name, v) in hoisted {
-                    let vt = self.check_expr(v, f);
-                    let slot = self.slot(f, addr(v) + 1);
-                    self.unify(&slot, &vt, v.span, "a pipe stage's argument");
-                    scope.insert(name.clone(), slot);
-                }
-                let pslot = self.slot(f, addr(e) + 1);
-                let result = self.slot(f, addr(e) + 2);
-                let streamed = match self.store.shallow(&st) {
-                    Ty::Stream(el) => {
-                        self.unify(&pslot, &el, span, "a pipe's piece");
-                        Some(true)
-                    }
-                    Ty::Var(_) if !self.final_pass => None,
-                    _ => {
-                        self.unify(&pslot, &st, span, "a pipe's piece");
-                        Some(false)
-                    }
-                };
-                scope.insert(piece.clone(), pslot);
-                f.scopes.push(scope);
-                f.narrowed.push(HashMap::new());
-                self.mark_stage_calls(body, piece);
-                let bt = self.check_expr(body, f);
-                f.scopes.pop();
-                f.narrowed.pop();
-                match streamed {
-                    Some(true) => {
-                        self.unify(&result, &Ty::Stream(Box::new(bt)), span, "a pipe's value")
-                    }
-                    Some(false) => self.unify(&result, &bt, span, "a pipe's value"),
-                    None => result,
-                }
-            }
+            ExprKind::Pipe { source, stages } => self.check_pipe(e, source, stages, f),
             // The per-file pass replaces every raw pipe with a `Pipe`.
             ExprKind::RawPipe { .. } => {
                 self.report(
@@ -980,6 +953,10 @@ impl<'a> Checker<'a> {
     ) -> Ty {
         let span = e.span;
         let node = addr(e);
+        let (kwargs, decorating) = split_marker(kwargs);
+        if decorating {
+            self.check_decorator(callee, f);
+        }
         // A package function: `math.floor(x)`.
         if let ExprKind::FieldAccess { object, field } = &callee.kind
             && let ExprKind::Identifier(pkg) = &object.kind
@@ -1031,11 +1008,35 @@ impl<'a> Checker<'a> {
                     None => self.slot(f, node),
                 };
             }
-            if super::builtins::is_builtin_value(name)
-                || name == "print"
-                || name == "write"
-                || name == "input"
-            {
+            if name == "write" {
+                self.report(
+                    span,
+                    "write was removed in 2.0.23: print(x, end = \"\") prints without a newline, \
+                     and a pipe into print, ?p |> print, writes each piece as it arrives"
+                        .to_string(),
+                );
+                return Ty::Nil;
+            }
+            if name == "print" {
+                if args.len() != 1 {
+                    self.report(
+                        span,
+                        format!(
+                            "print takes one value, then keyword arguments end, to and flush; got \
+                             {} values{}",
+                            args.len(),
+                            if args.len() == 2 { " (the ending is `end = ...` now)" } else { "" }
+                        ),
+                    );
+                }
+                for a in args {
+                    self.check_expr(a, f);
+                }
+                self.check_print_kwargs(kwargs, f);
+                self.record_target(f, node, Target::Builtin(name.clone()));
+                return Ty::Nil;
+            }
+            if super::builtins::is_builtin_value(name) || name == "input" {
                 let mut tys = Vec::new();
                 for a in args {
                     tys.push(self.check_expr(a, f));
@@ -1047,7 +1048,7 @@ impl<'a> Checker<'a> {
                 return self.builtin_call(name, tys, args, span, f, node);
             }
             if self.structs.contains_key(name) {
-                if args.len() == 1 && kwargs.is_empty() {
+                if args.len() == 1 && split_marker(kwargs).0.is_empty() {
                     return self.class_view(name, &args[0], span, f, node);
                 }
                 self.report(
@@ -1323,36 +1324,243 @@ impl<'a> Checker<'a> {
             Ty::Var(_) => self.slot(f, node),
             other => {
                 let other = self.store.resolve(&other);
-                if self.stage_calls.contains(&node) {
-                    self.report(
-                        span,
-                        format!("'|>' needs a function on its right, to call once per piece; got {other}"),
-                    );
-                } else {
-                    self.report(span, format!("{other} is not callable"));
-                }
+                self.report(span, format!("{other} is not callable"));
                 self.slot(f, node)
             }
         }
     }
 
-    /// Purpose: This function records the calls a pipe's body makes to its
-    /// stages: `g(f(piece), a)` calls `g` and `f`, each with the value so far
-    /// as its first argument and the piece innermost.
+    /// Purpose: This function types a pipe (`design/v2-pipe-fns-and-processes.md`):
+    /// each stage is a `pipe fn` called with the stream coming in and its own
+    /// keyword arguments, or the built-in sink `print`, and gives a stream of
+    /// what it yields, or nothing for a sink, which must be last.
     ///
     /// Inputs:
-    /// - `body`: the stages applied to the piece.
-    /// - `piece`: the name of the piece.
+    /// - `e`: the pipe node.
+    /// - `source`, `stages`: its parts.
+    /// - `f`: the frame.
     ///
-    /// Outputs: none.
-    fn mark_stage_calls(&mut self, body: &Expr, piece: &str) {
-        let mut cur = body;
-        while let ExprKind::Call { args, .. } = &cur.kind {
-            self.stage_calls.insert(addr(cur));
-            match args.first() {
-                Some(Expr { kind: ExprKind::Identifier(n), .. }) if n == piece => break,
-                Some(inner) => cur = inner,
-                None => break,
+    /// Outputs: a stream of what the last stage yields, the source's own
+    /// pieces with no stages, or `nil` when it ends in a sink.
+    fn check_pipe(
+        &mut self,
+        e: &'a Expr,
+        source: &'a Expr,
+        stages: &'a [PipeStage],
+        f: &mut Frame,
+    ) -> Ty {
+        let span = e.span;
+        let st = self.check_expr(source, f);
+        let el = match self.store.shallow(&st) {
+            Ty::Stream(el) | Ty::Handle(el) => Some(*el),
+            Ty::Var(_) if !self.final_pass => None,
+            _ => Some(st.clone()),
+        };
+        let Some(el) = el else {
+            for stage in stages {
+                for (_, v) in &stage.kwargs {
+                    self.check_expr(v, f);
+                }
+            }
+            return self.slot(f, addr(e));
+        };
+        let mut cur = Ty::Stream(Box::new(el));
+        let n = stages.len();
+        for (i, stage) in stages.iter().enumerate() {
+            let last = i + 1 == n;
+            let node = addr(&stage.callee);
+            if matches!(cur, Ty::Nil) {
+                self.report(
+                    stage.span,
+                    "the stage before this one is a sink, which yields nothing, so it has to be \
+                     the last stage"
+                        .to_string(),
+                );
+                return Ty::Nil;
+            }
+            if stage.tap {
+                // `|> ?x`: each piece's text is appended to `x`, a str, or
+                // written to a File; the stream goes on unchanged.
+                let t = self.check_expr(&stage.callee, f);
+                match self.store.shallow(&t) {
+                    Ty::Str => {}
+                    // Not known yet: a File from a call settled later, or a
+                    // str. It is a str only if nothing else settles it.
+                    Ty::Var(_) => self.pending_literals.push((t.clone(), Ty::Str)),
+                    Ty::Struct(s) if super::ty::display_name(&s) == "File" => {}
+                    other => {
+                        let other = self.store.resolve(&other);
+                        self.report(
+                            stage.span,
+                            format!(
+                                "a tap, `|> ?x`, appends each piece to a str variable or writes \
+                                 it to a File; got {other}"
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+            let name = match &stage.callee.kind {
+                ExprKind::Identifier(n) if self.read_var(f, n).is_none() => n.clone(),
+                _ => {
+                    self.report(
+                        stage.span,
+                        "'|>' needs a pipe fn on its right, named directly".to_string(),
+                    );
+                    return self.slot(f, addr(e));
+                }
+            };
+            if name == "print" && !self.fns.contains_key("print") {
+                self.check_print_kwargs(&stage.kwargs, f);
+                self.record_target(f, node, Target::Builtin("print".to_string()));
+                cur = Ty::Nil;
+                continue;
+            }
+            let Some(info) = self.fns.get(name.as_str()).cloned() else {
+                self.report(
+                    stage.span,
+                    format!(
+                        "'|>' needs a pipe fn on its right; '{}' is not one",
+                        super::ty::display_name(&name)
+                    ),
+                );
+                return self.slot(f, addr(e));
+            };
+            let shown = super::ty::display_name(&name);
+            if info.kind != FnKind::Pipe || info.is_async {
+                let why = if info.is_async {
+                    format!("'{shown}' is async, and an async pipe fn is a source; it heads a pipe")
+                } else {
+                    format!(
+                        "'|>' needs a pipe fn on its right, and '{shown}' is a plain {}fn: declare \
+                         it `pipe fn {shown}(src)` and read the stream with `for piece in src {{ \
+                         ... yield ... }}`",
+                        info.kind.keyword()
+                    )
+                };
+                self.report(stage.span, why);
+                return self.slot(f, addr(e));
+            }
+            let required = info.params.iter().filter(|(_, d)| d.is_none()).count();
+            if required != 1 || info.params[0].1.is_some() {
+                self.report(
+                    stage.span,
+                    format!(
+                        "'{shown}' is a source, so it heads a pipe; a stage takes the stream coming \
+                         in as its first parameter"
+                    ),
+                );
+                return self.slot(f, addr(e));
+            }
+            let mut tys: Vec<Option<Ty>> = vec![None; info.params.len()];
+            tys[0] = Some(cur.clone());
+            for (k, v) in &stage.kwargs {
+                let t = self.check_expr(v, f);
+                match info.params.iter().position(|(p, _)| p == k) {
+                    Some(0) | None => {
+                        self.report(v.span, format!("'{shown}' has no parameter named '{k}'"));
+                        return self.slot(f, addr(e));
+                    }
+                    Some(j) if tys[j].is_some() => {
+                        self.report(v.span, format!("argument '{k}' given twice"));
+                        return self.slot(f, addr(e));
+                    }
+                    Some(j) => tys[j] = Some(t),
+                }
+            }
+            let mut args = Vec::with_capacity(tys.len());
+            for (j, t) in tys.into_iter().enumerate() {
+                match (t, &info.params[j].1) {
+                    (Some(t), _) => args.push(t),
+                    (None, Some(d)) => args.push(self.check_expr(d, f)),
+                    (None, None) => unreachable!("the one required parameter is the stream"),
+                }
+            }
+            let Some(k) = self.instantiate(FnKey::Named(name.clone()), args, stage.span) else {
+                return self.slot(f, addr(e));
+            };
+            self.record_target(f, node, Target::Instance(k.clone()));
+            cur = if info.is_generator { self.instance_result(&k) } else { Ty::Nil };
+            if matches!(cur, Ty::Nil) && !last {
+                self.report(
+                    stages[i + 1].span,
+                    format!(
+                        "'{shown}' is a sink, which yields nothing, so it has to be the last stage"
+                    ),
+                );
+                return Ty::Nil;
+            }
+        }
+        cur
+    }
+
+    /// Purpose: This function checks that what a decorator names is a
+    /// `decorator fn`, or one of the built-in decorators: a type name, a
+    /// converter or a class.
+    fn check_decorator(&mut self, callee: &'a Expr, f: &mut Frame) {
+        match &callee.kind {
+            ExprKind::Identifier(n) => self.check_decorator_name(n, callee.span, f),
+            _ => self.report(callee.span, "a decorator names a decorator fn, directly".to_string()),
+        }
+    }
+
+    /// Purpose: This function checks a decorator by name, as
+    /// [`Self::check_decorator`] does.
+    fn check_decorator_name(&mut self, name: &str, span: Span, f: &mut Frame) {
+        if let Some(info) = self.fns.get(name) {
+            if info.kind != FnKind::Decorator {
+                let shown = super::ty::display_name(name);
+                self.report(
+                    span,
+                    format!(
+                        "'@{shown}' needs a decorator fn, and '{shown}' is a plain {}fn: declare it \
+                         `decorator fn {shown}(value, ...)`",
+                        info.kind.keyword()
+                    ),
+                );
+            }
+            return;
+        }
+        let builtin = super::builtins::is_builtin_value(name)
+            || self.structs.contains_key(name)
+            || SizedNum::from_name(super::canonical(name)).is_some();
+        if !builtin && self.read_var(f, name).is_some() {
+            let shown = super::ty::display_name(name);
+            self.report(span, format!("'@{shown}' needs a decorator fn; '{shown}' is a variable"));
+        }
+    }
+
+    /// Purpose: This function types `print`'s keyword arguments: `end`, `to`
+    /// and `flush`.
+    fn check_print_kwargs(&mut self, kwargs: &'a [(String, Expr)], f: &mut Frame) {
+        for (k, v) in kwargs {
+            let t = self.check_expr(v, f);
+            match k.as_str() {
+                "end" => {
+                    self.unify(&t, &Ty::Str, v.span, "print's end");
+                }
+                "flush" => {
+                    self.unify(&t, &Ty::Bool, v.span, "print's flush");
+                }
+                "to" => match self.store.shallow(&t) {
+                    Ty::Struct(s) if super::ty::display_name(&s) == "File" => {}
+                    Ty::Var(_) if !self.final_pass => {}
+                    other => {
+                        let other = self.store.resolve(&other);
+                        self.report(
+                            v.span,
+                            format!(
+                                "print's to is io.stdout, io.stderr or a File from fs.open, got \
+                                 {other}"
+                            ),
+                        );
+                    }
+                },
+                other => self.report(
+                    v.span,
+                    format!("print has no parameter named '{other}'; it takes end, to and flush"),
+                ),
             }
         }
     }

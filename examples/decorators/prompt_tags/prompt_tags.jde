@@ -9,7 +9,7 @@
 // keeps `?p` meaning exactly one thing — send this prompt — and it means the
 // framing travels with the value if the prompt is handed to another file.
 
-fn instructions(body) {
+decorator fn instructions(body) {
     let framed = f"<instructions>\n{body}\n</instructions>"
     // Echoed only so the fixture can show what the model was actually sent;
     // a prompt renders as `<prompt>` and does not reveal its text.

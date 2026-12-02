@@ -1,0 +1,27 @@
+// std::io: where `print` writes.
+//
+// `print(x, to = f)` writes to a `File`: `io.stdout`, `io.stderr`, or one
+// `fs.open` gave. A `File` is a descriptor, as C's `FILE *` wraps one; `print`
+// writes each call's text with one `write`, so nothing waits in a buffer and
+// nothing needs flushing (`design/v2-pipe-fns-and-processes.md`).
+
+use std::__sys
+
+// Where `print` writes: a descriptor, and the name a message shows it by.
+class File {
+    @public fd
+    @public path
+    // Purpose: This function closes the file. Standard output and error stay
+    // open.
+    @public
+    fn close() {
+        if (.fd > 2) {
+            __sys.close(.fd)
+        }
+    }
+}
+
+// The program's standard output, where `print` writes by default.
+let stdout = File { fd: 1, path: "<stdout>" }
+// The program's standard error.
+let stderr = File { fd: 2, path: "<stderr>" }

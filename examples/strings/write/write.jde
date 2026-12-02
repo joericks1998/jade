@@ -1,44 +1,35 @@
-// write(x) — print with no trailing newline.
+// print(x, end = "") — print with no trailing newline.
 //
-// The counterpart to print(): same rendering, no newline, and flushed so the
-// bytes actually appear. The flush is why it exists — a partial line sitting in
-// a line-buffered stdout shows up late, or out of order at exit.
-//
-// Regression fixture. This built under `jade run` and failed at `jade build`
-// with "unsupported builtin call `write`" until v1.1.34, so a program using it
-// only found out at packaging time.
+// `write` was removed in 2.0.23: `print` takes the ending as `end`, as C's
+// printf leaves it to the format. Each call writes its text and its ending
+// with one `write`, so nothing waits in a buffer and a partial line appears at
+// once. write_removed_error.jde shows the refusal.
 
 // Building a line piece by piece.
-write("a")
-write("b")
-write("c")
+print("a", end = "")
+print("b", end = "")
+print("c", end = "")
 print("")            // just the newline
 
-// Every value kind renders exactly as print() renders it.
-write(42)
-write(" ")
-write(1.5)
-write(" ")
-write(true)
-write(" ")
-write(nil)
-write(" ")
-write([1, 2])
-write(" ")
-write({"k": "v"})
-print("")
+// Every value kind renders exactly as it does with a newline.
+print(42, end = " ")
+print(1.5, end = " ")
+print(true, end = " ")
+print(nil, end = " ")
+print([1, 2], end = " ")
+print({"k": "v"})
 
-// A progress bar: the case the flush is for.
+// A progress bar.
 fn bar(n) {
     let i = 0
     while (i < n) {
-        write("#")
+        print("#", end = "")
         i = i + 1
     }
     print("")
 }
 bar(8)
 
-// write() returns nil, like print().
-let r = write("")
-print(r)             // nil
+// Any ending, not only none.
+print("a", end = ", ")
+print("b", end = ".\n")

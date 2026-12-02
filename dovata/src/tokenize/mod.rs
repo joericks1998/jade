@@ -48,6 +48,9 @@ const KEY_EOM: &str = "tokenizer.ggml.eom_token_id";
 /// The GGUF key holding the base model's Hugging Face link, which Unsloth's files carry.
 pub(crate) const KEY_BASE_URL: &str = "general.base_model.0.repo_url";
 
+mod turns;
+pub use turns::{TurnFormat, Turns};
+
 /// Purpose: This struct holds a model's tokenizer as its plan carries it: what a program
 /// needs to turn text into the model's token ids and back, with nothing read from the
 /// model's files at run time.
@@ -72,6 +75,10 @@ pub struct TokenizerPlan {
     /// The SHA-256 of `definition`, in lowercase hex, so two plans' tokenizers can be
     /// compared without the text.
     pub sha256: String,
+    /// The fixed text the model's chat template wraps each turn in, for Jade's
+    /// `promptkit`, or why the template has none.
+    #[serde(default, skip_serializing_if = "Turns::is_none")]
+    pub turns: Turns,
     /// The model's `tokenizer.json`, exactly as the file has it. [`Tokenizer`] runs it.
     /// It is kept as text, not as parsed JSON, so its bytes, and the plan's table hash
     /// over them, never depend on how a JSON library orders keys.

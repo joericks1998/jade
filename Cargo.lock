@@ -458,6 +458,8 @@ version = "3.3.0"
 dependencies = [
  "hf-hub",
  "libc",
+ "minijinja",
+ "minijinja-contrib",
  "objc2-metal",
  "serde",
  "serde_json",

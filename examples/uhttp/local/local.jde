@@ -51,12 +51,12 @@ let fake = [
 sh.run("rm -rf /tmp/jade_uhttp_local")
 fs.mkdir(root + "/bin")
 fs.mkdir(root + "/empty")
-fs.write(root + "/bin/curl", fake)
+fs.write_bytes(root + "/bin/curl", fake.encode())
 sh.run("chmod +x /tmp/jade_uhttp_local/bin/curl")
 env.set("PATH", root + "/bin:/usr/bin:/bin")
 
 fn mode(m) {
-    fs.write("/tmp/jade_uhttp_local/mode", m)
+    fs.write_bytes("/tmp/jade_uhttp_local/mode", m.encode())
 }
 
 fn args() {

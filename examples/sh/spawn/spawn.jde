@@ -1,0 +1,47 @@
+// sh.spawn: a child process as a handle.
+//
+// `?proc` gives the command's standard output a line at a time, as it writes
+// it. A code other than 0 raises `ProcessFailed` after the last line;
+// `proc.stop()` sends SIGTERM, then SIGKILL a second later. The child is
+// reaped either way, and on Linux it gets SIGTERM if the program ends first.
+
+use std::sh
+
+pipe fn numbered(src) {
+    let n = 0
+    for line in src {
+        n = n + 1
+        print(f"{n}: {line}")
+    }
+}
+
+let proc = sh.spawn("echo alpha; echo beta; printf gamma")
+?proc |> numbered
+
+let bad = sh.spawn("echo partial; exit 3")
+try {
+    ?bad |> numbered
+} catch ProcessFailed e {
+    print(f"exit code {e.code}")
+}
+
+// A command that never ends, stopped after two lines.
+pipe fn take(src, n = 1) {
+    let k = 0
+    for x in src {
+        yield x
+        k = k + 1
+        if (k == n) {
+            break
+        }
+    }
+}
+let ticks = sh.spawn("while true; do echo tick; sleep 0.01; done")
+?ticks |> take(n = 2) |> numbered
+ticks.stop()
+
+// Signals as a handle: USR1 goes to the handle instead of ending the program.
+let sigs = sh.signals(["USR1"])
+sh.run("kill -USR1 $PPID")
+?sigs |> take(n = 1) |> numbered
+sigs.stop()

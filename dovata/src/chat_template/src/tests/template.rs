@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::fixture;
-use crate::template::{clock, pyjson};
+use dovata::template::{clock, pyjson};
 use crate::{Chat, ChatError, Message};
 
 /// Purpose: This function builds a test `Chat` with a given template.

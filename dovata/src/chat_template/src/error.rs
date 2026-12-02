@@ -78,7 +78,7 @@ impl ChatError {
     {
         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
         while let Some(e) = source {
-            if let Some(raised) = e.downcast_ref::<crate::template::Raised>() {
+            if let Some(raised) = e.downcast_ref::<dovata::template::Raised>() {
                 return ChatError::Raised(raised.0.clone());
             }
             source = e.source();

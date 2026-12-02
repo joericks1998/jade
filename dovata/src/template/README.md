@@ -1,4 +1,4 @@
-# src/chat_template/src/template: the Jinja environment chat templates render in
+# src/template: the Jinja environment chat templates render in
 
 This folder builds the `minijinja` environment that `Chat` renders a model's chat
 template in. It is set up to behave like the `jinja2` environment Hugging Face's

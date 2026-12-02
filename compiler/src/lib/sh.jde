@@ -13,6 +13,7 @@
 // command.
 
 use std::__sys
+use std::bytes
 
 // What `output` returns.
 class ShOutput {
@@ -60,6 +61,148 @@ fn output(cmd) {
     __sys.close(p[2])
     let code = __sys.wait(p[0])
     return ShOutput { stdout: __sys.lossy(out[0]), stderr: __sys.lossy(out[1]), code: code }
+}
+
+// What `?h` raises after the last line of a child that exited with a code
+// other than 0, or that a signal ended (code -1).
+class ProcessFailed {
+    @public message
+    @public code
+}
+
+// Purpose: This function starts a command and gives a handle to its standard
+// output, a line at a time without the newline, as the command writes it:
+// `?proc |> print`. Its standard error is the program's. The lines are
+// tainted. The child is reaped when it exits, a code other than 0 raises
+// `ProcessFailed` after its last line, and `proc.stop()` sends it SIGTERM,
+// then SIGKILL a second later. On Linux it also gets SIGTERM if the program
+// ends first.
+async pipe fn spawn(cmd) {
+    let p = __sys.shell_stream(str(cmd), "sh.spawn")
+    let code = __sys.os_error()
+    if (code != 0) {
+        raise f"I/O error: sh.spawn: could not spawn shell: {__sys.strerror(code)} (os error {code})"
+    }
+    let pid = p[0]
+    let fd = p[1]
+    let held = bytes.zeros(0)
+    let open = true
+    try {
+        while (open) {
+            if (cancelled()) {
+                raise "Cancelled: the pipe handle was stopped"
+            }
+            if (__sys.ready(fd, 100)) {
+                let chunk = __sys.read_chunk(fd)
+                if (len(chunk) == 0) {
+                    open = false
+                } else {
+                    held = bytes.concat(held, chunk)
+                    let start = 0
+                    let i = 0
+                    let n = len(held)
+                    while (i < n) {
+                        if (held[i] == 10) {
+                            yield __sys.lossy(held.slice(start, i))
+                            start = i + 1
+                        }
+                        i = i + 1
+                    }
+                    held = held.slice(start, n)
+                }
+            }
+        }
+        if (len(held) > 0) {
+            yield __sys.lossy(held)
+        }
+    } catch e {
+        __sys.close(fd)
+        __sys.terminate(pid, 1.0)
+        raise e
+    }
+    __sys.close(fd)
+    let status = __sys.wait(pid)
+    if (status != 0) {
+        raise ProcessFailed { message: f"sh.spawn: command exited with code {status}", code: status }
+    }
+}
+
+// Purpose: This function routes signals to a handle instead of their default
+// action, ending the program: `?sh.signals(["INT"]) |> print` gives each
+// signal's name as it arrives. `stop()` gives the signals their default
+// action back.
+async pipe fn signals(names) {
+    let fds = []
+    let nums = []
+    for name in names {
+        let n = _signal_number(str(name))
+        if (n < 0) {
+            raise f"sh.signals: no signal named '{name}'"
+        }
+        nums.push(n)
+        fds.push(__sys.signal_pipe(n))
+    }
+    try {
+        while (true) {
+            if (cancelled()) {
+                raise "Cancelled: the pipe handle was stopped"
+            }
+            let k = 0
+            while (k < len(fds)) {
+                if (__sys.ready(fds[k], 50)) {
+                    let got = __sys.read_chunk(fds[k])
+                    let j = 0
+                    while (j < len(got)) {
+                        yield _signal_name(got[j])
+                        j = j + 1
+                    }
+                }
+                k = k + 1
+            }
+        }
+    } catch e {
+        for n in nums {
+            __sys.signal_reset(n)
+        }
+        for fd in fds {
+            __sys.close(fd)
+        }
+        raise e
+    }
+}
+
+// The signals `signals` knows, by name, and their numbers on Linux; the
+// hooks give each its own number on macOS.
+let _SIGNAL_NAMES = ["HUP", "INT", "QUIT", "USR1", "USR2", "TERM", "WINCH", "ALRM", "PIPE", "CHLD"]
+let _SIGNAL_NUMBERS = [1, 2, 3, 10, 12, 15, 28, 14, 13, 17]
+
+// Purpose: This function gives a signal's number by its name, with or without
+// `SIG`, or -1.
+fn _signal_number(name) {
+    let n = name.upper()
+    if (n.starts_with("SIG")) {
+        n = n.slice(3, len(n))
+    }
+    let i = 0
+    while (i < len(_SIGNAL_NAMES)) {
+        if (_SIGNAL_NAMES[i] == n) {
+            return _SIGNAL_NUMBERS[i]
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Purpose: This function gives a signal's name by its number.
+fn _signal_name(num) {
+    let i = 0
+    while (i < len(_SIGNAL_NUMBERS)) {
+        if (_SIGNAL_NUMBERS[i] == num) {
+            return _SIGNAL_NAMES[i]
+        }
+        i = i + 1
+    }
+    return toString(num)
 }
 
 // Purpose: This function starts the shell on a command, refusing a tainted

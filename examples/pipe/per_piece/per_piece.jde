@@ -1,71 +1,77 @@
-// A pipe calls its stages once per piece, as each piece arrives.
+// A pipe runs its stages once per piece, as each piece arrives.
 //
-// `f(x)` waits for all of `x`; `x |> f` calls `f` on each piece of `x`. A call
-// to a generator gives each value at the moment it is yielded, so the prints
-// below interleave: a value goes through every stage before the generator
-// makes the next one. See design/v2-pipes.md.
+// `f(x)` waits for all of `x`; `x |> f` runs `f` on each piece of `x`. The
+// chain compiles into one loop: a value goes through every stage before the
+// source makes the next one, so the prints below interleave. See
+// design/v2-pipe-fns-and-processes.md.
 
-fn numbers() {
+pipe fn numbers() {
     print("making 1")
     yield 1
     print("making 2")
     yield 2
 }
 
-fn double(x) {
-    return x * 2
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
 }
 
-fn add(x, y) {
-    return x + y
+pipe fn add(src, n = 0) {
+    for x in src {
+        yield x + n
+    }
 }
 
-// Live: each value goes through `print` as it is yielded.
-numbers() |> print
+// Live: each value goes through `print` as it is yielded. A `print` sink
+// writes each piece, then its `end` once.
+numbers() |> print(end = "\n")
 
-// A call waits: the generator runs to the end first, then prints once.
+// A call waits: the source runs to the end first, then prints once.
 print(numbers())
 
 // A chain is one pipe: each value is doubled and printed before the next.
-numbers() |> double |> print
+numbers() |> double |> print(end = " done\n")
 
-// Over a stream, a pipe gives back a stream of what its last stage gave.
+// A `let` defers a pipe: nothing runs until `?doubled` heads one, and each
+// use runs it again.
 let doubled = numbers() |> double
+print("nothing made yet")
+?doubled |> add(n = 10) |> print
 print(doubled)
-
-// A stream that has already arrived gives its values one after another.
-let held = numbers()
-print(held |> add(10))
 
 // Anything that is not a stream is one piece, an array included.
 print(5 |> double)
 [1, 2, 3] |> print
 
-// A stage's other arguments are worked out once, before the first piece.
+// A stage's arguments are worked out when the pipe runs.
 let calls = 0
 fn next_offset() {
     calls = calls + 1
     return calls * 100
 }
-numbers() |> add(next_offset()) |> print
+numbers() |> add(n = next_offset()) |> print
 print(calls)
 
-// A raise in a stage stops the generator where it is. The generator's own
-// `try` does not catch it; the raise arrives where the pipe is written.
-fn guarded() {
+// A raise in a stage stops the source where it is. The source's own `try`
+// does not catch it; the raise arrives where the pipe is written.
+pipe fn guarded() {
     try {
         yield 1
         yield 2
     } catch e {
-        print("the generator caught it")
+        print("the source caught it")
     }
 }
 
-fn refuse_two(x) {
-    if (x == 2) {
-        raise "no twos"
+pipe fn refuse_two(src) {
+    for x in src {
+        if (x == 2) {
+            raise "no twos"
+        }
+        yield x
     }
-    return x
 }
 
 try {
@@ -73,3 +79,12 @@ try {
 } catch e {
     print(f"the caller caught: {e}")
 }
+
+// A `break` in a stage ends its input; the source stops there.
+pipe fn first(src) {
+    for x in src {
+        yield x
+        break
+    }
+}
+numbers() |> first |> print

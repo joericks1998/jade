@@ -60,7 +60,7 @@ class Halt {
     @public message
 }
 
-fn partial() {
+pipe fn partial() {
     yield 10
     raise Halt { message: "stopped early" }
 }
@@ -74,7 +74,7 @@ async fn swallow() {
     return "no raise"
 }
 
-fn bracket() {
+pipe fn bracket() {
     yield 1
     print(await swallow())
     yield 2

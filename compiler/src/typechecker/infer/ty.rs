@@ -191,6 +191,10 @@ pub enum Ty {
     Func(FuncRef),
     Future(Box<Ty>),
     Stream(Box<Ty>),
+    /// The running output of an `async pipe fn`: a producer on its own thread
+    /// filling a bounded channel, which `?h` reads. In MIR, a pointer to the
+    /// channel.
+    Handle(Box<Ty>),
     Prompt,
     Grammar,
     /// The value a catch-all `catch e` binds.
@@ -352,6 +356,7 @@ impl Store {
             Ty::Map(a) => Ty::Map(Box::new(self.resolve(&a))),
             Ty::Future(a) => Ty::Future(Box::new(self.resolve(&a))),
             Ty::Stream(a) => Ty::Stream(Box::new(self.resolve(&a))),
+            Ty::Handle(a) => Ty::Handle(Box::new(self.resolve(&a))),
             Ty::Fn(f) => Ty::Fn(Box::new(FnTy {
                 params: f.params.iter().map(|p| self.resolve(p)).collect(),
                 ret: self.resolve(&f.ret),
@@ -494,6 +499,9 @@ impl Store {
             (Ty::Stream(x), Ty::Stream(y)) => {
                 Ty::Stream(Box::new(self.join(x, y).map_err(|_| mismatch())?))
             }
+            (Ty::Handle(x), Ty::Handle(y)) => {
+                Ty::Handle(Box::new(self.join(x, y).map_err(|_| mismatch())?))
+            }
             (Ty::Struct(x), Ty::Struct(y)) => {
                 Ty::Struct(self.common_ancestor(x, y).ok_or_else(mismatch)?)
             }
@@ -584,9 +592,12 @@ impl Store {
                     None => false,
                 }
             }
-            Ty::Opt(a) | Ty::Array(a) | Ty::Map(a) | Ty::Future(a) | Ty::Stream(a) => {
-                self.occurs(x, a)
-            }
+            Ty::Opt(a)
+            | Ty::Array(a)
+            | Ty::Map(a)
+            | Ty::Future(a)
+            | Ty::Stream(a)
+            | Ty::Handle(a) => self.occurs(x, a),
             Ty::Fn(f) => f.params.iter().any(|p| self.occurs(x, p)) || self.occurs(x, &f.ret),
             _ => false,
         }
@@ -678,7 +689,9 @@ impl Store {
 fn contains_var(t: &Ty) -> bool {
     match t {
         Ty::Var(_) => true,
-        Ty::Opt(a) | Ty::Array(a) | Ty::Map(a) | Ty::Future(a) | Ty::Stream(a) => contains_var(a),
+        Ty::Opt(a) | Ty::Array(a) | Ty::Map(a) | Ty::Future(a) | Ty::Stream(a) | Ty::Handle(a) => {
+            contains_var(a)
+        }
         Ty::Fn(f) => f.params.iter().any(contains_var) || contains_var(&f.ret),
         _ => false,
     }
@@ -714,6 +727,7 @@ impl fmt::Display for Ty {
             Ty::Func(FuncRef::Builtin(n)) => write!(f, "builtin {n}"),
             Ty::Future(t) => write!(f, "future of {t}"),
             Ty::Stream(t) => write!(f, "stream of {t}"),
+            Ty::Handle(t) => write!(f, "pipe handle of {t}"),
             Ty::Prompt => write!(f, "prompt"),
             Ty::Grammar => write!(f, "grammar"),
             Ty::Error => write!(f, "error"),

@@ -193,6 +193,7 @@ impl<'ctx> Cx<'ctx> {
             SysFn::ReadText => f.callv(self.sys_read_fn(true), args),
             SysFn::ReadFile => f.callv(self.sys_read_fn(false), args),
             SysFn::WriteFile => void(self.sys_write_file_fn()),
+            SysFn::OpenFile => f.callv(self.sys_open_file_fn(), args),
             SysFn::Stat => f.callv(self.sys_stat_fn(), args),
             SysFn::Unlink => void(self.sys_path_call_fn("unlink")),
             SysFn::Rmdir => void(self.sys_path_call_fn("rmdir")),
@@ -216,6 +217,11 @@ impl<'ctx> Cx<'ctx> {
                 f.kill_child(int(0));
                 f.i8(0).into()
             }
+            SysFn::ShellStream => f.callv(self.sys_shell_stream_fn(), args),
+            SysFn::Terminate => f.callv(self.sys_terminate_fn(), args),
+            SysFn::Ready => f.callv(self.sys_ready_fn(), args),
+            SysFn::SignalPipe => f.callv(self.sys_signal_pipe_fn(), args),
+            SysFn::SignalReset => void(self.sys_signal_reset_fn()),
             SysFn::RandBelow => f.callv(self.sys_rand_below_fn(), args),
             SysFn::RandSeed => void(self.sys_rand_seed_fn()),
         };

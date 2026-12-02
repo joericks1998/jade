@@ -1,40 +1,42 @@
 // ── pipe operator |> ──────────────────────────────────────────────────────────
 //
-// A pipe calls its stages once per piece of the value on its left. Every value
-// here is one piece, so each pipe is one call; per_piece/ shows a stream.
+// Only a `pipe fn` follows `|>`. A stage reads the stream coming in with one
+// `for` loop and yields what goes on. A plain value on the left is one piece,
+// and a pipe's value is a stream of what its last stage yielded.
 
-fn double(x) {
-    return x * 2
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
 }
 
-fn add(a, b) {
-    return a + b
+pipe fn add(src, n = 0) {
+    for x in src {
+        yield x + n
+    }
 }
 
-fn greet(name) {
-    return f"hello, {name}!"
+pipe fn greet(src) {
+    for name in src {
+        yield f"hello, {name}!"
+    }
 }
 
-// Simple pipe: value |> function (the function receives the value as its sole
-// argument)
+// Simple pipe: value |> stage
 let n = 5 |> double
-print(n)   // 10
+print(n)   // [10]
 
-// A chain runs left to right: 3 |> double |> double is double(double(3))
-let m = 3 |> double |> double
-print(m)   // 12
+// A chain runs left to right
+print(3 |> double |> double)   // [12]
 
-// Pipe directly to print
+// Pipe directly to print, the built-in sink
 "piped string" |> print
 
-// A stage with arguments: the value goes in front of them
-let r = 5 |> add(3)
-print(r)   // 8
+// A stage's own arguments are keyword arguments
+print(5 |> add(n = 3))   // [8]
 
-// Pipe works with string functions
-let greeting = "Jade" |> greet
-print(greeting)   // hello, Jade!
+// Pipe works with strings
+"Jade" |> greet |> print   // hello, Jade!
 
 // Pipe with arithmetic on the left
-let x = (2 + 3) |> double
-print(x)   // 10
+(2 + 3) |> double |> print   // 10

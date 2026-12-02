@@ -233,6 +233,9 @@ impl<'a, 'ctx> F<'a, 'ctx> {
                 self.br(end);
                 self.position(end);
             }
+            Ty::Handle(el) => {
+                self.call(self.cx.chan_free_fn(el), &[p.into()]);
+            }
             Ty::Future(_) => {
                 // A job frees itself through the function it carries, which
                 // knows its result type.

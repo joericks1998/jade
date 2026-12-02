@@ -258,9 +258,9 @@ fn async_functions_give_futures() {
 
 #[test]
 fn generators_give_streams() {
-    let t = ok("fn nums() {\n    yield 1\n    yield 2\n}\nlet s = nums()\n");
+    let t = ok("pipe fn nums() {\n    yield 1\n    yield 2\n}\nlet s = nums()\n");
     assert_eq!(global(&t, "s"), Ty::Stream(Box::new(Ty::Int)));
-    rejects("fn mixed() {\n    yield 1\n    yield \"two\"\n}\nprint(mixed())\n", "do not mix");
+    rejects("pipe fn mixed() {\n    yield 1\n    yield \"two\"\n}\nprint(mixed())\n", "do not mix");
 }
 
 #[test]

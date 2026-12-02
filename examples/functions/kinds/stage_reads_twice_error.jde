@@ -1,0 +1,10 @@
+// A stage reads its stream in one `for` loop, so a chain fuses into one loop.
+pipe fn twice(src) {
+    for x in src {
+        yield x
+    }
+    for x in src {
+        yield x
+    }
+}
+5 |> twice |> print

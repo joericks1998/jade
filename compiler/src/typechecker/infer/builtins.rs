@@ -123,7 +123,6 @@ pub(super) fn is_builtin_value(name: &str) -> bool {
                 | "toChar"
                 | "toDict"
                 | "print"
-                | "write"
                 | "input"
                 | "max_tasks"
                 | "set_max_tasks"
@@ -229,7 +228,6 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
             }
             Ok(Ty::Nil)
         }
-        "write" => arity(1).map(|_| Ty::Nil),
         "input" => {
             if tys.len() > 1 {
                 return Err(format!(
@@ -427,6 +425,7 @@ pub(super) fn primitive_has_method(t: &Ty, name: &str) -> bool {
         Ty::Map(_) => crate::dict::DICT_METHODS,
         Ty::Bytes => crate::bytes::BYTES_METHODS,
         Ty::Future(_) => crate::future::FUTURE_METHODS,
+        Ty::Handle(_) => &["stop", "running"],
         _ => &[],
     };
     table.contains(&name) || (matches!(t, Ty::Map(_)) && name == "merge")
@@ -835,6 +834,10 @@ pub(super) fn primitive_method(
         Ty::Future(_) => match name {
             "ready" => Ty::Bool,
             "cancel" => Ty::Nil,
+            _ => Ty::Nil,
+        },
+        Ty::Handle(_) => match name {
+            "running" => Ty::Bool,
             _ => Ty::Nil,
         },
         _ => {

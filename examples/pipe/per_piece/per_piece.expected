@@ -1,26 +1,25 @@
 making 1
-1
-making 2
+1making 2
 2
 making 1
 making 2
 [1, 2]
 making 1
-2
-making 2
-4
+2making 2
+4 done
+nothing made yet
+making 1
+12making 2
+14
 making 1
 making 2
 [2, 4]
-making 1
-making 2
-[11, 12]
-10
+[10]
 [1, 2, 3]
 making 1
-101
-making 2
+101making 2
 102
 1
+1the caller caught: no twos
+making 1
 1
-the caller caught: no twos

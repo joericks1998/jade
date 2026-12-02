@@ -1,0 +1,2 @@
+// `write` was removed in 2.0.23. The error names the fix: print(x, end = "").
+write("x")

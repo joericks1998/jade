@@ -1,0 +1,12 @@
+// A sink yields nothing, so nothing can follow it.
+pipe fn show(src) {
+    for x in src {
+        print(x)
+    }
+}
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
+}
+5 |> show |> double

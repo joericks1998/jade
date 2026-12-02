@@ -519,7 +519,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function declares the C and Objective-C runtime functions
     /// inference calls that the backend's table does not.
-    fn objc_fn(&self, name: &str) -> FunctionValue<'ctx> {
+    pub(crate) fn objc_fn(&self, name: &str) -> FunctionValue<'ctx> {
         let (i32t, i64t, ptr) = (self.i32t(), self.i64t(), self.ptrt());
         let void = self.ctx.void_type();
         let ty = match name {

@@ -1,0 +1,5 @@
+// Only a `pipe fn` follows `|>`. The error names the fix.
+fn double(x) {
+    return x * 2
+}
+5 |> double |> print

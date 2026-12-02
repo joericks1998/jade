@@ -12,6 +12,7 @@
 // inside the read hooks, where library code cannot skip them.
 
 use std::__sys
+use std::io
 
 // Purpose: This function reads all of standard input, tainted.
 fn read_stdin_bytes() {
@@ -63,19 +64,14 @@ fn read(path, trust = false) {
     return ""
 }
 
-// Purpose: This function writes text to a file, replacing what it held.
-fn write(path, text) {
+// Purpose: This function opens a file for `print(x, to = f)`: made when it is
+// not there, and emptied first unless `append` is true. A tainted path is
+// refused, as a write's always was.
+fn open(path, append = false) {
     let p = str(path)
-    __sys.write_file(p, str(text).encode(), false)
-    _check("write", p)
-}
-
-// Purpose: This function adds text to the end of a file, making it first when
-// it is not there.
-fn append(path, text) {
-    let p = str(path)
-    __sys.write_file(p, str(text).encode(), true)
-    _check("append", p)
+    let fd = __sys.open_file(p, bool(append), "fs.open")
+    _check("open", p)
+    return io.File { fd: fd, path: p }
 }
 
 // Purpose: This function says whether anything is at a path. It never raises.
