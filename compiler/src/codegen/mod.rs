@@ -618,8 +618,11 @@ fn emit_c_main<'ctx>(cx: &Cx<'ctx>, top: FunctionValue<'ctx>) {
         f.store(argc, f.sext(f.param_int(0), cx.i64t()));
         f.store(argv, f.param_ptr(1));
     }
-    // The task lock is set up before any thread runs, when the program has tasks.
-    if cx.module.get_function("jade.task.submit").is_some() || cx.exported("jade.task.mutex") {
+    // The task lock is set up before any thread runs, whenever the program has
+    // one: tasks, a producer's channel, or a library object's use of either.
+    // Zeroed memory is an unlocked mutex on Linux but not on macOS, where
+    // locking one that was never initialized fails and locks nothing.
+    if cx.module.get_global("jade.task.mutex").is_some() || cx.exported("jade.task.mutex") {
         f.call(cx.task_init_fn(), &[]);
     }
     // So is the model's, when the program runs one.

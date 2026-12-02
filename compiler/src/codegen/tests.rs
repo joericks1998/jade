@@ -565,3 +565,22 @@ fn promptkit_types_refuse_mixing_models() {
     let no_model = "use dovata::promptkit\n@promptkit.user\nprompt x = \"hi\"\nprint(?x)\n";
     assert!(check_err(no_model).contains("needs the model the prompt is for"));
 }
+
+/// A program whose only threads are producers still sets up the task lock
+/// before one starts. Linux takes zeroed memory as an unlocked mutex, so only
+/// macOS showed the missing set-up, as values lost and slots read unwritten.
+#[test]
+fn a_program_with_only_a_producer_sets_up_the_task_lock() {
+    let src = "async pipe fn count(to) {\n    let i = 1\n    while (i <= to) {\n        yield i\n        \
+               i = i + 1\n    }\n}\nprint(?count(3))\n";
+    let ctx = Context::create();
+    let module = build_module(&ctx, &mir_of(src)).expect("builds");
+    assert!(module.get_function("jade.task.submit").is_none(), "no task queue");
+    let ir = module.print_to_string().to_string();
+    let main = &ir[ir.find("define i32 @main(").expect("main")..];
+    let main = &main[..main.find("\n}\n").expect("main ends")];
+    let calls_init = main.contains("@jade.task.init(");
+    assert!(calls_init, "main sets up the task lock");
+    let (out, _, code) = run(src);
+    assert_eq!((out.as_str(), code), ("[1, 2, 3]\n", 0));
+}
