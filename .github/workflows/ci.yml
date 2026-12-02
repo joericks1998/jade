@@ -169,6 +169,42 @@ jobs:
           LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
         run: ./compiler/src/scripts/ffi-gate.sh
 
+  # Builds every example golden.sh runs with AddressSanitizer
+  # (JADE_SANITIZE=address) and runs it, failing on any use-after-free,
+  # overflow, double free or leak in generated code or the support code emitted
+  # as IR. Prompt examples run on the scripted model, so the prelude and the
+  # inference code are checked too. Its own job, so it adds no wall-clock to
+  # `build`. libclang-rt-18-dev is the ASan runtime the checked programs link.
+  # See compiler/src/scripts/README.md.
+  memcheck:
+    name: Memory check (ASan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM 18 and its ASan runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev libclang-rt-18-dev
+
+      # The examples under examples/ffi/rust_* build Rust packages, one of
+      # which links the system zlib through libz-sys.
+      - name: Install zlib
+        run: sudo apt-get install -y zlib1g-dev pkg-config
+
+      - name: Build
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: cargo build --verbose
+
+      - name: Memory check
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: ./compiler/src/scripts/memcheck.sh
+
   # The release ships an Apple Silicon build, so the compiler is tested there
   # too, not first met at release time. This runs the tests and the gates
   # whose results can differ by platform: the example checks, the diagnostics
@@ -220,7 +256,7 @@ jobs:
 
   tag-release:
     name: Tag release
-    needs: [build, macos]
+    needs: [build, macos, memcheck]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:

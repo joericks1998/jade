@@ -60,6 +60,9 @@ unsafe extern "C" {
 pub fn link(objs: &[PathBuf], out: &Path, rust: Option<&Link>) -> Result<(), String> {
     let first = objs.first().ok_or("internal compiler error: nothing to link")?;
     if cfg!(target_os = "macos") {
+        if crate::codegen::sanitize::address()? {
+            return Err("JADE_SANITIZE=address links only on Linux".to_string());
+        }
         link_macho(first, objs, out, rust)
     } else {
         link_elf(objs, out, rust)
@@ -328,6 +331,9 @@ fn link_elf(objs: &[PathBuf], out: &Path, rust: Option<&Link>) -> Result<(), Str
         out.display().to_string(),
     ];
     args.extend(objs.iter().map(|o| o.display().to_string()));
+    if crate::codegen::sanitize::address()? {
+        args.extend(asan_runtime()?);
+    }
     args.extend([
         // libc's own dependencies, the loader among them, are the loader's to
         // find at run time.
@@ -413,6 +419,66 @@ fn rust_system_libs(libs: &[String], root: &Path, libc: &CLibrary) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+/// Purpose: This function finds compiler-rt's AddressSanitizer runtime for
+/// an instrumented build (`codegen/sanitize.rs`) and returns the linker
+/// arguments clang passes for it: the static runtime whole, so its
+/// `malloc`, `free` and other interceptors are all in the binary, and the
+/// dynamic list beside it, which exports them so they take the place of the
+/// C library's.
+///
+/// The runtime is `JADE_ASAN_RUNTIME` when that names the archive, else the
+/// one under LLVM 18's own install, where `libclang-rt-18-dev` puts it.
+///
+/// Outputs: the arguments, or a message naming where it looked.
+fn asan_runtime() -> Result<Vec<String>, String> {
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    let name = format!("libclang_rt.asan-{arch}.a");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("JADE_ASAN_RUNTIME") {
+        candidates.push(PathBuf::from(p));
+    }
+    for var in ["LLVM_SYS_181_PREFIX", "LLVM_SYS_180_PREFIX"] {
+        if let Ok(p) = std::env::var(var) {
+            candidates.push(Path::new(&p).join("lib/clang/18/lib/linux").join(&name));
+        }
+    }
+    candidates.push(Path::new("/usr/lib/llvm-18/lib/clang/18/lib/linux").join(&name));
+    let runtime = candidates.iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!(
+            "JADE_SANITIZE=address needs compiler-rt's ASan runtime, {name}, which is in none \
+             of {}; install libclang-rt-18-dev or set JADE_ASAN_RUNTIME to the archive",
+            candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        )
+    })?;
+    let mut args = vec![
+        "--whole-archive".to_string(),
+        runtime.display().to_string(),
+        "--no-whole-archive".to_string(),
+    ];
+    let syms = runtime.with_extension("a.syms");
+    if syms.is_file() {
+        args.push(format!("--dynamic-list={}", syms.display()));
+    }
+    // The runtime unwinds with libgcc_s, a runtime file every glibc system
+    // has, and calls `atexit` and `pthread_atfork`, which glibc keeps in
+    // libc_nonshared.a, from its development package, rather than in libc.so.6.
+    let multiarch = format!("{arch}-linux-gnu");
+    let dirs = [
+        format!("/lib/{multiarch}"),
+        format!("/usr/lib/{multiarch}"),
+        "/lib64".into(),
+        "/usr/lib64".into(),
+    ];
+    for lib in ["libgcc_s.so.1", "libc_nonshared.a"] {
+        let found = dirs.iter().map(|d| Path::new(d).join(lib)).find(|p| p.is_file());
+        let p = found.ok_or_else(|| {
+            format!("JADE_SANITIZE=address needs {lib}, which is in none of {}", dirs.join(", "))
+        })?;
+        args.push(p.display().to_string());
+    }
+    Ok(args)
 }
 
 /// Purpose: This struct holds what linking against a C library takes.

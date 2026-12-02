@@ -68,6 +68,7 @@ mod infer;
 mod libcache;
 mod memory;
 mod rustpkg;
+pub mod sanitize;
 mod start;
 mod support;
 mod sys;
@@ -772,6 +773,9 @@ pub fn objects(
     out: &Path,
     lib_cache: Option<&Path>,
 ) -> Result<Objects, String> {
+    // An instrumented build compiles every instance into the program's module,
+    // so the std library is checked too and the cache never holds such an object.
+    let lib_cache = if sanitize::address()? { None } else { lib_cache };
     match lib_cache {
         Some(root) => libcache::objects(prog, out, root),
         None => whole(prog, out),
@@ -791,7 +795,16 @@ fn whole(prog: &mir::Program, out: &Path) -> Result<Objects, String> {
     let module = build_module(&ctx, prog)?;
     let machine = target_machine()?;
     let obj = out.with_extension("o");
-    write_object(&module, &machine, &obj)?;
+    if sanitize::address()? {
+        sanitize::mark(&module);
+        set_target(&module, &machine);
+        module
+            .run_passes(sanitize::PIPELINE, &machine, PassBuilderOptions::create())
+            .map_err(|e| e.to_string())?;
+        machine.write_to_file(&module, FileType::Object, &obj).map_err(|e| e.to_string())?;
+    } else {
+        write_object(&module, &machine, &obj)?;
+    }
     Ok(Objects { files: vec![obj], report: Report::default() })
 }
 

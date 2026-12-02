@@ -428,6 +428,7 @@ impl<'ctx> Cx<'ctx> {
                 let sb = f.sb_new();
                 f.sb_push_lit(sb, "toChar(): ");
                 f.sb_push_str(sb, text);
+                f.release(&Ty::Str, text.into());
                 f.sb_push_lit(sb, " is not a Unicode scalar");
                 let m = f.sb_finish(sb);
                 f.fail_str(m);
