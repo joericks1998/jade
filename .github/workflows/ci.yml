@@ -169,9 +169,58 @@ jobs:
           LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
         run: ./compiler/src/scripts/ffi-gate.sh
 
+  # The release ships an Apple Silicon build, so the compiler is tested there
+  # too, not first met at release time. This runs the tests and the gates
+  # whose results can differ by platform: the example checks, the diagnostics
+  # and the golden outputs (prompt examples run on the scripted model here as
+  # on Linux). Formatting and clippy read the same source on both, so they
+  # stay on Linux, and so does the FFI gate, which needs zlib through
+  # pkg-config.
+  macos:
+    name: Test on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM 18
+        run: |
+          brew install llvm@18
+          echo "LLVM_SYS_180_PREFIX=$(brew --prefix llvm@18)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build
+
+      - name: Test
+        run: cargo test
+
+      - name: Check examples
+        run: |
+          set -uo pipefail
+          status=0
+          while IFS= read -r file; do
+            output=$(./target/debug/jade check "$file" 2>&1); rc=$?
+            if (( rc == 101 )) || [[ "$output" == *"panicked at"* ]]; then
+              echo "::error file=$file::jade check panicked (exit $rc): $output"
+              status=1
+            elif (( rc != 0 )) && [[ "$output" != *"jade cannot compile"* ]]; then
+              echo "::error file=$file::$output"
+              status=1
+            fi
+          done < <(find examples -name '*.jde' -not -name '*_error.jde' | sort)
+          exit $status
+
+      - name: Check error diagnostics
+        run: ./compiler/src/scripts/errors.sh
+
+      - name: Golden outputs
+        run: ./compiler/src/scripts/golden.sh
+
   tag-release:
     name: Tag release
-    needs: build
+    needs: [build, macos]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
