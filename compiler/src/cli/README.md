@@ -38,7 +38,7 @@ Keeping `main.rs` to argument parsing leaves the commands as ordinary library fu
 - *`cache.rs`* implements `jade cache info` and `jade cache clean`.
 - *`upgrade.rs`* implements `jade upgrade`, which updates the toolchain itself from GitHub Releases. It is a different thing from `jade pkg update`, which is about a project's dependencies.
 - *`mod.rs`* holds the module declarations plus `format_bytes`.
-- *`tests.rs`* holds the CLI tests. See "Building and testing" below for what is and is not covered.
+- *`tests.rs`* holds the CLI's unit tests. The end-to-end tests of the binary are in `compiler/tests/`. See "Building and testing" below for what each covers.
 
 ## Who uses it
 
@@ -72,6 +72,7 @@ A command exits the process directly on user error, by calling `process::exit(1)
 
 ```sh
 cargo test cli::
+cargo test --test cli --test cli_fuzz   # the binary, end to end
 ./target/debug/jade env      # quickest smoke test that the binary is wired up
 ```
 
@@ -80,3 +81,11 @@ A subcommand handler cannot be tested in process. Every one ends in `process::ex
 So `tests.rs` covers the decision each command makes *before* it touches the world: how `fmt` formats, `build`'s default output path and its `[package] sources` comparison, the archive name `upgrade` picks for this platform, and what `new` scaffolds. Extract a pure helper when you add a command, or nothing will cover it.
 
 Two rules keep the tests safe under `cargo test`'s parallelism: never call `std::env::set_var`, and never change the working directory. Anything needing the filesystem uses the `TempDir` helper at the top of `tests.rs`, which gives each test a uniquely named directory and removes it on drop.
+
+What a handler does once it runs is covered from outside the process, by `compiler/tests/`. Those tests run the built binary, so they see what a user sees: the exit code, the message on stderr, and the files left behind. `cli.rs` runs each command's ordinary use and its main mistakes, such as a missing file, a directory where a file goes, a file that is not UTF-8, and a broken `jade.toml`. `cli_fuzz.rs` runs a few thousand generated command lines and fails on any panic, any death by signal, or an exit code other than 0, 1 or 2. Its seed and case count come from `JADE_FUZZ_SEED` and `JADE_FUZZ_CASES`, and a failure prints the seed and the argv that reproduce it.
+
+Every one of them runs in a sandbox from `tests/common/mod.rs`, with `HOME` and `TMPDIR` pointed into it. Everything jade keeps on the machine is found from `HOME`: the check cache, the std library's compiled instances, and the rest of `~/.jade`. The scratch directories of `run` and `test` are under `TMPDIR`. So no test reads or writes the user's own. A new place jade keeps state has to be found from one of those two variables, or the tests stop being isolated.
+
+`upgrade`, `reinstall` and `uninstall` are never run for real, and neither is a `pkg add` that downloads. Only their help and their refusal of a bad flag are tested. The fuzzer leaves them out of what it generates, and it rewrites any path that is absolute or climbs out of the sandbox, because `jade fmt` writes to every file it walks.
+
+`jade --help` and each command's `--help` are pinned in `tests/cli_help/`. A change to the CLI's surface then shows up as a diff someone has to accept. Run `JADE_BLESS=1 cargo test --test cli help` to rewrite the files.

@@ -46,6 +46,13 @@ pub fn scaffold(dir: &Path, name: &str, template: &str) {
 
 /// `jade new <name> [--template basic|llm]`
 pub fn run_new(name: &str, template: &str) {
+    // An empty name is the current directory to `Path`, so without this check
+    // `jade new ""` wrote jade.toml and main.jde into wherever it was run and
+    // reported creating "/".
+    if name.trim().is_empty() {
+        eprintln!("error: project name must not be empty");
+        process::exit(1);
+    }
     if name.contains('/') || name.contains('\\') || name.starts_with('.') {
         eprintln!(
             "error: project name '{}' must not contain path separators or start with '.'",

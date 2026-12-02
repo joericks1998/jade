@@ -19,6 +19,36 @@ pub(crate) fn output_path(source: &str, output: Option<&str>) -> PathBuf {
     src.parent().unwrap_or(Path::new(".")).join(stem)
 }
 
+/// Purpose: This function says what is wrong with `out` as the place to write a
+/// binary, before anything is compiled.
+///
+/// Inputs:
+/// - `out`: the output path, from `-o` or [`output_path`].
+///
+/// Outputs: the message, or `None` when the path can be written. Without this,
+/// an `-o` into a directory that does not exist failed at the end of the build
+/// as "build error: No such file or directory", naming no path, and an `-o`
+/// naming a directory surfaced as a linker error.
+pub(crate) fn output_problem(out: &Path) -> Option<String> {
+    if out.as_os_str().is_empty() {
+        return Some("`-o` needs a path to write the binary to".to_string());
+    }
+    if out.is_dir() {
+        return Some(format!(
+            "output path '{}' is a directory; give `-o` a file name inside it",
+            out.display()
+        ));
+    }
+    match out.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() && !dir.is_dir() => Some(format!(
+            "cannot write '{}': directory '{}' does not exist",
+            out.display(),
+            dir.display()
+        )),
+        _ => None,
+    }
+}
+
 /// Purpose: This function checks a package's `[package] sources` when the
 /// file being built is the package's entry module.
 ///
@@ -180,6 +210,15 @@ pub fn run_build(path: Option<&str>, output: Option<&str>, emit: Option<&str>) {
         }
     };
 
+    // A source that cannot be read is the first thing to say; the default
+    // output path of `jade build somedir` is that directory itself.
+    if emit == crate::build::Emit::Binary
+        && Path::new(path).is_file()
+        && let Some(msg) = output_problem(&out)
+    {
+        eprintln!("error: {msg}");
+        process::exit(1);
+    }
     compile_file(path, &out, emit);
     if emit == crate::build::Emit::Binary {
         eprintln!("built: {}", out.display());

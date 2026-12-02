@@ -21,8 +21,12 @@ pub fn run_fmt(path: &str, check: bool) {
     }
 
     let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut unreadable = Vec::new();
     if p.is_dir() {
-        collect_jde_files(p, &mut files);
+        unreadable = collect_jde_files(p, &mut files);
+        for msg in &unreadable {
+            eprintln!("error: {msg}");
+        }
     } else if p.extension().and_then(|e| e.to_str()) == Some("jde") {
         files.push(p.to_path_buf());
     } else {
@@ -32,13 +36,16 @@ pub fn run_fmt(path: &str, check: bool) {
 
     if files.is_empty() {
         eprintln!("no .jde files found in '{}'", path);
+        if !unreadable.is_empty() {
+            process::exit(1);
+        }
         return;
     }
 
     let mut any_changed = false;
     // Fix 6: collect write errors and continue processing remaining files
     // rather than aborting immediately on the first failure.
-    let mut any_error = false;
+    let mut any_error = !unreadable.is_empty();
     for file in &files {
         let source = match fs::read_to_string(file) {
             Ok(s) => s,
@@ -438,20 +445,36 @@ fn scan_line(line: &str, open: Option<char>, stack: &mut Vec<Open>) -> Option<ch
     open
 }
 
-pub(crate) fn collect_jde_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+/// Purpose: This function finds every `.jde` file under `dir`, skipping hidden
+/// directories and `target/`.
+///
+/// Inputs:
+/// - `dir`: the directory to walk.
+/// - `out`: where the files found are pushed.
+///
+/// Outputs: one message for each directory that could not be read. A directory
+/// it cannot read holds files it did not look at, so the caller has to say so;
+/// until 2.0.24 they were skipped silently, and `jade fmt --check` passed a tree
+/// it had not checked.
+pub(crate) fn collect_jde_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Vec<String> {
+    let mut unreadable = Vec::new();
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(e) => {
+            unreadable.push(format!("could not read directory '{}': {e}", dir.display()));
+            return unreadable;
+        }
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.starts_with('.') && name != "target" {
-                collect_jde_files(&path, out);
+                unreadable.extend(collect_jde_files(&path, out));
             }
         } else if path.extension().and_then(|e| e.to_str()) == Some("jde") {
             out.push(path);
         }
     }
+    unreadable
 }

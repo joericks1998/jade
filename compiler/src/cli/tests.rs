@@ -478,6 +478,20 @@ mod build {
     fn a_source_without_an_extension_still_produces_a_path() {
         assert_eq!(output_path("app", None), PathBuf::from("app"));
     }
+
+    #[test]
+    fn output_problem_names_what_cannot_be_written() {
+        use crate::cli::build::output_problem;
+        let tmp = super::TempDir::new("outproblem");
+        tmp.write("dir/keep", "");
+        let dir = tmp.path().join("dir");
+        assert!(output_problem(&dir).unwrap().contains("is a directory"));
+        assert!(output_problem(&tmp.path().join("nope/x")).unwrap().contains("does not exist"));
+        assert!(output_problem(std::path::Path::new("")).unwrap().contains("needs a path"));
+        assert_eq!(output_problem(&dir.join("bin")), None);
+        // A bare file name lands in the working directory, which exists.
+        assert_eq!(output_problem(std::path::Path::new("bin")), None);
+    }
 }
 
 // ── upgrade::archive_label ────────────────────────────────────────────────────

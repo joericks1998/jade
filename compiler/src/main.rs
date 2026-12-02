@@ -4,6 +4,10 @@ use clap::{Parser, Subcommand};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
+/// The templates `jade new` and `jade init` know. Named to clap so a misspelt
+/// one is refused with the list, rather than quietly scaffolding `basic`.
+const TEMPLATES: [&str; 2] = ["basic", "llm"];
+
 #[derive(Parser)]
 #[command(
     name = "jade",
@@ -61,14 +65,14 @@ enum Commands {
         /// Project name (also used as the directory name)
         name: String,
         /// Project template: basic (default) or llm
-        #[arg(long, default_value = "basic")]
+        #[arg(long, default_value = "basic", value_parser = TEMPLATES)]
         template: String,
     },
 
     /// Initialize a Jade project in the current directory
     Init {
         /// Project template: basic (default) or llm
-        #[arg(long, default_value = "basic")]
+        #[arg(long, default_value = "basic", value_parser = TEMPLATES)]
         template: String,
     },
 
@@ -235,7 +239,10 @@ fn main() {
             std::process::exit(1);
         })
         .join()
-        .expect("the main thread panicked");
+        // The panic hook has already printed the message. Saying so a second
+        // time from this thread only adds a line of noise; 101 is the code an
+        // unjoined panic would have exited with.
+        .unwrap_or_else(|_| std::process::exit(101));
 }
 
 fn run_cli(cli: Cli) {
