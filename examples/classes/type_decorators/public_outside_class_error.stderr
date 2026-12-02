@@ -1,0 +1,1 @@
+examples/classes/type_decorators/public_outside_class_error.jde: parse error: [8:1] @public marks a class member; a top-level name is already visible to files that import it

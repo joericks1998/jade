@@ -101,19 +101,19 @@ jobs:
       # Exercises the real `jade check` binary against every committed fixture,
       # covering the CLI wiring and on-disk cache that the in-process test in
       # cli/check.rs cannot reach. Fixtures named *_error.jde document rejected
-      # programs and must fail; everything else must pass, apart from a feature
-      # v2 does not compile yet, such as a prompt, which is reported as pending.
+      # programs; the next step holds each to its recorded message. Everything
+      # else must pass, apart from a feature v2 does not compile yet, which is
+      # reported as pending. A panic is never pending: it fails.
       - name: Check examples
         run: |
           set -uo pipefail
           status=0
           while IFS= read -r file; do
-            if [[ "$file" == *_error.jde ]]; then
-              if ./target/debug/jade check "$file" >/dev/null 2>&1; then
-                echo "::error file=$file::expected 'jade check' to reject this fixture, but it passed"
-                status=1
-              fi
-            elif ! output=$(./target/debug/jade check "$file" 2>&1); then
+            rc=0; output=$(./target/debug/jade check "$file" 2>&1) || rc=$?
+            if (( rc == 101 )) || [[ "$output" == *"panicked at"* ]]; then
+              echo "::error file=$file::jade check panicked (exit $rc): $output"
+              status=1
+            elif (( rc != 0 )); then
               if [[ "$output" == *"jade cannot compile"* ]]; then
                 echo "pending: $output"
               else
@@ -121,8 +121,14 @@ jobs:
                 status=1
               fi
             fi
-          done < <(find examples -name '*.jde' | sort)
+          done < <(find examples -name '*.jde' -not -name '*_error.jde' | sort)
           exit $status
+
+      # Exiting non-zero is not enough for a rejected-program fixture: a panic or
+      # an unrelated error does that too. Each *_error.jde is held to the
+      # diagnostic recorded beside it in <name>.stderr, and none may panic.
+      - name: Check error diagnostics
+        run: ./compiler/src/scripts/errors.sh
 
       # `jade fmt` is the one command nothing else in CI exercises, and it
       # rotted unnoticed until it was reindenting the inside of multi-line
@@ -163,9 +169,194 @@ jobs:
           LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
         run: ./compiler/src/scripts/ffi-gate.sh
 
+  # A minute of cargo-fuzz on `jade check`, seeded with the examples: no input
+  # may panic the lexer, parser, checker or MIR lowering. Its own job, since the
+  # fuzz build compiles the compiler again with nightly and coverage. The long
+  # run is fuzz-nightly.yml; see compiler/fuzz/README.md.
+  fuzz:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz smoke
+        working-directory: compiler/fuzz
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+        run: |
+          mkdir -p corpus/check
+          # Named by path: many examples share a file name, such as basic.jde.
+          find ../../examples -name '*.jde' | while IFS= read -r f; do
+            cp "$f" "corpus/check/$(echo "${f#../../}" | tr / _)"
+          done
+          cargo +nightly fuzz run -s none check corpus/check -- \
+            -dict=jade.dict -timeout=5 -rss_limit_mb=2048 -max_total_time=60
+
+  # Builds every example golden.sh runs with AddressSanitizer
+  # (JADE_SANITIZE=address) and runs it, failing on any use-after-free,
+  # overflow, double free or leak in generated code or the support code emitted
+  # as IR. Prompt examples run on the scripted model, so the prelude and the
+  # inference code are checked too. Its own job, so it adds no wall-clock to
+  # `build`. libclang-rt-18-dev is the ASan runtime the checked programs link.
+  # See compiler/src/scripts/README.md.
+  memcheck:
+    name: Memory check (ASan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM 18 and its ASan runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev libclang-rt-18-dev
+
+      # The examples under examples/ffi/rust_* build Rust packages, one of
+      # which links the system zlib through libz-sys.
+      - name: Install zlib
+        run: sudo apt-get install -y zlib1g-dev pkg-config
+
+      - name: Build
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: cargo build --verbose
+
+      - name: Memory check
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: ./compiler/src/scripts/memcheck.sh
+
+  # Compares this pull request's compiler with its merge base's on one runner:
+  # how fast the programs they build run, and how long `jade build` takes. A
+  # stored baseline would mean nothing on a shared runner, so both compilers are
+  # measured side by side in one job; see bench/README.md. Only the base
+  # compiler's binary is cached, keyed by its commit and the LLVM it links, to
+  # save building it again.
+  perf:
+    name: Performance (base vs head)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+    steps:
+      # The pull request's own head, not the merge commit checkout makes by
+      # default: measured against the merge base, the merge commit would charge
+      # the pull request with whatever landed on the base branch since.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Find the merge base
+        id: base
+        run: echo "sha=$(git merge-base HEAD "origin/${{ github.base_ref }}")" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # As in the build job; see its comment.
+      - name: Install LLVM 18
+        id: llvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev zlib1g-dev
+          echo "version=$(/usr/lib/llvm-18/bin/llvm-config --version)" >> "$GITHUB_OUTPUT"
+
+      # `jade` links LLVM statically, so the LLVM point release is part of the
+      # binary. Keying on it keeps a cached base from comparing one LLVM's
+      # codegen against another's.
+      - name: Cache the base compiler
+        id: base-cache
+        uses: actions/cache@v4
+        with:
+          path: perf-base
+          key: jade-perf-base-${{ runner.os }}-${{ steps.base.outputs.sha }}-llvm${{ steps.llvm.outputs.version }}
+
+      # Into the workspace's own target directory, so the head build after it
+      # reuses every dependency and compiles only the workspace's crates.
+      - name: Build the base compiler
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "${{ steps.base.outputs.sha }}"
+          (cd "$RUNNER_TEMP/base" && cargo build --release -p jade --target-dir "$GITHUB_WORKSPACE/target")
+          mkdir -p perf-base
+          cp target/release/jade perf-base/jade
+
+      - name: Build the head compiler
+        run: cargo build --release -p jade
+
+      # Exit 1 is a confirmed regression, 2 a benchmark the two compilers do
+      # not both build or that prints differently under them.
+      - name: Compare
+        run: python3 bench/compare.py perf-base/jade target/release/jade
+
+  # The release ships an Apple Silicon build, so the compiler is tested there
+  # too, not first met at release time. This runs the tests and the gates
+  # whose results can differ by platform: the example checks, the diagnostics
+  # and the golden outputs (prompt examples run on the scripted model here as
+  # on Linux). Formatting and clippy read the same source on both, so they
+  # stay on Linux, and so does the FFI gate, which needs zlib through
+  # pkg-config.
+  macos:
+    name: Test on macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM 18
+        run: |
+          brew install llvm@18
+          echo "LLVM_SYS_180_PREFIX=$(brew --prefix llvm@18)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build
+
+      - name: Test
+        run: cargo test
+
+      - name: Check examples
+        run: |
+          set -uo pipefail
+          status=0
+          while IFS= read -r file; do
+            rc=0; output=$(./target/debug/jade check "$file" 2>&1) || rc=$?
+            if (( rc == 101 )) || [[ "$output" == *"panicked at"* ]]; then
+              echo "::error file=$file::jade check panicked (exit $rc): $output"
+              status=1
+            elif (( rc != 0 )) && [[ "$output" != *"jade cannot compile"* ]]; then
+              echo "::error file=$file::$output"
+              status=1
+            fi
+          done < <(find examples -name '*.jde' -not -name '*_error.jde' | sort)
+          exit $status
+
+      - name: Check error diagnostics
+        run: ./compiler/src/scripts/errors.sh
+
+      - name: Golden outputs
+        run: ./compiler/src/scripts/golden.sh
+
   tag-release:
     name: Tag release
-    needs: build
+    needs: [build, macos, memcheck, fuzz]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:

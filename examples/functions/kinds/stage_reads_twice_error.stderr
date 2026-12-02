@@ -1,0 +1,1 @@
+examples/functions/kinds/stage_reads_twice_error.jde: [2:6] pipe fn 'twice' reads its stream 'src' in one `for {piece} in src` loop at the top of its body and uses it nowhere else, so its pieces can go through as they arrive

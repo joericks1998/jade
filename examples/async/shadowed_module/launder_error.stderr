@@ -1,0 +1,3 @@
+examples/async/shadowed_module/launder_error.jde: [18:5] async function 'f' assigns into a shared collection
+  tasks run concurrently on a shared heap, so this is a data race
+  help: pass the value in as a parameter and return the result instead

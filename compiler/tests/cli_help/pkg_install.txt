@@ -1,0 +1,7 @@
+Fetch and verify everything jade.lock pins
+
+Usage: jade pkg install [OPTIONS]
+
+Options:
+      --locked  Fail instead of updating jade.lock (use in CI)
+  -h, --help    Print help

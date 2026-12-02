@@ -29,6 +29,8 @@ Until 2.0.11 this was `link.rs` inside the code generator, which called it at th
 
 ## Gotchas
 
+*An AddressSanitizer build links more.* Under `JADE_SANITIZE=address` (`codegen/sanitize.rs`), Linux only, `mod.rs` links compiler-rt's static ASan runtime whole, with the dynamic list beside it so its `malloc` and `free` replace the C library's, plus `libgcc_s` for its unwinder and glibc's `libc_nonshared.a` for `atexit` and `pthread_atfork`. That last is in glibc's development package, which an ordinary build never needs; the memory check is the one place that may. The runtime is LLVM 18's, from `libclang-rt-18-dev`, or whatever archive `JADE_ASAN_RUNTIME` names.
+
 *The program's object goes first.* It defines the shared state the cached library objects declare, and on macOS the stubs are written beside it.
 
 *A link failure with cached objects is retried by the driver, not here.* `build::binary` compiles once more in one module when a link with an object from the cache fails, since a damaged object is the one thing a cache adds.

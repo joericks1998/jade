@@ -1,0 +1,1 @@
+examples/strings/write/write_removed_error.jde: [2:1] type error: write was removed in 2.0.23: print(x, end = "") prints without a newline, and a pipe into print, ?p |> print, writes each piece as it arrives

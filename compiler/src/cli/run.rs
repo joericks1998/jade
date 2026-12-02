@@ -50,10 +50,15 @@ pub fn run_script(name: &str) {
     let scripts = manifest.scripts.unwrap_or_default();
     let cmd = scripts.get(name).cloned().unwrap_or_else(|| {
         eprintln!("error: no script named '{}' in jade.toml", name);
-        eprintln!(
-            "       available scripts: {}",
-            scripts.keys().cloned().collect::<Vec<_>>().join(", ")
-        );
+        // Sorted: the scripts are a hash map, so their own order changed from
+        // one run to the next. An empty list says why there is none.
+        let mut names: Vec<&str> = scripts.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        if names.is_empty() {
+            eprintln!("       jade.toml has no [scripts]");
+        } else {
+            eprintln!("       available scripts: {}", names.join(", "));
+        }
         process::exit(1);
     });
 

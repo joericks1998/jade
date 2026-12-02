@@ -1,0 +1,8 @@
+examples/ffi/rust_removed_abi/c_abi_error.jde: examples/ffi/rust_removed_abi/jade.toml is not valid TOML
+TOML parse error at line 8, column 7
+  |
+8 | abi = "c"
+  |       ^^^
+abi = "c" was removed in jade 2.0.5: a C library is reached through a Rust crate that wraps it, such as its -sys crate, named with abi = "rust" (see design/v2-rust-packages.md)
+
+Fix the line above, then re-run.

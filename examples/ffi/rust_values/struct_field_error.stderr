@@ -1,0 +1,1 @@
+examples/ffi/rust_values/struct_field_error.jde: [6:9] missing required field 'y' in class literal

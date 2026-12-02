@@ -1,0 +1,8 @@
+Remove stale or old cache entries
+
+Usage: jade cache clean [OPTIONS]
+
+Options:
+      --older-than <DAYS>  Also remove entries older than this many days
+      --dry-run            Show what would be removed without deleting
+  -h, --help               Print help

@@ -9,6 +9,8 @@ __pycache__/
 
 # ignore test text files
 *.txt
+# The CLI's --help snapshots, which compiler/tests/cli.rs compares against.
+!compiler/tests/cli_help/*.txt
 
 # ...but an example's canned LLM script is part of the example, not scratch.
 # Without these the stand-in daemon falls back to its default reply, every typed

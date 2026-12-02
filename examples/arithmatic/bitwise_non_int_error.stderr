@@ -1,0 +1,1 @@
+examples/arithmatic/bitwise_non_int_error.jde: [5:12] type error: type mismatch in &: str and int do not mix

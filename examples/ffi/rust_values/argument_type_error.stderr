@@ -1,0 +1,1 @@
+examples/ffi/rust_values/argument_type_error.jde: [7:18] type error: type mismatch in the argument to values.add: int and str do not mix

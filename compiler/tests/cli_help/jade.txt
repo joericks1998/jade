@@ -1,0 +1,29 @@
+A production-grade language with first-class LLM integration.
+
+Quick start:
+  jade new myapp && cd myapp && jade run
+
+Usage: jade <COMMAND>
+
+Commands:
+  run        Run a Jade file, project entry point, or named script
+  check      Type-check a source file without executing it
+  build      Compile a Jade file to a native binary
+  new        Create a new Jade project in a new directory
+  init       Initialize a Jade project in the current directory
+  test       Discover and run test files (test_*.jde or *_test.jde)
+  fmt        Format Jade source files
+  env        Show jade environment: version, config, cache, and project info
+  cache      Manage the build cache
+  pkg        Manage project dependencies (jade.toml / jade.lock / libs/)
+  upgrade    Upgrade jade to the latest release
+  reinstall  Reinstall jade, even if it is already the latest version
+  uninstall  Remove jade from this machine
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

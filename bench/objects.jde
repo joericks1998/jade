@@ -1,0 +1,34 @@
+// Object benchmark: make class instances, call their methods, and replace
+// them in a loop. It covers field access, method calls and the reference
+// counting of short-lived instances.
+
+class Vec {
+    @public x,
+    @public y
+
+    @public fn add(other)
+    @public fn dot(other)
+}
+
+fn Vec::add(other) {
+    return Vec { x: self.x + other.x, y: self.y + other.y }
+}
+
+fn Vec::dot(other) {
+    return self.x * other.x + self.y * other.y
+}
+
+fn work(n) {
+    let acc = Vec { x: 0, y: 0 }
+    let total = 0
+    let i = 0
+    while (i < n) {
+        let step = Vec { x: i % 7, y: i % 11 }
+        acc = acc.add(step)
+        total = total + acc.dot(step) % 1000
+        i = i + 1
+    }
+    return total
+}
+
+print(work(20000000))

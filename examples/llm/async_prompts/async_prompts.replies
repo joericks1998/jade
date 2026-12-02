@@ -1,0 +1,4 @@
+# The sentiment prompts get an answer; every other prompt is echoed, which
+# shows each chained prompt carrying the reply before it.
+I love this language. => true
+This is frustrating. => false

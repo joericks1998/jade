@@ -1,0 +1,1 @@
+examples/control_flow/conditions/bare_elif_error.jde: parse error: [10:8] syntax error: an elif condition goes in parentheses: write 'elif (x == 0) {', or run 'jade fmt' to add them

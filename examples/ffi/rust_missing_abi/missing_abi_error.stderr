@@ -1,0 +1,1 @@
+examples/ffi/rust_missing_abi/missing_abi_error.jde: dependency 'geo' has no abi in jade.toml; write abi = "source" for a Jade source package or abi = "rust" for a Rust crate

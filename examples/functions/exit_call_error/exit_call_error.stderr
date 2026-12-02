@@ -1,0 +1,2 @@
+examples/functions/exit_call_error/exit_call_error.jde: [24:1] undefined variable 'exit'
+  Jade has no `exit`. An uncaught `raise` at the top level exits 1, so write `if (code != 0) { raise "failed" }`.

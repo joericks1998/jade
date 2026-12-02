@@ -1,0 +1,1 @@
+examples/async/join_non_future_error.jde: [7:22] type error: type mismatch in the futures given to join: future of int and int do not mix

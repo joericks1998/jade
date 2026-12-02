@@ -1,0 +1,1 @@
+examples/pipe/taps/tap_int_error.jde: [3:12] type error: a tap, `|> ?x`, appends each piece to a str variable or writes it to a File; got int

@@ -1,0 +1,1 @@
+examples/numbers/hex_digit_error.jde: lexer error: [8:7] syntax error: 'g' is not a hex digit; a hex literal uses 0-9 and a-f, such as 0x1f

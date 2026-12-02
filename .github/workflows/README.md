@@ -10,6 +10,8 @@ This repo holds three things that ship, and each one is tested, tagged and relea
 
 `deploy-docs.yml` publishes jadelang.org from `docs/` and has nothing to do with any release.
 
+`fuzz-nightly.yml` runs the compiler's fuzz target, `compiler/fuzz/`, for half an hour every night, keeping the corpus it grows in the Actions cache. It releases nothing either. It is a schedule rather than a step of `ci.yml` because finding a crash nobody wrote a test for takes longer than a pull request should wait; `ci.yml` runs the fuzzer for a minute as a smoke test, and `cargo test` runs a fixed mutation pass and every crash found so far (see `compiler/fuzz/README.md`).
+
 ## How a release happens
 
 A release starts with a crate's version changing, and nothing else. For dovata:
@@ -46,7 +48,7 @@ Never re-cut an existing tag. A new version is a new tag.
 
 ## Files
 
-- `ci.yml` builds, tests and lints the compiler on Ubuntu, then runs the example checks, the golden outputs and the FFI gate. On `main` it also runs `tag-release` for the compiler.
+- `ci.yml` builds, tests and lints the compiler on Ubuntu, then runs the example checks, the diagnostics of the rejected-program fixtures (`errors.sh`), the golden outputs and the FFI gate. Beside that job it runs the tests and gates again on macOS, every golden example under AddressSanitizer (`memcheck.sh`), a minute of fuzzing, and on a pull request a speed comparison with the merge base (`bench/compare.py`). On `main` it also runs `tag-release` for the compiler, once the build, macOS, memcheck and fuzz jobs pass.
 - `release.yml` builds `jade` for Linux x86_64 and Apple Silicon and publishes it.
 - `dovata-ci.yml` builds and tests dovata's three crates on Ubuntu and macOS: the tests with every capability compiled out, refback's Metal tests on macOS, the quantize tests on both through the llama.cpp build `dovata setup` installs, `dovata machine info` on the runner, and clippy. On `main` it also runs `tag-release` for dovata.
 - `dovata-release.yml` builds `dovata` and `gguf-inspect` for Linux x86_64 and Apple Silicon and publishes them. `refback` is the test-only reference backend and is never published.

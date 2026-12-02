@@ -1,0 +1,6 @@
+List locked dependencies and their install status
+
+Usage: jade pkg list
+
+Options:
+  -h, --help  Print help

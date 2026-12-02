@@ -1,0 +1,1 @@
+examples/control_flow/conditions/bare_if_error.jde: parse error: [9:4] syntax error: an if condition goes in parentheses: write 'if (x > 0) {', or run 'jade fmt' to add them

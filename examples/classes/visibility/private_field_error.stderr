@@ -1,0 +1,1 @@
+examples/classes/visibility/private_field_error.jde: [14:7] type error: field 'balance' is private to Account; mark it @public in the class to use it here

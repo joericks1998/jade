@@ -1,0 +1,29 @@
+// A plain function may return a pipe's output: `?` reads it as it reads a
+// pipe function's call. The function does its setup before it returns, so the
+// setup is done before the caller goes on, which an `async pipe fn`'s own body
+// would not be: that runs in its task, whenever the task starts. sh.signals
+// works this way, so a signal sent straight after it is routed.
+
+async pipe fn squares(limit) {
+    let i = 1
+    while (i <= limit) {
+        yield f"{i * i}\n"
+        i = i + 1
+    }
+}
+
+fn checked_squares(limit) {
+    if (limit < 0) {
+        raise "checked_squares: a negative limit"
+    }
+    return squares(limit)
+}
+
+let h = checked_squares(4)
+?h |> print
+
+// Through a second plain function, too.
+fn three_squares() {
+    return checked_squares(3)
+}
+?three_squares() |> print

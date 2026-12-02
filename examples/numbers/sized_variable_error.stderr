@@ -1,0 +1,1 @@
+examples/numbers/sized_variable_error.jde: [8:1] type error: uint32() needs a uint32, got int; convert one with toUint32()

@@ -63,7 +63,10 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.eq(f.load_i64(cx.infer_ready()), f.i64(0)), |f| {
                 f.fail("the model was not set up before a prompt ran");
             });
-            let _ = prompt_len;
+            // The scripted model's step reads where the prompt ends.
+            if p.gpu == crate::infer::plan::Gpu::Scripted {
+                f.store(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)), prompt_len);
+            }
             f.if_(f.sgt(n, f.i64(p.n_ctx)), |f| f.ret(f.i64(-2)));
             // Where this conversation's tokens stop matching what the model
             // holds. The memory is marked as holding nothing until the rest are

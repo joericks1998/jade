@@ -1,0 +1,1 @@
+examples/closures/closure_error.jde: parse error: [8:14] closures were removed in 2.0.1; write a named function and pass it by name, or pipe a value into one: `5 |> scale(3)` calls `scale(5, 3)`

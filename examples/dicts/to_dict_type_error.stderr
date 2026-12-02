@@ -1,0 +1,1 @@
+examples/dicts/to_dict_type_error.jde: [3:9] type error: toDict() reads JSON text, so it takes a str, got int; a dict of values is written as a literal, such as {"k": v}

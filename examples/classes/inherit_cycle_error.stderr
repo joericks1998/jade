@@ -1,0 +1,1 @@
+examples/classes/inherit_cycle_error.jde: [3:1] 'A' inherits itself: A -> B -> A

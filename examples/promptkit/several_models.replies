@@ -1,0 +1,4 @@
+# Each model gets its own answer, so a prompt routed to the wrong model prints
+# the other's.
+[qwen3-0.6b] capital of France => Paris.
+[smollm2-360m] capital of France => Paris

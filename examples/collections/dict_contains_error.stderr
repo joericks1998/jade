@@ -1,0 +1,1 @@
+examples/collections/dict_contains_error.jde: [4:7] type error: {str: int} has no method 'contains'; a dict answers key membership with has(key)

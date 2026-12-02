@@ -1,0 +1,6 @@
+Upgrade jade to the latest release
+
+Usage: jade upgrade
+
+Options:
+  -h, --help  Print help

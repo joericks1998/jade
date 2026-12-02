@@ -1,0 +1,7 @@
+Initialize a Jade project in the current directory
+
+Usage: jade init [OPTIONS]
+
+Options:
+      --template <TEMPLATE>  Project template: basic (default) or llm [default: basic] [possible values: basic, llm]
+  -h, --help                 Print help

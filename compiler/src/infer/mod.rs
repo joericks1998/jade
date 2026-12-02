@@ -15,6 +15,8 @@
 //! - `plan.rs` reads the model's record and plan from dovata and builds what
 //!   the backend emits: where each region is, the op table, the tokenizer's
 //!   tables and the inputs each step fills.
+//! - `scripted.rs` builds the plan of the scripted model tests build with,
+//!   where no dovata process or GPU is.
 //! - `kernels.metal` holds the Metal kernels, one per op.
 //! - `unicode.rs` holds the character classes the tokenizer splits text by.
 //!
@@ -23,6 +25,7 @@
 
 pub mod plan;
 pub mod rewrite;
+pub mod scripted;
 pub mod unicode;
 
 use crate::builtins::Package;

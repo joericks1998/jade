@@ -1,0 +1,23 @@
+// String and array benchmark: build text, split it, join it, and grow arrays
+// with push. It covers the string and array support code the backend writes
+// into a program, which the recursion benchmarks never reach.
+
+fn work(rounds) {
+    let total = 0
+    let r = 0
+    while (r < rounds) {
+        let parts = []
+        let i = 0
+        while (i < 200) {
+            parts.push(toString(i + r))
+            i = i + 1
+        }
+        let line = parts.join(",")
+        let back = line.split(",")
+        total = total + len(back) + len(line)
+        r = r + 1
+    }
+    return total
+}
+
+print(work(30000))

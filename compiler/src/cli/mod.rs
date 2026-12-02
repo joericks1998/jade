@@ -1,6 +1,8 @@
 pub mod build;
 pub mod cache;
 pub mod check;
+#[cfg(test)]
+mod check_fuzz;
 pub mod env;
 pub mod fmt;
 pub mod new;

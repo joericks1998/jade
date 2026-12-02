@@ -1,0 +1,1 @@
+examples/decorators/bad_target_error.jde: parse error: [10:1] syntax error: expected `fn`, `async fn`, `let`, or `prompt` after decorator, found `print`

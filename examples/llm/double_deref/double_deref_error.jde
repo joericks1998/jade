@@ -1,0 +1,8 @@
+// A `?` heads a pipe over a reply as the model writes it. One inside another
+// `?`'s prompt, `??p` or `?(?a + " and " + ?b)`, would wait for whole replies
+// and send them back as a new prompt, so it is refused. Combine replies in a
+// pipe fn, or name a reply first, `let r = ?p`, and build the prompt from `r`.
+
+prompt a = "Name a color."
+prompt b = "Name a fruit."
+print(?(?a + " and " + ?b))

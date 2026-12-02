@@ -1,0 +1,18 @@
+Add a dependency and install it
+
+Usage: jade pkg add [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Name the dependency is imported by (`use <name>`)
+
+Options:
+      --path <DIR>         A directory holding a Jade source package (a jade.toml) or a Rust package (a Cargo.toml), relative to the project root
+      --url <URL>          Download URL of a Jade source package's .tar.gz archive
+      --git <URL>          A git repository holding a Jade source package, or with --rust a Rust package
+      --tag <TAG>          The tag of --git to build
+      --rev <COMMIT>       The commit of --git to build
+      --branch <BRANCH>    The branch of --git to build
+      --version <VERSION>  Exact version: required for --url, and with --rust alone, the crates.io version to build (there are no version ranges)
+      --rust               The dependency is a Rust package. Unneeded for a --path holding a Cargo.toml, which is recognised
+      --package <NAME>     The Rust package's own name, when it is not the dependency's
+  -h, --help               Print help

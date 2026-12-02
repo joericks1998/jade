@@ -1,0 +1,7 @@
+# cargo-fuzz's build, the corpus it grows, and the crashes it finds. The seeds
+# are the examples; a crash worth keeping is minimized into regressions/.
+target/
+corpus/
+artifacts/
+coverage/
+Cargo.lock

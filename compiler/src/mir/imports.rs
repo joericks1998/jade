@@ -387,6 +387,32 @@ fn collect_globals(stmts: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
     (values, types)
 }
 
+/// Purpose: This function finds the namespace id of a module `load_dep` has
+/// loaded.
+///
+/// Every imported module gets one before its own imports are processed, so a
+/// cycle among imported modules finds it. The file being built does not: it is
+/// the root namespace, whose names are never mangled, and it is marked loaded
+/// only so it is not inlined a second time. A `use` that reaches it, of itself
+/// or through a module that imports it back, has no namespace to alias. That
+/// used to be an index into the map that panicked, for a file as plain as
+/// `gate.jde` holding `use gate` outside the project that defines the package.
+///
+/// Inputs:
+/// - `reg`: the registry.
+/// - `dep`: the module, canonicalized.
+/// - `path`: the import as written, for the message.
+/// - `span`: where the import is.
+///
+/// Outputs: the module's id, or the circular import error.
+fn module_id(reg: &Registry, dep: &Path, path: &str, span: Span) -> Result<u32, ResolveError> {
+    reg.id.get(dep).copied().ok_or_else(|| {
+        ResolveError::Program(
+            JadeError::CircularImport { path: path.to_string(), span }.to_string(),
+        )
+    })
+}
+
 /// Ensure `dep_canon` is loaded: parse, assign an id, record its globals, mangle
 /// its body, and append it to `reg.out`. Idempotent (diamond imports inline once).
 fn load_dep(reg: &mut Registry, dep_canon: &Path) -> Result<(), ResolveError> {
@@ -464,7 +490,7 @@ fn process_file(
 
     for s in stmts {
         match s {
-            Stmt::Use { path, as_name, .. } => {
+            Stmt::Use { path, as_name, span, .. } => {
                 // A std package written in Jade: inline it, and let its name
                 // reach the functions a program may call. Its classes stay its
                 // own, so a program's class of the same name never meets one.
@@ -507,7 +533,7 @@ fn process_file(
                     Resolved::Jade(dep, exports) => {
                         load_dep(reg, &dep)?;
                         let alias = as_name.unwrap_or_else(|| stem(&path));
-                        let id = reg.id[&dep];
+                        let id = module_id(reg, &dep, &path, span)?;
                         let (mut values, mut types) =
                             (reg.values[&dep].clone(), reg.types[&dep].clone());
                         if let Some(ex) = exports {
@@ -593,7 +619,7 @@ fn process_file(
                     }
                     Resolved::Jade(dep, exports) => {
                         load_dep(reg, &dep)?;
-                        let id = reg.id[&dep];
+                        let id = module_id(reg, &dep, &path, span)?;
                         if let Some(ex) = &exports
                             && let Some(n) = names.iter().find(|n| !ex.names.contains(*n))
                         {

@@ -1481,6 +1481,25 @@ mod parser {
     }
 
     #[test]
+    fn test_a_deref_of_a_deref_is_rejected() {
+        for src in [
+            "print(??p)",
+            "let x = ?(?p)",
+            "print(toInt(???p))",
+            "print(?(?a + \" and \" + ?b))",
+            "print(?(prompt f\"say {?a}\"))",
+        ] {
+            let err = parse_src_err(src);
+            assert!(
+                matches!(err, JadeError::DoubleDeref { .. }),
+                "expected DoubleDeref for {src}, got {err:?}"
+            );
+        }
+        // A reply named first is text, and may go into a prompt.
+        parse_src("let r = ?a\nprint(?(prompt \"about \" + r))");
+    }
+
+    #[test]
     fn test_dot_question_without_parens_is_rejected() {
         // `obj.?p` is not one of the two accepted spellings.
         let err = parse_src_err("let x = obj.?p");

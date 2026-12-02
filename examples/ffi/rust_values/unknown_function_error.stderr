@@ -1,0 +1,1 @@
+examples/ffi/rust_values/unknown_function_error.jde: [7:7] the Rust package 'values' exports nothing named 'ad' — did you mean 'add'?

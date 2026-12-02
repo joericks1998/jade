@@ -4,6 +4,18 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.24
+
+*A regression suite for the compiler.* Rejected-program fixtures are held to their diagnostics, prompt examples run in CI on a scripted model, every golden example runs under AddressSanitizer, `jade check` and the command line are fuzzed, the compiler is tested on macOS, and each pull request is timed against its merge base. The bugs these found are fixed.
+
+- *A `?` inside another `?`'s prompt is a parse error,* as in `??p` or `?(?a + " and " + ?b)`. Each `?` heads its own pipe over a reply; nesting one would wait for whole replies and send them back as a new prompt. Combine replies in a pipe fn, or name the reply first, `let r = ?p`, and build the prompt from `r`. The check cache's format is 22, since a cached tree skips the parser.
+- *A plain function may return a pipe's output,* and `?` reads its call, or a name bound to it, as it reads a pipe function's. Its setup is done before it returns.
+- *`sh.signals` routes its signals before it returns.* As an `async pipe fn` it routed them when its task first ran, so a signal sent straight after could end the program.
+- *Async pipes work on macOS.* A program whose only threads were `async pipe fn` producers never set up the task lock, which on macOS left it locking nothing: a pipe could lose values or hand out ones never written. A handle's `stop()` also waits for its producer to clean up, so a stopped `sh.spawn` ends its child before the program exits.
+- *A file that imports itself,* directly or round a cycle, is the circular-import error rather than a compiler crash.
+- *The command line:* `jade new ""` is refused instead of scaffolding into the current directory; an unknown `--template` is an error instead of `basic`; `jade fmt --check` fails on a directory it cannot read; `jade build -o` names a bad output path before compiling; `jade cache clean --older-than` with a huge number no longer crashes.
+- *Two leaks* of the text in an error message, for a bad shift amount and for `toChar` refusing an int, are fixed.
+
 ## v2.0.23
 
 *A function says what it is for, all output goes through one `print`, and prompts can be written in the model's own chat format.* `decorator fn`, `pipe fn` and `async pipe fn` mark the functions that go after `@` and `|>`; a pipe compiles into one loop; `print` takes `end`, `to` and `flush`; and with dovata 3.4.0, `use dovata::promptkit` wraps prompts in the turns of the model's chat template.

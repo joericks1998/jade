@@ -2,8 +2,10 @@
 // runtime of its own (its KV cache, tokenizer and chat format) in one GPU
 // context, and dovata::kv takes `model =` to say which cache it means.
 //
-// Recorded with dovata holding qwen3-0.6b (Q4_K_M) and smollm2-360m (q8_0);
-// the golden gate skips it, since what it prints is the models'.
+// With dovata holding qwen3-0.6b (Q4_K_M) and smollm2-360m (q8_0) it prints
+// `Paris.`, `Paris`, and that qwen holds 32 tokens and smollm2 41. The golden
+// gate runs it on the scripted model, whose tokens are bytes, so its counts
+// are larger; several_models.replies gives each model its own answer.
 
 use dovata::promptkit
 use dovata::kv

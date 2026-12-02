@@ -91,6 +91,46 @@ fn check_imports(program: &crate::frontend::ast::Program, path: &str) -> Result<
     crate::project::walk_imports(&paths, &ctx).map_err(|e| e.to_string())
 }
 
+/// Check source text the way `jade check` checks a file, with no cache, no
+/// output and no `process::exit`: lex, parse, the per-file pass, then
+/// [`post_checks`].
+///
+/// `path` still matters, because imports resolve from the file's directory and
+/// project, so it must name a file that exists. The entry file's contents are
+/// taken from `source`, not read from `path`. The fuzz harness
+/// (`compiler/fuzz/`) and the mutation test in `check_fuzz.rs` call this, so
+/// they exercise exactly the stages `jade check` runs without spawning a
+/// process per input.
+///
+/// Errors are the message `jade check` would print after the file's name.
+pub fn check_source(source: &str, path: &Path) -> Result<(), String> {
+    let tokens = lexer::tokenize(source).map_err(|e| format!("lexer error: {e}"))?;
+    let program = parser::parse(tokens).map_err(|e| format!("parse error: {e}"))?;
+    let program = resolve::resolve(program).map_err(|e| format!("{e}"))?;
+    post_checks(&program, &path.to_string_lossy())
+}
+
+/// Check source text that belongs to no project, as `jade check` would check
+/// it if it were a lone file in an empty directory.
+///
+/// The fuzz harness and the mutation test use this. The file it stands for is
+/// an empty `main.jde` in a scratch directory made once per process, so a `use`
+/// resolves against nothing but that file and the std library: an input never
+/// reaches a project, a dependency, the network or dovata, and a `use main` is
+/// the self-import it looks like.
+pub fn check_detached(source: &str) -> Result<(), String> {
+    static SCRATCH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let path = SCRATCH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("jade-check-detached-{}", process::id()));
+        let file = dir.join("main.jde");
+        // A directory that cannot be made shows up as an import error later,
+        // which the callers tolerate like any other rejection.
+        let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(&file, ""));
+        file
+    });
+    check_source(source, path)
+}
+
 /// Run `jade check <path>`: type-check a source file without executing it.
 ///
 /// Cache strategy: the cache holds the file's tree after the per-file pass,
@@ -169,14 +209,9 @@ mod tests {
     /// fixture with a broken import look fine here.
     fn check_file(path: &Path) -> Result<(), String> {
         let source = fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
-        let tokens = lexer::tokenize(&source).map_err(|e| format!("lexer error: {e}"))?;
-        let program = parser::parse(tokens).map_err(|e| format!("parse error: {e}"))?;
-        let program = resolve::resolve(program).map_err(|e| format!("{e}"))?;
-        // The same passes `jade check` runs after the per-file pass, including
-        // the whole-program static types, so a fixture is judged the way the
-        // CLI judges it.
-        super::post_checks(&program, &path.to_string_lossy())?;
-        check_imports(&program, &path.to_string_lossy())
+        // The same passes `jade check` runs, including the whole-program
+        // static types, so a fixture is judged the way the CLI judges it.
+        super::check_source(&source, path)
     }
 
     /// Every `.jde` file under `examples/`, sorted for deterministic output.

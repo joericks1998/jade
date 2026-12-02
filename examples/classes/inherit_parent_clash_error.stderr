@@ -1,0 +1,1 @@
+examples/classes/inherit_parent_clash_error.jde: [15:1] field 'span' comes from both 'Winged' and 'Finned'; a field name may appear once across a class and everything it inherits

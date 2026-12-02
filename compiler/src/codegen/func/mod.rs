@@ -658,6 +658,7 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
                             let sb = f.sb_new();
                             f.sb_push_lit(sb, "invalid shift amount ");
                             f.sb_push_str(sb, text);
+                            f.release(&Ty::Str, text.into());
                             let m = f.sb_finish(sb);
                             f.raise_str(m);
                         });

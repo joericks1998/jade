@@ -1,5 +1,5 @@
 // A stream holds one kind of value, so a generator's yields must agree.
-fn mixed() {
+pipe fn mixed() {
     yield 1
     yield "two"
 }

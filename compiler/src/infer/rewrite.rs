@@ -137,6 +137,26 @@ impl Seen {
                 seen.pipe_fns.insert(name.clone());
             }
         }
+        // A plain function whose every return is a pipe's output gives one
+        // too, as `sh.signals` returns the handle it set up: until no more are
+        // found, since one may return another's call.
+        loop {
+            let more: Vec<String> = stmts
+                .iter()
+                .filter_map(|s| match s {
+                    Stmt::FnDef { name, kind: FnKind::Plain, body, .. }
+                        if !seen.pipe_fns.contains(name) && seen.returns_pipe(body) =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            seen.pipe_fns.extend(more);
+        }
         for s in stmts {
             if let Stmt::PromptDecl { name, body, .. } = s {
                 let st = start(body, &seen.decls);
@@ -147,6 +167,32 @@ impl Seen {
         seen.collect_pipe_vars(stmts, &mut globals, false);
         seen.pipe_vars.push(globals);
         seen
+    }
+
+    /// Purpose: This function says whether a function body returns a pipe's
+    /// output from every `return`, and has at least one. A function defined
+    /// inside it returns for itself, so its body is not looked into.
+    fn returns_pipe(&self, body: &[Stmt]) -> bool {
+        fn walk(seen: &Seen, stmts: &[Stmt], any: &mut bool) -> bool {
+            stmts.iter().all(|s| match s {
+                Stmt::Return { value: Some(v), .. } => {
+                    *any = true;
+                    seen.is_pipe_value(v)
+                }
+                Stmt::Return { value: None, .. } => false,
+                Stmt::If { then_body, else_body, .. } => {
+                    walk(seen, then_body, any)
+                        && else_body.as_ref().is_none_or(|e| walk(seen, e, any))
+                }
+                Stmt::While { body, .. } | Stmt::For { body, .. } => walk(seen, body, any),
+                Stmt::TryCatch { body, arms, .. } => {
+                    walk(seen, body, any) && arms.iter().all(|a| walk(seen, &a.body, any))
+                }
+                _ => true,
+            })
+        }
+        let mut any = false;
+        walk(self, body, &mut any) && any
     }
 
     /// Purpose: This function notes each name a block binds to a pipe's
@@ -521,10 +567,11 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
             }
             let Some(f) = target(output_type.as_deref()) else { return Ok(()) };
             let span = e.span;
-            let text = text_of(inner, span);
+            let kit = kit_of(inner, span);
+            let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), span));
             e.kind = ExprKind::Call {
                 callee: Box::new(node(ExprKind::Identifier(format!("{f}${PRELUDE_ID}")), span)),
-                args: vec![text, kit_of(inner, span)],
+                args: vec![text_of(inner, span), kit],
                 kwargs: Vec::new(),
             };
         }
@@ -605,13 +652,16 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                     expr(inner, found)?;
                     found.any = true;
                     let span = source.span;
+                    let kit = kit_of(inner, span);
+                    let inner =
+                        std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), span));
                     source.kind = ExprKind::Call {
                         callee: Box::new(node(
                             ExprKind::Identifier(format!("reply_pieces${PRELUDE_ID}")),
                             span,
                         )),
                         args: vec![text_of(inner, span)],
-                        kwargs: vec![("kit".to_string(), kit_of(inner, span))],
+                        kwargs: vec![("kit".to_string(), kit)],
                     };
                 }
                 _ => expr(source, found)?,
@@ -646,17 +696,22 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
 /// - `span`: where.
 ///
 /// Outputs: the call.
-fn text_of(prompt: &Expr, span: Span) -> Expr {
+fn text_of(prompt: Expr, span: Span) -> Expr {
+    infer_call("text", prompt, span)
+}
+
+/// Purpose: This function builds `__infer.<f>(arg)`.
+fn infer_call(f: &str, arg: Expr, span: Span) -> Expr {
     node(
         ExprKind::Call {
             callee: Box::new(node(
                 ExprKind::FieldAccess {
                     object: Box::new(node(ExprKind::Identifier("__infer".into()), span)),
-                    field: "text".into(),
+                    field: f.into(),
                 },
                 span,
             )),
-            args: vec![prompt.clone()],
+            args: vec![arg],
             kwargs: Vec::new(),
         },
         span,
@@ -665,14 +720,48 @@ fn text_of(prompt: &Expr, span: Span) -> Expr {
 
 /// Purpose: This function builds `__infer.kit(p)`: how `?` opens the
 /// prompt, which MIR writes from its type.
+///
+/// MIR never evaluates `p` here, it only reads the type the checker gave it,
+/// so `p` is a second copy of the prompt that only has to type the same as
+/// the first. Each dereference inside it, already rewritten, is hollowed out
+/// to `reply("", 0)`: a call of the same prelude function with arguments of
+/// the same types, so the same type. A whole copy would hold a whole copy of
+/// each dereference inside it in turn, doubling with every `?` nested in a
+/// prompt: `????????????????????p` built a tree of a million nodes and ran
+/// the checker out of memory.
+///
+/// Inputs:
+/// - `prompt`: the dereferenced expression, already rewritten.
+/// - `span`: where.
+///
+/// Outputs: the call.
 fn kit_of(prompt: &Expr, span: Span) -> Expr {
-    let mut call = text_of(prompt, span);
-    if let ExprKind::Call { callee, .. } = &mut call.kind
-        && let ExprKind::FieldAccess { field, .. } = &mut callee.kind
-    {
-        *field = "kit".into();
+    let mut copy = prompt.clone();
+    each_in_expr(&mut copy, &mut hollow_deref);
+    infer_call("kit", copy, span)
+}
+
+/// Purpose: This function hollows out one rewritten dereference, a call of
+/// a prelude entry point whose kit is `__infer.kit(p)`, by giving it an empty
+/// text and kit 0. Anything else is left alone. See [`kit_of`].
+fn hollow_deref(e: &mut Expr) {
+    let ExprKind::Call { callee, args, kwargs } = &mut e.kind else { return };
+    let ExprKind::Identifier(name) = &callee.kind else { return };
+    let suffix = format!("${PRELUDE_ID}");
+    if !name.strip_suffix(&suffix).is_some_and(|base| ENTRIES.contains(&base)) {
+        return;
     }
-    call
+    let is_kit = |k: &Expr| {
+        matches!(&k.kind, ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ExprKind::FieldAccess { field, .. } if field == "kit"))
+    };
+    let kit = args.get_mut(1).or(kwargs.iter_mut().find(|(k, _)| k == "kit").map(|(_, v)| v));
+    let Some(kit) = kit.filter(|k| is_kit(k)) else { return };
+    let span = kit.span;
+    *kit = node(ExprKind::Integer(0), span);
+    if let Some(text) = args.first_mut() {
+        *text = node(ExprKind::Str(String::new()), text.span);
+    }
 }
 
 /// Purpose: This function rewrites every expression in a block.

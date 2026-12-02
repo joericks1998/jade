@@ -1,0 +1,1 @@
+examples/imports/source_package/app/not_exported_error.jde: [6:7] package 'geometry' does not export 'scale'; its jade.toml lists what other projects may use under [package] exports

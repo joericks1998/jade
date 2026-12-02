@@ -1,22 +1,30 @@
 // Allocation-stress benchmark. Unlike heavy.jde / extreme.jde (pure recursion,
 // which is arithmetic + call frames), every iteration here builds and discards
-// short-lived collections and strings — the pattern the pooling allocator
-// targets. Used with `--features alloc-profile` (Phase 0) to size the pool.
+// short-lived collections and strings: dicts, a dict holding an array, a fresh
+// string and a standalone array. In v1 this was the workload that sized the
+// pooling allocator; in v2 it measures malloc and reference counting.
+//
+// A dict holds one kind of value, so the record v1 wrote as one mixed dict,
+// {"id": i, "name": "item", "tags": [...]}, is three dicts here: one of ints,
+// one of strings and one of arrays. The churn is the same kind, with one more
+// dict per iteration.
 
 fn work(n) {
     let acc = 0
     let i = 0
     while (i < n) {
+        let d = {"id": i, "next": i + 1}
+        let names = {"name": "item", "kind": "row"}
         // A small dict with a nested array value.
-        let d = {"id": i, "name": "item", "tags": [i, i + 1, i + 2]}
+        let groups = {"tags": [i, i + 1, i + 2]}
         // A fresh string per iteration (concatenation allocates).
-        let label = d["name"] + "-" + "row"
+        let label = names["name"] + "-" + names["kind"]
         // A standalone array.
         let arr = [d["id"], d["id"] + 1, d["id"] + 2, d["id"] + 3]
-        acc = acc + arr[0] + d["id"]
+        acc = acc + arr[0] + d["id"] + groups["tags"][2] + len(label)
         i = i + 1
     }
     return acc
 }
 
-print(work(100000))
+print(work(2000000))

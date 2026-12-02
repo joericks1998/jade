@@ -13,6 +13,8 @@
 //! - *`nvidia/`*: on an NVIDIA GPU, `map` opens the VRAM dovata holds by IPC
 //!   handle under a lease, `setup` loads the kernels, PTX that LLVM's NVPTX
 //!   backend wrote, and `step` launches them through CUDA's driver API.
+//! - *`scripted.rs`*: the scripted model tests build with, whose step picks
+//!   a reply from a replies file instead of running kernels.
 //! - *`next.rs`*: `next` gives one token of a reply per call. The prelude
 //!   calls it until a stop token or the limit, so a pipe can hand each piece
 //!   on as it comes.
@@ -37,6 +39,7 @@ mod map;
 mod metal;
 mod next;
 mod nvidia;
+mod scripted;
 mod tables;
 
 use inkwell::module::Linkage;
@@ -54,6 +57,7 @@ pub(super) fn kernels_text(gpu: Gpu) -> Result<String, String> {
     match gpu {
         Gpu::Nvidia => nvidia::kernels::ptx(),
         Gpu::Apple => Ok(metal::KERNELS_SOURCE.to_string()),
+        Gpu::Scripted => Err("the scripted model runs no GPU kernels".to_string()),
     }
 }
 
@@ -174,10 +178,14 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Map => {
                 let fun = self.infer_locked_fn("map", None, &[], |f, _| {
                     let body = match f.cx.plan().gpu {
-                        Gpu::Apple => f.cx.infer_map_fn(),
-                        Gpu::Nvidia => f.cx.cu_map_fn(),
+                        Gpu::Apple => Some(f.cx.infer_map_fn()),
+                        Gpu::Nvidia => Some(f.cx.cu_map_fn()),
+                        // Its memory is the program's own.
+                        Gpu::Scripted => None,
                     };
-                    f.call(body, &[]);
+                    if let Some(body) = body {
+                        f.call(body, &[]);
+                    }
                     f.ret_void();
                 });
                 f.call(fun, &[]);
@@ -194,6 +202,7 @@ impl<'ctx> Cx<'ctx> {
                         Gpu::Nvidia => {
                             f.call(f.cx.cu_setup_fn(), &[]);
                         }
+                        Gpu::Scripted => f.store(f.cx.infer_ready(), f.i64(1)),
                     }
                     f.ret_void();
                 });
@@ -285,6 +294,7 @@ impl<'ctx> Cx<'ctx> {
                                     let shift = match f.cx.plan().gpu {
                                         Gpu::Nvidia => f.cx.cu_shift_fn(),
                                         Gpu::Apple => f.cx.host_shift_fn(),
+                                        Gpu::Scripted => unreachable!("its plan has no shift"),
                                     };
                                     f.call(shift, &[a.into(), b.into(), kept.into()]);
                                     // The ids move with their cells, which are no longer
@@ -344,7 +354,7 @@ impl<'ctx> Cx<'ctx> {
                         // whether it did; 13 gives count `a` of that copy.
                         let (layers, experts) = match f.cx.plan().gpu {
                             Gpu::Nvidia => f.cx.plan().expert_picks,
-                            Gpu::Apple => (0, 0),
+                            Gpu::Apple | Gpu::Scripted => (0, 0),
                         };
                         let n = layers * experts;
                         let copy =
@@ -400,6 +410,7 @@ impl<'ctx> Cx<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.infer_step_fn(),
             Gpu::Nvidia => self.cu_step_fn(),
+            Gpu::Scripted => self.scripted_step_fn(),
         }
     }
 
@@ -410,6 +421,7 @@ impl<'ctx> Cx<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.host_addr(f, a),
             Gpu::Nvidia => self.cu_input(f, a),
+            Gpu::Scripted => self.scripted_addr(f, a),
         }
     }
 
@@ -419,6 +431,7 @@ impl<'ctx> Cx<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.host_addr(f, self.plan().logits),
             Gpu::Nvidia => self.cu_logits(f),
+            Gpu::Scripted => self.scripted_addr(f, self.plan().logits),
         }
     }
 

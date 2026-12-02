@@ -1,0 +1,1 @@
+examples/exceptions/catch_parent_reads_child_error.jde: [14:11] type error: class 'Failure' has no field 'path'

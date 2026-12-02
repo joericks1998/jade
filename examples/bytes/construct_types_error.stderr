@@ -1,0 +1,1 @@
+examples/bytes/construct_types_error.jde: [6:7] type error: type mismatch in bytes.from_ints's octets: [str] and [int] do not mix

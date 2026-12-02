@@ -1,0 +1,6 @@
+Show cache statistics
+
+Usage: jade cache info
+
+Options:
+  -h, --help  Print help

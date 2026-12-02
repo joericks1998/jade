@@ -1,0 +1,3 @@
+examples/async/shared_state/spawner_state_error.jde: [22:1] async function 'read' reads the global `limit`, which is assigned here while the task is still running
+  tasks run concurrently on a shared heap, so this is a data race
+  help: pass the value in as a parameter and return the result instead

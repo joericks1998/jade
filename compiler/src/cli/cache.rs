@@ -32,7 +32,11 @@ pub fn run_cache_clean(older_than_days: Option<u64>, dry_run: bool) {
                 && let Some(modified) = entry.modified
             {
                 let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
-                return age > Duration::from_secs(days * 86_400);
+                // Saturating: `--older-than` takes any u64, and a day count
+                // that overflows in seconds means "older than any entry can be",
+                // which is what the saturated value says. A plain multiply
+                // panicked on it.
+                return age > Duration::from_secs(days.saturating_mul(86_400));
             }
             false
         },

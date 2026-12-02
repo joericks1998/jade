@@ -1,0 +1,1 @@
+examples/llm/double_deref/double_deref_error.jde: parse error: [8:9] a '?' inside another '?''s prompt: each '?' heads its own pipe over a reply; combine replies in a pipe fn, or name the reply first ('let r = ?p') and build the prompt from 'r'

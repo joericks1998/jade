@@ -11,6 +11,12 @@
 # An example that should exit non-zero records its status in `<name>.expected-exit`.
 # An example with no `.expected` file is reported as missing, never as passing.
 #
+# Every example builds against the scripted model (src/infer/scripted.rs), not
+# a model dovata holds, so one that dereferences a prompt runs here with no
+# dovata or GPU and prints the same every time. Its replies come from
+# `<name>.replies` beside it, when there is one; a prompt no line answers gets
+# its own text back.
+#
 # The examples under examples/ffi/rust_* call Rust packages, so building them runs
 # cargo, which fetches their crates the first time.
 #
@@ -21,38 +27,14 @@ set -uo pipefail
 JADE="${1:-./target/debug/jade}"
 # Absolute, so a build that changes directory still finds it.
 JADE="$(cd "$(dirname "$JADE")" && pwd)/$(basename "$JADE")"
+# The longest an example may run; the slowest takes a few seconds.
+TIMEOUT="${JADE_GOLDEN_TIMEOUT:-60}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Examples excluded from the gate, each for a reason that is not a regression.
-# Keep this list short and justified: an entry here is a blind spot.
-skip_reason() {
-  case "$1" in
-    # Reach the real network or a Docker socket; output depends on the
-    # environment. http/local and uhttp/local drive the same request path
-    # against a stand-in for curl, so they run.
-    examples/http/basic/*|examples/uhttp/basic/*|examples/uhttp/stream/*)
-      echo "needs the network" ;;
-    # Fixtures that document rejected programs. `jade check` in CI asserts they fail.
-    *_error.jde)
-      echo "intentional-error fixture" ;;
-    # Dereference a prompt, or build a grammar for one. Their recorded output
-    # came from v1's mock provider, and a prompt now runs a real model the
-    # dovata process holds, so what they print is the model's; src/infer/tests.rs
-    # checks inference against llama.cpp instead.
-    examples/classes/prompt_fields/*|examples/llvm/grammar_new/*|\
-    examples/decorators/prompt_tags/*|examples/llm/async_prompts/*|\
-    examples/llm/basic_prompt/*|examples/llm/fstring_interp/*|\
-    examples/llm/multi_prompt/*|examples/llm/single_quote_strings/*|\
-    examples/llm/stream_aot/*|examples/llm/typed_bool/*|examples/llm/typed_char/*|\
-    examples/llm/typed_int/*|examples/llm/typed_struct/*|\
-    examples/llm/typed_struct_messy/*|examples/pipe/deref_chain/*|\
-    examples/pipe/deref_in_print/*|examples/promptkit/promptkit.jde|\
-    examples/promptkit/several_models.jde)
-      echo "dereferences a prompt" ;;
-    *) echo "" ;;
-  esac
-}
+# Examples excluded from the gate, each for a reason that is not a regression,
+# shared with memcheck.sh.
+source "$(dirname "${BASH_SOURCE[0]}")/skip-list.sh"
 
 pass=0; skip=0; fail=0
 failures=()
@@ -78,23 +60,44 @@ while IFS= read -r file; do
   fi
 
   bin="$WORK/$(echo "$file" | tr '/' '_').bin"
-  if ! build_err="$("$JADE" build "$file" -o "$bin" 2>&1)"; then
+  replies=""
+  [[ -f "$stem.replies" ]] && replies="$stem.replies"
+  if ! build_err="$(JADE_SCRIPTED_MODEL="$replies" "$JADE" build "$file" -o "$bin" 2>&1)"; then
     printf '  FAIL  %-52s (build failed)\n' "$file"
     failures+=("$file: build failed: $build_err")
     fail=$((fail + 1))
     continue
   fi
 
+  # The output goes to a file rather than through $(...), which would wait for
+  # every process holding the pipe: a child the example started and left
+  # running would hang the gate. A watchdog ends an example that runs past
+  # TIMEOUT seconds; macOS has no `timeout` command, so it is done here.
+  out="$bin.out"
+  "$bin" >"$out" 2>&1 </dev/null &
+  pid=$!
+  ( sleep "$TIMEOUT"; kill -9 "$pid" 2>/dev/null ) &
+  watchdog=$!
+  wait "$pid"; got_rc=$?
+  kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null
   # Command substitution drops trailing newlines, so compare through the same
   # printf the recording used.
-  got="$("$bin" 2>&1)"; got_rc=$?
-  if [[ "$(printf '%s\n' "$got")" == "$(cat "$stem.expected")" && "$got_rc" == "$want_rc" ]]; then
+  got="$(cat "$out")"
+  if (( got_rc == 137 )); then
+    printf '  FAIL  %-52s (no exit within %ss)\n' "$file" "$TIMEOUT"
+    failures+=("$file: killed after ${TIMEOUT}s; its output so far:
+$got")
+    fail=$((fail + 1))
+  elif [[ "$(printf '%s\n' "$got")" == "$(cat "$stem.expected")" && "$got_rc" == "$want_rc" ]]; then
     printf '  ok    %s\n' "$file"
     pass=$((pass + 1))
   else
     printf '  FAIL  %-52s (output differs)\n' "$file"
-    failures+=("$file: rc=$got_rc, want $want_rc
-$(diff <(printf '%s\n' "$got") "$stem.expected")")
+    # Said here as well as at the end, so a run cut short still shows it.
+    detail="rc=$got_rc, want $want_rc
+$(diff <(printf '%s\n' "$got") "$stem.expected")"
+    printf '%s\n' "$detail" | sed 's/^/        /'
+    failures+=("$file: $detail")
     fail=$((fail + 1))
   fi
 done < <(find examples -name '*.jde' | sort)

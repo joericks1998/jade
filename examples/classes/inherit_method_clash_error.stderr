@@ -1,0 +1,1 @@
+examples/classes/inherit_method_clash_error.jde: [27:1] 'Swimmer' and 'Runner' both supply a method named 'go'; define `go` in the class itself to settle which one it runs

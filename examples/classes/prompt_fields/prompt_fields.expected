@@ -1,7 +1,7 @@
 Assistant
-<prompt>
+You are a helpful assistant
 Claude
-<prompt>
-<prompt>
+You are a helpful assistant
+You are a coding assistant
 2
-[<prompt>, <prompt>]
+["You are a helpful assistant", "You are a coding assistant"]

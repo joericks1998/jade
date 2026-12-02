@@ -1,0 +1,1 @@
+examples/functions/kinds/sink_not_last_error.jde: [12:14] type error: 'show' is a sink, which yields nothing, so it has to be the last stage

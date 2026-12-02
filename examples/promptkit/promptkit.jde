@@ -6,8 +6,9 @@
 // off. The reply is raw; `promptkit.mask` hides the end-of-turn marker (and a
 // thinking section) from what is printed, and the tap `?raw` keeps it all.
 //
-// Recorded from qwen3-0.6b, Q4_K_M, which dovata held when this ran; another
-// model writes another answer, so the golden gate skips it.
+// On qwen3-0.6b, Q4_K_M, it prints `17 × 3 = 51.`, then the raw reply with
+// its `<|im_end|>`, then `Blue.`. The golden gate runs it on the scripted
+// model, which promptkit.replies has give the same answers.
 
 use dovata::promptkit
 
