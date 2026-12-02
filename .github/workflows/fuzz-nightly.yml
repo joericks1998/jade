@@ -45,7 +45,10 @@ jobs:
       - name: Seed the corpus with the examples
         run: |
           mkdir -p compiler/fuzz/corpus/check
-          find examples -name '*.jde' -exec cp -t compiler/fuzz/corpus/check {} +
+          # Named by path: many examples share a file name, such as basic.jde.
+          find examples -name '*.jde' | while IFS= read -r f; do
+            cp "$f" "compiler/fuzz/corpus/check/$(echo "$f" | tr / _)"
+          done
 
       - name: Fuzz
         working-directory: compiler/fuzz

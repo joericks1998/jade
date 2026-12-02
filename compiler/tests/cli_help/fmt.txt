@@ -1,0 +1,16 @@
+Format Jade source files
+
+Works on a single file or all .jde files in a directory (recursively).
+
+Usage: jade fmt [OPTIONS] <PATH>
+
+Arguments:
+  <PATH>
+          File or directory to format
+
+Options:
+      --check
+          Exit 1 if any file would be changed (for CI)
+
+  -h, --help
+          Print help (see a summary with '-h')

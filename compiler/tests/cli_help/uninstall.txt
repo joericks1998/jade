@@ -1,0 +1,8 @@
+Remove jade from this machine
+
+Usage: jade uninstall [OPTIONS]
+
+Options:
+      --purge  Also remove ~/.jade: cache, config, credentials, providers
+      --yes    Do not ask before removing anything
+  -h, --help   Print help

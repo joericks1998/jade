@@ -197,7 +197,10 @@ jobs:
           LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
         run: |
           mkdir -p corpus/check
-          find ../../examples -name '*.jde' -exec cp -t corpus/check {} +
+          # Named by path: many examples share a file name, such as basic.jde.
+          find ../../examples -name '*.jde' | while IFS= read -r f; do
+            cp "$f" "corpus/check/$(echo "${f#../../}" | tr / _)"
+          done
           cargo +nightly fuzz run -s none check corpus/check -- \
             -dict=jade.dict -timeout=5 -rss_limit_mb=2048 -max_total_time=60
 

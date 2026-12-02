@@ -1,0 +1,9 @@
+Remove a dependency from jade.toml, jade.lock, and libs/
+
+Usage: jade pkg remove <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+  -h, --help  Print help

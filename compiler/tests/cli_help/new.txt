@@ -1,0 +1,10 @@
+Create a new Jade project in a new directory
+
+Usage: jade new [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Project name (also used as the directory name)
+
+Options:
+      --template <TEMPLATE>  Project template: basic (default) or llm [default: basic] [possible values: basic, llm]
+  -h, --help                 Print help

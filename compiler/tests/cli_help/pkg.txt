@@ -1,0 +1,17 @@
+Manage project dependencies (jade.toml / jade.lock / libs/)
+
+Distinct from `jade upgrade`, which updates the jade toolchain itself.
+
+Usage: jade pkg <COMMAND>
+
+Commands:
+  add      Add a dependency and install it
+  remove   Remove a dependency from jade.toml, jade.lock, and libs/
+  install  Fetch and verify everything jade.lock pins
+  update   Re-resolve dependencies against jade.toml and rewrite jade.lock
+  list     List locked dependencies and their install status
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')

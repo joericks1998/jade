@@ -18,7 +18,8 @@ From this directory, with LLVM 18 located as for any build:
 ```
 rustup toolchain install nightly
 cargo install cargo-fuzz
-mkdir -p corpus/check && cp $(find ../../examples -name '*.jde') corpus/check/
+mkdir -p corpus/check
+find ../../examples -name '*.jde' | while IFS= read -r f; do cp "$f" "corpus/check/$(echo "${f#../../}" | tr / _)"; done
 cargo +nightly fuzz run -s none check corpus/check -- -dict=jade.dict -timeout=5 -rss_limit_mb=2048
 ```
 

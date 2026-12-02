@@ -1,0 +1,10 @@
+Discover and run test files (test_*.jde or *_test.jde)
+
+Usage: jade test [OPTIONS] [PATTERN]
+
+Arguments:
+  [PATTERN]  Only run tests whose name contains this string
+
+Options:
+  -v, --verbose  Show output from each test file
+  -h, --help     Print help

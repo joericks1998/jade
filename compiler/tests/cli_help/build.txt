@@ -1,0 +1,11 @@
+Compile a Jade file to a native binary
+
+Usage: jade build [OPTIONS] [FILE]
+
+Arguments:
+  [FILE]  Source file to compile
+
+Options:
+  -o, --output <PATH>  Output binary path (default: input filename without extension)
+  -e, --emit <FORMAT>  Print LLVM IR (`ir`), the typed middle layer (`mir`), this machine's assembly (`asm`), or the GPU kernels a program that runs a model carries (`kernels`: PTX on NVIDIA) instead of compiling a binary
+  -h, --help           Print help

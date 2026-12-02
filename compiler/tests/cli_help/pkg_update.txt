@@ -1,0 +1,9 @@
+Re-resolve dependencies against jade.toml and rewrite jade.lock
+
+Usage: jade pkg update [NAME]
+
+Arguments:
+  [NAME]  Only this dependency (default: all)
+
+Options:
+  -h, --help  Print help

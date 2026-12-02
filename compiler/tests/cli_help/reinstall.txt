@@ -1,0 +1,15 @@
+Reinstall jade, even if it is already the latest version
+
+Use when an installation is damaged rather than out of date — `upgrade` stops when it is already current, which is exactly no help then.
+
+Usage: jade reinstall [OPTIONS]
+
+Options:
+      --clean
+          Also remove ~/.jade first: cache, config, credentials, providers
+
+      --yes
+          Do not ask before removing anything
+
+  -h, --help
+          Print help (see a summary with '-h')

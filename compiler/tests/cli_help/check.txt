@@ -1,0 +1,9 @@
+Type-check a source file without executing it
+
+Usage: jade check <FILE>
+
+Arguments:
+  <FILE>  Source file to check
+
+Options:
+  -h, --help  Print help

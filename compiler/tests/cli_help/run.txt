@@ -1,0 +1,16 @@
+Run a Jade file, project entry point, or named script
+
+With no argument, runs the project entry file (main.jde by default). If TARGET ends in .jde, runs that file. Otherwise, runs the named script from jade.toml [scripts].
+
+Usage: jade run [TARGET] [-- <ARGS>...]
+
+Arguments:
+  [TARGET]
+          File to run, script name, or omit to run the project entry point
+
+  [ARGS]...
+          Arguments passed to the program
+
+Options:
+  -h, --help
+          Print help (see a summary with '-h')
