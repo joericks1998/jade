@@ -109,7 +109,7 @@ jobs:
           set -uo pipefail
           status=0
           while IFS= read -r file; do
-            output=$(./target/debug/jade check "$file" 2>&1); rc=$?
+            rc=0; output=$(./target/debug/jade check "$file" 2>&1) || rc=$?
             if (( rc == 101 )) || [[ "$output" == *"panicked at"* ]]; then
               echo "::error file=$file::jade check panicked (exit $rc): $output"
               status=1
@@ -237,7 +237,7 @@ jobs:
           set -uo pipefail
           status=0
           while IFS= read -r file; do
-            output=$(./target/debug/jade check "$file" 2>&1); rc=$?
+            rc=0; output=$(./target/debug/jade check "$file" 2>&1) || rc=$?
             if (( rc == 101 )) || [[ "$output" == *"panicked at"* ]]; then
               echo "::error file=$file::jade check panicked (exit $rc): $output"
               status=1
