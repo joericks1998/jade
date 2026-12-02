@@ -742,7 +742,13 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
                 f.call(cx.print_fn(), &[arg(0), arg(1)]);
                 (self.nil(), Ty::Nil)
             }
-            Op::ChanSend(t) => (f.callv(cx.chan_send_fn(t), &[arg(0), arg(1)]), Ty::Bool),
+            // The channel keeps the value, so it takes a reference of its own
+            // to one the producer still holds, as `push` does: `yield w` of a
+            // loop variable.
+            Op::ChanSend(t) => {
+                let v = self.consume(&args[1]);
+                (f.callv(cx.chan_send_fn(t), &[arg(0), v]), Ty::Bool)
+            }
             Op::ChanNext => (f.callv(cx.chan_next_fn(), &[arg(0)]), Ty::Bool),
             Op::ChanTake(t) => (f.callv(cx.chan_take_fn(t), &[arg(0)]), t.clone()),
             Op::ChanRunning => (f.callv(cx.chan_running_fn(), &[arg(0)]), Ty::Bool),
