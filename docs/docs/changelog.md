@@ -8,7 +8,7 @@ sidebar_label: Changelog
 
 *A regression suite for the compiler.* Rejected-program fixtures are held to their diagnostics, prompt examples run in CI on a scripted model, every golden example runs under AddressSanitizer, `jade check` and the command line are fuzzed, the compiler is tested on macOS, and each pull request is timed against its merge base. The bugs these found are fixed.
 
-- *`??p` is a parse error.* It sent the model's reply back to it as a new prompt, which two marks do not say; `let r = ?p` then `?r` does. A `?` inside an operand, as `?(?a + " and " + ?b)`, stands, and no longer grows the rewritten program twofold per level.
+- *A `?` inside another `?`'s prompt is a parse error,* as in `??p` or `?(?a + " and " + ?b)`. Each `?` heads its own pipe over a reply; nesting one would wait for whole replies and send them back as a new prompt. Combine replies in a pipe fn, or name the reply first, `let r = ?p`, and build the prompt from `r`. The check cache's format is 22, since a cached tree skips the parser.
 - *A plain function may return a pipe's output,* and `?` reads its call, or a name bound to it, as it reads a pipe function's. Its setup is done before it returns.
 - *`sh.signals` routes its signals before it returns.* As an `async pipe fn` it routed them when its task first ran, so a signal sent straight after could end the program.
 - *A file that imports itself,* directly or round a cycle, is the circular-import error rather than a compiler crash.

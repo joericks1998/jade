@@ -58,6 +58,55 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     parser.parse_program()
 }
 
+/// Purpose: This function finds the first dereference in a list of expressions.
+fn first_in<'a>(xs: impl Iterator<Item = &'a Expr>) -> Option<Span> {
+    xs.map(first_deref).find(Option::is_some).flatten()
+}
+
+/// Purpose: This function finds a dereference anywhere in an expression, for
+/// refusing one inside another's operand.
+///
+/// Outputs: the first dereference's span, or `None` when there is none.
+fn first_deref(e: &Expr) -> Option<Span> {
+    match &e.kind {
+        ExprKind::PromptDeref { .. } => Some(e.span),
+        ExprKind::Is { value: x, .. }
+        | ExprKind::UnaryOp { operand: x, .. }
+        | ExprKind::FieldAccess { object: x, .. }
+        | ExprKind::Await { expr: x }
+        | ExprKind::PromptLiteral { body: x } => first_deref(x),
+        ExprKind::Call { callee, args, kwargs } => first_deref(callee)
+            .or_else(|| first_in(args.iter()))
+            .or_else(|| first_in(kwargs.iter().map(|(_, v)| v))),
+        ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
+            first_deref(left).or_else(|| first_deref(right))
+        }
+        ExprKind::RawPipe { value, stage } => first_deref(value).or_else(|| first_deref(stage)),
+        ExprKind::StructLiteral { base, fields, .. } => base
+            .as_deref()
+            .and_then(first_deref)
+            .or_else(|| first_in(fields.iter().map(|(_, v, _)| v))),
+        ExprKind::Array { elements } => first_in(elements.iter()),
+        ExprKind::FStr { parts } => first_in(parts.iter().filter_map(|p| match p {
+            FStrPart::Expr(x) => Some(x),
+            _ => None,
+        })),
+        ExprKind::Dict { entries } => first_in(entries.iter().flat_map(|(k, v)| [k, v])),
+        ExprKind::Pipe { source, stages } => {
+            first_deref(source).or_else(|| {
+                first_in(stages.iter().flat_map(|st| {
+                    std::iter::once(&st.callee).chain(st.kwargs.iter().map(|(_, v)| v))
+                }))
+            })
+        }
+        ExprKind::Integer(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Identifier(_) => None,
+    }
+}
+
 /// Purpose: This function passes a class field's default through the field's
 /// built-in type decorators, so `@float let rate = 1` in a class body holds
 /// `float(1)`, the same call the line means outside a class.
@@ -2151,11 +2200,14 @@ impl Parser {
                         span: *fspan,
                     });
                 }
-                // `??p` would send the reply back as a new prompt, which nobody
-                // means by writing two marks; naming the reply says it. A `?`
-                // inside an operand, as `?(?a + ?b)`, is not this and stands.
-                if matches!(expr.kind, ExprKind::PromptDeref { .. }) {
-                    return Err(JadeError::DoubleDeref { span });
+                // A `?` heads a pipe: it starts a reply and hands its pieces
+                // on as they come. One inside another's operand, `??p` or
+                // `?(?a + " and " + ?b)`, would wait for whole replies and send
+                // them back as a new prompt, which is no pipe. Combining
+                // replies is a pipe fn's job; a reply named first, `let r = ?p`,
+                // is text and may go into a prompt.
+                if let Some(inner) = first_deref(&expr) {
+                    return Err(JadeError::DoubleDeref { span: inner });
                 }
                 // A trailing `|> …` is left for `parse_pipe`, so `?p |> f`
                 // is a pipe over the reply like any other.

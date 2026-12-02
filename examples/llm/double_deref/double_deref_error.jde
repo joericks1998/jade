@@ -1,5 +1,8 @@
-// `??p` would send the model's reply back to it as a new prompt. Two marks do
-// not say that, so it is refused; `let r = ?p` then `?r` does.
+// A `?` heads a pipe over a reply as the model writes it. One inside another
+// `?`'s prompt, `??p` or `?(?a + " and " + ?b)`, would wait for whole replies
+// and send them back as a new prompt, so it is refused. Combine replies in a
+// pipe fn, or name a reply first, `let r = ?p`, and build the prompt from `r`.
 
-prompt p = "Name a color."
-print(??p)
+prompt a = "Name a color."
+prompt b = "Name a fruit."
+print(?(?a + " and " + ?b))

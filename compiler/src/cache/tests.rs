@@ -284,6 +284,8 @@ fn cache_format_version_is_stable() {
     // this one cannot run, and would do it without complaining.
     // 18 in 2.0.4: `Expr::PromptDeref` lost a field and the typed tree's `Pipe` is
     // new, so a cached tree from 17 would not read back as what it was.
-    assert_eq!(CACHE_FORMAT_VERSION, 21);
+    // 22 in 2.0.24: the parser refuses a `?` inside another's operand, and a
+    // cache hit skips the parser.
+    assert_eq!(CACHE_FORMAT_VERSION, 22);
     assert!(!JADE_VERSION.is_empty());
 }

@@ -54,7 +54,10 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///     `elif` or `while` condition must be in parentheses. A v20 tree holds
 ///     bare conditions parsed, and a hit skips the parser, so it would let a
 ///     file the parser now refuses through.
-pub const CACHE_FORMAT_VERSION: u32 = 21;
+/// v22: no shape changed, but what the parser accepts did (2.0.24): a `?`
+///     inside another `?`'s operand, `??p` or `?(?a + ?b)`, is refused. A
+///     v21 tree holds such a dereference parsed, and a hit skips the parser.
+pub const CACHE_FORMAT_VERSION: u32 = 22;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 

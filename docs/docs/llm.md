@@ -384,7 +384,7 @@ print(await b)
 Both prompts are in flight before the program reaches the first `await`.
 
 :::warning
-Do not write `??p` either. It would send the model's reply back to it as a new prompt, and it is a parse error; name the reply, `let r = ?p`, and write `?r` if that is what you mean. A `?` inside the operand, as in `?(?a + " and " + ?b)`, is fine: that prompt is built from two replies.
+Do not put a `?` inside another `?`'s prompt, as in `??p` or `?(?a + " and " + ?b)`. Each `?` heads its own pipe over a reply as the model writes it, and one inside another's operand would wait for whole replies and send them back as a new prompt; it is a parse error. To combine replies, write a pipe fn that takes them. To build a prompt from a reply, name the reply first: `let r = ?p`, then `?(prompt "Summarize: " + r)`.
 
 Do not write `await ?p`. A dereference already waits for the model on its own. In a plain `fn` it blocks the thread, and in an `async fn` it suspends only that task. Either way `?p` produces the reply, not a future. `await ?p` is a compile error reading `type mismatch: expected future, got str`. `await` is for the value an `async fn` call returns.
 :::
