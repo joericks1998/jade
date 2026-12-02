@@ -47,7 +47,8 @@ skip_reason() {
     examples/llm/stream_aot/*|examples/llm/typed_bool/*|examples/llm/typed_char/*|\
     examples/llm/typed_int/*|examples/llm/typed_struct/*|\
     examples/llm/typed_struct_messy/*|examples/pipe/deref_chain/*|\
-    examples/pipe/deref_in_print/*)
+    examples/pipe/deref_in_print/*|examples/promptkit/promptkit.jde|\
+    examples/promptkit/several_models.jde)
       echo "dereferences a prompt" ;;
     *) echo "" ;;
   esac

@@ -1,0 +1,27 @@
+// Two models in one program. Each model promptkit.model names runs on a
+// runtime of its own (its KV cache, tokenizer and chat format) in one GPU
+// context, and dovata::kv takes `model =` to say which cache it means.
+//
+// Recorded with dovata holding qwen3-0.6b (Q4_K_M) and smollm2-360m (q8_0);
+// the golden gate skips it, since what it prints is the models'.
+
+use dovata::promptkit
+use dovata::kv
+
+let qwen = promptkit.model("qwen3-0.6b")
+let smol = promptkit.model("smollm2-360m")
+
+@promptkit.system_prompt(model = qwen)
+prompt rules = "Be brief."
+
+@promptkit.user(model = qwen)
+prompt q = "What is the capital of France? One word."
+
+// SmolLM2's template adds its own system turn when a prompt has none, and
+// promptkit does too.
+@promptkit.user(model = smol)
+prompt s = "What is the capital of France? One word."
+
+?(rules + q) |> promptkit.mask |> print
+?s |> promptkit.mask |> print
+print(f"qwen holds {kv.held(model = qwen)} tokens, smollm2 {kv.held(model = smol)}")

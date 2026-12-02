@@ -54,7 +54,9 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             return self.method(m, r, &rt, argv, et, span, addr_of(e));
         }
-        if let Some((pkg, f)) = name.split_once('.') {
+        // A model's name may hold a dot, `__infer@qwen3-0.6b.data`; a
+        // function's never does.
+        if let Some((pkg, f)) = name.rsplit_once('.') {
             return self.package_fn(pkg, f, args, et, span);
         }
         if name == "as" {
@@ -297,12 +299,15 @@ impl<'a, 'l> Fx<'a, 'l> {
                 Ok((self.assign_temp(Ty::Int, Rvalue::Op(Op::SetMaxTasks, vec![v])), Ty::Int))
             }
             "max_tokens" => Ok((
-                self.assign_temp(Ty::Int, Rvalue::Op(Op::Infer(InferFn::MaxTokens), Vec::new())),
+                self.assign_temp(
+                    Ty::Int,
+                    Rvalue::Op(Op::Infer(InferFn::MaxTokens, None), Vec::new()),
+                ),
                 Ty::Int,
             )),
             "set_max_tokens" => {
                 let (v, _) = one(argv, span)?;
-                let op = Op::Infer(InferFn::SetMaxTokens);
+                let op = Op::Infer(InferFn::SetMaxTokens, None);
                 Ok((self.assign_temp(Ty::Int, Rvalue::Op(op, vec![v])), Ty::Int))
             }
             other => {
@@ -364,7 +369,10 @@ impl<'a, 'l> Fx<'a, 'l> {
     fn is_package(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Identifier(n) => {
-                self.lookup(n).is_none() && (self.l.packages.contains(n) || n == "Grammar")
+                self.lookup(n).is_none()
+                    && (self.l.packages.contains(n)
+                        || n == "Grammar"
+                        || crate::typechecker::infer::check::is_model_infer(n))
             }
             _ => false,
         }

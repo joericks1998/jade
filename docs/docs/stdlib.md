@@ -26,6 +26,7 @@ Every import names a module, using `::` notation or a bare name. There are no qu
 | `use std::string` | `string` | String utilities |
 | `use std::array` | `array` | Higher-order array functions |
 | `use std::dict` | `dict` | Dict utilities |
+| `use std::io` | `io` | Where `print` writes: `File`, `io.stdout`, `io.stderr` |
 | `use std::fs` | `fs` | File system I/O |
 | `use std::time` | `time` | Clocks, sleep, and calendar conversion |
 | `use std::http` | `http` | HTTP client |
@@ -36,6 +37,63 @@ Every import names a module, using `::` notation or a bare name. There are no qu
 | `use std::random` | `random` | Random number generation |
 
 JSON needs no package. `toDict(text)` reads JSON text into a dict, and `toString(d)` writes a dict as JSON; see [Types](types#reading-and-writing-json). Until 2.0.7 this was `std::json`, and a program that still writes `use std::json` is refused with a message naming the two functions.
+
+---
+
+## `print`
+
+`print` needs no package. All output goes through it, to standard output, standard error or a file.
+
+```jade
+print(x, end = "\n", to = io.stdout, flush = false)
+```
+
+| Argument | Default | |
+|----------|---------|---|
+| `x` | | The one value to print. Any type |
+| `end` | `"\n"` | What follows the value. For a stream piped into `print`, what follows the last piece |
+| `to` | `io.stdout` | `io.stdout`, `io.stderr`, or a `File` from `fs.open` |
+| `flush` | `false` | Accepted, as C's `fflush` is. `print` already writes each call at once |
+
+`end`, `to` and `flush` are keyword arguments. `print` takes one value: `print(a, b)` is refused, and the message names `end = ...`.
+
+```jade
+use std::io
+use std::fs
+
+print("a", end = "")             // no newline
+print("b", end = ".\n")          // the line reads ab.
+print("failed", to = io.stderr)
+
+let log = fs.open("run.log", append = true)
+print("started", to = log)
+log.close()
+```
+
+Each call writes its text and its ending with one `write`, so nothing waits in a buffer and a partial line appears at once.
+
+As the last stage of a pipe, `print` is a sink: it writes each piece as it arrives, with nothing between pieces, then `end` once. `?p |> print` shows a reply as the model writes it, and `?p |> print(to = log)` writes it to a file.
+
+:::note
+`write` was removed in 2.0.23. `write(x)` is `print(x, end = "")`, and `?p |> write` is `?p |> print`. A program that still calls `write` is refused with that fix.
+:::
+
+---
+
+## `std/io`
+
+```jade
+use std::io
+```
+
+| Name | Description |
+|------|-------------|
+| `io.File` | Where `print` writes: a descriptor, and the path a message shows it by. `fs.open` gives one |
+| `io.stdout` | The program's standard output, where `print` writes by default |
+| `io.stderr` | The program's standard error |
+| `f.close()` | Close a `File`. Standard output and error stay open |
+
+A `File` can also be a [tap](operators.md#taps--x): `?p |> ?log |> print` writes each piece of the reply to `log` and prints it.
 
 ---
 
@@ -252,8 +310,7 @@ use std::fs
 | `fs.append_bytes(path, b)` | `nil` | Append raw octets |
 | `fs.read_stdin_bytes()` | `bytes` | All of stdin as raw octets. Tainted. |
 | `fs.write_stdout_bytes(b)` | `nil` | Raw octets to stdout, flushed |
-| `fs.write(path, content)` | `nil` | Write string to file, creating or overwriting |
-| `fs.append(path, content)` | `nil` | Append string to file (creates if absent) |
+| `fs.open(path, append = false)` | `io.File` | Open a file for `print(x, to = f)`: made when absent, and emptied first unless `append` is true. A tainted path is refused |
 | `fs.exists(path)` | `bool` | True if path exists (file or directory) |
 | `fs.delete(path)` | `nil` | Delete a file |
 | `fs.list_dir(path)` | `array` | List entries in a directory (names only, not full paths) |
@@ -270,7 +327,9 @@ use std::fs
 ```jade
 use std::fs
 
-fs.write("hello.txt", "Hello, world!\n")
+let f = fs.open("hello.txt")
+print("Hello, world!", to = f)
+f.close()
 let content = fs.read("hello.txt")
 print(content)                       // Hello, world!
 
@@ -283,12 +342,18 @@ for entry in entries {
 }
 
 fs.mkdir("output/logs")
-fs.append("output/logs/run.log", "started\n")
+let log = fs.open("output/logs/run.log", append = true)
+print("started", to = log)
+log.close()
 fs.delete("hello.txt")
 ```
 
 :::note
 `fs.read` raises an `IoError` if the file does not exist. Call `fs.exists` first when the file might be missing.
+:::
+
+:::note
+`fs.write` and `fs.append` were removed in 2.0.23. Text goes to a file through `print`: `fs.write(p, s)` is `print(s, to = fs.open(p), end = "")`, and `fs.append(p, s)` is `print(s, to = fs.open(p, append = true), end = "")`. Each removed name is refused with that fix. `fs.write_bytes` and `fs.append_bytes` stay, for bytes.
 :::
 
 ---
@@ -497,13 +562,15 @@ A one-shot request, such as `get` or `post`, times out after 30 seconds and send
 use std::sh
 ```
 
-All three functions run commands through `sh -c`, so shell features such as pipes, redirection, and globbing work.
+Every function runs its command through `sh -c`, so shell features such as pipes, redirection, and globbing work.
 
 | Function | Returns | Description |
 |----------|---------|-------------|
 | `sh.exec(cmd)` | `str` | Run command, return stdout (trailing newline stripped). Raises if exit code is non-zero. |
 | `sh.run(cmd)` | `int` | Run command with inherited stdio. Returns exit code. Never raises. |
 | `sh.output(cmd)` | `dict` | Capture all output. Returns `{stdout: str, stderr: str, code: int}`. Never raises. |
+| `sh.spawn(cmd)` | handle | Start a command and give a handle to its standard output, a line at a time, as it writes it. See below |
+| `sh.signals(names)` | handle | Route the named signals to a handle instead of their default action. See below |
 
 ```jade
 use std::sh
@@ -528,6 +595,63 @@ print(result["stderr"])  // ls: cannot access...
 `sh.exec` raises an `IoError` if the command exits with a non-zero code. Use `sh.run` or `sh.output` when you expect a failure, or when you need to read the exit code.
 :::
 
+### Processes: `sh.spawn`
+
+`sh.spawn(cmd)` starts a child process and gives a [handle](operators.md#handles-async-pipe-fn), as an `async pipe fn` does. `?proc` gives its standard output a line at a time, without the newline, as the command writes it. Its standard error is the program's.
+
+```jade
+use std::sh
+
+pipe fn numbered(src) {
+    let n = 0
+    for line in src {
+        n = n + 1
+        print(f"{n}: {line}")
+    }
+}
+
+let proc = sh.spawn("echo alpha; echo beta; printf gamma")
+?proc |> numbered        // 1: alpha, 2: beta, 3: gamma
+
+let bad = sh.spawn("echo partial; exit 3")
+try {
+    ?bad |> numbered     // 1: partial
+} catch ProcessFailed e {
+    print(f"exit code {e.code}")   // exit code 3
+}
+
+// A command that never ends, stopped after two lines.
+pipe fn take(src, n = 1) {
+    let k = 0
+    for x in src {
+        yield x
+        k = k + 1
+        if (k == n) { break }
+    }
+}
+let ticks = sh.spawn("while true; do echo tick; sleep 0.01; done")
+?ticks |> take(n = 2) |> numbered
+ticks.stop()
+```
+
+- A child that exits with a code other than 0 raises `ProcessFailed` at the consumer's `?`, after its last line. `ProcessFailed` has `message` and `code`; a code of -1 means a signal ended the child.
+- `proc.stop()` sends SIGTERM, then SIGKILL a second later. Every child still running when the program exits is stopped the same way, and on Linux a child also gets SIGTERM if the program ends first.
+- Every child is reaped when it exits.
+- The lines are tainted, as every command's output is, and a tainted command is refused.
+
+### Signals: `sh.signals`
+
+`sh.signals(names)` takes an array of signal names, with or without `SIG`, and gives a handle whose pieces are the names of signals as they arrive. While the handle exists, those signals no longer end the program; `stop()` gives them their default action back. It works on Linux and macOS.
+
+```jade
+// with `take` from above
+let sigs = sh.signals(["INT", "TERM"])
+?sigs |> take(n = 1) |> print    // INT, when Ctrl-C is pressed
+sigs.stop()
+```
+
+The names it knows are `HUP`, `INT`, `QUIT`, `USR1`, `USR2`, `TERM`, `WINCH`, `ALRM`, `PIPE` and `CHLD`. Another name raises.
+
 ### Untrusted strings cannot become commands
 
 Jade tracks where a string came from. Anything read from outside the program is *tainted*, which covers a model reply, an HTTP body, a file, and stdin. The taint spreads through concatenation, f-strings, indexing, `.encode()`, and `.decode()`.
@@ -549,7 +673,7 @@ Either catch the error, or build the command from string literals and interpolat
 
 The output of a shell command is itself tainted, so you cannot clean a value by running it through `sh` and feeding the result back in.
 
-All three functions check, because all three reach the same `sh -c`. Until v1.3.3, `sh.output` did not check. That never limited what an untrusted command could do. It only meant the command had to be written as `sh.output(x).stdout`.
+Every function checks, because every one reaches the same `sh -c`. Until v1.3.3, `sh.output` did not check. That never limited what an untrusted command could do. It only meant the command had to be written as `sh.output(x).stdout`.
 
 ---
 

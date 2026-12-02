@@ -922,9 +922,9 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
             Op::BytesZeros => (f.callv(cx.bytes_zeros_fn(), &[arg(0)]), Ty::Bytes),
             Op::BytesFromInts => (f.callv(cx.bytes_from_ints_fn(), &[arg(0)]), Ty::Bytes),
             Op::BytesConcat => (f.callv(cx.bytes_concat_fn(), &[arg(0), arg(1)]), Ty::Bytes),
-            Op::Infer(m) => {
+            Op::Infer(m, model) => {
                 let vals: Vec<BasicValueEnum> = (0..args.len()).map(arg).collect();
-                cx.infer_op(f, *m, &vals)
+                cx.infer_op_on(f, *m, model.as_deref(), &vals)
             }
             Op::ToDict(t) => (f.callv(cx.todict_fn(t), &[arg(0)]), t.clone()),
             Op::Native(c) => {

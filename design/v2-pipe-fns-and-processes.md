@@ -233,6 +233,28 @@ prompt ask = "Explain PCIe lanes."
 - A literal system prompt decorated with `system_prompt` is pinned in that model's KV
   cache, as a literal prompt start is today.
 
+### As built
+
+- `dovata::promptkit` is Jade (`compiler/src/dovata/promptkit.jde`): `model`, `decorator
+  fn system_prompt`, `decorator fn user`, `turn`, `pipe fn mask`. The turn format's
+  strings reach it through `__infer.data(3)` to `data(16)`, which the backend writes from
+  the plan (`InferPlan.turns`).
+- The checker types the builders (`check.rs`, `promptkit_call`): `promptkit.model("x")`
+  is `Ty::Model("x")`; `user`, `system_prompt` and `turn` give `Ty::Prompt(Some(Kit {
+  model, think }))`. `think =` must be a literal. `+` joins prompts for one model
+  (thinking on if either side has it) and text into a prompt; two models, or a promptkit
+  prompt and an undecorated one, is an error.
+- The rewrite passes `__infer.kit(p)`, which MIR writes from `p`'s type (0 plain, 1
+  thinking off, 2 on), to the prelude, whose `open_prompt` adds the BOS, the template's
+  default system turn when the prompt has none, and the opening; a promptkit reply ends
+  with the end-of-turn text when the model stopped on its own.
+- `@pkg.name` is accepted as a decorator name, as `@pkg::name` was.
+- Every model a program names must be held by dovata with a turn format; the build
+  says which is not.
+- Checked on Qwen3 0.6B: `?(rules + ask) |> ?raw |> promptkit.mask |> print` prints the
+  answer and `raw` ends with `<|im_end|>`; with `think = true`, `raw` holds the
+  `<think>` section and `mask(think = true)` shows it.
+
 ## Several models in one program
 
 - Every model a program names with `promptkit.model` gets its own runtime: its plan, KV
@@ -243,6 +265,33 @@ prompt ask = "Explain PCIe lanes."
 - `dovata::kv` and `dovata::experts` take `model = m`; with one model they work as now.
 - Each model's memory is what dovata already holds for it; one program holding two adds
   one GPU context, not two.
+
+### Several models, as built
+
+- *Routing.* After the first check, `rewrite::route` reads each dereference's prompt
+  type: a promptkit prompt's call into the prelude goes to the prelude's copy for its
+  model, namespaced `PRELUDE_ID - 1 - i`, whose `__infer.f` calls become
+  `__infer@<model>.f`; `promptkit.mask` in that pipe gets `model =` the same model. The
+  program's own copy is dropped when no dereference is left for it, and the program is
+  checked again. A dereference that sees prompts for two models (a function's
+  parameter) is a build error. Each copy pins its own model's shared start.
+- *MIR.* `Op::Infer(f, model)`: `None` the program's own model, `Some(name)` a named
+  one, `Some("*")` the slides a handler asks for, which are shared. `dovata::kv`,
+  `dovata::experts` and promptkit's builders pass their `model` argument last to
+  `__infer.kv`/`__infer.data`; MIR routes by its type, `Ty::Model(name)`.
+- *Build.* `model_plans` reads the program's own plan when something runs on it, and
+  each named model's (`from_dovata(Some(name))`).
+- *Codegen.* `Cx.model` says which model's code is being written; `Cx::scoped` appends
+  `.m<i>` to every `jade.infer.*` and `jade.cu.*` name for model `i > 0` (the reply
+  length and slides stay shared), so each model gets its own globals, lock, kernels
+  module and CUDA graph. `cuDevicePrimaryCtxRetain` gives every model the same primary
+  context, so they share one GPU context. `jade.infer.init` runs once per model.
+- Checked with qwen3-0.6b and smollm2-360m in one program: each answers in its own
+  chat format with its own KV cache; an undecorated prompt goes to the jade.toml
+  model beside a promptkit one.
+- Known gaps: slides are shared across models but each model's runtime has its own
+  lock, so two tasks sliding two models' caches at once could interleave; `kv.handle`
+  handlers serve every model.
 
 ## What stops working
 

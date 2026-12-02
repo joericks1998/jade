@@ -227,10 +227,10 @@ Bytes carry a trust marker the same way strings do. So `sh.exec` refuses `fs.rea
 
 ## Stream
 
-A function whose body contains a `yield` returns a *stream* rather than a single value. Called, the body runs all the way through, filling a buffer, and the caller receives that buffer. Piped, `doubles(4) |> print`, each value goes to the stage at the moment it is yielded instead; see [Operators](operators#pipe).
+A `pipe fn`, the only kind of function that may `yield`, returns a *stream* rather than a single value. Called, the body runs all the way through, filling a buffer, and the caller receives that buffer. Piped, `doubles(4) |> print`, each value goes to the stage at the moment it is yielded instead; see [Operators](operators#pipe).
 
 ```jade
-fn doubles(n) {
+pipe fn doubles(n = 0) {
     let i = 0
     while (i < n) {
         yield i * 2
@@ -247,7 +247,7 @@ for x in s { print(x) }   // the same values again
 
 A stream is a buffer, not a one-shot channel. It keeps everything it produced, so reading it twice gives the same values twice. There is no "already consumed" state to keep track of. `len` and indexing work for the same reason.
 
-A prompt's reply arrives in pieces too. `?p` waits for the whole reply and gives a `str`, while `?p |> write` shows each piece as the model writes it, and `?p |> f` gives back a stream of what `f` returned.
+A prompt's reply arrives in pieces too. `?p` waits for the whole reply and gives a `str`, while `?p |> print` shows each piece as the model writes it, and `?p |> f` gives back a stream of what `f` yielded.
 
 A bare `return` stops a generator early. Writing `return x` is a compile error, because a function that yields already produces a stream. Returning a value as well would ask it to be two things at once.
 
@@ -262,11 +262,11 @@ prompt p = "Name one prime number under 10."
 print(?p)
 ```
 
-`?p` on its own gives the whole reply as a `str`. A converter around it limits what the model may generate and converts the result, so `toInt(?p)` gives you an `int`. A pipe after it, `?p |> write`, runs once per piece of the reply as the model writes it. See [Prompts and Inference](llm) for the whole story, and [Operators](operators#pipe) for how pipes work.
+`?p` on its own gives the whole reply as a `str`. A converter around it limits what the model may generate and converts the result, so `toInt(?p)` gives you an `int`. A pipe after it, `?p |> print`, runs once per piece of the reply as the model writes it. See [Prompts and Inference](llm) for the whole story, and [Operators](operators#pipe) for how pipes work.
 
 ## Nil
 
-`nil` is Jade's single "absence of value" type. Three things evaluate to it: a function that reaches the end of its body without returning, a bare `return`, and most built-ins that mutate something, such as `arr.push(x)` and `fs.write(...)`.
+`nil` is Jade's single "absence of value" type. Three things evaluate to it: a function that reaches the end of its body without returning, a bare `return`, and most built-ins that mutate something, such as `arr.push(x)` and `fs.delete(...)`.
 
 ### Three spellings
 

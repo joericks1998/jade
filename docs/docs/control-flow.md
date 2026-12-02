@@ -297,7 +297,7 @@ for <var> in <sequence> {
 | `array` | each element |
 | `str` | each character, as a `char` |
 | `bytes` | each byte, as an `int` |
-| stream (from a `yield` function) | each yielded value |
+| stream (from a `pipe fn`) | each yielded value |
 
 Anything else is a compile error, such as `cannot iterate over dict`.
 
@@ -364,10 +364,10 @@ Each `c` is a `char`, not a one-character string.
 
 ### Walking a stream
 
-A function containing `yield` returns a stream, and `for` reads it like any other sequence. See [Functions](functions) for how streams are made.
+A `pipe fn`, the only kind of function that may `yield`, returns a stream, and `for` reads it like any other sequence. See [Functions](functions) for how streams are made.
 
 ```jade
-fn doubles(n) {
+pipe fn doubles(n = 0) {
     let i = 0
     while (i < n) {
         yield i * 2

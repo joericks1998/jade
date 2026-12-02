@@ -12,7 +12,7 @@
 //! functions are ordinary functions of the program. What it asks of `__sys`
 //! does, as `Op::Sys`.
 
-use super::{Fx, internal, not_yet};
+use super::{Fx, addr, internal, not_yet};
 use crate::frontend::ast::Expr;
 use crate::frontend::error::{JadeError, Span};
 use crate::mir::*;
@@ -38,6 +38,11 @@ impl<'a, 'l> Fx<'a, 'l> {
         et: &Ty,
         span: Span,
     ) -> Result<(Operand, Ty)> {
+        // `__infer@m`: the prelude's copy for model `m`.
+        let (pkg, model) = match pkg.strip_prefix("__infer@") {
+            Some(m) => ("__infer", Some(m.to_string())),
+            None => (pkg, None),
+        };
         match (pkg, f) {
             ("array", "sort" | "reverse") => {
                 let first =
@@ -65,6 +70,11 @@ impl<'a, 'l> Fx<'a, 'l> {
                 }
                 self.package_op(Op::Sys(h), ops, h.result())
             }
+            ("__infer", "kit") => {
+                let p = args.first().ok_or_else(|| internal("__infer.kit with no prompt", span))?;
+                let kit = self.l.kits.get(&(self.key.clone(), addr(p))).copied().unwrap_or(0);
+                Ok((Operand::Const(Const::Int(kit)), Ty::Int))
+            }
             ("__infer", _) => {
                 let (m, t) = match f {
                     "data" => (InferFn::Data, Ty::Str),
@@ -85,8 +95,29 @@ impl<'a, 'l> Fx<'a, 'l> {
                         ));
                     }
                 };
+                // `dovata::kv` and `dovata::experts` pass the model they were
+                // given, `model = m`, as a last argument; its type names it.
+                let mut model = model;
+                let mut args = args;
+                let arity = match m {
+                    InferFn::Kv => 3,
+                    InferFn::Data => 1,
+                    _ => usize::MAX,
+                };
+                if arity != usize::MAX && args.len() == arity + 1 {
+                    let last = &args[arity];
+                    if let Some(name) = self.l.model_args.get(&(self.key.clone(), addr(last))) {
+                        model = Some(name.clone());
+                    }
+                    // The slides a handler asks for are the program's, kept
+                    // apart from any model: `"*"` runs on whichever it has.
+                    if matches!(&last.kind, crate::frontend::ast::ExprKind::Str(s) if s == "*") {
+                        model = Some("*".to_string());
+                    }
+                    args = &args[..arity];
+                }
                 let ops = self.operands(args)?;
-                self.package_op(Op::Infer(m), ops, t)
+                self.package_op(Op::Infer(m, model), ops, t)
             }
             ("bytes", "zeros" | "from_ints" | "concat") => {
                 let mut ops = Vec::new();

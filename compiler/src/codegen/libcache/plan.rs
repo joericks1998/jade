@@ -399,7 +399,7 @@ fn op_ok(op: &Op) -> bool {
         | Op::Cancelled
         | Op::MaxTasks
         | Op::SetMaxTasks
-        | Op::Infer(_)
+        | Op::Infer(..)
         | Op::Native(_) => false,
     }
 }

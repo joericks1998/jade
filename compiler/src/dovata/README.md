@@ -8,6 +8,7 @@ Each `.jde` file here is a package of the dovata library, which a program import
 |---|---|---|
 | `kv.jde` | `dovata::kv`, and its `Signal` class | `kv`: the tokens the cache holds, its capacity, emptying it, and the slides a handler asked for |
 | `experts.jde` | `dovata::experts` | `kv` ops 10 to 13: a mixture of experts' pick counts, which each layer's first `mul_mat_id` adds up in VRAM on NVIDIA (`infer::plan::InferPlan::expert_picks`) |
+| `promptkit.jde` | `dovata::promptkit` | `data` 3 to 16: the model's turn format, which the backend writes from the plan (`infer::plan::InferPlan::turns`); and `kit`, which MIR writes from a prompt's type (0 plain, 1 thinking off, 2 on) for the prelude's `open_prompt`. The checker types its calls (`typechecker/infer/check.rs`, `promptkit_call`) |
 
 ## How `dovata::kv` works
 

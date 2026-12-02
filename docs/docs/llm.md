@@ -4,7 +4,7 @@ title: LLM Integration
 sidebar_label: LLM Integration
 ---
 
-Jade treats LLM access as part of the language. A `prompt` declaration names a prompt string. The `?` operator sends that string to the model and returns the response. A converter around the dereference, such as `toInt(?p)`, says what shape the response must take, either a Jade type or a grammar you write yourself, and Jade constrains the model to produce it. A pipe after it, `?p |> f`, calls `f` on each piece of the reply as the model writes it.
+Jade treats LLM access as part of the language. A `prompt` declaration names a prompt string. The `?` operator sends that string to the model and returns the response. A converter around the dereference, such as `toInt(?p)`, says what shape the response must take, either a Jade type or a grammar you write yourself, and Jade constrains the model to produce it. A pipe after it, `?p |> f`, sends each piece of the reply through the `pipe fn` `f` as the model writes it. [`dovata::promptkit`](#promptkit-the-models-chat-format) wraps prompts in the model's own chat format.
 
 ## Declaring a Prompt
 
@@ -30,10 +30,10 @@ prompt summarize = "<instructions>\nSummarize the document in one sentence.\n</i
 prompt extract   = "<instructions>\nList every date you find.\n</instructions>"
 ```
 
-A decorator moves the wrapper above the line, so the prompt still reads as the text it really is:
+A decorator moves the wrapper above the line, so the prompt still reads as the text it really is. It is a `decorator fn`: one parameter without a default, the text it wraps.
 
 ```jade
-fn instructions(body) {
+decorator fn instructions(body) {
     return f"<instructions>\n{body}\n</instructions>"
 }
 
@@ -49,7 +49,7 @@ prompt extract = "List every date you find."
 - `?p` still means exactly one thing: send this prompt. Nothing hidden happens at the call.
 - The framing travels with the value. A prompt handed to another file arrives already framed, instead of being framed again by whoever dereferences it.
 
-Decorators take arguments and stack the same way they do on a `let`, and the first one you write is applied first. See [Variables](variables.md#decorators) for the full rules.
+Decorators take keyword arguments and stack the same way they do on a `let`, and the first one you write is applied first. See [Variables](variables.md#decorators) for the full rules, and [promptkit](#promptkit-the-models-chat-format) for the decorators that wrap a prompt in the model's chat format.
 
 One thing to know while debugging: a prompt prints as `<prompt>` and never shows its text, so `print(p)` will not reveal what a decorator produced. If you need to see exactly what was sent, have the wrapper print or log what it built.
 
@@ -79,22 +79,36 @@ print(name)
 
 ### Showing a reply as the model writes it
 
-`?p` on its own waits for the whole reply. A pipe instead calls its stage once per piece of the reply as each piece arrives, so `write`, which prints without a newline, shows the reply live:
+`?p` on its own waits for the whole reply. A pipe instead sends each piece of the reply through its stages as it arrives, and `print` as the last stage writes each piece as it comes, so the reply shows live:
 
 ```jade
 prompt p = "Tell me a short story."
-?p |> write          // each piece, as the model writes it
+?p |> print          // each piece, as the model writes it, then a newline
 print(?p)            // the whole reply, once it is finished
 ```
 
-A piece is the text of one token. A character split across two tokens arrives whole, in the piece that finishes it. Each piece is a `str`, and a pipe over a reply gives back a stream of what its last stage returned:
+A piece is the text of one token. A character split across two tokens arrives whole, in the piece that finishes it. Each piece is a `str`, and a pipe over a reply gives back a stream of what its last stage yielded:
 
 ```jade
-fn shout(s) { return s.upper() }
-let loud = ?p |> shout     // a stream of strings
+pipe fn shout(src) {
+    for s in src {
+        yield s.upper()
+    }
+}
+
+?p |> shout |> print       // the reply in capitals, as it is written
+let loud = ?p |> shout     // deferred: ?loud runs it
 ```
 
-See [Operators](operators.md#pipe) for how pipes work on any value.
+A tap, `|> ?x`, keeps the pieces as they go by. It appends each to a `str` variable, or writes it to a `File` from `fs.open`, and passes it on, so one pipe can print the reply and keep it:
+
+```jade
+let raw = ""
+?p |> ?raw |> print
+print(len(raw))
+```
+
+See [Operators](operators.md#pipe) for how pipes, taps and `print` as a sink work on any value.
 
 :::note
 Under `jade run`, sending the *same* prompt text with the same target type reuses the first reply instead of calling the model again. That cache lives in one process, so it never carries between runs. A compiled binary has no such cache, so under `jade build` every dereference is a real call. To get a fresh answer from a prompt you have already sent, change the text.
@@ -158,13 +172,98 @@ print(c.country)      // "unknown" if the reply left it out
 A typed dereference is one value, so a pipe after it runs once, on the converted value:
 
 ```jade
-fn double(x) { return x * 2 }
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
+}
 
 prompt p = "What is 21 + 21? Respond with only the number."
-let n = toInt(?p) |> double   // 84
+toInt(?p) |> double |> print   // 84
 ```
 
-Order matters here, in a useful way. `toInt(?p) |> double` constrains the reply to an integer and hands `double` a real int. `?p |> double` gives Jade no type to build a grammar from, so the model generates freely and `double` runs on each piece of the reply's text.
+Order matters here, in a useful way. `toInt(?p) |> double` constrains the reply to an integer and hands `double` a real int. `?p |> f` gives Jade no type to build a grammar from, so the model generates freely and `f` runs on each piece of the reply's text.
+
+## promptkit: the model's chat format
+
+A chat model is trained on turns wrapped in its chat template's text: Qwen's `<|im_start|>user\n ... <|im_end|>\n`, Llama 3's headers. `use dovata::promptkit` wraps prompts in that text for you, from decorators.
+
+```jade
+use dovata::promptkit
+
+let qwen = promptkit.model("qwen3-0.6b")
+
+@promptkit.system_prompt(model = qwen)
+prompt rules = "Be brief."
+
+@promptkit.user(model = qwen)
+prompt ask = "What is 17 * 3? Answer with the number."
+
+let raw = ""
+?(rules + ask) |> ?raw |> promptkit.mask |> print   // 17 × 3 = 51.
+print(raw)                                          // 17 × 3 = 51.<|im_end|>
+```
+
+When dovata adds a model it works out the text the model's template wraps each turn in and keeps it in the model's plan. The compiler writes it into the program, so a decorator's work at run time is joining strings. See [`dovata::promptkit`](dovata.md#dovatapromptkit) for how dovata finds it and which models it refuses.
+
+### The model is part of the prompt's type
+
+`promptkit.model(name)` names the model a prompt goes to. The name is a literal, as dovata knows the model, because it is part of the prompt's type: `@promptkit.user(model = qwen) prompt ask = ...` is a `prompt for qwen3-0.6b`. So:
+
+- `?` sends the prompt to that model.
+- `+` joins prompts for one model, and text into a prompt. Joining prompts for two models is a compile error, and so is joining a promptkit prompt with an undecorated one:
+
+```
+'+' joins a prompt for qwen3-0.6b and one for smollm2-360m; a prompt goes to one model
+```
+
+- A model name that is not a literal is refused: `promptkit.model takes the model's name as a literal, as dovata knows it: promptkit.model("qwen3-14b")`.
+
+:::note
+A program runs every model it names with `promptkit.model`, each with its own KV cache, and sends an undecorated prompt to its own model, the one dovata holds or the one `[model] name` in `jade.toml` picks. See [several models in one program](dovata.md#several-models-in-one-program).
+:::
+
+### What `?` adds, and thinking
+
+`?` on a promptkit prompt adds what starts the conversation, the BOS and the template's default system turn when the prompt has none, then the assistant's opening. Thinking is off unless the decorator says `think = true`, which must be a literal:
+
+```jade
+@promptkit.user(model = qwen, think = true)
+prompt hard = "Is 2027 prime?"
+```
+
+When two prompts are joined, thinking is on if either side has it.
+
+### The reply is raw
+
+`?p` on a promptkit prompt gives everything the model wrote: the thinking section and its tags, and the end-of-turn marker when the model stopped on its own. `?p |> print` streams every token of it.
+
+`promptkit.mask` is a `pipe fn` that hides those from what goes on. It drops the model's special tokens and the thinking section, with the whitespace after it. It does not change what the model samples, only what is passed on.
+
+| Call | Passes on |
+|------|-----------|
+| `promptkit.mask` | the answer only |
+| `promptkit.mask(think = true)` | the answer and the thinking section |
+| `promptkit.mask(tokens = true)` | the answer and the special tokens |
+
+With a tap before it, one pipe keeps the raw reply and prints the clean one: `?p |> ?raw |> promptkit.mask |> print`. A tap after it keeps the clean one too: `?p |> ?raw |> promptkit.mask |> ?clean |> print`.
+
+### Conversations
+
+`promptkit.turn(text, role = "user", model = qwen)` builds one turn, with `role` `"system"`, `"user"` or `"assistant"`, for building a whole conversation in a loop:
+
+```jade
+let history = [["user", "Name a primary color."], ["assistant", "Red."], ["user", "Name another."]]
+let convo = promptkit.turn("Answer in one word.", role = "system", model = qwen)
+for t in history {
+    convo = convo + promptkit.turn(t[1], role = t[0], model = qwen)
+}
+?convo |> promptkit.mask |> print   // Blue.
+```
+
+### A pinned system prompt
+
+A literal system prompt decorated with `promptkit.system_prompt` is pinned in the model's KV cache, as the literal start of every prompt is. See [What a prompt reads again](dovata.md#what-a-prompt-reads-again-and-what-stays).
 
 ## Constraining with a Grammar
 
@@ -305,8 +404,10 @@ See [Async / Await](async) for the full reference.
 | `NoInferenceBackend` | `?p` ran with no provider installed. Run `jade register` |
 | `PromptOverflow` | A typed dereference produced a reply that would not coerce to the target type. There is one attempt, and the provider owns any retry policy |
 | `InferenceError` | The provider reported a failure, such as a bad API key, a rate limit, or a grammar it cannot enforce |
-| `InvalidPipeStage` | The right side of `\|>` is not a function |
+| `InvalidPipeStage` | The right side of `\|>` is not a `pipe fn`, `print` or a tap. A plain `fn` is refused with the fix, `pipe fn` |
 | `WholeReplyStage` | A converter, type function, class or grammar piped straight after `?p`, as in `?p \|> toInt`, which would run on each piece of the reply. Call it around the dereference instead: `toInt(?p)` |
+| `PipeBusy` | A second `?h` on a handle while another consumer is attached |
+| promptkit errors | A model name that is not a literal, joining prompts for two models, or a model the build can't use. See [promptkit](#promptkit-the-models-chat-format) |
 | `NotAPrompt` | `?x` where `x` is not a prompt. Usually caught earlier as a type error, where `jade check` reports `expected prompt, got int` |
 | `PrefixDerefOnField` | `?obj.field`, which the parser rejects in favor of `obj.(?field)` or `obj~>field` |
 | `NotAFuture` | `await` applied to a non-Future value |

@@ -51,7 +51,7 @@ pub(super) struct Cx<'l> {
 /// Purpose: This enum holds what one link of a chain is.
 enum Link<'a> {
     /// A `pipe fn`, a source or a stage, whose body is inlined.
-    Body { body: &'a [ast::Stmt], src: Option<&'a str>, name: String },
+    Body { body: &'a [ast::Stmt], src: Option<&'a str> },
     /// A stream already held, walked in order.
     Held { arr: Local, elem: Ty },
     /// Any other value: one piece.
@@ -196,7 +196,12 @@ impl<'a, 'l> Fx<'a, 'l> {
             let last = i + 1 == all.len();
             if st.tap {
                 let to = self.tap_target(&st.callee, st.span)?;
-                links.push(LinkState { what: Link::Tap { to, span: st.span }, cx: None, end: BlockId(0), reading: None });
+                links.push(LinkState {
+                    what: Link::Tap { to, span: st.span },
+                    cx: None,
+                    end: BlockId(0),
+                    reading: None,
+                });
                 cxs.push(None);
                 continue;
             }
@@ -274,7 +279,10 @@ impl<'a, 'l> Fx<'a, 'l> {
         // A handle read straight into the consumer is let go here.
         if has_consumer && let Link::Chan { ch, .. } = &run.links[n - 1].what {
             let ch = *ch;
-            self.emit(Stmt::Eval(Rvalue::Op(Op::ChanDetach, vec![Operand::Copy(Place::Local(ch))])));
+            self.emit(Stmt::Eval(Rvalue::Op(
+                Op::ChanDetach,
+                vec![Operand::Copy(Place::Local(ch))],
+            )));
         }
         match run.links.into_iter().last().map(|l| l.what) {
             Some(Link::Print { fd, end }) => {
@@ -346,7 +354,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             let cx = self.link_cx(&k, scope);
             links.push(LinkState {
-                what: Link::Body { body: def.body, src: None, name: label(&k) },
+                what: Link::Body { body: def.body, src: None },
                 cx: None,
                 end: BlockId(0),
                 reading: None,
@@ -408,7 +416,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         let cx = self.link_cx(k, scope);
         Ok((
             LinkState {
-                what: Link::Body { body: def.body, src, name: label(k) },
+                what: Link::Body { body: def.body, src },
                 cx: None,
                 end: BlockId(0),
                 reading: None,
@@ -627,7 +635,8 @@ impl<'a, 'l> Fx<'a, 'l> {
         self.terminate(Term::If(more, each, exit));
         self.switch_to(each);
         let mark = self.temps.len();
-        let v = self.assign_temp(elem.clone(), Rvalue::Op(Op::ChanTake(elem.clone()), vec![chan()]));
+        let v =
+            self.assign_temp(elem.clone(), Rvalue::Op(Op::ChanTake(elem.clone()), vec![chan()]));
         self.deliver(i, v, elem, self.span)?;
         self.drop_temps(mark);
         self.terminate(Term::Goto(head));
@@ -646,7 +655,10 @@ impl<'a, 'l> Fx<'a, 'l> {
         }
         if let Link::Chan { ch, .. } = &self.runs[r].links[i].what {
             let ch = *ch;
-            self.emit(Stmt::Eval(Rvalue::Op(Op::ChanDetach, vec![Operand::Copy(Place::Local(ch))])));
+            self.emit(Stmt::Eval(Rvalue::Op(
+                Op::ChanDetach,
+                vec![Operand::Copy(Place::Local(ch))],
+            )));
         }
     }
 

@@ -85,6 +85,11 @@ pub struct Program {
     /// when the program is built into a binary. `None` until then, and for a
     /// program that runs no model.
     pub infer: Option<crate::infer::plan::InferPlan>,
+    /// Every model the program names with `dovata::promptkit`.
+    pub models: Vec<String>,
+    /// The plans of the models past `infer`, for a program whose prompts go
+    /// to several: model `i + 1` of the runtime.
+    pub more: Vec<crate::infer::plan::InferPlan>,
 }
 
 impl Program {
@@ -93,13 +98,51 @@ impl Program {
     /// Inputs: none.
     ///
     /// Outputs: whether any function asks `__infer` for anything.
+    /// Purpose: This function says which models the program runs: whether
+    /// it runs its own, the one jade.toml names, and each model
+    /// `promptkit.model` named that it runs.
+    pub fn models_run(&self) -> (bool, Vec<String>) {
+        let mut own = false;
+        let mut named: Vec<String> = Vec::new();
+        for f in &self.funcs {
+            for b in &f.blocks {
+                for s in &b.stmts {
+                    let (m, model) = match s {
+                        Stmt::Assign(_, Rvalue::Op(Op::Infer(m, model), _))
+                        | Stmt::Eval(Rvalue::Op(Op::Infer(m, model), _)) => (*m, model),
+                        _ => continue,
+                    };
+                    // These read no model.
+                    if matches!(
+                        m,
+                        InferFn::MaxTokens
+                            | InferFn::SetMaxTokens
+                            | InferFn::Text
+                            | InferFn::Taint
+                            | InferFn::CharClass
+                    ) {
+                        continue;
+                    }
+                    match model {
+                        None => own = true,
+                        Some(n) if n == "*" => {}
+                        Some(n) if !named.contains(n) => named.push(n.clone()),
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        named.sort();
+        (own, named)
+    }
+
     pub fn runs_a_model(&self) -> bool {
         self.funcs.iter().any(|f| {
             f.blocks.iter().any(|b| {
                 b.stmts.iter().any(|s| {
                     let op = match s {
-                        Stmt::Assign(_, Rvalue::Op(Op::Infer(m), _))
-                        | Stmt::Eval(Rvalue::Op(Op::Infer(m), _)) => Some(*m),
+                        Stmt::Assign(_, Rvalue::Op(Op::Infer(m, _), _))
+                        | Stmt::Eval(Rvalue::Op(Op::Infer(m, _), _)) => Some(*m),
                         _ => None,
                     };
                     // Setting the reply's length runs nothing.
@@ -546,8 +589,10 @@ pub enum Op {
     Sys(SysFn),
 
     // ── inference ────────────────────────────────────────────────────────
-    /// What the inference prelude asks of the backend; see [`InferFn`].
-    Infer(InferFn),
+    /// What the inference prelude asks of the backend; see [`InferFn`]. The
+    /// name is the model it runs on, by the name `promptkit.model` gave it;
+    /// `None` is the program's own model, the one jade.toml names.
+    Infer(InferFn, Option<String>),
     /// `(b: bytes) -> [int]`: each octet, for a `for` loop over bytes.
     BytesInts,
 
@@ -1148,7 +1193,7 @@ impl Op {
                 | Op::BytesFromInts
                 | Op::BytesConcat
                 | Op::ToDict(_)
-                | Op::Infer(InferFn::Map | InferFn::Setup | InferFn::Next)
+                | Op::Infer(InferFn::Map | InferFn::Setup | InferFn::Next, _)
                 | Op::Native(_)
                 | Op::Str(StrMethod::Repeat | StrMethod::PadStart | StrMethod::PadEnd)
         )

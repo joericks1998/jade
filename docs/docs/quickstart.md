@@ -142,6 +142,6 @@ let n = toInt(?p)
 print(n + 1)
 ```
 
-To show a reply as the model writes it, pipe it: `?p |> write` calls `write` on each piece as it arrives.
+To show a reply as the model writes it, pipe it into `print`: `?p |> print` writes each piece as it arrives.
 
 This program needs an inference provider registered first, so run `jade register` before you try it. See [LLM Integration](llm) for the whole picture.

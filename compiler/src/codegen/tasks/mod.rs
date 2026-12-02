@@ -32,8 +32,6 @@ mod chan;
 mod spawn;
 mod wait;
 
-pub use chan::CAP as CHAN_CAP;
-
 use inkwell::types::{BasicTypeEnum, StructType};
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 

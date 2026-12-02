@@ -64,6 +64,9 @@ struct Merged {
     /// The Rust packages' staticlib, when the program calls one.
     rust: Option<crate::rustpkg::Link>,
     sigs: HashMap<String, NativeSig>,
+    /// The start each promptkit model's prompts share, which that model's
+    /// copy of the prelude pins.
+    pinned: HashMap<String, String>,
 }
 
 /// Purpose: This function merges a program's imports and applies the rules
@@ -97,12 +100,13 @@ fn merge(program: Program, source_path: Option<&Path>) -> Result<Merged, imports
     crate::typechecker::resolve::fill_struct_literal_defaults(&mut program)
         .map_err(|e| imports::ResolveError::Program(e.to_string()))?;
     // Each `?p` becomes a call into the inference prelude, added here.
-    program.stmts =
-        crate::infer::rewrite::inject(program.stmts).map_err(imports::ResolveError::Program)?;
+    let (stmts, pinned) = crate::infer::rewrite::inject_routed(program.stmts)
+        .map_err(imports::ResolveError::Program)?;
+    program.stmts = stmts;
     // The prelude's library modules, if it used one the program uses too,
     // are defined once.
     program.stmts = crate::stdlib::dedupe(program.stmts);
-    Ok(Merged { program, rust, sigs })
+    Ok(Merged { program, rust, sigs, pinned })
 }
 
 /// Purpose: This function lowers a merged program to MIR and runs the passes
@@ -113,9 +117,25 @@ fn merge(program: Program, source_path: Option<&Path>) -> Result<Merged, imports
 ///
 /// Outputs: the MIR, or the first error.
 fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
-    let typed = crate::typechecker::infer::check_program_with(&m.program, &m.sigs)
-        .map_err(|e| e.to_string())?;
-    let mir = crate::mir::lower_program_with(&m.program, &typed, m.rust.clone(), &m.sigs)
+    let check = |p: &Program| {
+        crate::typechecker::infer::check_program_with(p, &m.sigs).map_err(|e| e.to_string())
+    };
+    let mut program = m.program.clone();
+    let mut typed = check(&program)?;
+    // A program whose prompts name models sends each dereference to the
+    // prelude's copy for its prompt's model, which the types say, by node, and
+    // is checked again with the copies.
+    if !typed.models.is_empty() {
+        let mut by_node: HashMap<usize, Vec<crate::typechecker::infer::Ty>> = HashMap::new();
+        for ((_, a), t) in &typed.types {
+            by_node.entry(*a).or_default().push(t.clone());
+        }
+        if crate::infer::rewrite::route(&mut program.stmts, &by_node, &m.pinned)? {
+            typed = check(&program)?;
+        }
+    }
+    let program = &program;
+    let mir = crate::mir::lower_program_with(program, &typed, m.rust.clone(), &m.sigs)
         .map_err(|e| e.to_string())?;
     crate::mir::taskcheck::check(&mir).map_err(|e| e.to_string())?;
     Ok(mir)
@@ -164,7 +184,9 @@ pub fn compile(
     let merged = merge(program, source_path).map_err(|e| e.to_string())?;
     let mut mir = lower(&merged)?;
     if emit != Emit::Mir && mir.runs_a_model() {
-        mir.infer = Some(model_plan(source_path)?);
+        let (plan, more) = model_plans(&mir, source_path)?;
+        mir.infer = Some(plan);
+        mir.more = more;
     }
     match emit {
         Emit::Mir => Ok(CompileOutcome { text: Some(mir.to_string()) }),
@@ -224,7 +246,10 @@ pub fn binary(
 ///
 /// Outputs: the plan, or a message: the machine cannot run a model yet, dovata
 /// is not running, or its plan describes what the kernels cannot run.
-fn model_plan(source_path: Option<&Path>) -> Result<crate::infer::plan::InferPlan, String> {
+fn model_plan(
+    source_path: Option<&Path>,
+    named: Option<&str>,
+) -> Result<crate::infer::plan::InferPlan, String> {
     use crate::infer::plan::Gpu;
     let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let linux = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -239,6 +264,7 @@ fn model_plan(source_path: Option<&Path>) -> Result<crate::infer::plan::InferPla
         let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
         crate::project::find_model_name_from(&std::path::absolute(d).ok()?)
     });
+    let name = named.map(str::to_string).or(name);
     let plan = crate::infer::plan::from_dovata(name.as_deref())?;
     match plan.gpu {
         Gpu::Apple if !apple => Err(format!(
@@ -252,6 +278,59 @@ fn model_plan(source_path: Option<&Path>) -> Result<crate::infer::plan::InferPla
         )),
         _ => Ok(plan),
     }
+}
+
+/// Purpose: This function reads the plan of every model a program runs: its
+/// own, the one jade.toml names, when an undecorated prompt or a `dovata::kv`
+/// call without `model =` runs it, and each model `promptkit.model` named.
+/// Each runs in the program on a runtime of its own, in one GPU context.
+///
+/// Inputs:
+/// - `mir`: the program.
+/// - `source_path`: the program's file, whose project may name its model.
+///
+/// Outputs: the first model's plan and the others', or a message: a model
+/// dovata does not hold, one on another GPU, or one whose chat template
+/// promptkit cannot use.
+fn model_plans(
+    mir: &crate::mir::Program,
+    source_path: Option<&Path>,
+) -> Result<(crate::infer::plan::InferPlan, Vec<crate::infer::plan::InferPlan>), String> {
+    let (own, named) = mir.models_run();
+    let mut plans = Vec::new();
+    if own || named.is_empty() {
+        let p = model_plan(source_path, None).map_err(|e| {
+            if named.is_empty() {
+                e
+            } else {
+                format!(
+                    "this program runs its own model too, for an undecorated prompt or a \
+                     dovata::kv or dovata::experts call without model =: {e}"
+                )
+            }
+        })?;
+        plans.push(p);
+    }
+    for n in &named {
+        if plans.iter().any(|p: &crate::infer::plan::InferPlan| p.model == *n) {
+            continue;
+        }
+        plans.push(model_plan(source_path, Some(n))?);
+    }
+    for n in &named {
+        let p = plans.iter().find(|p| p.model == *n).expect("read above");
+        if let Some(why) = &p.turns_why {
+            return Err(format!("dovata::promptkit cannot build prompts for {n}: {why}"));
+        }
+    }
+    let first = plans.remove(0);
+    if let Some(other) = plans.iter().find(|p| p.gpu != first.gpu) {
+        return Err(format!(
+            "{} and {} are held for different GPUs; a program runs its models on one",
+            first.model, other.model
+        ));
+    }
+    Ok((first, plans))
 }
 
 /// Compile `program` to `out`.

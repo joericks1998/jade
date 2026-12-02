@@ -230,6 +230,11 @@ impl<'a> Checker<'a> {
             Stmt::PromptDecl { name, body, span } => {
                 let t = self.check_expr(body, f);
                 self.expect_text(&t, *span, "a prompt's text");
+                // A promptkit prompt keeps its model; text is a plain prompt.
+                let pt = match self.store.shallow(&t) {
+                    Ty::Prompt(k) => Ty::Prompt(k),
+                    _ => Ty::Prompt(None),
+                };
                 let slot = if f.is_main && f.scopes.len() == 1 {
                     self.globals[name].clone()
                 } else {
@@ -237,7 +242,7 @@ impl<'a> Checker<'a> {
                     f.scopes.last_mut().expect("scope").insert(name.clone(), slot.clone());
                     slot
                 };
-                self.unify(&slot, &Ty::Prompt, *span, &format!("'{name}'"));
+                self.unify(&slot, &pt, *span, &format!("'{name}'"));
             }
             Stmt::FnDef { name, decorators, span, .. }
             | Stmt::AsyncFnDef { name, decorators, span, .. } => {
@@ -667,7 +672,7 @@ impl<'a> Checker<'a> {
     /// Outputs: none.
     fn expect_text(&mut self, t: &Ty, span: Span, what: &str) {
         match self.store.shallow(t) {
-            Ty::Str | Ty::Prompt => {}
+            Ty::Str | Ty::Prompt(_) => {}
             Ty::Var(_) => {
                 self.unify(t, &Ty::Str, span, what);
             }
@@ -823,12 +828,15 @@ impl<'a> Checker<'a> {
             ExprKind::PromptLiteral { body } => {
                 let t = self.check_expr(body, f);
                 self.expect_text(&t, span, "a prompt's text");
-                Ty::Prompt
+                match self.store.shallow(&t) {
+                    Ty::Prompt(k) => Ty::Prompt(k),
+                    _ => Ty::Prompt(None),
+                }
             }
             ExprKind::PromptDeref { expr, output_type, grammar_expr, .. } => {
                 let t = self.check_expr(expr, f);
                 match self.store.shallow(&t) {
-                    Ty::Prompt | Ty::Str | Ty::Var(_) => {}
+                    Ty::Prompt(_) | Ty::Str | Ty::Var(_) => {}
                     other => {
                         let other = self.store.resolve(&other);
                         self.report(span, format!("'?' dereferences a prompt, got {other}"));
@@ -943,6 +951,105 @@ impl<'a> Checker<'a> {
     /// - `f`: the frame.
     ///
     /// Outputs: the call's type.
+    /// Purpose: This function types a call to one of `dovata::promptkit`'s
+    /// prompt builders, whose types name the model: `model("x")` is
+    /// `promptkit model "x"`, and `user`, `system_prompt` and `turn` give a
+    /// `prompt for x`. The functions themselves join strings.
+    ///
+    /// Inputs:
+    /// - `name`: the called function's mangled name.
+    /// - `tys`: its arguments' types, by parameter.
+    /// - `args`, `kwargs`: the arguments as written.
+    /// - `span`: where.
+    ///
+    /// Outputs: the call's type, or `None` for any other function.
+    fn promptkit_call(
+        &mut self,
+        name: &str,
+        tys: &[Ty],
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        span: Span,
+    ) -> Option<Ty> {
+        let (lib, short) = crate::stdlib::owner(name)?;
+        if lib.name != "promptkit" || lib.root != "dovata" {
+            return None;
+        }
+        match short {
+            "model" => {
+                let lit = args.first().and_then(|a| match &a.kind {
+                    ExprKind::Str(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                });
+                let Some(m) = lit else {
+                    self.report(
+                        span,
+                        "promptkit.model takes the model's name as a literal, as dovata knows it: \
+                         promptkit.model(\"qwen3-14b\")"
+                            .to_string(),
+                    );
+                    return Some(Ty::Model(String::new()));
+                };
+                self.kit_models.insert(m.clone());
+                Some(Ty::Model(m))
+            }
+            "user" | "system_prompt" | "turn" => {
+                let model = match tys.get(if short == "turn" { 2 } else { 1 }) {
+                    Some(t) => self.store.shallow(t),
+                    None => Ty::Nil,
+                };
+                let model = match model {
+                    Ty::Model(m) => m,
+                    Ty::Var(_) => return Some(Ty::Prompt(None)),
+                    _ => {
+                        self.report(
+                            span,
+                            format!(
+                                "promptkit.{short} needs the model the prompt is for: model = m, \
+                                 with m from promptkit.model(\"name\")"
+                            ),
+                        );
+                        return Some(Ty::Prompt(None));
+                    }
+                };
+                let think = match kwargs.iter().find(|(k, _)| k == "think") {
+                    None => false,
+                    Some((_, v)) => {
+                        match v.kind {
+                            ExprKind::Bool(b) if short == "user" => b,
+                            _ => {
+                                self.report(
+                                v.span,
+                                if short == "user" {
+                                    "think = is true or false, written as it is: it is part of \
+                                     the prompt's type"
+                                        .to_string()
+                                } else {
+                                    format!("promptkit.{short} takes no think =; promptkit.user does")
+                                },
+                            );
+                                false
+                            }
+                        }
+                    }
+                };
+                if short == "turn" {
+                    match kwargs.iter().find(|(k, _)| k == "role").map(|(_, v)| &v.kind) {
+                        None => {}
+                        Some(ExprKind::Str(r)) if matches!(r.as_str(), "system" | "user" | "assistant") => {}
+                        Some(ExprKind::Str(r)) => self.report(
+                            span,
+                            format!("promptkit.turn's role is \"system\", \"user\" or \"assistant\", got \"{r}\""),
+                        ),
+                        Some(_) => {}
+                    }
+                }
+                Some(Ty::Prompt(Some(Box::new(super::ty::Kit { model, think }))))
+            }
+            _ => None,
+        }
+    }
+
     fn check_call(
         &mut self,
         e: &'a Expr,
@@ -962,7 +1069,7 @@ impl<'a> Checker<'a> {
             && let ExprKind::Identifier(pkg) = &object.kind
             && self.read_var(f, pkg).is_none()
             && !self.fns.contains_key(pkg.as_str())
-            && (self.packages.contains(pkg.as_str()) || pkg == "Grammar")
+            && (self.packages.contains(pkg.as_str()) || pkg == "Grammar" || is_model_infer(pkg))
         {
             return self.package_call(pkg, field, args, kwargs, span, f, node);
         }
@@ -1000,9 +1107,13 @@ impl<'a> Checker<'a> {
                 }
                 let tys = self.bind_args(&info.name, info.params, args, kwargs, span, f);
                 let Some(tys) = tys else { return self.slot(f, node) };
+                let kit = self.promptkit_call(name, &tys, args, kwargs, span);
                 return match self.instantiate(FnKey::Named(name.clone()), tys, span) {
                     Some(k) => {
                         self.record_target(f, node, Target::Instance(k.clone()));
+                        if let Some(t) = kit {
+                            return t;
+                        }
                         self.instance_result(&k)
                     }
                     None => self.slot(f, node),
@@ -1349,7 +1460,6 @@ impl<'a> Checker<'a> {
         stages: &'a [PipeStage],
         f: &mut Frame,
     ) -> Ty {
-        let span = e.span;
         let st = self.check_expr(source, f);
         let el = match self.store.shallow(&st) {
             Ty::Stream(el) | Ty::Handle(el) => Some(*el),
@@ -1912,6 +2022,55 @@ impl<'a> Checker<'a> {
                     (Ty::Float, Ty::Float) | (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => {
                         Ty::Float
                     }
+                    // Prompts join into one prompt, for one model; text joins
+                    // a prompt as it is.
+                    (Ty::Prompt(a), Ty::Prompt(b)) if matches!(op, BinOpKind::Add) => {
+                        match (a, b) {
+                            _ if a == b => sl.clone(),
+                            (Some(x), Some(y)) if x.model == y.model => {
+                                Ty::Prompt(Some(Box::new(super::ty::Kit {
+                                    model: x.model.clone(),
+                                    think: x.think || y.think,
+                                })))
+                            }
+                            (Some(x), Some(y)) => {
+                                self.report(
+                                    span,
+                                    format!(
+                                        "'+' joins a prompt for {} and one for {}; a prompt goes \
+                                         to one model",
+                                        x.model, y.model
+                                    ),
+                                );
+                                sl.clone()
+                            }
+                            (Some(k), None) | (None, Some(k)) => {
+                                self.report(
+                                    span,
+                                    format!(
+                                        "'+' joins a prompt for {} and an undecorated prompt, \
+                                         which goes to the jade.toml model; build it with \
+                                         promptkit for {} too, or add it as text",
+                                        k.model, k.model
+                                    ),
+                                );
+                                Ty::Prompt(Some(k.clone()))
+                            }
+                            (None, None) => sl.clone(),
+                        }
+                    }
+                    (Ty::Prompt(k), Ty::Str | Ty::Char) | (Ty::Str | Ty::Char, Ty::Prompt(k))
+                        if matches!(op, BinOpKind::Add) =>
+                    {
+                        Ty::Prompt(k.clone())
+                    }
+                    (Ty::Prompt(k), Ty::Var(_)) | (Ty::Var(_), Ty::Prompt(k))
+                        if matches!(op, BinOpKind::Add) =>
+                    {
+                        let side = if matches!(sl, Ty::Var(_)) { &l } else { &r };
+                        self.unify(side, &Ty::Str, span, sym);
+                        Ty::Prompt(k.clone())
+                    }
                     (Ty::Str | Ty::Char, Ty::Str | Ty::Char) if matches!(op, BinOpKind::Add) => {
                         // A char joins a string in either order, and two chars
                         // make a two-character string.
@@ -2155,7 +2314,7 @@ impl<'a> Checker<'a> {
     ) -> Ty {
         if let ExprKind::Identifier(pkg) = &object.kind
             && self.read_var(f, pkg).is_none()
-            && self.packages.contains(pkg.as_str())
+            && (self.packages.contains(pkg.as_str()) || is_model_infer(pkg))
         {
             return super::builtins::package_fn_value(self, pkg, field, span, f, node);
         }
@@ -2187,7 +2346,7 @@ impl<'a> Checker<'a> {
                     self.check_visible(f, &sn, field, false, span);
                 }
                 if self.structs.get(&sn).is_some_and(|i| i.prompt_fields.contains(field)) {
-                    return Ty::Prompt;
+                    return Ty::Prompt(None);
                 }
                 if let Some(slot) = self.field_slot(&sn, field) {
                     return slot;
@@ -2864,4 +3023,11 @@ fn tested_names(e: &Expr, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// Purpose: This function says whether a name is the inference prelude's
+/// package for one model, `__infer@qwen3-14b`: the copy of the prelude
+/// `src/infer/rewrite.rs` makes for each model a program's prompts name.
+pub(crate) fn is_model_infer(name: &str) -> bool {
+    name.starts_with("__infer@")
 }

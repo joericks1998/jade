@@ -29,7 +29,7 @@
 //! See `design/v2-static-values.md` for the rules it enforces and why.
 
 mod builtins;
-mod check;
+pub(crate) mod check;
 mod members;
 pub mod native;
 mod ty;
@@ -154,6 +154,8 @@ pub struct Typed {
     /// when a value of it is freed: its own first, then its ancestors', nearest
     /// first, a shared ancestor's once and last.
     pub drops: HashMap<String, Vec<InstKey>>,
+    /// Every model `promptkit.model` names.
+    pub models: Vec<String>,
 }
 
 /// Purpose: This struct holds one struct type's layout as the backend needs it.
@@ -211,6 +213,9 @@ pub struct Checker<'a> {
     /// so it waits for the rest of the program to fill the slot first. Rebuilt
     /// each pass; see `Checker::accept`.
     pending_literals: Vec<(Ty, Ty)>,
+    /// Every model `promptkit.model` names, which the build checks against
+    /// the model dovata holds.
+    pub(super) kit_models: std::collections::BTreeSet<String>,
     /// The value slot of each dict `toDict` returns, and of each dict or array
     /// nested in one. A use fills one, and once the passes settle, one nothing
     /// filled is a str; see `builtins.rs`. Kept across passes, since each slot
@@ -291,6 +296,7 @@ impl<'a> Checker<'a> {
             pass: 0,
             final_pass: false,
             pending_literals: Vec::new(),
+            kit_models: Default::default(),
             todict_slots: Vec::new(),
             deferred_eq: false,
             force_eq: false,
@@ -635,6 +641,7 @@ impl<'a> Checker<'a> {
             return Err(e);
         }
         self.finish();
+        self.out.models = self.kit_models.iter().cloned().collect();
         Ok(self.out)
     }
 
@@ -916,7 +923,7 @@ impl<'a> Checker<'a> {
             let mut fields = Vec::with_capacity(info.fields.len());
             for f in &info.fields {
                 let t = if info.prompt_fields.contains(f) {
-                    Ty::Prompt
+                    Ty::Prompt(None)
                 } else {
                     match self.field_slot(&n, f) {
                         Some(slot) => self.store.resolve(&slot),

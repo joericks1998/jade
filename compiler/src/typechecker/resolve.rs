@@ -112,9 +112,6 @@ pub struct Names {
     /// dropped the moment anything else binds the name, so a local that
     /// shadows a package is not checked against it.
     imported_packages: HashSet<String>,
-    /// How many pipes this file has lowered, so each one's piece and hoisted
-    /// arguments get names no other pipe uses: `$piece3`, `$arg3.0`.
-    next_pipe: usize,
     /// The classes whose defaults are being filled in right now, innermost
     /// last, so a default that builds its own class is refused rather than
     /// filled forever.
@@ -145,7 +142,6 @@ impl Names {
             struct_spans: HashMap::new(),
             opaque_imports: false,
             imported_packages: HashSet::new(),
-            next_pipe: 0,
             filling: Vec::new(),
             library: false,
         };
@@ -1990,8 +1986,11 @@ fn whole_reply_stage(stage: &Expr, ctx: &Names) -> Option<(String, String)> {
     let name = extract_type_name(stage)?;
     // A function the program defines shadows a type of the same name, such as
     // a `pipe fn double`.
-    if ctx.get(&name).is_some_and(NameKind::is_function)
-        && !crate::core::GLOBAL_NAMES.contains(&name.as_str())
+    // A builtin of a type's name is a converter, unless the program's own
+    // `pipe fn`, which yields, takes the name.
+    if ctx.get(&name) == Some(NameKind::Generator)
+        || (ctx.get(&name).is_some_and(NameKind::is_function)
+            && !crate::core::GLOBAL_NAMES.contains(&name.as_str()))
     {
         return None;
     }

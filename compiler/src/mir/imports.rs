@@ -476,7 +476,7 @@ fn process_file(
                     // its private functions, as a library module would.
                     let from_library = self_id.is_some_and(|id| {
                         crate::stdlib::by_id(id).is_some()
-                            || id == crate::infer::rewrite::PRELUDE_ID
+                            || crate::infer::rewrite::is_prelude_id(id)
                     });
                     let names = match reg.library_values.get(&lib.id()) {
                         Some(all) if from_library => all.clone(),

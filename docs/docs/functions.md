@@ -17,6 +17,8 @@ There are two ways to return a value from a function:
 
 If the body ends with neither a `return` statement nor a final bare expression, the function returns `nil`. A bare `return` with no expression also produces `nil`.
 
+A function can also carry a keyword in front of `fn` that says what it is for: `decorator fn` for a function that goes after `@`, `pipe fn` for one that goes after `|>` or yields, and `async pipe fn` for a producer on its own thread. See [Three kinds of function](#three-kinds-of-function).
+
 Functions are first-class values in Jade. A function definition binds the name to a `fn` value in the current scope, the same way `let` binds a name to an integer or a float. You can store that value in a variable, pass it as an argument, and call it through any expression that produces a function.
 
 ## Syntax
@@ -177,7 +179,9 @@ let fib10 = fib(10)
 | `NestedFunction` | Defining a `fn` or `async fn` inside another function, or inside a closure body | `fn outer() { fn inner() { return 1 } return 2 }` |
 | `ReturnOutsideFunction` | Using `return` at the top level | `return 1` |
 | `YieldOutsideFunction` | Using `yield` at the top level | `yield 1` |
-| `YieldAndReturn` | A function that yields also returns a value | `fn g() { yield 1  return 2 }` |
+| `YieldAndReturn` | A function that yields also returns a value | `pipe fn g() { yield 1  return 2 }` |
+| Yield in a plain `fn` | Only a `pipe fn` yields. The error names the fix, `pipe fn g(...)` | `fn g() { yield 1 }` |
+| Function kind rules | A `decorator fn` or `pipe fn` that breaks its rules. See [Three kinds of function](#three-kinds-of-function) | `decorator fn d(a, b) { ... }` |
 
 ### Found at runtime
 
@@ -198,16 +202,15 @@ Jade has a small set of global built-in functions that are always in scope.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `print` | `print(value)` | Writes `value` to stdout followed by a newline. Accepts any type. |
-| `write` | `write(str)` | Writes a string to stdout with *no* trailing newline, and flushes immediately. |
+| `print` | `print(value, end = "\n", to = io.stdout, flush = false)` | Writes `value`, then `end`, to standard output or the `File` given as `to`. Accepts any type. See [print](stdlib.md#print). |
 | `len` | `len(value)` | Returns the length of a `str` (in characters), `array`, `dict`, `bytes`, stream, or `char` (always 1). |
 | `input` | `input()` or `input(prompt)` | Reads one line from stdin and returns it as a `str`. With a `prompt`, it first prints that to stdout with no newline. Returns `""` at end of input. |
 | `join` | `join(future, future, ...)` | Waits for several async calls at once and returns their results as an array, in argument order. See [Async / Await](async). |
 
 ```jade
-// print compared to write
-print("hello")       // hello\n
-write("hello")       // hello  (no newline, flushed immediately)
+// print, with and without the newline
+print("hello")             // hello\n
+print("hello", end = "")   // hello  (no newline)
 
 // len on different types
 let s = "jade"
@@ -314,10 +317,12 @@ Jade reads `|` as the start of a closure only when it appears at the start of an
 
 ## Streams: functions that yield
 
-A function whose body contains `yield` returns a *stream* instead of a single value. Every `yield` adds to the stream, the body runs all the way through, and the caller receives the finished result.
+A function whose body contains `yield` is a `pipe fn`, and called as an ordinary function it returns a *stream* instead of a single value. Every `yield` adds to the stream, the body runs all the way through, and the caller receives the finished result. Only a `pipe fn` may yield: a plain `fn` that yields is refused, and the error names the fix.
+
+A `pipe fn` with no stream parameter is a *source*, so its parameters have defaults. A caller may still pass them, by position or by name.
 
 ```jade
-fn doubles(n) {
+pipe fn doubles(n = 0) {
     let i = 0
     while (i < n) {
         yield i * 2
@@ -357,7 +362,7 @@ for x in s {
 A bare `return` stops a generator early. It carries no value.
 
 ```jade
-fn upto(limit) {
+pipe fn upto(limit = 0) {
     let i = 0
     while (true) {
         if (i >= limit) {
@@ -385,7 +390,7 @@ not a single value (a bare 'return' to stop early is fine)
 Yields of different types widen into a mixed stream rather than failing, the same rule a mixed array literal follows.
 
 ```jade
-fn mixed() {
+pipe fn mixed() {
     yield 1
     yield "two"
 }
@@ -394,17 +399,140 @@ print(mixed())   // [1, two]
 ```
 
 :::note
-`yield` needs a function to belong to. Jade rejects it at the top level for the same reason it rejects a top-level `return`: there is no stream for the value to join.
+`yield` needs a `pipe fn` to belong to. Jade rejects it at the top level for the same reason it rejects a top-level `return`: there is no stream for the value to join. In a plain `fn` it is refused with the fix, `pipe fn`.
 :::
+
+## Three kinds of function
+
+A keyword in front of `fn` says what a function is for. `decorator` and `pipe` are keywords only there, so a variable or function named `pipe` or `decorator` still works.
+
+```jade
+fn f(x) { ... }                                        // an ordinary function
+decorator fn tagged(body, tag = "note") { ... }        // goes after @
+pipe fn mask(src, think = false) { for piece in src { ... } }   // a stage: goes after |>
+pipe fn numbers(n = 3) { ... yield i }                 // a source: heads a pipe
+async pipe fn tail(path) { ... }                       // a source on its own thread
+async fn fetch(q) { ... }
+```
+
+Each is still an ordinary function to call: `tagged(x, tag = "p")` and `numbers(n = 5)` work like any call.
+
+### `decorator fn`
+
+A decorator has exactly one parameter without a default, the value it decorates. Every other parameter has a default.
+
+```jade
+decorator fn tagged(body, tag = "note") {
+    return f"<{tag}>{body}</{tag}>"
+}
+
+@tagged(tag = "p")
+let para = "hello"
+print(para)                           // <p>hello</p>
+print(tagged("called", tag = "b"))    // <b>called</b>
+```
+
+- Only a `decorator fn` goes after `@`. The built-in decorators are the type names and converters, `@int`, `@float`, `@toInt` and the rest, and `@public` on class members.
+- A decorator's own arguments are keyword arguments. `@tagged("p")` is refused with the fix, `@tagged(tag = "p")`.
+- A decorator can't be `async` and can't yield.
+
+### `pipe fn`
+
+A `pipe fn` yields, and is what goes in a [pipe](operators.md#pipe). It comes in three shapes:
+
+- *A stage* has exactly one parameter without a default, the stream coming in, and reads it in one `for` loop at the top level of its body: `for piece in src { ... }`. It yields what goes on, any number of values per piece, none included. Its locals keep their values from piece to piece, so a stage can keep state without globals.
+- *A source* has no parameter without a default. It heads a pipe: `numbers(n = 5) |> print`.
+- *A sink* is a stage that never yields. It can only be the last stage. `print` is the built-in sink.
+
+```jade
+pipe fn count(to = 3) {
+    let i = 1
+    while (i <= to) {
+        yield i
+        i = i + 1
+    }
+}
+
+pipe fn running_total(src) {
+    let total = 0
+    for x in src {
+        total = total + x
+        yield total
+    }
+}
+
+pipe fn odd_only(src) {
+    for x in src {
+        if (x % 2 == 1) {
+            yield x
+        }
+    }
+}
+
+pipe fn show(src, label = "") {
+    for x in src {
+        print(f"{label}{x}")
+    }
+}
+
+count(to = 5) |> running_total |> odd_only |> show(label = "odd total: ")
+// odd total: 1
+// odd total: 3
+// odd total: 15
+
+print(count())                   // [1, 2, 3]
+print(running_total([1, 2, 3]))  // [1, 3, 6]
+```
+
+- Only a `pipe fn` follows `|>`. A plain `fn` there is refused with the fix.
+- A stage's own arguments are keyword arguments: `x |> show(label = "> ")`.
+- A stage reads its stream in that one `for` loop and uses it nowhere else, which is what lets a chain compile into one loop. Reading it twice is refused.
+- Called as an ordinary function, a `pipe fn` runs to the end and gives what it yielded as a stream.
+
+### `async pipe fn`
+
+Calling an `async pipe fn` starts it on its own thread at once, as an `async fn` call does, and gives a *handle*. `?h |> stages` attaches to its output. It is always a source, so its parameters are ordinary arguments, defaults or not. See [Handles](operators.md#handles-async-pipe-fn) for `?h`, `h.stop()`, `h.running()` and `PipeBusy`.
+
+```jade
+async pipe fn count(to) {
+    let i = 1
+    while (i <= to) {
+        yield i
+        i = i + 1
+    }
+}
+
+let h = count(4)
+?h |> print   // 1234
+```
+
+An `async pipe fn` that yields nothing is refused, since it has nothing to give a pipe.
+
+### When the rules are broken
+
+`jade check` refuses each of these, and the message names the fix.
+
+| Program | Error |
+|---------|-------|
+| `fn g() { yield 1 }` | `'g' yields, so it is a pipe function: declare it pipe fn g(...)` |
+| `fn double(x) { ... }` then `5 \|> double` | `'\|>' needs a pipe fn on its right, and 'double' is a plain fn: declare it pipe fn double(src) ...` |
+| `fn shout(s) { ... }` then `@shout` | `'@shout' needs a decorator fn, and 'shout' is a plain fn: declare it decorator fn shout(value, ...)` |
+| `@fence("p")` | `a decorator's own arguments are keyword arguments ...: write @fence(name = ...)` |
+| `x \|> add(3)` | `a pipe stage's own arguments are keyword arguments ...: write add(name = ...)` |
+| `decorator fn d(a, b) { ... }` | `decorator fn 'd' takes exactly one parameter without a default, the value it decorates ...` |
+| `pipe fn p(a, b) { ... }` | `pipe fn 'p' takes at most one parameter without a default, the stream coming in ...` |
+| a stage that reads its stream twice | `pipe fn 'twice' reads its stream 'src' in one for {piece} in src loop at the top of its body and uses it nowhere else ...` |
+| `5 \|> show \|> double`, where `show` never yields | `'show' is a sink, which yields nothing, so it has to be the last stage` |
+| `5 \|> numbers`, where `numbers` is a source | `'numbers' is a source, so it heads a pipe ...` |
 
 ## Decorators
 
-A decorator is a function applied to a declaration. Write it on the line above, with a leading `@`. Decorators work on `fn`, `async fn`, `let`, and `prompt`.
+A decorator is a `decorator fn` applied to a declaration. Write it on the line above, with a leading `@`. Decorators work on `fn`, `async fn`, `let`, and `prompt`.
 
 On a `let`, `@f let x = v` means exactly `let x = f(v)`. The point is not to save characters. The wrapping sits above the declaration instead of around it, which keeps the value itself easy to read.
 
 ```jade
-fn shout(s) {
+decorator fn shout(s) {
     return s.upper()
 }
 
@@ -416,14 +544,14 @@ print(greeting)   // HELLO
 
 ### Decorators with arguments
 
-A decorator may take its own arguments. The decorated value goes in first, and the arguments you wrote follow it.
+A decorator may take its own arguments. Each has a default, and you name it after `@`. The decorated value goes in first, and the arguments you wrote follow it by name.
 
 ```jade
-fn fence(s, tag) {
+decorator fn fence(s, tag = "div") {
     return f"<{tag}>{s}</{tag}>"
 }
 
-@fence("note")
+@fence(tag = "note")
 let body = "keep it short"
 
 print(body)   // <note>keep it short</note>
@@ -434,8 +562,8 @@ print(body)   // <note>keep it short</note>
 Decorators stack. *The one written first is applied first*, so you write the outermost wrapper last. That is the reverse of Python's rule.
 
 ```jade
-fn a(s) { return s + "-a" }
-fn b(s) { return s + "-b" }
+decorator fn a(s) { return s + "-a" }
+decorator fn b(s) { return s + "-b" }
 
 @a
 @b
@@ -451,7 +579,7 @@ print(x)   // v-a-b
 ```jade
 let registry = []
 
-fn register(f) {
+decorator fn register(f) {
     registry.push(f)
     return f
 }

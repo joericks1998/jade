@@ -81,61 +81,181 @@ print("x" not in {"name": 1})    // true
 
 | Operator | Name | Description |
 |----------|------|-------------|
-| `\|>` | Pipe | Call the right-hand function once per piece of the left-hand value, as each piece arrives |
+| `\|>` | Pipe | Send each piece of the left-hand value through the `pipe fn` on the right, as each piece arrives |
 
-A pipe listens to a value as it arrives. `x |> f` calls `f` once for each piece of `x`. A call such as `f(x)` waits for all of `x` and calls `f` once.
+A pipe listens to a value as it arrives. `x |> f` runs `f` on each piece of `x` as it comes. A call such as `f(x)` waits for all of `x` and calls `f` once.
 
-Most values are one piece, so for them a pipe is one call: `5 |> double` is `double(5)`. When the right side is already a call with arguments, the piece goes in as the *first* argument, so `5 |> add(3)` means `add(5, 3)`.
+Only a [`pipe fn`](functions.md#three-kinds-of-function) goes after `|>`. A stage takes the stream coming in as its one parameter without a default, reads it in one `for` loop, and yields what goes on. Its own arguments are keyword arguments, because the stream is its one positional argument: write `x |> add(n = 3)`, not `x |> add(3)`.
 
 ```jade
-fn double(x) { return x * 2 }
-fn add(a, b) { return a + b }
+pipe fn double(src) {
+    for x in src {
+        yield x * 2
+    }
+}
 
-let n = 5 |> double            // 10
-let m = 3 |> double |> double  // 12, left to right
-let r = 5 |> add(3)            // add(5, 3) = 8
-"hello" |> print
-let x = (2 + 3) |> double      // 10
+pipe fn add(src, n = 0) {
+    for x in src {
+        yield x + n
+    }
+}
+
+print(5 |> double)             // [10]
+print(3 |> double |> double)   // [12], left to right
+print(5 |> add(n = 3))         // [8]
+"hello" |> print               // hello
+(2 + 3) |> double |> print     // 10
 ```
+
+A pipe's value is a stream of what its last stage yielded, so `5 |> double` is `[10]`, not `10`. `print` is the built-in sink: as the last stage it writes each piece as it arrives, with nothing between pieces, then its `end` once.
+
+### Sources, stages and sinks
+
+| Kind | What it is | Where it goes |
+|------|------------|---------------|
+| Source | A `pipe fn` with no parameter without a default, such as `pipe fn numbers(n = 3)` | At the head: `numbers(n = 5) \|> print` |
+| Stage | A `pipe fn` with one parameter without a default, the stream | After `\|>` |
+| Sink | A stage that never yields, and `print` | Last. Nothing can follow it |
+
+A stage may yield any number of values per piece, none included, and its locals keep their values from piece to piece. A source can't follow `|>`, and an `async pipe fn` is always a source.
 
 ### What a piece is
 
 | Source | Its pieces |
 |--------|------------|
-| A call to a function that `yield`s | Each value, at the moment it is yielded |
+| A call to a `pipe fn` source | Each value, at the moment it is yielded |
 | A stream already held, such as a variable | Each value, one after another |
 | A prompt dereference, `?p` | The reply's text, a piece at a time, as the model writes it |
+| A handle, `?h` | Each value its producer yields, as it arrives. See [Handles](#handles-async-pipe-fn) |
 | Anything else, arrays included | The whole value, once |
 
 A chain is one pipe: each piece goes through every stage before the next piece is made.
 
 ```jade
-fn numbers() {
+pipe fn numbers() {
     print("making 1")
     yield 1
     print("making 2")
     yield 2
 }
 
-numbers() |> double |> print   // making 1, 2, making 2, 4
-print(numbers())               // making 1, making 2, [1, 2]
-?p |> write                    // the reply, as the model writes it
+numbers() |> double |> print(end = " done\n")   // making 1, 2, making 2, 4 done
+print(numbers())                                // making 1, making 2, [1, 2]
+?p |> print                                     // the reply, as the model writes it
 ```
 
-A pipe keeps its source's shape. Over one piece it gives back what the last stage gave, and over a stream it gives back a stream of those results. Written as a statement, a pipe over a stream runs to the end.
+A pipe written as a statement runs to the end. A stage's arguments are worked out when the pipe runs. A raise in a stage stops the pipe, and the source with it. The source's own `try` does not catch the raise; it arrives where the pipe is written. A `break` or `return` in a stage ends that stage's input, and the source stops there.
 
-A stage's other arguments are worked out once, before the first piece. A raise in a stage stops the pipe, and the generator with it. The generator's own `try` does not catch the raise, because a stage is the caller's code.
+### A chain is one loop
 
-### What a stage can be
+`src |> f |> g |> print` compiles into one loop nest in the function that writes it, with no threads, closures or buffers between stages. The source's body runs with each `yield v` replaced by `f`'s loop body run on `v`, whose own yields run `g`'s, and so on. Each stage keeps its own variables and its own `try` blocks.
 
-A stage is a function, or a call that names the other arguments. Anything else, such as `5 |> 3`, is an `InvalidPipeStage` error that names what it found.
+That is why a stage reads its stream in one `for` loop at the top level of its body and uses it nowhere else. A stage that reads it twice, or passes it on, is refused. A `pipe fn` that pipes itself is refused too.
+
+### `?` heads a pipe
+
+`?x` at the head of a pipe reads `x`:
+
+| `?x` where `x` is | does |
+|---|---|
+| a prompt | sends it to its model and streams the reply |
+| a `let` bound to a pipe, `let s = numbers() \|> double` | runs that pipe now, fresh each time |
+| a call to a source, `?numbers(n = 5)` | runs it |
+| a handle from an `async pipe fn`, `sh.spawn` or `sh.signals` | attaches to the running output |
+| a stream already held | gives its values |
+
+A pipe with no stages is fine: `let r = ?p` waits for the whole reply. A pipe written as a statement, `numbers() |> print`, runs with or without `?`.
+
+*A `let` defers a pipe.* `let s = numbers() |> double` runs nothing. `?s` runs it, fused with whatever follows, and each `?s` runs it again. Read any other way, printed, passed or returned, it runs to the end at that point and is its stream.
+
+```jade
+let doubled = numbers() |> double
+print("nothing made yet")
+?doubled |> add(n = 10) |> print   // making 1, 12, making 2, 14
+print(doubled)                     // making 1, making 2, [2, 4]
+```
+
+### Taps: `|> ?x`
+
+After `|>`, `?x` is a *tap*. Each piece is appended to `x` and passed on unchanged, so one pipe can keep the raw stream and go on to filter it.
+
+```jade
+pipe fn words() {
+    yield "a"
+    yield "<x>"
+    yield "b"
+}
+
+pipe fn hide(src) {
+    for w in src {
+        if (w != "<x>") { yield w }
+    }
+}
+
+let raw = ""
+let clean = ""
+words() |> ?raw |> hide |> ?clean |> print
+// raw holds "a<x>b", clean holds "ab"
+```
+
+- `x` is a `str` variable, appended to, so set it to `""` first to start fresh. It may also be a `File` from [`fs.open`](stdlib.md#stdfs), and each piece is written to it.
+- `x` is written, never read, while the pipe runs, so nothing downstream loses a piece.
+- A tap passes pieces on, so it can't end a pipe. `words() |> ?raw` alone is refused.
+- A tap is `?x` alone. `|> ?int(x)` and the like are refused.
+- A tap writes its variable, so a tap inside an `async fn` can't name a global.
+
+### Handles: `async pipe fn`
+
+Calling an `async pipe fn` starts it on its own thread at once and gives a *handle*. The producer runs ahead into a bounded buffer and waits when the buffer is full. `?h` attaches to its output. An `async pipe fn` is always a source, so its parameters are ordinary arguments: `count(4)`.
+
+```jade
+async pipe fn count(to) {
+    let i = 1
+    while (i <= to) {
+        yield i
+        i = i + 1
+    }
+}
+
+pipe fn first(src, n = 1) {
+    let k = 0
+    for x in src {
+        yield x
+        k = k + 1
+        if (k == n) { break }
+    }
+}
+
+let h = count(4)
+?h |> add(n = 10) |> print   // 11121314
+?h |> print                  // nothing: the producer has finished
+
+let big = count(1000000)
+?big |> first(n = 3) |> print   // 123
+print(big.running())            // true
+big.stop()
+
+print(?count(3))                // [1, 2, 3]: with no stages, `?` waits for everything
+```
+
+- One consumer at a time. A second `?h` while one is attached raises `PipeBusy`. After the producer ends, `?h` gives nothing.
+- A raise inside the producer is raised again at the consumer's `?`, after the values before it.
+- `h.running()` says whether the producer is still going. `h.stop()` cancels it: its next `yield` raises `Cancelled` inside it, so its own `try` can clean up. Every producer still running when the program exits is stopped the same way.
+- A stage that stops early, with `break`, lets go of the handle. The producer keeps running until it ends or is stopped.
+- Long-running producers do not count against `max_tasks()`, and the rule against writing shared state from a task applies to them unchanged.
+
+[`sh.spawn`](stdlib.md#stdsh) and `sh.signals` give handles the same way.
+
+### What a stage can't be
+
+Anything after `|>` other than a `pipe fn` stage, `print` or a tap is refused when the program is checked, and the error names the fix. A plain `fn` is refused with `declare it pipe fn double(src)`, and `5 |> 3` names what it found.
 
 To shape a whole reply, call the converter, class or grammar around the dereference instead of piping it: `toInt(?p)`, `City(?p)`, `g(?p)`. Piping one straight after `?p`, as in `?p |> toInt`, would run it on each piece of the reply, so the build refuses it and names the call to write. See [LLM Integration](llm.md#typed-dereference).
 
 ```jade
 prompt p = "What is 21 + 21? Respond with only the number."
 
-let n = toInt(?p) |> double     // ask for an int, then double it
+toInt(?p) |> double |> print    // ask for an int, then double it
 ```
 
 Pipes are left-associative and bind more loosely than every other operator. So the whole expression to the left of `|>` is worked out first.
@@ -173,7 +293,8 @@ Operator failures divide into two groups by when Jade finds them. The split matt
 - Mismatched operands: `1 + true`, `1.0 & 2`
 - Cross-type equality: `1 == 1.0`
 - Non-bool logic: `1 && true`
-- A pipe stage that cannot be applied: `5 |> 3`
+- A pipe stage that is not a `pipe fn`: `5 |> 3`, or a plain `fn`
+- A positional stage argument: `x |> add(3)`
 
 *Raised while the program runs.* These depend on values rather than types, so the checker cannot see them coming. You can catch each one with `try` and `catch`.
 

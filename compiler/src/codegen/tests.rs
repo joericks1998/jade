@@ -511,3 +511,57 @@ fn a_pipe_calls_its_stages_as_each_value_is_yielded() {
         "a\n11b\n12\n1\na\nb\n[2, 3]\na\nb\n[6, 7]\n1outer two\na\n199\nbefore\na\n101b\n102;\na\nb\n[101, 102]\n"
     );
 }
+
+/// Purpose: This function checks a program as a build does, up to MIR, and
+/// gives the checker's error.
+fn check_err(src: &str) -> String {
+    let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
+    let program = crate::frontend::parser::parse(tokens).expect("parse");
+    let mut tree = crate::typechecker::resolve::resolve(program).expect("resolve");
+    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
+    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    tree.stmts = crate::infer::rewrite::inject(tree.stmts).expect("rewrite");
+    match crate::typechecker::infer::check_program(&tree) {
+        Ok(_) => panic!("the program checks"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn a_promptkit_prompt_carries_its_model_to_the_build_and_its_opening_to_the_prelude() {
+    let src = "use dovata::promptkit\n\
+               let q = promptkit.model(\"qwen3-0.6b\")\n\
+               @promptkit.system_prompt(model = q)\nprompt rules = \"Be brief.\"\n\
+               @promptkit.user(model = q)\nprompt ask = \"Hi\"\n\
+               @promptkit.user(model = q, think = true)\nprompt deep = \"Why?\"\n\
+               print(?(rules + ask))\nprint(?(rules + deep))\n\
+               prompt plain = \"x\"\nprint(?plain)\n";
+    let mir = mir_of(src);
+    assert_eq!(mir.models, vec!["qwen3-0.6b".to_string()]);
+    let text = mir.to_string();
+    let main = text.split("\nfn ").find(|f| f.contains("main() -> nil (main)")).expect("main");
+    // reply(text, kit): thinking off, on, and a plain prompt.
+    let kits: Vec<&str> = main
+        .lines()
+        .filter(|l| l.contains("= call f") && l.contains(", "))
+        .filter_map(|l| l.trim_end().strip_suffix(')').and_then(|l| l.rsplit(", ").next()))
+        .collect();
+    assert!(kits.contains(&"1") && kits.contains(&"2") && kits.contains(&"0"), "{kits:?}\n{main}");
+}
+
+#[test]
+fn promptkit_types_refuse_mixing_models() {
+    let two = "use dovata::promptkit\n\
+               let a = promptkit.model(\"qwen3-0.6b\")\nlet b = promptkit.model(\"smollm2\")\n\
+               @promptkit.user(model = a)\nprompt x = \"hi\"\n\
+               @promptkit.user(model = b)\nprompt y = \"yo\"\nprint(?(x + y))\n";
+    assert!(check_err(two).contains("joins a prompt for qwen3-0.6b and one for smollm2"));
+    let plain = "use dovata::promptkit\nlet a = promptkit.model(\"qwen3-0.6b\")\n\
+                 @promptkit.user(model = a)\nprompt x = \"hi\"\nprompt y = \"yo\"\nprint(?(x + y))\n";
+    assert!(check_err(plain).contains("an undecorated prompt"));
+    let named = "use dovata::promptkit\nlet n = \"q\"\nlet a = promptkit.model(n)\n\
+                 @promptkit.user(model = a)\nprompt x = \"hi\"\nprint(?x)\n";
+    assert!(check_err(named).contains("takes the model's name as a literal"));
+    let no_model = "use dovata::promptkit\n@promptkit.user\nprompt x = \"hi\"\nprint(?x)\n";
+    assert!(check_err(no_model).contains("needs the model the prompt is for"));
+}

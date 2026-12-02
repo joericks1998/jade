@@ -1,0 +1,32 @@
+// dovata::promptkit: prompts in the model's own chat format.
+//
+// dovata found the text Qwen3's chat template wraps each turn in when the
+// model was added, and the compiler wrote it into this program: the
+// decorators below join strings. `?` adds the assistant's opening, thinking
+// off. The reply is raw; `promptkit.mask` hides the end-of-turn marker (and a
+// thinking section) from what is printed, and the tap `?raw` keeps it all.
+//
+// Recorded from qwen3-0.6b, Q4_K_M, which dovata held when this ran; another
+// model writes another answer, so the golden gate skips it.
+
+use dovata::promptkit
+
+let qwen = promptkit.model("qwen3-0.6b")
+
+@promptkit.system_prompt(model = qwen)
+prompt rules = "Be brief."
+
+@promptkit.user(model = qwen)
+prompt ask = "What is 17 * 3? Answer with the number."
+
+let raw = ""
+?(rules + ask) |> ?raw |> promptkit.mask |> print
+print(raw)
+
+// A conversation built in a loop, with the model's earlier answer in it.
+let history = [["user", "Name a primary color."], ["assistant", "Red."], ["user", "Name another."]]
+let convo = promptkit.turn("Answer in one word.", role = "system", model = qwen)
+for t in history {
+    convo = convo + promptkit.turn(t[1], role = t[0], model = qwen)
+}
+?convo |> promptkit.mask |> print

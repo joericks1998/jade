@@ -64,6 +64,13 @@ pub(super) struct Lowerer<'a> {
     /// address. MIR's types read a stream as an array, and a pipe needs to
     /// know which it has.
     pub(super) streams: HashSet<(InstKey, usize)>,
+    /// How `?` opens each promptkit prompt, by instance and node: 1 with
+    /// thinking off, 2 with it on. `__infer.kit` reads it; any other prompt
+    /// is 0.
+    pub(super) kits: HashMap<(InstKey, usize), i64>,
+    /// Each expression whose type is a promptkit model, by instance and node,
+    /// with the model's name: `dovata::kv`'s `model =` routes by it.
+    pub(super) model_args: HashMap<(InstKey, usize), String>,
 }
 
 /// Purpose: This struct holds one function made while lowering.
@@ -144,6 +151,8 @@ pub fn lower_program_with(
         drops,
         rust,
         infer: None,
+        models: typed.models.clone(),
+        more: Vec::new(),
     })
 }
 
@@ -182,7 +191,7 @@ pub fn norm(t: &Ty) -> Ty {
         Ty::Stream(a) => Ty::Array(Box::new(norm(a))),
         // A prompt is its text. `?p` itself becomes a call into the
         // inference prelude before checking; see `src/infer/rewrite.rs`.
-        Ty::Prompt => Ty::Str,
+        Ty::Prompt(_) | Ty::Model(_) => Ty::Str,
         other => other.clone(),
     }
 }
@@ -244,6 +253,22 @@ impl<'a> Lowerer<'a> {
         for ((k, a), t) in &typed.slots {
             slots.entry(k.clone()).or_default().insert(*a, norm(t));
         }
+        let kits = typed
+            .types
+            .iter()
+            .filter_map(|(k, t)| match t {
+                Ty::Prompt(Some(kit)) => Some((k.clone(), if kit.think { 2 } else { 1 })),
+                _ => None,
+            })
+            .collect();
+        let model_args = typed
+            .types
+            .iter()
+            .filter_map(|(k, t)| match t {
+                Ty::Model(m) => Some((k.clone(), m.clone())),
+                _ => None,
+            })
+            .collect();
         let streams = typed
             .types
             .iter()
@@ -290,6 +315,8 @@ impl<'a> Lowerer<'a> {
             extra: std::cell::RefCell::new(Vec::new()),
             n_instances: typed.instances.len(),
             streams,
+            kits,
+            model_args,
             packages: crate::builtins::all_packages()
                 .iter()
                 .map(|p| p.global_name.to_string())
@@ -446,41 +473,6 @@ impl<'a> Lowerer<'a> {
         let mut all = self.extra.borrow_mut();
         all.push(Extra { adapter: Some((name.to_string(), ft.clone())), func });
         Ok(FuncId((self.n_instances + all.len() - 1) as u32))
-    }
-
-    /// Purpose: This function reserves an id for a function made while
-    /// lowering, before its body is lowered, so the body can call it.
-    ///
-    /// Inputs:
-    /// - `name`: the function's name.
-    ///
-    /// Outputs: its id. `fill` gives it its body.
-    pub(super) fn reserve(&self, name: String) -> FuncId {
-        let mut all = self.extra.borrow_mut();
-        all.push(Extra {
-            adapter: None,
-            func: Func {
-                name,
-                params: 0,
-                locals: Vec::new(),
-                ret: Ty::Nil,
-                blocks: vec![Block::new(Term::Unreachable)],
-                library: false,
-            },
-        });
-        FuncId((self.n_instances + all.len() - 1) as u32)
-    }
-
-    /// Purpose: This function gives a reserved function its body.
-    ///
-    /// Inputs:
-    /// - `id`: what `reserve` gave.
-    /// - `func`: the function.
-    ///
-    /// Outputs: none.
-    pub(super) fn fill(&self, id: FuncId, func: Func) {
-        let i = id.0 as usize - self.n_instances;
-        self.extra.borrow_mut()[i].func = func;
     }
 
     /// Purpose: This function lists the globals in the order the program first
@@ -797,7 +789,7 @@ pub(super) struct Fx<'a, 'l> {
     /// element type (`codegen/tasks/chan.rs`).
     pub(super) chan: Option<(Local, Ty)>,
     /// The pipes being lowered, innermost last (`pipe.rs`).
-    pub(super) runs: Vec<pipe::Run<'a, 'l>>,
+    pub(in crate::mir::lower) runs: Vec<pipe::Run<'a, 'l>>,
     /// Each name a `let` bound to a pipe it deferred, with the pipe; the pipe
     /// runs where the name is used.
     pub(super) deferred: HashMap<&'a str, &'a Expr>,

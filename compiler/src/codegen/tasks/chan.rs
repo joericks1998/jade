@@ -134,7 +134,9 @@ impl<'ctx> Cx<'ctx> {
             let busy = f.ne(f.load_i64(f.at_c(ch, ATTACHED)), f.i64(0));
             f.if_(busy, |f| {
                 f.unlock();
-                f.raise("PipeBusy: this handle already has a consumer; one `?h` reads it at a time");
+                f.raise(
+                    "PipeBusy: this handle already has a consumer; one `?h` reads it at a time",
+                );
                 f.ret_void();
             });
             f.store(f.at_c(ch, ATTACHED), f.i64(1));
@@ -280,7 +282,10 @@ impl<'a, 'ctx> F<'a, 'ctx> {
             &[attr.into(), self.i64(super::WORKER_STACK).into()],
         );
         let body = self.cx.producer_thread_fn().as_global_value().as_pointer_value();
-        self.call(self.cx.libc("pthread_create"), &[thread.into(), attr.into(), body.into(), job.into()]);
+        self.call(
+            self.cx.libc("pthread_create"),
+            &[thread.into(), attr.into(), body.into(), job.into()],
+        );
         self.call(self.cx.libc("pthread_detach"), &[self.load_ptr(thread).into()]);
         self.call(self.cx.libc("pthread_attr_destroy"), &[attr.into()]);
     }

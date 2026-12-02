@@ -62,6 +62,12 @@ static LIBRARIES: &[Library] = &[
         folds: &[],
     },
     Library { root: "std", name: "io", source: include_str!("io.jde"), folds: &[] },
+    Library {
+        root: "dovata",
+        name: "promptkit",
+        source: include_str!("../dovata/promptkit.jde"),
+        folds: &[],
+    },
 ];
 
 /// The hook package's name. Library modules write `use std::__sys`; a program

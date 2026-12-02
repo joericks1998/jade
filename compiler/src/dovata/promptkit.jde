@@ -1,0 +1,111 @@
+// dovata::promptkit: prompts in a model's own chat format.
+//
+// A chat model is trained on turns wrapped in its template's text: Qwen's
+// `<|im_start|>user\n ... <|im_end|>\n`, Llama 3's headers. When dovata adds a
+// model it renders the model's Jinja chat template once, works out the fixed
+// text each role's turn is wrapped in, checks it against whole conversations,
+// and keeps it in the model's plan as its *turn format*. The compiler writes
+// it into the program, so wrapping a turn here is joining strings.
+//
+//     use dovata::promptkit
+//     let qwen = promptkit.model("qwen3-14b")
+//
+//     @promptkit.system_prompt(model = qwen)
+//     prompt rules = "Be brief."
+//
+//     @promptkit.user(model = qwen)
+//     prompt ask = "Explain PCIe lanes."
+//
+//     ?(rules + ask) |> promptkit.mask |> print
+//
+// The model is part of a prompt's type, `prompt for qwen3-14b`, so joining
+// prompts for two models is a compile error. `?` on a promptkit prompt adds
+// what starts the conversation (the BOS, and the template's default system
+// turn when the prompt has none) and the assistant's opening, with thinking
+// off unless the prompt says `think = true`. The reply is raw: the thinking
+// section, its tags and the end-of-turn marker included. `mask` hides them
+// from what is printed without changing what the model samples.
+//
+// The turn format's pieces, by `__infer.data` index: 3 BOS, 4 the default
+// system turn, 5 and 6 a system turn's prefix and suffix, 7 and 8 a user
+// turn's, 9 and 10 an assistant turn's, 11 the opening with thinking off, 12
+// with it on, 13 the end-of-turn text, 14 and 15 the thinking tags, and 16
+// the special tokens, one per line. The checker types the calls below
+// (`typechecker/infer/check.rs`, `promptkit_call`), and each passes its
+// model on to `__infer.data`, which reads that model's turn format.
+
+use std::__infer
+
+// Purpose: This function names a model a program's prompts go to. The name
+// is a literal: it is the prompt's type, and the build checks it against
+// the model dovata holds.
+fn model(name) {
+    return name
+}
+
+// Purpose: This function wraps a prompt's text as a system turn. With a
+// literal text, the build pins the turn in the model's KV cache.
+decorator fn system_prompt(body, model = "") {
+    return __infer.data(5, model) + body + __infer.data(6, model)
+}
+
+// Purpose: This function wraps a prompt's text as a user turn. `think =
+// true` has `?` open the assistant's turn with thinking on.
+decorator fn user(body, model = "", think = false) {
+    return __infer.data(7, model) + body + __infer.data(8, model)
+}
+
+// Purpose: This function builds one turn of a conversation, for building
+// whole conversations in a loop: `role` is "system", "user" or
+// "assistant".
+fn turn(text, role = "user", model = "") {
+    if (role == "system") {
+        return __infer.data(5, model) + text + __infer.data(6, model)
+    }
+    if (role == "user") {
+        return __infer.data(7, model) + text + __infer.data(8, model)
+    }
+    if (role == "assistant") {
+        return __infer.data(9, model) + text + __infer.data(10, model)
+    }
+    raise f"promptkit.turn: role is \"system\", \"user\" or \"assistant\", got \"{role}\""
+}
+
+// Purpose: This function passes a reply's pieces on without the model's
+// special tokens and its thinking section, the whitespace after the section
+// included. `tokens = true` keeps the special tokens, and `think = true` the
+// thinking. What the model samples does not change; only what goes on. The
+// build gives it the model of the prompt at the pipe's head.
+pipe fn mask(src, tokens = false, think = false, model = "") {
+    let special = {}
+    for t in __infer.data(16, model).split("\n") {
+        if (len(t) > 0) {
+            special[t] = true
+        }
+    }
+    let open = __infer.data(14, model)
+    let close = __infer.data(15, model)
+    let inside = false
+    let after = false
+    for piece in src {
+        let keep = true
+        if (inside) {
+            if (piece.contains(close)) {
+                inside = false
+                after = true
+            }
+            keep = false
+        } elif (not think and len(open) > 0 and piece.trim() == open) {
+            inside = true
+            keep = false
+        } elif (not tokens and special.has(piece)) {
+            keep = false
+        } elif (after and len(piece.trim()) == 0) {
+            keep = false
+        }
+        if (keep) {
+            after = false
+            yield piece
+        }
+    }
+}

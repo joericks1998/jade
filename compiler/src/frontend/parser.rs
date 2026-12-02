@@ -248,10 +248,11 @@ impl Parser {
         while self.peek().kind == TokenKind::At {
             self.advance(); // consume `@`
             let mut name = self.expect_ident("decorator name")?;
-            // Support namespaced decorator names: @tools::register → "tools.register".
+            // Support namespaced decorator names: @tools::register and
+            // @promptkit.user → "tools.register", "promptkit.user".
             // The `::` separator is normalized to a dot internally so downstream
             // resolution (emit/vm) can keep splitting on `.`.
-            while self.peek().kind == TokenKind::ColonColon {
+            while matches!(self.peek().kind, TokenKind::ColonColon | TokenKind::Dot) {
                 self.advance();
                 let part = self.expect_ident("decorator field")?;
                 name = format!("{}.{}", name, part);
@@ -328,7 +329,7 @@ impl Parser {
             }
             // The decorated value is the first argument; the decorator's own
             // arguments follow, keeping positional and keyword forms apart.
-            let mut args = vec![acc];
+            let args = vec![acc];
             let mut kwargs = Vec::new();
             for (kw, arg) in dec_args {
                 match kw {
