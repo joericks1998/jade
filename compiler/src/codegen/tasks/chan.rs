@@ -29,6 +29,10 @@ const COUNT: i64 = 40;
 const BUF: i64 = 48;
 const SIZE: i64 = 56;
 
+/// How many 10 ms ticks `stop()` waits for a stopped producer to finish: two
+/// seconds, past `sh.spawn`'s one-second grace before `SIGKILL`.
+const STOP_WAIT_TICKS: i64 = 200;
+
 /// How many values a producer may run ahead of its consumer.
 pub const CAP: i64 = 64;
 
@@ -173,6 +177,12 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns `jade.chan.stop(chan)`: cancel the
     /// producer. Its next `yield` raises `Cancelled` inside it, so its own
     /// `try` can clean up, and a consumer waiting on it sees the end.
+    ///
+    /// It returns once the producer has finished, its clean-up included, or
+    /// after [`STOP_WAIT_TICKS`] ticks of 10 ms when it has not. Returning at
+    /// once let a program end before the clean-up ran: `sh.spawn`'s producer
+    /// ends its child there, and on macOS, which has no `PR_SET_PDEATHSIG`,
+    /// the child outlived the program.
     pub fn chan_stop_fn(&self) -> FunctionValue<'ctx> {
         self.support("jade.chan.stop", None, &[self.ptrt().into()], |f| {
             let ch = f.param_ptr(0);
@@ -182,6 +192,19 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.not(f.is_null(job)), |f| f.store(f.at_c(job, JOB_CANCEL), f.i64(1)));
             f.broadcast();
             f.unlock();
+            f.if_(f.is_null(job), |f| f.ret_void());
+            let left = f.var(f.i64(STOP_WAIT_TICKS));
+            f.while_(
+                |f| f.sgt(f.load_i64(left), f.i64(0)),
+                |f, _| {
+                    f.lock();
+                    let done = f.sge(f.load_i64(f.at_c(job, STATE)), f.i64(DONE));
+                    f.unlock();
+                    f.if_(done, |f| f.ret_void());
+                    f.call(f.cx.sleep_fn(), &[f.f64(0.01).into()]);
+                    f.store(left, f.sub(f.load_i64(left), f.i64(1)));
+                },
+            );
             f.ret_void();
         })
     }
