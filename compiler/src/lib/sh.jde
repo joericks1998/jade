@@ -131,8 +131,19 @@ async pipe fn spawn(cmd) {
 // action, ending the program: `?sh.signals(["INT"]) |> print` gives each
 // signal's name as it arrives. `stop()` gives the signals their default
 // action back.
-async pipe fn signals(names) {
-    let fds = []
+//
+// The signals are routed before this returns, not when the handle's task first
+// runs: a signal sent straight after, as `kill` from a child, would otherwise
+// find its default action still in place and end the program.
+fn signals(names) {
+    let nums = _signal_numbers(names)
+    let fds = _signal_route(nums)
+    return _signal_stream(fds, nums)
+}
+
+// Purpose: This function gives each named signal's number, raising for a name
+// it does not know.
+fn _signal_numbers(names) {
     let nums = []
     for name in names {
         let n = _signal_number(str(name))
@@ -140,8 +151,24 @@ async pipe fn signals(names) {
             raise f"sh.signals: no signal named '{name}'"
         }
         nums.push(n)
+    }
+    return nums
+}
+
+// Purpose: This function routes each signal to a new pipe, giving their read
+// ends.
+fn _signal_route(nums) {
+    let fds = []
+    for n in nums {
         fds.push(__sys.signal_pipe(n))
     }
+    return fds
+}
+
+// Purpose: This function yields the name of each signal that arrives on the
+// pipes `signals` routed, until the handle is stopped, then gives the signals
+// their default action back.
+async pipe fn _signal_stream(fds, nums) {
     try {
         while (true) {
             if (cancelled()) {

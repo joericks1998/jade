@@ -137,6 +137,26 @@ impl Seen {
                 seen.pipe_fns.insert(name.clone());
             }
         }
+        // A plain function whose every return is a pipe's output gives one
+        // too, as `sh.signals` returns the handle it set up: until no more are
+        // found, since one may return another's call.
+        loop {
+            let more: Vec<String> = stmts
+                .iter()
+                .filter_map(|s| match s {
+                    Stmt::FnDef { name, kind: FnKind::Plain, body, .. }
+                        if !seen.pipe_fns.contains(name) && seen.returns_pipe(body) =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            seen.pipe_fns.extend(more);
+        }
         for s in stmts {
             if let Stmt::PromptDecl { name, body, .. } = s {
                 let st = start(body, &seen.decls);
@@ -147,6 +167,32 @@ impl Seen {
         seen.collect_pipe_vars(stmts, &mut globals, false);
         seen.pipe_vars.push(globals);
         seen
+    }
+
+    /// Purpose: This function says whether a function body returns a pipe's
+    /// output from every `return`, and has at least one. A function defined
+    /// inside it returns for itself, so its body is not looked into.
+    fn returns_pipe(&self, body: &[Stmt]) -> bool {
+        fn walk(seen: &Seen, stmts: &[Stmt], any: &mut bool) -> bool {
+            stmts.iter().all(|s| match s {
+                Stmt::Return { value: Some(v), .. } => {
+                    *any = true;
+                    seen.is_pipe_value(v)
+                }
+                Stmt::Return { value: None, .. } => false,
+                Stmt::If { then_body, else_body, .. } => {
+                    walk(seen, then_body, any)
+                        && else_body.as_ref().is_none_or(|e| walk(seen, e, any))
+                }
+                Stmt::While { body, .. } | Stmt::For { body, .. } => walk(seen, body, any),
+                Stmt::TryCatch { body, arms, .. } => {
+                    walk(seen, body, any) && arms.iter().all(|a| walk(seen, &a.body, any))
+                }
+                _ => true,
+            })
+        }
+        let mut any = false;
+        walk(self, body, &mut any) && any
     }
 
     /// Purpose: This function notes each name a block binds to a pipe's
