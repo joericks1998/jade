@@ -292,12 +292,12 @@ The three spellings are aliases, not distinct types. There is no separate `null`
 
 ## Dict
 
-A `dict` is a mutable hash map with string keys. Values can be any Jade type. You write a dict with curly braces and read it with square brackets.
+A `dict` is a mutable hash map with string keys. A dict holds one kind of value, any Jade type; for named fields of different kinds, use a class. You write a dict with curly braces and read it with square brackets.
 
 ### Creating a dict
 
 ```jade
-let d = {"name": "jade", "version": 1}
+let d = {"name": "jade", "lang": "en"}
 let empty = {}
 ```
 
@@ -316,16 +316,16 @@ Writing `{name: 1}` where `name` is not a variable gives an undefined-variable e
 ```jade
 print(d["name"])       // jade
 
-d["version"] = 2       // update existing key
-d["stable"] = true     // add new key
+d["lang"] = "fr"       // update existing key
+d["tier"] = "stable"   // add new key
 ```
 
 ### Length and lookup
 
 ```jade
 print(len(d))          // number of key-value pairs
-print(d.keys())        // ["name", "version"]
-print(d.values())      // ["jade", 1]
+print(d.keys())        // ["name", "lang", "tier"]
+print(d.values())      // ["jade", "fr", "stable"]
 print(d.has("name"))   // true
 print(d.get("name"))   // jade
 print(d.get("nope"))   // nil. A missing key is not an error here.

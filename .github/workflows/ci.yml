@@ -205,6 +205,71 @@ jobs:
           LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
         run: ./compiler/src/scripts/memcheck.sh
 
+  # Compares this pull request's compiler with its merge base's on one runner:
+  # how fast the programs they build run, and how long `jade build` takes. A
+  # stored baseline would mean nothing on a shared runner, so both compilers are
+  # measured side by side in one job; see bench/README.md. Only the base
+  # compiler's binary is cached, keyed by its commit and the LLVM it links, to
+  # save building it again.
+  perf:
+    name: Performance (base vs head)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+    steps:
+      # The pull request's own head, not the merge commit checkout makes by
+      # default: measured against the merge base, the merge commit would charge
+      # the pull request with whatever landed on the base branch since.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Find the merge base
+        id: base
+        run: echo "sha=$(git merge-base HEAD "origin/${{ github.base_ref }}")" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # As in the build job; see its comment.
+      - name: Install LLVM 18
+        id: llvm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev zlib1g-dev
+          echo "version=$(/usr/lib/llvm-18/bin/llvm-config --version)" >> "$GITHUB_OUTPUT"
+
+      # `jade` links LLVM statically, so the LLVM point release is part of the
+      # binary. Keying on it keeps a cached base from comparing one LLVM's
+      # codegen against another's.
+      - name: Cache the base compiler
+        id: base-cache
+        uses: actions/cache@v4
+        with:
+          path: perf-base
+          key: jade-perf-base-${{ runner.os }}-${{ steps.base.outputs.sha }}-llvm${{ steps.llvm.outputs.version }}
+
+      # Into the workspace's own target directory, so the head build after it
+      # reuses every dependency and compiles only the workspace's crates.
+      - name: Build the base compiler
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "${{ steps.base.outputs.sha }}"
+          (cd "$RUNNER_TEMP/base" && cargo build --release -p jade --target-dir "$GITHUB_WORKSPACE/target")
+          mkdir -p perf-base
+          cp target/release/jade perf-base/jade
+
+      - name: Build the head compiler
+        run: cargo build --release -p jade
+
+      # Exit 1 is a confirmed regression, 2 a benchmark the two compilers do
+      # not both build or that prints differently under them.
+      - name: Compare
+        run: python3 bench/compare.py perf-base/jade target/release/jade
+
   # The release ships an Apple Silicon build, so the compiler is tested there
   # too, not first met at release time. This runs the tests and the gates
   # whose results can differ by platform: the example checks, the diagnostics
