@@ -1,11 +1,11 @@
+Say exactly: Hello, Jade!
+Respond in a formal tone: introduce yourself in one sentence.
+Describe the sun in exactly five words.
+Describe the moon in exactly five words.
+Give one key insight for each of these topics: List the three main topics in this text: Jade is a language for LLM-native computing on custom operating systems.
+Summarize in one sentence: The sky is blue and full of clouds.
+Summarize in one sentence: The ocean is deep and covers most of the Earth.
+Summarize in one sentence: Mountains rise above the treeline into cold air.
 true
-true
-true
-true
-true
-true
-true
-true
-true
-true
-true
+false
+Write one sentence using these keywords: List three keywords from: Neural networks learn patterns from large datasets.

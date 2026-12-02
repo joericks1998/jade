@@ -11,6 +11,12 @@
 # An example that should exit non-zero records its status in `<name>.expected-exit`.
 # An example with no `.expected` file is reported as missing, never as passing.
 #
+# Every example builds against the scripted model (src/infer/scripted.rs), not
+# a model dovata holds, so one that dereferences a prompt runs here with no
+# dovata or GPU and prints the same every time. Its replies come from
+# `<name>.replies` beside it, when there is one; a prompt no line answers gets
+# its own text back.
+#
 # The examples under examples/ffi/rust_* call Rust packages, so building them runs
 # cargo, which fetches their crates the first time.
 #
@@ -36,20 +42,11 @@ skip_reason() {
     # Fixtures that document rejected programs. `jade check` in CI asserts they fail.
     *_error.jde)
       echo "intentional-error fixture" ;;
-    # Dereference a prompt, or build a grammar for one. Their recorded output
-    # came from v1's mock provider, and a prompt now runs a real model the
-    # dovata process holds, so what they print is the model's; src/infer/tests.rs
-    # checks inference against llama.cpp instead.
-    examples/classes/prompt_fields/*|examples/llvm/grammar_new/*|\
-    examples/decorators/prompt_tags/*|examples/llm/async_prompts/*|\
-    examples/llm/basic_prompt/*|examples/llm/fstring_interp/*|\
-    examples/llm/multi_prompt/*|examples/llm/single_quote_strings/*|\
-    examples/llm/stream_aot/*|examples/llm/typed_bool/*|examples/llm/typed_char/*|\
-    examples/llm/typed_int/*|examples/llm/typed_struct/*|\
-    examples/llm/typed_struct_messy/*|examples/pipe/deref_chain/*|\
-    examples/pipe/deref_in_print/*|examples/promptkit/promptkit.jde|\
-    examples/promptkit/several_models.jde)
-      echo "dereferences a prompt" ;;
+    # Use what v2 does not compile yet: a grammar, or a reply decoded into a
+    # class. CI's `jade check` step reports them as pending.
+    examples/llvm/grammar_new/*|examples/llm/stream_aot/*|\
+    examples/llm/typed_struct/*|examples/llm/typed_struct_messy/*)
+      echo "not compiled yet" ;;
     *) echo "" ;;
   esac
 }
@@ -78,7 +75,9 @@ while IFS= read -r file; do
   fi
 
   bin="$WORK/$(echo "$file" | tr '/' '_').bin"
-  if ! build_err="$("$JADE" build "$file" -o "$bin" 2>&1)"; then
+  replies=""
+  [[ -f "$stem.replies" ]] && replies="$stem.replies"
+  if ! build_err="$(JADE_SCRIPTED_MODEL="$replies" "$JADE" build "$file" -o "$bin" 2>&1)"; then
     printf '  FAIL  %-52s (build failed)\n' "$file"
     failures+=("$file: build failed: $build_err")
     fail=$((fail + 1))

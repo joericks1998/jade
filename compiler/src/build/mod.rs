@@ -251,6 +251,15 @@ fn model_plan(
     named: Option<&str>,
 ) -> Result<crate::infer::plan::InferPlan, String> {
     use crate::infer::plan::Gpu;
+    // Tests build against the scripted model, on any machine, with no dovata.
+    if crate::infer::scripted::enabled() {
+        let name = source_path.and_then(|p| p.parent()).and_then(|d| {
+            let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
+            crate::project::find_model_name_from(&std::path::absolute(d).ok()?)
+        });
+        let name = named.map(str::to_string).or(name).unwrap_or_else(|| "scripted".to_string());
+        return crate::infer::scripted::plan(&name);
+    }
     let apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let linux = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     if !apple && !linux {
@@ -276,6 +285,7 @@ fn model_plan(
             "dovata holds {} in VRAM on an NVIDIA GPU, which a program runs on Linux only",
             plan.model
         )),
+        Gpu::Scripted => unreachable!("dovata gives no scripted plan"),
         _ => Ok(plan),
     }
 }

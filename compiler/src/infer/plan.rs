@@ -196,6 +196,9 @@ pub enum Gpu {
     /// An NVIDIA GPU, over VRAM dovata shares by IPC handle, through CUDA's
     /// driver API.
     Nvidia,
+    /// No GPU: the scripted model tests build with (`scripted.rs`), whose step
+    /// picks a reply from the program's replies file.
+    Scripted,
 }
 
 /// Purpose: This struct holds everything about a model the backend writes into
@@ -287,6 +290,12 @@ pub struct InferPlan {
     /// The model's directory in dovata's run directory, where each instance's lock and
     /// claim files are: the parent of `clients`.
     pub lock_dir: String,
+    /// The scripted model's replies, each a needle and a reply as tokens, for
+    /// [`Gpu::Scripted`] only.
+    pub script: Vec<(Vec<i64>, Vec<i64>)>,
+    /// The bytes of host memory the scripted model's step inputs and logits
+    /// take, 0 on a GPU.
+    pub scratch: i64,
 }
 
 /// Purpose: This struct holds one MoE expert tensor whose experts the program keeps in
@@ -1035,6 +1044,8 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             .map(|i| i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect())
             .collect(),
         lock_dir,
+        script: Vec::new(),
+        scratch: 0,
     })
 }
 
