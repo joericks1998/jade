@@ -4,6 +4,11 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.25
+
+- *A prompt has one owner.* Binding a prompt to another name, passing it to a function, returning it, or storing it moves it, and a later use of the old name is a compile error: after `prompt q = p`, `?p` is refused. Reading a prompt (`?p`, `p + "..."`, an f-string, a builtin) doesn't move it. Only prompts move; every other value keeps ordinary assignment.
+- *dovata CI builds again.* A `refback` test that didn't name `AddressEntry`'s `spill` and `experts` fields had stopped its test step from compiling.
+
 ## v2.0.24
 
 *A regression suite for the compiler.* Rejected-program fixtures are held to their diagnostics, prompt examples run in CI on a scripted model, every golden example runs under AddressSanitizer, `jade check` and the command line are fuzzed, the compiler is tested on macOS, and each pull request is timed against its merge base. The bugs these found are fixed.

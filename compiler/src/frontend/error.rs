@@ -245,6 +245,9 @@ pub enum JadeError {
     /// whole replies back to the model as a new prompt.
     DoubleDeref { span: Span },
 
+    /// A prompt used after it moved: a prompt has one owner (`typechecker/movecheck.rs`).
+    MovedPrompt { name: String, span: Span, detail: String },
+
     /// Dict lookup used a key that does not exist.
     KeyNotFound { key: String, span: Span },
 
@@ -568,6 +571,10 @@ impl std::fmt::Display for JadeError {
                 "[{}:{}] prefix '?' cannot be applied to a field — write 'obj.(?{})' or 'obj~>{}' instead",
                 span.line, span.col, field, field
             ),
+            JadeError::MovedPrompt { name, span, detail } => {
+                let _ = name;
+                write!(f, "[{}:{}] {detail}", span.line, span.col)
+            }
             JadeError::DoubleDeref { span } => write!(
                 f,
                 "[{}:{}] a '?' inside another '?''s prompt: each '?' heads its own pipe over a reply; combine replies in a pipe fn, or name the reply first ('let r = ?p') and build the prompt from 'r'",

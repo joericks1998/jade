@@ -135,6 +135,7 @@ fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
         }
     }
     let program = &program;
+    crate::typechecker::movecheck::check(program, &typed).map_err(|e| e.to_string())?;
     let mir = crate::mir::lower_program_with(program, &typed, m.rust.clone(), &m.sigs)
         .map_err(|e| e.to_string())?;
     crate::mir::taskcheck::check(&mir).map_err(|e| e.to_string())?;

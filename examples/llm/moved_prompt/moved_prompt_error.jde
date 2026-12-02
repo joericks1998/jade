@@ -1,0 +1,6 @@
+// A prompt has one owner. `prompt q = p` moves p's prompt into q, so p is
+// empty afterwards, and dereferencing it is a compile error. Use q, or give p
+// a new prompt; `prompt q = p + " more"` reads p and leaves it usable.
+prompt p = "Name a color."
+prompt q = p
+print(?p)
