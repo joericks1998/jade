@@ -169,6 +169,38 @@ jobs:
           LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
         run: ./compiler/src/scripts/ffi-gate.sh
 
+  # A minute of cargo-fuzz on `jade check`, seeded with the examples: no input
+  # may panic the lexer, parser, checker or MIR lowering. Its own job, since the
+  # fuzz build compiles the compiler again with nightly and coverage. The long
+  # run is fuzz-nightly.yml; see compiler/fuzz/README.md.
+  fuzz:
+    name: Fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz smoke
+        working-directory: compiler/fuzz
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+        run: |
+          mkdir -p corpus/check
+          find ../../examples -name '*.jde' -exec cp -t corpus/check {} +
+          cargo +nightly fuzz run -s none check corpus/check -- \
+            -dict=jade.dict -timeout=5 -rss_limit_mb=2048 -max_total_time=60
+
   # Builds every example golden.sh runs with AddressSanitizer
   # (JADE_SANITIZE=address) and runs it, failing on any use-after-free,
   # overflow, double free or leak in generated code or the support code emitted
@@ -321,7 +353,7 @@ jobs:
 
   tag-release:
     name: Tag release
-    needs: [build, macos, memcheck]
+    needs: [build, macos, memcheck, fuzz]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:

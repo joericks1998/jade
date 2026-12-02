@@ -1,0 +1,89 @@
+name: Fuzz (nightly)
+
+# The cargo-fuzz target in compiler/fuzz/ run for longer than a pull request can
+# wait: half an hour across the runner's cores, every night, from the corpus the
+# last night grew. A crash fails the job and uploads the input; minimize it into
+# compiler/fuzz/regressions/ with the fix, as compiler/fuzz/README.md says. The
+# per-PR smoke run is a step in ci.yml.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "How long to fuzz"
+        default: "1800"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+
+      # The same LLVM 18 the compiler's own build needs; see ci.yml.
+      - name: Install LLVM 18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      # The corpus the fuzzer grew on earlier nights, so each night starts where
+      # the last one stopped rather than from the examples alone.
+      - name: Restore the corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: compiler/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+
+      - name: Seed the corpus with the examples
+        run: |
+          mkdir -p compiler/fuzz/corpus/check
+          find examples -name '*.jde' -exec cp -t compiler/fuzz/corpus/check {} +
+
+      - name: Fuzz
+        working-directory: compiler/fuzz
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+        run: |
+          mkdir -p artifacts/check
+          cargo +nightly fuzz run -s none check corpus/check -- \
+            -dict=jade.dict -timeout=5 -rss_limit_mb=2048 \
+            -fork=$(nproc) -ignore_crashes=1 -ignore_ooms=1 -ignore_timeouts=1 \
+            -max_total_time=${{ inputs.seconds || '1800' }} \
+            -artifact_prefix=artifacts/check/
+          # -ignore_* keeps going past a crash to find the rest; the job still
+          # fails if any were found.
+          if [ -n "$(ls -A artifacts/check)" ]; then
+            echo "::error::the fuzzer found $(ls artifacts/check | wc -l) crashing input(s)"
+            exit 1
+          fi
+
+      - name: Shrink the corpus
+        if: always()
+        working-directory: compiler/fuzz
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+          LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+        run: cargo +nightly fuzz cmin -s none check corpus/check
+
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: compiler/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: compiler/fuzz/artifacts/check

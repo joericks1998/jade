@@ -84,7 +84,7 @@ cargo test -p dovata -p dovata-chat-template -p refback
 cargo clippy -p dovata -p dovata-chat-template -p refback --all-targets
 ```
 
-CI is defined in `.github/workflows/`, one workflow per program, and runs on every pull request against `main` that touches that program. The compiler's, `ci.yml`, runs its four commands above, then `jade check` and `jade fmt --check` over every fixture in `examples/`, then two gates: `compiler/src/scripts/golden.sh`, which builds every example and compares its output with the recorded `.expected` file, and `compiler/src/scripts/ffi-gate.sh`, which builds and runs a real Rust package wrapping a crates.io crate and the system zlib.
+CI is defined in `.github/workflows/`, one workflow per program, and runs on every pull request against `main` that touches that program. The compiler's, `ci.yml`, runs its four commands above, then `jade check` and `jade fmt --check` over every fixture in `examples/`, then its gates: `compiler/src/scripts/errors.sh`, which holds each rejected-program fixture to its recorded diagnostic; `compiler/src/scripts/golden.sh`, which builds every example and compares its output with the recorded `.expected` file, running prompt examples on a scripted test model so no dovata or GPU is needed; and `compiler/src/scripts/ffi-gate.sh`, which builds and runs a real Rust package wrapping a crates.io crate and the system zlib. Parallel jobs run the tests and gates on macOS, every golden example under AddressSanitizer, a minute of fuzzing `jade check`, and on a pull request a speed comparison against the merge base; `compiler/tests/` runs the `jade` command line end to end and fuzzes its arguments.
 
 Clippy runs without `-D warnings`, so existing warnings do not fail the build. Do not add new ones.
 

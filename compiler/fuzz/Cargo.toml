@@ -1,0 +1,27 @@
+# The fuzz harness for `jade check`. See README.md.
+#
+# Its own workspace, so the repo's `cargo build` and `cargo test` never see it:
+# cargo-fuzz needs a nightly toolchain and libFuzzer, and the compiler builds on
+# stable.
+[package]
+name = "jade-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+jade = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "check"
+path = "fuzz_targets/check.rs"
+test = false
+doc = false
+bench = false
