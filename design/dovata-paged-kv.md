@@ -1,6 +1,6 @@
 # dovata: a paged KV cache, one sequence per prompt
 
-Status: decided 2026-12-02 with Joe, being built for jade 2.0.25 (PR #162).
+Status: decided 2026-12-02 with Joe, built for jade 2.0.25 (PR #162).
 
 ## The problem
 
@@ -199,6 +199,98 @@ sequences leave it. Both are explicit.
   was checked with clang as C++ through a header standing in for Metal's: the
   same errors, all the header's, before and after. It needs a run on Apple
   Silicon before release.
+
+## As built: step 6, tiers
+
+- A table's entry names a page among every page a sequence may have: the
+  pool's VRAM pages, `[0, vram_pages)`, then its RAM pages, the cache an NVIDIA
+  GPU spilled to host memory, up to `n_ctx / page`, then the swap file's.
+  `jade.infer.kv.refs` and `jade.infer.kv_ids` cover them all, so matching a
+  prompt against a sequence in the swap file needs no I/O. `codegen/infer/
+  tiers.rs` keeps the tiers; the kernels only ever see the pool.
+- Room in a tier is made the same way at every level, `jade.infer.kv.room.<t>`:
+  a free page; else an ended sequence's pages, which are only a cache, let go;
+  else the least recently run live sequence's page moves down a tier, making
+  room there in turn; only when the tier below has none is a live
+  conversation let go, the pinned prefix last, and it reads again on its next
+  turn. The running sequence, the pinned prefix and a resident prompt never
+  move down, nor does a page the running sequence lists.
+- A new page for the running sequence comes from VRAM where room can be made
+  by moving others down, else from RAM, and only then is a conversation let go.
+  Before a step, `claim` promotes the sequence: its swap file pages come back
+  to the pool, and its RAM pages up to VRAM where room can be made without
+  letting a conversation go. A sequence longer than VRAM keeps its overflow in
+  RAM, as designed.
+- *Out of all three tiers* the last resort is letting a conversation go, as
+  before tiers, rather than raising `kv.MEMORY`: a program with more prompts
+  than the cache holds keeps running, more slowly. `kv.MEMORY` comes when no
+  room can be made at all, or with `evict = "none"`.
+- A page moves with its bytes, its ids and every table that lists it
+  (`jade.infer.kv.move`). On NVIDIA, VRAM and RAM pages copy on the copy
+  engine; the swap file through a pinned buffer of one page, written and read
+  with `pwrite` and `pread` on the calling thread, not a background one: a
+  write happens only when RAM is full, and a read must finish before the step
+  anyway. A background writer is a later step. On Apple's unified memory the
+  pool is all VRAM, and pages go to the swap file and back with `pwrite` and
+  `pread` straight from the cache.
+- *The swap file is the program's, not its instance's:* `kv-swap.<pid>.<model>`
+  in the model's directory, unlinked once open, so it goes when the program
+  does, however it exits. The pool's bookkeeping is the program's own, so a
+  file another program could write would hold nothing it could trust. By
+  default it may hold as many pages as the pool; `dovata add --kv-disk SIZE`
+  caps it, and `--kv-disk 0` turns the tier off.
+- *Controls as built:*
+  - `dovata add --kv-vram SIZE` caps each instance's cache in VRAM; the rest
+    spills to RAM. `--kv-vram 0` keeps all but one page in RAM, since the
+    kernels read a split of 0 cells as no split. `--kv-page CELLS` sets the
+    page, a power of two of at least 16. dovata writes the three into the plan
+    as `kv`, and the compiler reads them.
+  - `jade.toml`'s `[model]` takes `evict = "lru"` or `"none"`.
+  - `use dovata::kv`: `kv.resident(p)`, `kv.release(p)`, `kv.demote(p,
+    kv.RAM | kv.DISK)` and `kv.tier(p)`, each a `__infer.kv` op on the prompt's
+    sequence (16 to 19), and `kv.capacity(tier = t)` (op 20). A `dovata::kv`
+    call reads its prompt rather than moving it (`typechecker/movecheck.rs`).
+    `kv.demote` leaves pages another sequence lists, such as the pinned
+    prefix's, where they are.
+  - *Not built:* the per-program VRAM budget in `jade.toml`. dovata allocates
+    the cache whatever the program uses, so a lower budget would only leave
+    VRAM idle; `--kv-vram` is the budget that frees VRAM for others. `dovata
+    machine info` reports the machine, not a model, so `kv.capacity(tier = t)`
+    and the plan are where pages per tier show.
+- The scripted model takes a replies file line `@kv ctx=C vram=V disk=D`, in
+  cells, so a test reaches every tier with a few prompts:
+  `examples/llm/kv_tiers` and `examples/llm/kv_evict_none`.
+- *Instances.* A program that finds another used its instance since its last
+  turn lets go of its pool pages, whose cells may have been overwritten, but
+  keeps each sequence's leading pages in its swap file, which no other program
+  writes. Programs sharing an instance keep idle conversations across each
+  other's turns that way.
+
+## As built: step 7, the slide on pages
+
+- `kv.slide(keep, drop)` drops whole pages (`codegen/infer/slide.rs`): the
+  drop rounds up to a whole number of pages, or to everything after `keep`, so
+  every later cell keeps its offset in its page and only its page's place in
+  the table changes. When `keep` falls inside a page, its cells before `keep`
+  are copied into the page that now follows them, at the same offsets: less
+  than a page of rows. Then the kept keys after `keep` turn back by the cells
+  dropped with `k_rope`, in place, a page's run at a time.
+- Op 7 gives the cells dropped, and the prelude drops as many tokens from the
+  prompt: up to a page more than the handler asked. `kv.slide` still returns
+  what was asked, since it runs before the cache is touched.
+- A page another sequence lists is copied before its keys turn, so a slide
+  never changes another conversation's cells. A sequence that slides because
+  it is full holds the whole pool, so the room for that copy comes from
+  letting the sharer go, and then the page is the slider's alone and is not
+  copied.
+- The old in-place shift is gone: `jade.cu.shift` and `jade.infer.shift`, which
+  moved rows when a sequence's pages happened to lie in order, are now
+  `jade.cu.rope` and `jade.infer.rope`, which only turn keys. A model whose
+  keys cannot turn (`InferPlan::shift` is `None`) reads the rest again, as
+  before.
+- The scripted model has no keys, so it slides on pages too, and
+  `examples/llm/kv_slide` checks no slide reads anything again, including one
+  whose `keep` falls inside a page over pages a live prompt shares.
 
 ## Layout
 
