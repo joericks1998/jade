@@ -29,7 +29,7 @@ pub(super) const SEQS: i64 = 128;
 /// A sequence's words before its page table.
 const HDR: i64 = 8;
 /// Word 0: 0 free, 1 live, 2 ended (its pages cached for others).
-const STATE: i64 = 0;
+pub(super) const STATE: i64 = 0;
 /// Word 1: the generation its handle carries, so a stale handle is caught.
 const GEN: i64 = 1;
 /// Word 2: how many of its cells hold tokens.
@@ -41,15 +41,19 @@ const PURE: i64 = 3;
 /// Word 4: how many of its first cells are the pinned prefix.
 const PINNED: i64 = 4;
 /// Word 5: the tick it last ran at.
-const LAST: i64 = 5;
+pub(super) const LAST: i64 = 5;
 /// Word 6: how many pages its table lists.
-const NPAGES: i64 = 6;
+pub(super) const NPAGES: i64 = 6;
+/// Word 7: 1 while `kv.resident` keeps it in VRAM.
+pub(super) const RESIDENT: i64 = 7;
 
 pub(super) const LIVE: i64 = 1;
 pub(super) const ENDED: i64 = 2;
 
 impl<'ctx> Cx<'ctx> {
-    fn kv_pages(&self) -> i64 {
+    /// Purpose: This function gives the pages of the pool, VRAM's and RAM's;
+    /// the swap file's come after them (tiers.rs).
+    pub(super) fn kv_pages(&self) -> i64 {
         let p = self.plan();
         p.n_ctx / p.page
     }
@@ -60,14 +64,17 @@ impl<'ctx> Cx<'ctx> {
         self.infer_global("jade.infer.kv.seqs", Slot::Words(words as u32))
     }
 
-    /// Purpose: This function returns how many tables list each page.
-    fn kv_refs(&self) -> PointerValue<'ctx> {
-        self.infer_global("jade.infer.kv.refs", Slot::Words(self.kv_pages() as u32))
+    /// Purpose: This function returns how many tables list each page, the
+    /// pool's and the swap file's.
+    pub(super) fn kv_refs(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.kv.refs", Slot::Words(self.kv_entries() as u32))
     }
 
-    /// Purpose: This function returns the token id of every physical cell.
+    /// Purpose: This function returns the token id of every physical cell,
+    /// the pool's and then the swap file's.
     pub(super) fn kv_ids(&self) -> PointerValue<'ctx> {
-        self.infer_global("jade.infer.kv_ids", Slot::Words(self.plan().n_ctx as u32))
+        let cells = self.kv_entries() * self.plan().page;
+        self.infer_global("jade.infer.kv_ids", Slot::Words(cells as u32))
     }
 
     /// Purpose: This function returns the slot of the sequence a step runs on,
@@ -89,13 +96,18 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function returns word `k` of sequence `slot`.
-    fn kv_word(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>, k: i64) -> PointerValue<'ctx> {
+    pub(super) fn kv_word(
+        &self,
+        f: &F<'_, 'ctx>,
+        slot: IntValue<'ctx>,
+        k: i64,
+    ) -> PointerValue<'ctx> {
         let at = f.add(f.mul(slot, f.i64(HDR + self.kv_pages())), f.i64(k));
         f.elem(self.i64t(), self.kv_seqs(), at)
     }
 
     /// Purpose: This function returns entry `i` of sequence `slot`'s table.
-    fn kv_page_at(
+    pub(super) fn kv_page_at(
         &self,
         f: &F<'_, 'ctx>,
         slot: IntValue<'ctx>,
@@ -235,66 +247,11 @@ impl<'ctx> Cx<'ctx> {
         t
     }
 
-    /// Purpose: This function returns `jade.infer.kv.page(slot) -> int`: a
-    /// page no table lists, for sequence `slot` to write, or -1. When none is
-    /// free it takes back the pages of another sequence: an ended one first,
-    /// then a live one, the one used least recently, and the pinned prefix
-    /// last. A page `slot` shares is not freed by that, so another is tried.
-    /// A live sequence that loses its pages reads its conversation again on
-    /// its next turn; moving them to RAM or disk instead is the tiers' work.
-    pub(super) fn kv_page_fn(&self) -> FunctionValue<'ctx> {
-        let i64t = self.i64t();
-        self.support("jade.infer.kv.page", Some(i64t.into()), &[i64t.into()], |f| {
-            let cx = f.cx;
-            let me = f.param_int(0);
-            let refs = cx.kv_refs();
-            let pages = cx.kv_pages();
-            let pin = f.call_int(cx.kv_slot_of_fn(), &[f.load_i64(cx.kv_pin()).into()]);
-            f.while_(
-                |f| f.bool(true),
-                |f, _| {
-                    // The lowest free page, so a sequence alone has its pages in
-                    // order.
-                    f.for_range(f.i64(0), f.i64(pages), |f, pg, _| {
-                        f.if_(f.eq(f.load_i64(f.elem(cx.i64t(), refs, pg)), f.i64(0)), |f| {
-                            f.ret(pg);
-                        });
-                    });
-                    let pick = f.var(f.i64(-1));
-                    let best = f.var(f.i64(i64::MAX));
-                    f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
-                        let state = f.load_i64(cx.kv_word(f, s, STATE));
-                        let has = f.sgt(f.load_i64(cx.kv_word(f, s, NPAGES)), f.i64(0));
-                        let last = f.load_i64(cx.kv_word(f, s, LAST));
-                        let rank = f.select_int(
-                            f.eq(s, pin),
-                            f.i64(2 << 40),
-                            f.select_int(f.eq(state, f.i64(ENDED)), f.i64(0), f.i64(1 << 40)),
-                        );
-                        let cost = f.add(rank, last);
-                        let ok = f.and(f.and(has, f.ne(s, me)), f.slt(cost, f.load_i64(best)));
-                        f.if_(ok, |f| {
-                            f.store(best, cost);
-                            f.store(pick, s);
-                        });
-                    });
-                    let s = f.load_i64(pick);
-                    f.if_(f.slt(s, f.i64(0)), |f| f.ret(f.i64(-1)));
-                    f.call(cx.kv_release_fn(), &[s.into(), f.i64(0).into()]);
-                    f.if_(f.eq(f.load_i64(cx.kv_word(f, s, STATE)), f.i64(ENDED)), |f| {
-                        f.store(cx.kv_word(f, s, STATE), f.i64(0));
-                    });
-                    f.if_(f.eq(s, pin), |f| f.store(cx.kv_pin(), f.i64(0)));
-                },
-            );
-            f.ret(f.i64(-1));
-        })
-    }
-
     /// Purpose: This function returns `jade.infer.kv.claim(slot, ids, n) ->
     /// int`: where sequence `slot` must start working out `ids`, its first `n`
     /// ids, with the cells before it already held and the pages for all `n`
-    /// listed in its table, or -1 when the pool could not give a page.
+    /// listed in its table and in the pool, or -1 when the pool could not give
+    /// a page.
     ///
     /// The sequence keeps its own cells while their ids match `ids`, but
     /// never the last, whose logits the step must leave. When another
@@ -408,6 +365,10 @@ impl<'ctx> Cx<'ctx> {
                     f.store(np, f.add(k, f.i64(1)));
                 },
             );
+            // Its pages in the swap file come back, and its RAM pages up to
+            // VRAM where there is room (tiers.rs).
+            let rc = f.call_int(cx.kv_promote_fn(), &[slot.into()]);
+            f.if_(f.ne(rc, f.i64(0)), |f| f.ret(f.i64(-1)));
             f.ret(f.load_i64(from));
         })
     }
@@ -423,14 +384,22 @@ impl<'ctx> Cx<'ctx> {
         });
     }
 
-    /// Purpose: This function forgets what every sequence holds, when another
-    /// program used the model's instance since this one last did: its pages
-    /// stay its own, but their cells must be read again.
+    /// Purpose: This function forgets what every sequence holds in the pool,
+    /// when another program used the model's instance since this one last
+    /// did: the cells of its VRAM and RAM pages must be read again, so those
+    /// pages go back to the pool. Pages in the swap file, which is this
+    /// program's own, still hold what they did, so a sequence keeps the ones
+    /// before its first page in the pool.
     pub(super) fn kv_forget_all(&self, f: &F<'_, 'ctx>) {
+        let p = self.kv_pages();
         f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
-            for k in [LEN, PURE, PINNED] {
-                f.store(self.kv_word(f, s, k), f.i64(0));
-            }
+            let keep = f.var(f.i64(0));
+            let n = f.load_i64(self.kv_word(f, s, NPAGES));
+            f.for_range(f.i64(0), n, |f, i, done| {
+                f.if_(f.slt(f.load_i64(self.kv_page_at(f, s, i)), f.i64(p)), |f| f.br(done));
+                f.store(keep, f.add(i, f.i64(1)));
+            });
+            f.call(self.kv_release_fn(), &[s.into(), f.load_i64(keep).into()]);
         });
     }
 
@@ -480,11 +449,6 @@ impl<'ctx> Cx<'ctx> {
         i: IntValue<'ctx>,
     ) -> IntValue<'ctx> {
         f.load_i64(self.kv_page_at(f, slot, i))
-    }
-
-    /// Purpose: This function gives how many tables list page `pg`.
-    pub(super) fn kv_ref(&self, f: &F<'_, 'ctx>, pg: IntValue<'ctx>) -> IntValue<'ctx> {
-        f.load_i64(f.elem(self.i64t(), self.kv_refs(), pg))
     }
 }
 

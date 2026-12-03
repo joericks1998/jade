@@ -1,0 +1,34 @@
+// A prompt's conversation is a sequence of pages, each in VRAM, RAM or the
+// swap file (design/dovata-paged-kv.md). The prompt that runs is in VRAM;
+// the one that ran least recently moves down when VRAM runs out, and comes
+// back without being read again.
+use dovata::kv
+
+prompt a = "Alpha: a prompt long enough to take three pages."
+prompt b = "Bravo: a prompt long enough to take three pages."
+prompt c = "Charlie: a prompt long enough to take three pages"
+
+print(f"{kv.capacity(tier = kv.VRAM)} {kv.capacity(tier = kv.RAM)} {kv.capacity(tier = kv.DISK)}")
+
+print(?a)
+print(kv.tier(a))
+print(?b)
+print(f"{kv.tier(a)} {kv.tier(b)}")
+print(?c)
+print(f"{kv.tier(a)} {kv.tier(b)} {kv.tier(c)}")
+
+// Asked again, `a` comes back from where it went: only the last token of its
+// prompt and the reply are read.
+let before = kv.tokens_read()
+let again = ?a
+print(f"{again} {kv.tier(a)}")
+print(kv.tokens_read() - before - len(again))
+
+// A program may say where a prompt goes.
+print(kv.demote(b, kv.DISK))
+print(kv.resident(b))
+print(kv.tier(b))
+kv.release(b)
+
+// Reading a prompt with dovata::kv does not move it.
+print(?b)

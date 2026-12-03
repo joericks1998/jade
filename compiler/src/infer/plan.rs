@@ -173,6 +173,29 @@ pub struct KvSpill {
     pub tensors: Vec<(i64, i64)>,
 }
 
+/// Purpose: This struct holds one tensor of the KV cache, for moving a page of
+/// it between tiers (codegen/infer/pages.rs): where its cells are, and the bytes
+/// of one cell's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvTensor {
+    /// Cell 0, in VRAM on NVIDIA, in unified memory on Apple.
+    pub at: Addr,
+    /// Cell [`KvSpill::cells`] when the cache spills, in host memory.
+    pub spill: Option<Addr>,
+    pub row: i64,
+}
+
+/// Purpose: This enum says what a program does when the cache's VRAM runs out:
+/// `evict` in jade.toml's `[model]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Evict {
+    /// Move the sequence that ran least recently down a tier.
+    #[default]
+    Lru,
+    /// Move nothing: a step with no free page raises `kv.MEMORY`.
+    None,
+}
+
 /// Purpose: This struct holds one layer's K and V cache, for [`KvShift`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KvLayer {
@@ -271,6 +294,17 @@ pub struct InferPlan {
     /// The part of the KV cache spilled to host memory, or `None` when VRAM
     /// holds it all.
     pub spill: Option<KvSpill>,
+    /// Every tensor of the KV cache, which a page moves between tiers with,
+    /// empty when they cannot be moved: the cache's cells are not its tensors'
+    /// rows. See design/dovata-paged-kv.md.
+    pub cache: Vec<KvTensor>,
+    /// The pages wholly in VRAM, the first ones: all of them unless the cache
+    /// spills. On Apple's unified memory, all of them.
+    pub vram_pages: i64,
+    /// The pages a program's swap file holds, 0 for no disk tier.
+    pub disk_pages: i64,
+    /// What a program does when VRAM runs out: jade.toml's `evict`.
+    pub evict: Evict,
     /// A quantized cache's rotations, inputs the step fills with an n by n
     /// Hadamard matrix: where each is, and n.
     pub rot: Vec<(Addr, i64)>,
@@ -949,6 +983,21 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         s.tensors.push((o, row));
     }
+    // Every cache tensor, in name order, when each is one row per cell.
+    let mut cache: Vec<KvTensor> = Vec::new();
+    let mut cache_names: Vec<&str> =
+        plan.entries.iter().filter(|e| e.role == Role::Kv).map(|e| e.tensor.as_str()).collect();
+    cache_names.sort_unstable();
+    for name in cache_names {
+        let t = tensor(name)?;
+        let rows = if t.nb[1] > 0 { t.ne[1] * t.ne[2] * t.ne[3] } else { 0 };
+        if rows != n_ctx || t.nb[2] != t.nb[1] * t.ne[1] {
+            cache.clear();
+            break;
+        }
+        let spill = spill_of(name).map(|(_, r, o)| Addr { region: r, offset: o });
+        cache.push(KvTensor { at: t.addr, spill, row: t.nb[1] });
+    }
 
     // The inputs a step fills. Anything else the layout names as an input,
     // such as the rotation a quantized cache takes, is not one this program
@@ -1011,16 +1060,22 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         return Err(fail(format!("its logits, {out_name}, are not f32")));
     }
 
-    let page = page_cells(
-        n_ctx,
-        ((n_ctx.max(1) as u64).div_ceil(MAX_PAGES as u64).next_power_of_two() as i64).max(256),
-    );
+    let fewest = (n_ctx.max(1) as u64).div_ceil(MAX_PAGES as u64).next_power_of_two() as i64;
+    let page = page_cells(n_ctx, plan.kv.page.map_or(fewest.max(256), |p| p as i64));
     if n_ctx / page > MAX_PAGES {
         return Err(format!(
             "its KV cache of {n_ctx} cells cuts into more than {MAX_PAGES} pages; add the model \
-             with a --ctx that is a multiple of 256"
+             with a --ctx that is a multiple of 256, or a larger --kv-page"
         ));
     }
+    let pages = n_ctx / page;
+    let vram_pages = spill.as_ref().map_or(pages, |s| s.cells / page);
+    let page_bytes: i64 = cache.iter().map(|t| t.row * page).sum();
+    let disk_pages = match plan.kv.disk {
+        _ if cache.is_empty() => 0,
+        Some(b) => (b as i64 / page_bytes.max(1)).min(pages * 64),
+        None => pages,
+    };
     let tok = read_tokenizer(model, plan)?;
     Ok(InferPlan {
         model: model.to_string(),
@@ -1049,6 +1104,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         turns_why: tok.turns_why,
         shift,
         spill,
+        cache,
+        vram_pages,
+        disk_pages,
+        evict: Evict::Lru,
         rot,
         expert_picks: (picked.len() as i64, n_expert),
         expert_tensors,

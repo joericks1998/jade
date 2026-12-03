@@ -102,7 +102,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let mut args = args;
                 let arity = match m {
                     InferFn::Kv => 4,
-                    InferFn::Data => 1,
+                    InferFn::Data | InferFn::SeqOf => 1,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && args.len() == arity + 1 {

@@ -591,6 +591,10 @@ impl<'a> Checker<'a> {
                 want!(0, Ty::Int, "argument");
                 Ty::Str
             }
+            ("__infer", "seq") if r.len() == 2 => {
+                want!(0, Ty::Str, "argument");
+                Ty::Int
+            }
             ("__infer", "kv") if r.len() == 5 => {
                 for i in 0..4 {
                     want!(i, Ty::Int, "argument");

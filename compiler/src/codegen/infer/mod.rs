@@ -42,7 +42,9 @@ mod nvidia;
 mod owners;
 mod pages;
 mod scripted;
+mod slide;
 mod tables;
+mod tiers;
 
 use inkwell::module::Linkage;
 use inkwell::types::{BasicTypeEnum, FunctionType};
@@ -300,6 +302,16 @@ impl<'ctx> Cx<'ctx> {
                         f.if_(f.eq(op, f.i64(15)), |f| {
                             f.ret(f.load_i64(cx.infer_global("jade.infer.kv.read", Slot::Word(0))));
                         });
+                        // 20: the tokens tier `a` holds, 0 VRAM, 1 RAM, 2 the swap
+                        // file, across every sequence; 0 for a tier the cache has not.
+                        f.if_(f.eq(op, f.i64(20)), |f| {
+                            for t in [tiers::VRAM, tiers::RAM, tiers::DISK] {
+                                let (lo, hi) = cx.kv_tier_range(t);
+                                let cells = if cx.kv_tier_used(t) { (hi - lo) * page } else { 0 };
+                                f.if_(f.eq(a, f.i64(t)), |f| f.ret(f.i64(cells)));
+                            }
+                            f.ret(f.i64(0));
+                        });
                         // The rest act on a sequence; one taken back holds nothing.
                         let h = f.select_int(f.eq(seq, f.i64(0)), f.load_i64(cx.kv_current()), seq);
                         let slot = f.call_int(cx.kv_slot_of_fn(), &[h.into()]);
@@ -307,75 +319,19 @@ impl<'ctx> Cx<'ctx> {
                         let held = cx.kv_get(f, slot, SeqWord::Len);
                         let pure = cx.kv_get(f, slot, SeqWord::Pure);
                         let pinned = cx.kv_get(f, slot, SeqWord::Pinned);
-                        let min = |f: &F<'_, 'ctx>, x: IntValue<'ctx>, y: IntValue<'ctx>| {
-                            f.select_int(f.slt(x, y), x, y)
-                        };
                         // The pinned prefix, while the sequence still holds it whole.
                         let pin_now = f.select_int(
                             f.and(f.sge(held, pinned), f.sge(pure, pinned)),
                             pinned,
                             f.i64(0),
                         );
-                        // Slide the sequence in place: 1 when it moved, 0 when it
-                        // could not, and the prelude reads the rest again instead. It
-                        // moves only when its pages lie in order, as a sequence's do
-                        // when it had the pool to itself, and those it moves are its
-                        // own.
+                        // Slide the sequence on its pages (slide.rs): how many cells
+                        // it dropped, at least `b` after its first `a`, or 0 when it
+                        // could not, and the prelude reads the rest again instead.
                         f.if_(f.eq(op, f.i64(7)), |f| {
-                            let fits = f.and(
-                                f.sge(a, f.i64(0)),
-                                f.and(f.sgt(b, f.i64(0)), f.sge(held, f.add(a, b))),
-                            );
-                            if cx.plan().shift.is_some() {
-                                let ok = f.var(f.zext(fits, cx.i64t()));
-                                let used = f.udiv(f.add(held, f.i64(page - 1)), f.i64(page));
-                                let first = cx.kv_page(f, slot, f.i64(0));
-                                f.if_(fits, |f| {
-                                    f.for_range(f.i64(0), used, |f, i, _| {
-                                        let pg = cx.kv_page(f, slot, i);
-                                        let in_order = f.eq(pg, f.add(first, i));
-                                        let mine = f.or(
-                                            f.slt(i, f.udiv(a, f.i64(page))),
-                                            f.eq(cx.kv_ref(f, pg), f.i64(1)),
-                                        );
-                                        f.if_(f.not(f.and(in_order, mine)), |f| {
-                                            f.store(ok, f.i64(0));
-                                        });
-                                    });
-                                });
-                                f.if_(f.ne(f.load_i64(ok), f.i64(0)), |f| {
-                                    let shift = match cx.plan().gpu {
-                                        Gpu::Nvidia => cx.cu_shift_fn(),
-                                        Gpu::Apple => cx.host_shift_fn(),
-                                        Gpu::Scripted => unreachable!("its plan has no shift"),
-                                    };
-                                    let off = f.mul(first, f.i64(page));
-                                    f.call(
-                                        shift,
-                                        &[f.add(a, off).into(), b.into(), f.add(held, off).into()],
-                                    );
-                                    // The ids move with their cells, which are no longer
-                                    // pure past the kept ones.
-                                    let ids = cx.kv_ids();
-                                    f.for_range(
-                                        f.add(a, off),
-                                        f.sub(f.add(held, off), b),
-                                        |f, i, _| {
-                                            let src = f.elem(cx.i64t(), ids, f.add(i, b));
-                                            f.store(f.elem(cx.i64t(), ids, i), f.load_i64(src));
-                                        },
-                                    );
-                                    cx.kv_set(f, slot, SeqWord::Pure, min(f, pure, a));
-                                    cx.kv_set(f, slot, SeqWord::Pinned, min(f, pinned, a));
-                                    let left = f.sub(held, b);
-                                    cx.kv_set(f, slot, SeqWord::Len, left);
-                                    let keep = f.udiv(f.add(left, f.i64(page - 1)), f.i64(page));
-                                    f.call(cx.kv_release_fn(), &[slot.into(), keep.into()]);
-                                    f.ret(f.i64(1));
-                                });
-                            }
-                            let _ = fits;
-                            f.ret(f.i64(0));
+                            let r =
+                                f.call_int(cx.kv_slide_fn(), &[slot.into(), a.into(), b.into()]);
+                            f.ret(r);
                         });
                         // Emptying it keeps only the pinned prefix, so the next step
                         // reads its prompt from there, or from the start when nothing
@@ -407,6 +363,22 @@ impl<'ctx> Cx<'ctx> {
                             f.if_(f.not(cx.owned(f, h)), |f| cx.kv_end(f, h));
                             f.ret(f.i64(0));
                         });
+                        // The tiers (tiers.rs): 16 keeps the sequence in VRAM, 17
+                        // stops, 18 moves its pages down to tier `a`, and 19 says the
+                        // slowest tier it has a page in; each gives that tier.
+                        f.if_(f.eq(op, f.i64(16)), |f| {
+                            cx.kv_make_resident(f, slot);
+                            f.ret(cx.kv_slowest(f, slot));
+                        });
+                        f.if_(f.eq(op, f.i64(17)), |f| {
+                            f.store(cx.kv_word(f, slot, pages::RESIDENT), f.i64(0));
+                            f.ret(cx.kv_slowest(f, slot));
+                        });
+                        f.if_(f.eq(op, f.i64(18)), |f| {
+                            cx.kv_demote(f, slot, a);
+                            f.ret(cx.kv_slowest(f, slot));
+                        });
+                        f.if_(f.eq(op, f.i64(19)), |f| f.ret(cx.kv_slowest(f, slot)));
                         f.ret(held);
                     });
                 let params = [i64t, i64t, i64t, i64t];

@@ -1,0 +1,54 @@
+// A reply that runs past the KV cache: the handler slides it, keeping the
+// first tokens and dropping the oldest after them, and the reply carries on
+// (design/dovata-paged-kv.md). The cache drops whole pages and turns the
+// kept keys back, so after a slide nothing is read again: each step reads
+// one token of the reply.
+use dovata::kv
+
+let slid = [0]
+slid.pop()
+fn on_full(sig) {
+    slid.push(sig.held)
+    kv.slide(0, sig.held / 3)
+    return kv.RESUME
+}
+kv.handle(kv.FULL, on_full)
+
+prompt p = "Count from one to twelve, in words please."
+let before = kv.tokens_read()
+let r = ?p
+// The slide drops the prompt's first two pages, its question with them, so
+// the scripted model, which finds its reply in the prompt, stops there.
+print(len(r))
+print(len(slid))
+// The prompt's tokens, once, and one token a step for the reply.
+print(kv.tokens_read() - before - len(r))
+
+// A slide whose kept tokens end inside a page, over pages a live prompt
+// shares: the cells before the cut join the page after the drop, and a page
+// the other prompt lists is copied before its keys turn, so the other
+// prompt's conversation is untouched. Here the conversation fills the whole
+// cache, so the room for the copies is made by letting `zebra`'s go, and the
+// pages are this one's alone.
+fn on_full_mid(sig) {
+    slid.push(sig.held)
+    kv.slide(4, sig.held / 6)
+    return kv.RESUME
+}
+kv.handle(kv.FULL, on_full_mid)
+prompt zebra = "Zebra stripes come in many patterns; name a few kinds."
+set_max_tokens(4)
+print(?zebra)
+set_max_tokens(100)
+let before_mid = kv.tokens_read()
+// A string that starts as `zebra` does takes its whole pages.
+let mid = ?("Zebra stripes come in many patterns; name a few kinds.")
+print(len(mid))
+print(len(slid))
+// Its prompt's last 6 tokens past the shared pages, once, and one token a
+// step for the reply.
+print(kv.tokens_read() - before_mid - len(mid))
+// `zebra` reads its prompt again, all 54 tokens, and its reply.
+let before_again = kv.tokens_read()
+let again = ?zebra
+print(kv.tokens_read() - before_again - len(again))

@@ -14,7 +14,8 @@
 //! ```
 //!
 //! Reading a prompt does not move it: `?p` in any form, `p + "more"` (which
-//! makes a new prompt), an f-string, or a builtin such as `print(p)`.
+//! makes a new prompt), an f-string, a builtin such as `print(p)`, or a
+//! `dovata::kv` function such as `kv.demote(p, kv.DISK)`.
 //! Every other type keeps ordinary assignment. Its heap values are
 //! reference-counted, so assigning one never copies its memory.
 //!
@@ -543,8 +544,15 @@ impl Checker<'_> {
             ExprKind::Call { callee, args, kwargs } => {
                 self.read(callee, s)?;
                 let addr = e as *const Expr as usize;
+                // `dovata::kv`'s functions read a prompt's conversation, to
+                // move its pages between tiers or say where they are: none
+                // keeps the prompt.
                 let builtin = match self.typed.targets.get(&(self.key.clone(), addr)) {
                     Some(Target::Builtin(_)) | None => true,
+                    Some(Target::Instance(InstKey { func: FnKey::Named(n), .. })) => {
+                        crate::stdlib::owner(n)
+                            .is_some_and(|(lib, _)| lib.import_name() == "dovata/kv")
+                    }
                     Some(Target::Instance(_) | Target::Dispatch(_)) => false,
                 };
                 let what = match &callee.kind {
