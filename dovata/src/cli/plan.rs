@@ -62,6 +62,16 @@ instances:
                        VRAM they leave is split among the caches. Default 1; more
                        programs than that share an instance and take turns on it
 
+KV cache tiers (design/dovata-paged-kv.md): a program keeps the conversations it is
+running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
+  --kv-vram SIZE       on an NVIDIA GPU, the most VRAM each instance's KV cache may
+                       take, such as 2G; the rest of it goes in RAM. 0 keeps all but
+                       one page in RAM. Default what the weights leave
+  --kv-page CELLS      the cells in one page of the cache, a power of two of at least
+                       16. Default 256, or more for a cache of over 1024 pages
+  --kv-disk SIZE       the most a program's swap file may take, in the model's
+                       directory; 0 turns it off. Default as much as the cache
+
 step:
   --ctx N              the most tokens the KV cache may hold. By default the model's
                        trained context length; either way the cache is as long as fits
@@ -122,6 +132,8 @@ pub(crate) struct Opts {
     pub(crate) expert_order: Option<PathBuf>,
     /// `--instances`.
     pub(crate) instances: u32,
+    /// `--kv-vram`, `--kv-page` and `--kv-disk`.
+    pub(crate) kv_tiers: dovata::memplan::KvTiers,
     /// `--ctx`, `--tokens`, `--outputs`, `--kv`, `--kv-k` and `--kv-v`.
     pub(crate) step: BindOptions,
     /// `--json`.
@@ -173,6 +185,7 @@ pub(crate) fn parse(
         offload_experts: 0.0,
         expert_order: None,
         instances: 1,
+        kv_tiers: dovata::memplan::KvTiers::default(),
         step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
     };
@@ -223,6 +236,13 @@ pub(crate) fn parse(
             }
             "--expert-order" => o.expert_order = Some(PathBuf::from(value()?)),
             "--instances" => o.instances = count(value()?)?,
+            "--kv-vram" => o.kv_tiers.vram = Some(parse_size(value()?)?),
+            "--kv-page" => {
+                let v = value()?;
+                let n = v.parse::<u64>().ok().filter(|n| *n >= 16 && n.is_power_of_two()).ok_or_else(|| format!("{flag} takes a power of two of at least 16 cells, such as 256, not {v:?}"))?;
+                o.kv_tiers.page = Some(n);
+            }
+            "--kv-disk" => o.kv_tiers.disk = Some(parse_size(value()?)?),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
             f if f.starts_with("--") => return Err(format!("unknown option {f:?}")),
             m => {
@@ -304,7 +324,7 @@ fn run(
         true => Some(dovata::moe::placement(o.expert_order.as_deref(), o.offload_experts).map_err(Fail::Run)?),
         false => None,
     };
-    let placement = dovata::memplan::Placement { experts, instances: o.instances };
+    let placement = dovata::memplan::Placement { experts, instances: o.instances, kv: o.kv_tiers };
     let plan = dovata::memplan::plan_to_fit_with(&model, &layout, &o.step, &target, Some(&tokenizer), &placement).map_err(|e| Fail::Run(e.to_string()))?;
     if o.json {
         out(&format!("{}\n", json(&plan)));

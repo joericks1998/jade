@@ -818,7 +818,7 @@ fn plan(
         }
     }
     let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;
-    let placement = crate::memplan::Placement { experts, instances: spec.instances.max(1) };
+    let placement = crate::memplan::Placement { experts, instances: spec.instances.max(1), kv: spec.kv };
     let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), &placement).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {

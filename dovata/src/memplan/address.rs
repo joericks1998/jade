@@ -202,13 +202,44 @@ pub struct Placement {
     /// How many programs may run the model at once, each with a KV cache, a spilled
     /// cache and a scratch arena of its own; the weights are shared. 1 by default.
     pub instances: u32,
+    /// The KV cache's tiers: its VRAM budget, page size and swap file.
+    pub kv: KvTiers,
 }
 
 impl Default for Placement {
     /// Purpose: This function gives one instance, every expert in VRAM.
     fn default() -> Placement
     {
-        Placement { experts: None, instances: 1 }
+        Placement { experts: None, instances: 1, kv: KvTiers::default() }
+    }
+}
+
+/// Purpose: This struct holds how a program keeps the KV cache in tiers, VRAM, then RAM,
+/// then a swap file on disk (design/dovata-paged-kv.md): `dovata add --kv-vram`,
+/// `--kv-page` and `--kv-disk`. Each is `None` for the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct KvTiers {
+    /// The most VRAM each instance's cache may take, in bytes; the rest of it goes to
+    /// RAM. By default the cache takes what the weights leave. On CUDA only, and at
+    /// least one page of the cache stays in VRAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram: Option<u64>,
+    /// The cells in one page of the cache, a power of two of at least 16. By default
+    /// the compiler picks 256, or larger for a cache of more than 1024 pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u64>,
+    /// The most bytes a program's swap file may take; 0 turns the disk tier off. By
+    /// default it may hold as much as the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<u64>,
+}
+
+impl KvTiers {
+    /// Purpose: This function says whether every choice is the default, so a plan
+    /// made without any writes no `kv` and keeps its hash.
+    pub fn is_default(&self) -> bool
+    {
+        *self == KvTiers::default()
     }
 }
 
@@ -351,6 +382,10 @@ pub struct Plan {
     /// each uses in place of instance 0's. Empty for one instance.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub instances: Vec<InstanceRegions>,
+    /// How programs keep the KV cache in tiers: `dovata add --kv-vram`, `--kv-page` and
+    /// `--kv-disk`, which the compiler reads.
+    #[serde(default, skip_serializing_if = "KvTiers::is_default")]
+    pub kv: KvTiers,
     /// SHA-256 over everything above, in lowercase hex. Two plans with the same hash
     /// give the compiler the same constants.
     pub table_hash: String,
@@ -673,7 +708,7 @@ pub fn place_with(
 
     // On CUDA with host memory, the KV cache keeps the VRAM the weights leave: each
     // cache tensor's first `vram_cells` cells, and its later ones in one host region.
-    let kv_cells = kv_split(&regions, others, target, align, reserved, instances);
+    let kv_cells = kv_split(&regions, others, target, align, reserved, instances, &placement.kv);
     let mut spill_region: Option<u16> = None;
     let page = 4096u64;
     // Persistent tensors, packed in layout order, which is layer order. On Apple a
@@ -926,6 +961,7 @@ pub fn place_with(
         step: None,
         tokenizer: None,
         instances: copies,
+        kv: placement.kv,
         table_hash: String::new(),
     };
     plan.seal(model)?;
@@ -973,6 +1009,8 @@ fn cuda_state_bytes(
 /// - `align`: the alignment of each tensor's offset in VRAM.
 /// - `reserved`: VRAM kept free for the programs' expert slots.
 /// - `instances`: the instances of the model, each with a cache of its own.
+/// - `tiers`: `--kv-vram` caps the VRAM each cache takes, and `--kv-page` is the page
+///   that always stays there, since a split of 0 cells means no split.
 ///
 /// Outputs: the cells VRAM holds of every cache tensor, or `None` when the whole cache
 /// goes in VRAM: it fits, the target is not CUDA or gives no host memory, or the cache
@@ -984,6 +1022,7 @@ fn kv_split(
     align: u64,
     reserved: u64,
     instances: u64,
+    tiers: &KvTiers,
 ) -> Option<u64>
 {
     let Target::Cuda { vram_bytes, ram_bytes } = *target else { return None };
@@ -999,6 +1038,7 @@ fn kv_split(
     // Each instance has the other state and a cache of its own, so each cache gets its
     // share of what the weights and the others' state leave.
     let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, false)) / instances.max(1);
+    let room = tiers.vram.map_or(room, |cap| room.min(cap));
     let packed = |n: u64| kv.iter().fold(0u64, |at, t| align_up(at, align) + n * (t.bytes / cells));
     if packed(cells) <= room {
         return None;
@@ -1008,7 +1048,12 @@ fn kv_split(
     while n > 0 && packed(n) > room {
         n -= 1;
     }
-    Some(n)
+    // Under --kv-vram a page stays in VRAM, since the kernels read a split of 0
+    // as none.
+    match tiers.vram {
+        Some(_) => Some(n.max(tiers.page.unwrap_or(256).min(cells))),
+        None => Some(n),
+    }
 }
 
 /// Purpose: This function returns the largest single GPU buffer a target allows.
@@ -1435,6 +1480,24 @@ mod tests {
     }
 
     #[test]
+    fn kv_vram_caps_the_cache_in_vram_and_keeps_a_page_there()
+    {
+        // The cache, two tensors of 16 cells of 256 bytes, fits in VRAM until
+        // --kv-vram caps it; a page of 4 cells stays there even at 0.
+        let m = model(4, 1024);
+        let target = Target::cuda(1 << 30, 1 << 30);
+        let kv = |vram: u64| KvTiers { vram: Some(vram), page: Some(4), disk: None };
+        let capped = place_with(&m, &others(), &target, &Placement { kv: kv(2 * 8 * 256), ..Placement::default() }).unwrap();
+        let sp = capped.entry("cache_k_l0").unwrap().spill.expect("the cache spills under the cap");
+        assert_eq!(sp.cells, 8, "half of each tensor's cells in VRAM: {sp:?}");
+        assert_eq!(capped.kv, kv(2 * 8 * 256), "the plan carries the tiers for the compiler");
+        let none = place_with(&m, &others(), &target, &Placement { kv: kv(0), ..Placement::default() }).unwrap();
+        assert_eq!(none.entry("cache_k_l0").unwrap().spill.unwrap().cells, 4);
+        let free = place_with(&m, &others(), &target, &Placement::default()).unwrap();
+        assert!(free.entry("cache_k_l0").unwrap().spill.is_none() && free.kv.is_default());
+    }
+
+    #[test]
     fn cuda_over_vram_without_host_memory_does_not_fit()
     {
         let m = model(4, 1024);
@@ -1622,7 +1685,7 @@ mod tests {
         let m = moe_model();
         let all = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
         let experts = Experts { order: vec![vec![2, 0, 3, 1], vec![1, 2, 3, 0]], offload: 0.5 };
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1 }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() }).unwrap();
         let gate = p.entry("blk.0.ffn_gate_exps.weight").unwrap();
         let x = gate.experts.as_ref().expect("its experts are offloaded");
         assert_eq!((x.order.clone(), x.resident, x.stride, gate.bytes), (vec![2, 0, 3, 1], 2, 64, 256));
@@ -1633,19 +1696,19 @@ mod tests {
         let vram = |p: &Plan| p.totals.allocated.get("vram").copied().unwrap_or(0);
         let slots = 6 * align_up(128, RegionKind::Vram.alloc_align());
         assert!(vram(&p) + slots <= vram(&all), "{} + {slots} against {}", vram(&p), vram(&all));
-        let tight = place_with(&m, &others(), &Target::cuda(vram(&p) + slots - 1, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1 });
+        let tight = place_with(&m, &others(), &Target::cuda(vram(&p) + slots - 1, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() });
         assert!(!matches!(tight, Ok(ref t) if t.entries.iter().all(|e| e.spill.is_none())), "the slots count against VRAM");
 
         // No order: the program starts from id order.
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(Experts { order: Vec::new(), offload: 0.25 }.clone()), instances: 1 }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(Experts { order: Vec::new(), offload: 0.25 }.clone()), instances: 1, ..Placement::default() }).unwrap();
         let x = p.entry("blk.1.ffn_down_exps.weight").unwrap().experts.clone().unwrap();
         assert_eq!((x.order, x.resident), (vec![0, 1, 2, 3], 3));
 
         // Nothing offloaded, or no host memory: every tensor is as it was.
         let none = Experts { offload: 0.0, ..experts.clone() };
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(none.clone()), instances: 1 }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(none.clone()), instances: 1, ..Placement::default() }).unwrap();
         assert!(p.entries.iter().all(|e| e.experts.is_none()));
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 0), &Placement { experts: Some(experts.clone()), instances: 1 }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 0), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() }).unwrap();
         assert!(p.entries.iter().all(|e| e.experts.is_none()));
     }
 
@@ -1687,7 +1750,7 @@ mod tests {
     {
         let m = model(4, 64);
         let one = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
-        let three = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: None, instances: 3 }).unwrap();
+        let three = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: None, instances: 3, ..Placement::default() }).unwrap();
         assert_eq!(three.instances.len(), 2, "two more instances");
         let weights: Vec<u16> = three.entries.iter().filter(|e| e.role == Role::Weight).map(|e| e.region).collect();
         for inst in &three.instances {
@@ -1702,7 +1765,7 @@ mod tests {
         assert!(three.instances.iter().all(|i| i.regions.iter().any(|(of, _)| *of == kv)), "every instance has a cache");
         let vram = |p: &Plan| p.totals.allocated.get("vram").copied().unwrap_or(0);
         assert!(vram(&three) > vram(&one), "the copies are counted");
-        let apple = place_with(&m, &others(), &Target::apple(1 << 30, 1 << 30), &Placement { experts: None, instances: 3 }).unwrap();
+        let apple = place_with(&m, &others(), &Target::apple(1 << 30, 1 << 30), &Placement { experts: None, instances: 3, ..Placement::default() }).unwrap();
         assert!(apple.instances.is_empty(), "an NVIDIA GPU's only, for now");
     }
 
