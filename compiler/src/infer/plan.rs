@@ -1011,6 +1011,16 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         return Err(fail(format!("its logits, {out_name}, are not f32")));
     }
 
+    let page = page_cells(
+        n_ctx,
+        ((n_ctx.max(1) as u64).div_ceil(MAX_PAGES as u64).next_power_of_two() as i64).max(256),
+    );
+    if n_ctx / page > MAX_PAGES {
+        return Err(format!(
+            "its KV cache of {n_ctx} cells cuts into more than {MAX_PAGES} pages; add the model \
+             with a --ctx that is a multiple of 256"
+        ));
+    }
     let tok = read_tokenizer(model, plan)?;
     Ok(InferPlan {
         model: model.to_string(),
@@ -1020,7 +1030,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         clients,
         n_tokens,
         n_ctx,
-        page: page_cells(n_ctx, 256),
+        page,
         ops,
         tokens,
         positions,
@@ -1474,6 +1484,10 @@ fn pre_tokenizer(p: &serde_json::Value) -> Option<i64> {
 
 #[cfg(test)]
 mod tests;
+
+/// The most pages a cache is cut into: a page table fits in the 4 KB Metal's
+/// `setBytes` takes.
+pub const MAX_PAGES: i64 = 1024;
 
 /// Purpose: This function gives a KV cache's page size: the largest power of
 /// two up to `most` that divides `n_ctx`, so the pages tile the cache and a

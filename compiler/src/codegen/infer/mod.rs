@@ -499,9 +499,9 @@ impl<'ctx> Cx<'ctx> {
     /// - `n`: how many.
     /// - `pos`: the first one's position, in the sequence `jade.infer.kv.slot`.
     ///
-    /// Outputs: how many cells attention reads: on NVIDIA the sequence's own,
-    /// through its page table; elsewhere the cache's, up to one past the
-    /// highest the sequence uses.
+    /// Outputs: how many cells attention reads: on a GPU the sequence's own,
+    /// through its page table; for the scripted model the cache's, up to one
+    /// past the highest the sequence uses.
     fn infer_fill_inputs(
         &self,
         f: &F<'_, 'ctx>,
@@ -519,12 +519,12 @@ impl<'ctx> Cx<'ctx> {
         );
         let mp = self.gpu_input(f, p.mask);
         // The sequence the step runs on: its cells are where its table puts
-        // them. NVIDIA's attention reads them through the table, so it reads
-        // the sequence's cells in order and the mask is by position. Apple's
-        // reads the cache's cells up to the highest the sequence uses, and the
-        // mask hides every other.
+        // them. A GPU's attention reads them through the table, so it reads
+        // the sequence's cells in order and the mask is by position. The
+        // scripted model reads no cache; its mask is by cell, as a GPU's was
+        // before attention read through the table.
         let slot = f.load_i64(self.kv_slot());
-        let through_table = p.gpu == Gpu::Nvidia;
+        let through_table = matches!(p.gpu, Gpu::Nvidia | Gpu::Apple);
         let hi = if through_table { f.add(pos, n) } else { self.kv_hi(f, slot, f.add(pos, n)) };
         let col = |f: &F<'_, 'ctx>, l: IntValue<'ctx>| {
             if through_table { l } else { self.kv_phys(f, slot, l) }

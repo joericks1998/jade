@@ -989,10 +989,15 @@ kernel void k_sum_rows(device const uchar * s0 [[buffer(0)]], device uchar * d [
 // query head and token computes the whole softmax over the cache, in one pass.
 // Thread `lane` holds values `lane`, `lane + 32` and so on of the query and of
 // the output, up to eight each, since a head is at most 256 wide. Only the
-// first `i[6]` cells hold tokens; the mask hides every cell past them.
+// first `i[6]` cells hold tokens; the mask hides every cell past them. They
+// are the step's sequence's cells: with `i[3]` set, buffer 6 is its page
+// table, an int per page, and `i[4]` the log2 of a page's cells, so cell `j`
+// is the cache's `table[j >> i[4]] << i[4] | j & (page - 1)`. See
+// design/dovata-paged-kv.md.
 kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const uchar * k [[buffer(1)]],
                          device const uchar * v [[buffer(2)]], device const uchar * mask [[buffer(3)]],
                          device uchar * d [[buffer(4)]], constant Args & a [[buffer(5)]],
+                         constant int * table [[buffer(6)]],
                          uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     long item = gid / GROUP;
     if (item >= a.i[7]) return;
@@ -1025,12 +1030,16 @@ kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const ucha
     int kt = int(a.src[1].type);
     int vt = int(a.src[2].type);
     int mt = int(a.src[3].type);
+    bool paged = a.i[3] != 0;
+    long shift = a.i[4];
+    long low = (1L << shift) - 1;
     float running_max = -INFINITY;
     float denom = 0.0f;
     for (long j = 0; j < n_kv; j++) {
         float mk = float_at(m_row, m_nb0, mt, j);
         if (mk == -INFINITY) continue;
-        device const uchar * k_cell = k_head + j * k_nb1;
+        long cell = paged ? ((long(table[j >> shift]) << shift) | (j & low)) : j;
+        device const uchar * k_cell = k_head + cell * k_nb1;
         float s = 0.0f;
         #pragma unroll
         for (int m = 0; m < 8; m++) {
@@ -1044,7 +1053,7 @@ kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const ucha
         float old_scale = exp(running_max - next_max);
         float w = exp(s - next_max);
         denom = denom * old_scale + w;
-        device const uchar * v_cell = v_head + j * v_nb1;
+        device const uchar * v_cell = v_head + cell * v_nb1;
         #pragma unroll
         for (int m = 0; m < 8; m++) {
             long e = long(lane) + m * GROUP;

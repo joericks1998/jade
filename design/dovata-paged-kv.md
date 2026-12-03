@@ -186,6 +186,20 @@ sequences leave it. Both are explicit.
   live 3,700-token one, 3.45 ms a token before, 2.72 after; one long prompt
   alone, no change (5.55 against 5.49). Text identical to the single cache.
 
+## As built: step 5, Metal reads through the table
+
+- The step writes its sequence's page table into `jade.infer.mtl_pages` and
+  binds it to every attention op with `setBytes` at buffer 6; `i[3]` says it is
+  there and `i[4]` is the log2 of a page's cells. `k_flash_attn` turns cell `j`
+  into the cache's before it reads K and V. The mask is by position, as on
+  NVIDIA; only the scripted model, which reads no cache, keeps the mask by cell.
+- `setBytes` takes at most 4 KB, so the plan cuts a cache into at most 1024
+  pages (`MAX_PAGES`), using larger pages for a longer cache.
+- Not run: this machine has no Mac, and CI runs no Metal kernels. The source
+  was checked with clang as C++ through a header standing in for Metal's: the
+  same errors, all the header's, before and after. It needs a run on Apple
+  Silicon before release.
+
 ## Layout
 
 ```

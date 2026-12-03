@@ -328,6 +328,19 @@ impl<'ctx> Cx<'ctx> {
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
             let hi = cx.infer_fill_inputs(f, tokens, n, pos);
+            // The step's sequence's page table, an i32 per page, which
+            // `setBytes` copies into each attention op as it is encoded.
+            let pages = p.n_ctx / p.page;
+            // At most 4 KB, as `setBytes` takes: the plan keeps to 1024 pages.
+            let table_bytes = (pages * 4).max(4);
+            let shift = p.page.trailing_zeros() as i64;
+            let page_table =
+                cx.infer_global("jade.infer.mtl_pages", Slot::Words(pages.max(1) as u32));
+            let slot = f.load_i64(cx.kv_slot());
+            f.for_range(f.i64(0), f.i64(pages), |f, i, _| {
+                let pg = cx.kv_page(f, slot, i);
+                f.store(f.elem(cx.i32t(), page_table, i), f.trunc(pg, cx.i32t()));
+            });
 
             // One command buffer: every op, in order.
             let queue = f.load_ptr(cx.infer_obj("queue"));
@@ -429,6 +442,21 @@ impl<'ctx> Cx<'ctx> {
                         );
                     });
                 }
+                // Attention reads the step's sequence through its page table,
+                // buffer 6: `i[3]` says it is there, `i[4]` is the log2 of a
+                // page's cells.
+                let attends = f.eq(rule, f.i64(threads::ATTENTION));
+                f.if_(attends, |f| {
+                    f.store(f.at_c(args, 512 + 3 * 8), f.i64(1));
+                    f.store(f.at_c(args, 512 + 4 * 8), f.i64(shift));
+                    cx.send(
+                        f,
+                        None,
+                        enc,
+                        "setBytes:length:atIndex:",
+                        &[page_table.into(), f.i64(table_bytes).into(), f.i64(6).into()],
+                    );
+                });
                 cx.send(
                     f,
                     None,
