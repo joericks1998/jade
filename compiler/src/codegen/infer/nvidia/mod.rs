@@ -131,6 +131,9 @@ struct Stage {
     logits: i64,
     /// A quantized cache's rotations, after the logits.
     rot: Vec<i64>,
+    /// The step's sequence's page table, an i32 per page, which attention
+    /// reads its cells through.
+    pages: i64,
     bytes: i64,
 }
 
@@ -155,7 +158,21 @@ impl<'ctx> Cx<'ctx> {
             rot.push(at);
             at = up(at + n * n * 4);
         }
-        Stage { tokens, positions, k_cells, v_cells, mask, out_ids, cells, logits, rot, bytes: at }
+        let pages = at;
+        let at = up(pages + (p.n_ctx / p.page) * 4);
+        Stage {
+            tokens,
+            positions,
+            k_cells,
+            v_cells,
+            mask,
+            out_ids,
+            cells,
+            logits,
+            rot,
+            pages,
+            bytes: at,
+        }
     }
 
     /// Purpose: This function returns where the step writes input `a` before
@@ -752,6 +769,17 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's state could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.cells", Slot::Word(0)), f.load_i64(cells));
+            // The step's page table, on the GPU, at one address for every step,
+            // so a recorded step reads the next one's.
+            let table = f.var(f.i64(0));
+            let bytes = ((cx.plan().n_ctx / cx.plan().page) * 4).max(256);
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[table.into(), f.i64(bytes).into()],
+                "VRAM for the step's page table could not be allocated: ",
+            );
+            f.store(cx.infer_global("jade.cu.pages", Slot::Word(0)), f.load_i64(table));
             // A mixture of experts' pick counts, from zero.
             let (layers, experts) = cx.plan().expert_picks;
             let n = (layers * experts).max(1);
@@ -803,34 +831,30 @@ impl<'ctx> Cx<'ctx> {
         f.load_i64(done)
     }
 
-    /// Purpose: This function returns `jade.cu.shift(keep, drop, held)`: it
-    /// slides the KV cache in place, for `kv.slide`. In every layer the cells
-    /// after the first `keep + drop` move down by `drop`, K's and V's alike,
-    /// and the moved keys turn back by `drop` positions with `k_rope`, so they
-    /// read as if their tokens had been there all along. The copies go in
-    /// pieces no longer than `drop` cells, so no piece overlaps the one it
-    /// lands on. Called with the lock held, once the model is set up and the
-    /// cache holds `held >= keep + drop` cells.
-    pub(super) fn cu_shift_fn(&self) -> FunctionValue<'ctx> {
+    /// Purpose: This function returns `jade.cu.rope(cell, n, delta)`, for
+    /// `kv.slide` on pages (codegen/infer/slide.rs): the keys of cells `cell`
+    /// to `cell + n` of every layer turn by `delta` positions with `k_rope`,
+    /// so they read as if their tokens had been there all along. Called with
+    /// the lock held, once the model is set up.
+    pub(super) fn cu_rope_fn(&self) -> FunctionValue<'ctx> {
         let (ptr, i64t, i32t) = (self.ptrt(), self.i64t(), self.i32t());
         let params = [i64t.into(), i64t.into(), i64t.into()];
-        self.support("jade.cu.shift", None, &params, |f| {
+        self.support("jade.cu.rope", None, &params, |f| {
             let cx = f.cx;
             let shift = cx.plan().shift.clone().expect("a model whose cache can shift");
-            let (keep, drop, held) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            let (keep, moved, delta) = (f.param_int(0), f.param_int(1), f.param_int(2));
             cx.cu_current(f);
-            let moved = f.sub(held, f.add(keep, drop));
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
             let fail = |f: &F<'_, 'ctx>, name: &str, args: &[BasicMetadataValueEnum<'ctx>]| {
                 cx.cu_check(f, name, args, "the GPU could not slide the KV cache: ");
             };
-            // The distance the keys turn, -drop, in VRAM where k_rope reads a
-            // position: every moved cell reads the same one, at stride 0.
+            // The distance the keys turn, in VRAM where k_rope reads a
+            // position: every cell reads the same one, at stride 0.
             let s = cx.cu_stage_layout();
             let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
             let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
             let delta_at = f.add(cells, f.i64(64));
-            f.store(f.at_c(stage, s.cells), f.sub(f.i64(0), drop));
+            f.store(f.at_c(stage, s.cells), delta);
             fail(
                 f,
                 "cuMemcpyHtoD_v2",
@@ -849,42 +873,6 @@ impl<'ctx> Cx<'ctx> {
                     f.add(over, f.mul(f.sub(c, split), f.i64(row))),
                     f.add(base, f.mul(c, f.i64(row))),
                 )
-            };
-            // Moves `moved` rows of `row` bytes from cell keep + drop to cell keep,
-            // in pieces no longer than the drop, none of them across the split.
-            let move_rows = |f: &F<'_, 'ctx>,
-                             base: IntValue<'ctx>,
-                             over: IntValue<'ctx>,
-                             row: i64| {
-                let done = f.var(f.i64(0));
-                f.while_(
-                    |f| f.slt(f.load_i64(done), moved),
-                    |f, _| {
-                        let i = f.load_i64(done);
-                        let left = f.sub(moved, i);
-                        let s = f.add(f.add(keep, drop), i);
-                        let d = f.add(keep, i);
-                        let n = f.var(f.select_int(f.slt(left, drop), left, drop));
-                        f.if_(f.sgt(split, f.i64(0)), |f| {
-                            for c in [s, d] {
-                                f.if_(f.slt(c, split), |f| {
-                                    let room = f.sub(split, c);
-                                    let cur = f.load_i64(n);
-                                    f.store(n, f.select_int(f.slt(room, cur), room, cur));
-                                });
-                            }
-                        });
-                        let n = f.load_i64(n);
-                        let dst = cell_at(f, base, over, d, row);
-                        let src = cell_at(f, base, over, s, row);
-                        fail(
-                            f,
-                            "cuMemcpyDtoDAsync_v2",
-                            &[dst.into(), src.into(), f.mul(n, f.i64(row)).into(), stream.into()],
-                        );
-                        f.store(done, f.add(i, n));
-                    },
-                );
             };
             let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
             let rope = KERNELS.iter().position(|k| *k == "k_rope").expect("k_rope is a kernel");
@@ -906,12 +894,8 @@ impl<'ctx> Cx<'ctx> {
             let (d, h) = (shift.head_dim, shift.n_head_kv);
             for l in &shift.layers {
                 let k = cx.cu_dev(f, l.k);
-                let v = cx.cu_dev(f, l.v);
                 let ko = l.k_spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
-                let vo = l.v_spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
-                move_rows(f, k, ko, l.k_row);
-                move_rows(f, v, vo, l.v_row);
-                // K's moved cells, as k_rope reads a step's keys: [D, Hkv, cells],
+                // K's cells, as k_rope reads a step's keys: [D, Hkv, cells],
                 // in VRAM up to the split and in host memory after it.
                 let end = f.add(keep, moved);
                 let mid = f.select_int(
@@ -1044,6 +1028,217 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
+    /// Purpose: This function returns `jade.cu.page_copy(src, dst) -> int`:
+    /// a page of the KV cache moves between tiers (codegen/infer/tiers.rs),
+    /// every cache tensor's rows for its cells: VRAM and the spill to host
+    /// memory by the GPU's copy engine, and the swap file through a pinned
+    /// staging buffer. Called with the lock held, between steps.
+    ///
+    /// Outputs: 0, or -3 when host memory or the swap file could not take it.
+    pub(super) fn cu_page_copy_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.cu.page_copy", Some(i64t.into()), &[i64t.into(), i64t.into()], |f| {
+            let cx = f.cx;
+            let plan = cx.plan().clone();
+            let (src, dst) = (f.param_int(0), f.param_int(1));
+            let page = plan.page;
+            let pool = plan.n_ctx / page;
+            let split = plan.spill.as_ref().map_or(0, |s| s.cells);
+            let total = cx.kv_page_bytes();
+            cx.cu_current(f);
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            let fail = |f: &F<'_, 'ctx>, name: &str, args: &[BasicMetadataValueEnum<'ctx>]| {
+                let r = cx.cu_call(f, name, args);
+                f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(-3)));
+            };
+            // A RAM page gets memory before it is written.
+            if plan.spill.is_some() {
+                f.if_(f.slt(dst, f.i64(pool)), |f| {
+                    let rc = f.call_int(
+                        cx.cu_commit_fn(),
+                        &[f.mul(f.add(dst, f.i64(1)), f.i64(page)).into()],
+                    );
+                    f.if_(f.ne(rc, f.i64(0)), |f| f.ret(f.i64(-3)));
+                });
+            }
+            // The pinned buffer a page passes through on its way to or from disk.
+            let stage_at = cx.infer_global("jade.cu.kv_stage", Slot::Ptr);
+            let to_disk = f.sge(dst, f.i64(pool));
+            let from_disk = f.sge(src, f.i64(pool));
+            f.if_(
+                f.and(
+                    f.or(to_disk, from_disk),
+                    f.b.build_is_null(f.load_ptr(stage_at), "").expect("positioned"),
+                ),
+                |f| {
+                    fail(f, "cuMemAllocHost_v2", &[stage_at.into(), f.i64(total).into()]);
+                },
+            );
+            let stage = f.load_ptr(stage_at);
+            let slot_at =
+                |f: &F<'_, 'ctx>, e: IntValue<'ctx>| f.mul(f.sub(e, f.i64(pool)), f.i64(total));
+            f.if_(from_disk, |f| {
+                let ok = cx.kv_swap_io(f, false, stage, f.i64(total), slot_at(f, src));
+                f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
+            });
+            let mut prefix = 0i64;
+            for t in &plan.cache {
+                let row = t.row;
+                let base = cx.cu_dev(f, t.at);
+                let over = t.spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+                let dev = |f: &F<'_, 'ctx>, c: IntValue<'ctx>| {
+                    let past = f.and(f.sgt(f.i64(split), f.i64(0)), f.sge(c, f.i64(split)));
+                    f.select_int(
+                        past,
+                        f.add(over, f.mul(f.sub(c, f.i64(split)), f.i64(row))),
+                        f.add(base, f.mul(c, f.i64(row))),
+                    )
+                };
+                let host = f.at(stage, f.i64(prefix));
+                // The page's cells in pieces, none across the split on either side.
+                let done = f.var(f.i64(0));
+                f.while_(
+                    |f| f.slt(f.load_i64(done), f.i64(page)),
+                    |f, _| {
+                        let o = f.load_i64(done);
+                        let n = f.var(f.sub(f.i64(page), o));
+                        if split > 0 {
+                            for (e, pooled) in [(src, f.not(from_disk)), (dst, f.not(to_disk))] {
+                                let c = f.add(f.mul(e, f.i64(page)), o);
+                                f.if_(f.and(pooled, f.slt(c, f.i64(split))), |f| {
+                                    let room = f.sub(f.i64(split), c);
+                                    let cur = f.load_i64(n);
+                                    f.store(n, f.select_int(f.slt(room, cur), room, cur));
+                                });
+                            }
+                        }
+                        let n = f.load_i64(n);
+                        let bytes = f.mul(n, f.i64(row));
+                        let s_dev = dev(f, f.add(f.mul(src, f.i64(page)), o));
+                        let d_dev = dev(f, f.add(f.mul(dst, f.i64(page)), o));
+                        let h = f.at(host, f.mul(o, f.i64(row)));
+                        f.if_else(
+                            to_disk,
+                            |f| {
+                                fail(
+                                    f,
+                                    "cuMemcpyDtoHAsync_v2",
+                                    &[h.into(), s_dev.into(), bytes.into(), stream.into()],
+                                )
+                            },
+                            |f| {
+                                f.if_else(
+                                    from_disk,
+                                    |f| {
+                                        fail(
+                                            f,
+                                            "cuMemcpyHtoDAsync_v2",
+                                            &[d_dev.into(), h.into(), bytes.into(), stream.into()],
+                                        )
+                                    },
+                                    |f| {
+                                        fail(
+                                            f,
+                                            "cuMemcpyDtoDAsync_v2",
+                                            &[
+                                                d_dev.into(),
+                                                s_dev.into(),
+                                                bytes.into(),
+                                                stream.into(),
+                                            ],
+                                        )
+                                    },
+                                );
+                            },
+                        );
+                        f.store(done, f.add(o, n));
+                    },
+                );
+                prefix += row * page;
+            }
+            fail(f, "cuStreamSynchronize", &[stream.into()]);
+            f.if_(to_disk, |f| {
+                let ok = cx.kv_swap_io(f, true, stage, f.i64(total), slot_at(f, dst));
+                f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
+            });
+            f.ret(f.i64(0));
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.cells_copy(src, dst, n)`: `n`
+    /// cells of the pool, every cache tensor's rows, copy from physical cell
+    /// `src` to `dst`, for `kv.slide` on pages (codegen/infer/slide.rs). The
+    /// two runs do not overlap. Called with the lock held, between steps.
+    pub(super) fn cu_cells_copy_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.cu.cells_copy", None, &params, |f| {
+            let cx = f.cx;
+            let plan = cx.plan().clone();
+            let (src, dst, count) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            let split = plan.spill.as_ref().map_or(0, |s| s.cells);
+            cx.cu_current(f);
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            if plan.spill.is_some() {
+                let hi = f.add(f.select_int(f.sgt(src, dst), src, dst), count);
+                let rc = f.call_int(cx.cu_commit_fn(), &[hi.into()]);
+                f.if_(f.ne(rc, f.i64(0)), |f| {
+                    f.fail("the KV cache could not get host memory to slide")
+                });
+            }
+            for t in &plan.cache {
+                let row = t.row;
+                let base = cx.cu_dev(f, t.at);
+                let over = t.spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+                let dev = |f: &F<'_, 'ctx>, c: IntValue<'ctx>| {
+                    let past = f.and(f.sgt(f.i64(split), f.i64(0)), f.sge(c, f.i64(split)));
+                    f.select_int(
+                        past,
+                        f.add(over, f.mul(f.sub(c, f.i64(split)), f.i64(row))),
+                        f.add(base, f.mul(c, f.i64(row))),
+                    )
+                };
+                let done = f.var(f.i64(0));
+                f.while_(
+                    |f| f.slt(f.load_i64(done), count),
+                    |f, _| {
+                        let o = f.load_i64(done);
+                        let n = f.var(f.sub(count, o));
+                        if split > 0 {
+                            for c in [f.add(src, o), f.add(dst, o)] {
+                                f.if_(f.slt(c, f.i64(split)), |f| {
+                                    let room = f.sub(f.i64(split), c);
+                                    let cur = f.load_i64(n);
+                                    f.store(n, f.select_int(f.slt(room, cur), room, cur));
+                                });
+                            }
+                        }
+                        let n = f.load_i64(n);
+                        cx.cu_check(
+                            f,
+                            "cuMemcpyDtoDAsync_v2",
+                            &[
+                                dev(f, f.add(dst, o)).into(),
+                                dev(f, f.add(src, o)).into(),
+                                f.mul(n, f.i64(row)).into(),
+                                stream.into(),
+                            ],
+                            "the GPU could not slide the KV cache: ",
+                        );
+                        f.store(done, f.add(o, n));
+                    },
+                );
+            }
+            cx.cu_check(
+                f,
+                "cuStreamSynchronize",
+                &[stream.into()],
+                "the GPU could not slide the KV cache: ",
+            );
+            f.ret_void();
+        })
+    }
+
     /// Purpose: This function returns a tensor's device address, from its
     /// region's opened base.
     fn cu_dev(&self, f: &F<'_, 'ctx>, a: Addr) -> IntValue<'ctx> {
@@ -1071,11 +1266,18 @@ impl<'ctx> Cx<'ctx> {
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
             cx.cu_current(f);
-            cx.infer_fill_inputs(f, tokens, n, pos);
+            let hi = cx.infer_fill_inputs(f, tokens, n, pos);
             let s = cx.cu_stage_layout();
             let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
-            // The cache cells that hold tokens once this step writes its own.
-            f.store(f.at_c(stage, s.cells), f.add(pos, n));
+            // The cells the sequence holds once this step writes its own, which
+            // attention reads through its page table.
+            f.store(f.at_c(stage, s.cells), hi);
+            let slot = f.load_i64(cx.kv_slot());
+            let pages = cx.plan().n_ctx / cx.plan().page;
+            f.for_range(f.i64(0), f.i64(pages), |f, i, _| {
+                let pg = cx.kv_page(f, slot, i);
+                f.store(f.elem(cx.i32t(), f.at_c(stage, s.pages), i), f.trunc(pg, cx.i32t()));
+            });
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
             let graph_at = cx.infer_global("jade.cu.graph", Slot::Ptr);
             let one = f.eq(n, f.i64(1));
@@ -1149,6 +1351,9 @@ impl<'ctx> Cx<'ctx> {
             }
             let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
             up(f, cells, f.at_c(stage, s.cells), f.i64(8));
+            let table_dev = f.load_i64(cx.infer_global("jade.cu.pages", Slot::Word(0)));
+            let table_bytes = (cx.plan().n_ctx / cx.plan().page) * 4;
+            up(f, table_dev, f.at_c(stage, s.pages), f.i64(table_bytes));
 
             // One launch per op, in order, each with its parameters packed
             // into one buffer.
@@ -1277,6 +1482,13 @@ impl<'ctx> Cx<'ctx> {
                             addr(f, word(f, 68), word(f, 69)),
                         );
                     });
+                });
+                // Attention reads the step's sequence through its page table:
+                // int 3 its address, int 4 the log2 of a page's cells.
+                f.if_(attends, |f| {
+                    f.store(f.at_c(params, word_at(abi::INTS + 3)), table_dev);
+                    let shift = cx.plan().page.trailing_zeros() as i64;
+                    f.store(f.at_c(params, word_at(abi::INTS + 4)), f.i64(shift));
                 });
                 let ne = |f: &F<'_, 'ctx>, slot: usize, d: usize| {
                     f.load_i64(f.at_c(params, word_at(abi::tensor(slot) + d)))
@@ -1421,12 +1633,22 @@ impl<'ctx> Cx<'ctx> {
                 // block's rows. Otherwise k_mul_mat, a warp for every output.
                 let mul_mat =
                     KERNELS.iter().position(|k| *k == "k_mul_mat").expect("k_mul_mat") as i64;
+                // Only a mul_mat's record holds a layout there: attention's
+                // ints 3 and 4 are where V spills, when the cache spills, and
+                // read as a layout they divided by zero.
                 let mv_rows = word(f, 65 + 3);
                 let slices = word(f, 65 + 4);
-                let chosen = f.and(f.sgt(mv_rows, f.i64(0)), f.sgt(slices, f.i64(0)));
+                let chosen = f.and(
+                    f.eq(word(f, 0), f.i64(mul_mat)),
+                    f.and(
+                        f.sgt(mv_rows, f.i64(0)),
+                        f.and(f.sgt(slices, f.i64(0)), f.sle(slices, f.i64(kernels::MV_WARPS))),
+                    ),
+                );
                 let mv_rows = f.select_int(chosen, mv_rows, f.i64(1));
                 let slices = f.select_int(chosen, slices, f.i64(1));
                 let per_block = f.mul(mv_rows, f.sdiv(f.i64(kernels::MV_WARPS), slices));
+                let per_block = f.select_int(f.sgt(per_block, f.i64(0)), per_block, f.i64(1));
                 let wt = ne(f, 0, 8);
                 let wide = f.or(
                     f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13))),

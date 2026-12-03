@@ -120,6 +120,8 @@ impl Program {
                             | InferFn::Text
                             | InferFn::Taint
                             | InferFn::CharClass
+                            | InferFn::Adopt
+                            | InferFn::Own
                     ) {
                         continue;
                     }
@@ -146,7 +148,15 @@ impl Program {
                         _ => None,
                     };
                     // Setting the reply's length runs nothing.
-                    op.is_some_and(|m| !matches!(m, InferFn::MaxTokens | InferFn::SetMaxTokens))
+                    op.is_some_and(|m| {
+                        !matches!(
+                            m,
+                            InferFn::MaxTokens
+                                | InferFn::SetMaxTokens
+                                | InferFn::Adopt
+                                | InferFn::Own
+                        )
+                    })
                 })
             })
         })
@@ -629,8 +639,18 @@ pub enum InferFn {
     /// host memory to grow into. `ids` is the prompt's tokens and then the reply's
     /// so far; only the ones the model has not seen yet go through it.
     Next,
-    /// `() -> int`: a new conversation's id, which `Next` takes.
+    /// `() -> int`: a new KV cache sequence's handle, which `Next` takes.
     Conversation,
+    /// `(text: str) -> int`: the sequence the string object `text` owns, a
+    /// new one the first time; a literal gets a new one each call. See
+    /// codegen/infer/owners.rs.
+    SeqOf,
+    /// `(text: str) -> str`: a prompt's text as a string of its own, which
+    /// can own a sequence: a literal, which is never freed, is copied.
+    Own,
+    /// `(new: str, old: str) -> nil`: a prompt variable that held `old` now
+    /// holds `new`, which takes `old`'s sequence on every model.
+    Adopt,
     /// `(op: int, a: int, b: int) -> int`: the KV cache, for `dovata::kv`: op
     /// 0 gives the tokens it holds, 1 its capacity, and 2 empties it; 3 asks
     /// for a slide that keeps `a` tokens and drops `b`, 4 gives how many words

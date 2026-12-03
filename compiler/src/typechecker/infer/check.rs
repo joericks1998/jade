@@ -648,7 +648,7 @@ impl<'a> Checker<'a> {
     /// Outputs: the loop variable's type.
     fn element_of(&mut self, it: &Ty, span: Span, f: &mut Frame, node: usize) -> Ty {
         match self.store.shallow(it) {
-            Ty::Array(e) | Ty::Stream(e) => *e,
+            Ty::Array(e) | Ty::Stream(e) | Ty::Handle(e) => *e,
             Ty::Map(_) => Ty::Str,
             Ty::Str => Ty::Char,
             Ty::Bytes => Ty::Int,
@@ -858,6 +858,16 @@ impl<'a> Checker<'a> {
                     span,
                     "internal compiler error: a pipe reached the checker before the per-file \
                      pass flattened it"
+                        .to_string(),
+                );
+                self.slot(f, addr(e))
+            }
+            // The inference rewrite joins every `?a, ?b |> f` into one source.
+            ExprKind::Sources { .. } => {
+                self.report(
+                    span,
+                    "internal compiler error: several pipe sources reached the checker before \
+                     the inference rewrite joined them"
                         .to_string(),
                 );
                 self.slot(f, addr(e))

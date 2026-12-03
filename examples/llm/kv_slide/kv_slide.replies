@@ -1,0 +1,5 @@
+# Replies for the scripted model (src/scripts/golden.sh). A KV cache of 64
+# cells, 4 pages of 16, so a long reply runs out of room.
+@kv ctx=64
+Count => one two three four five six seven eight nine ten eleven twelve
+Zebra => Grevy's zebras have narrow stripes, plains zebras broad ones, mountain zebras a gridiron.

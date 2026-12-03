@@ -21,6 +21,35 @@ let question = "What is 2 + 2?"
 prompt p = question
 ```
 
+### A prompt has one owner
+
+A prompt owns its conversation, and the cache the model keeps for it, so it moves rather than copies, as a `String` does in Rust. Binding it to a second name, passing it to a function, returning it, or storing it in an array, dict or object moves it, and using the old name afterwards is a compile error:
+
+```jade
+prompt p = "Name a color."
+prompt q = p     // p's prompt moves into q
+print(?p)        // error: prompt 'p' is used after it moved into q
+```
+
+Reading a prompt doesn't move it: `?p` in any form, `p + "more"` (which makes a new prompt), an f-string, or a builtin such as `print(p)`. To keep both, build the second one from the first's text: `prompt q = p + ""`. Giving a moved name a new prompt, `p = prompt "..."`, makes it usable again.
+
+The cache is real: each prompt owns a sequence of KV cache pages, which hold its conversation between replies and are freed with it. Asking `?p` again reads only its reply, even after other prompts ran on the same model, and the usual chat loop extends the same pages in place, reading only the new turn:
+
+```jade
+prompt chat = "User: Name a fruit.\nAssistant:"
+while (true) {
+    let r = ?chat
+    print(r)
+    chat = chat + r + "\nUser: " + input("> ") + "\nAssistant:"
+}
+```
+
+Assigning a prompt variable keeps its pages, whatever the new text, and the model keeps only the cells whose tokens still match. A string dereferenced as it is, `?("...")`, has a sequence for that reply alone, which starts from whole pages another holds with the same tokens. See [dovata](dovata.md#what-a-prompt-reads-again-and-what-stays).
+
+The check follows control flow. A prompt moved on one branch of an `if` counts as moved after it, and one moved inside a loop is moved on the loop's next turn. A top-level prompt that a function reads can't move at all, since the function might run after the move.
+
+Only prompts move. Every other value keeps ordinary assignment: strings, arrays, dicts and objects are reference-counted, so `let b = a` never copies their memory.
+
 ## Decorating a Prompt
 
 Getting useful work out of a model usually means wrapping the instruction in tags the model recognises. Writing that wrapper around every prompt buries the one part that actually differs between them:
@@ -410,6 +439,7 @@ See [Async / Await](async) for the full reference.
 | `WholeReplyStage` | A converter, type function, class or grammar piped straight after `?p`, as in `?p \|> toInt`, which would run on each piece of the reply. Call it around the dereference instead: `toInt(?p)` |
 | `PipeBusy` | A second `?h` on a handle while another consumer is attached |
 | promptkit errors | A model name that is not a literal, joining prompts for two models, or a model the build can't use. See [promptkit](#promptkit-the-models-chat-format) |
+| Prompt used after it moved | A prompt used after it was bound to another name, passed to a function, returned or stored. See [A prompt has one owner](#a-prompt-has-one-owner) |
 | `NotAPrompt` | `?x` where `x` is not a prompt. Usually caught earlier as a type error, where `jade check` reports `expected prompt, got int` |
 | `PrefixDerefOnField` | `?obj.field`, which the parser rejects in favor of `obj.(?field)` or `obj~>field` |
 | `NotAFuture` | `await` applied to a non-Future value |

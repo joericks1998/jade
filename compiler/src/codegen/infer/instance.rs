@@ -147,14 +147,7 @@ impl<'ctx> Cx<'ctx> {
             f.if_(other, |f| {
                 // Nothing this program wrote is known to be there: the next step
                 // reads its conversation from the start.
-                for g in [
-                    "jade.infer.kv_owner",
-                    "jade.infer.kv_len",
-                    "jade.infer.kv_pure",
-                    "jade.infer.kv_pinned",
-                ] {
-                    f.store(self.infer_global(g, Slot::Word(0)), f.i64(0));
-                }
+                self.kv_forget_all(f);
             });
         });
     }

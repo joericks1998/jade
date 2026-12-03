@@ -1,0 +1,1 @@
+examples/llm/moved_prompt/moved_prompt_error.jde: [6:8] prompt 'p' is used after it moved into q at 5:1; a prompt has one owner, so use it where it went, or give 'p' a new prompt

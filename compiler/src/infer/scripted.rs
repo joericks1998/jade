@@ -19,7 +19,10 @@
 //! apply to that model only, and an empty needle matches every prompt. `\n`,
 //! `\t` and `\\` are escapes on both sides, and a special token's text, such
 //! as `<|im_end|>`, is that token. Blank lines and lines starting with `#`
-//! are skipped. A prompt no line matches gets its own text back, without its
+//! are skipped. A line `@kv ctx=C vram=V disk=D` sizes the KV cache, in cells:
+//! C in all (default 4096), its first V in the VRAM tier and the rest in RAM
+//! (default all VRAM), and D more in the swap file (default C), so a test
+//! reaches every tier with a few prompts. See design/dovata-paged-kv.md. A prompt no line matches gets its own text back, without its
 //! special tokens: the echo shows what the program sent the model.
 //!
 //! It is for tests: the golden examples that dereference prompts build with it
@@ -115,7 +118,7 @@ pub fn parse(text: &str, model: &str) -> Result<Vec<(Vec<i64>, Vec<i64>)>, Strin
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let t = line.trim_start();
-        if t.is_empty() || t.starts_with('#') {
+        if t.is_empty() || t.starts_with('#') || t.starts_with("@kv") {
             continue;
         }
         let (scope, rest) = match t.strip_prefix('[').and_then(|r| r.split_once(']')) {
@@ -135,6 +138,55 @@ pub fn parse(text: &str, model: &str) -> Result<Vec<(Vec<i64>, Vec<i64>)>, Strin
     Ok(out)
 }
 
+/// Purpose: This struct holds the KV cache's sizes a replies file's `@kv`
+/// line gives, in cells.
+struct KvSizes {
+    ctx: i64,
+    vram: i64,
+    disk: i64,
+}
+
+impl Default for KvSizes {
+    fn default() -> KvSizes {
+        KvSizes { ctx: N_CTX, vram: N_CTX, disk: N_CTX }
+    }
+}
+
+/// Purpose: This function reads a replies file's `@kv` line.
+///
+/// Outputs: the sizes, the defaults for what it leaves out, or a message for
+/// a size that is not a multiple of 16 cells or does not fit.
+fn kv_sizes(text: &str) -> Result<KvSizes, String> {
+    let mut k = KvSizes::default();
+    let Some(line) = text.lines().map(str::trim).find(|l| l.starts_with("@kv")) else {
+        return Ok(k);
+    };
+    let (mut vram, mut disk) = (None, None);
+    for word in line["@kv".len()..].split_whitespace() {
+        let (key, v) = word
+            .split_once('=')
+            .ok_or_else(|| format!("{ENV}: @kv takes key=cells, not {word}"))?;
+        let n: i64 = v
+            .parse()
+            .ok()
+            .filter(|n| n % 16 == 0 && *n >= 0)
+            .ok_or_else(|| format!("{ENV}: @kv {key} takes a multiple of 16 cells, not {v}"))?;
+        match key {
+            "ctx" if n >= 64 => k.ctx = n,
+            "vram" => vram = Some(n),
+            "disk" => disk = Some(n),
+            _ => {
+                return Err(format!(
+                    "{ENV}: @kv takes ctx (64 or more), vram and disk, not {word}"
+                ));
+            }
+        }
+    }
+    k.vram = vram.unwrap_or(k.ctx).clamp(16, k.ctx);
+    k.disk = disk.unwrap_or(k.ctx);
+    Ok(k)
+}
+
 /// Purpose: This function builds the scripted model's plan.
 ///
 /// Inputs:
@@ -144,13 +196,15 @@ pub fn parse(text: &str, model: &str) -> Result<Vec<(Vec<i64>, Vec<i64>)>, Strin
 /// line that is not `needle => reply`.
 pub fn plan(model: &str) -> Result<InferPlan, String> {
     let path = std::env::var(ENV).unwrap_or_default();
-    let script = if path.is_empty() {
-        Vec::new()
+    let (script, sizes) = if path.is_empty() {
+        (Vec::new(), KvSizes::default())
     } else {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("{ENV}: cannot read {path}: {e}"))?;
-        parse(&text, model)?
+        (parse(&text, model)?, kv_sizes(&text)?)
     };
+    let n_ctx = sizes.ctx;
+    let page = super::plan::page_cells(n_ctx, 16);
     let mut pieces: Vec<String> = byte_alphabet().iter().map(char::to_string).collect();
     pieces.extend(SPECIAL.iter().map(|s| s.to_string()));
     let added: Vec<String> =
@@ -167,7 +221,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
     let positions = take(N_TOKENS * 4);
     let k_cells = take(N_TOKENS * 8);
     let v_cells = take(N_TOKENS * 8);
-    let mask = take(N_TOKENS * N_CTX * 2);
+    let mask = take(N_TOKENS * n_ctx * 2);
     let out_ids = take(4);
     let logits = take(n_vocab * 4);
     let turns = [
@@ -194,7 +248,9 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         regions: Vec::new(),
         clients: String::new(),
         n_tokens: N_TOKENS,
-        n_ctx: N_CTX,
+        n_ctx,
+        // Small pages, so a test's few prompts hold several each.
+        page,
         ops: Vec::new(),
         tokens,
         positions,
@@ -213,6 +269,11 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         turns_why: None,
         shift: None,
         spill: None,
+        // No tensors: a page that moves takes only its ids.
+        cache: Vec::new(),
+        vram_pages: sizes.vram / page,
+        disk_pages: sizes.disk / page,
+        evict: super::plan::Evict::Lru,
         rot: Vec::new(),
         expert_picks: (0, 0),
         expert_tensors: Vec::new(),

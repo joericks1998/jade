@@ -18,12 +18,12 @@ use std::__infer
 // Purpose: This function gives the layers whose picks are counted: the
 // model's layers with experts, or 0.
 fn layers(model = "") {
-    return __infer.kv(10, 0, 0, model)
+    return __infer.kv(10, 0, 0, 0, model)
 }
 
 // Purpose: This function gives the experts of each such layer, or 0.
 fn count(model = "") {
-    return __infer.kv(11, 0, 0, model)
+    return __infer.kv(11, 0, 0, 0, model)
 }
 
 // Purpose: This function gives every layer's pick counts so far, a list per
@@ -32,7 +32,7 @@ fn count(model = "") {
 fn picks(model = "") {
     let out = [[0]]
     out.pop()
-    if (__infer.kv(12, 0, 0, model) == 0) {
+    if (__infer.kv(12, 0, 0, 0, model) == 0) {
         return out
     }
     let n = count(model = model)
@@ -42,7 +42,7 @@ fn picks(model = "") {
         row.pop()
         let e = 0
         while (e < n) {
-            row.push(__infer.kv(13, l * n + e, 0, model))
+            row.push(__infer.kv(13, l * n + e, 0, 0, model))
             e = e + 1
         }
         out.push(row)

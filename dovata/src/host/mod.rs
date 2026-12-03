@@ -88,6 +88,9 @@ pub struct Spec {
     /// How many programs may run the model at once, each with a KV cache of its own.
     #[serde(default = "one")]
     pub instances: u32,
+    /// How programs keep the KV cache in tiers: `--kv-vram`, `--kv-page`, `--kv-disk`.
+    #[serde(default, skip_serializing_if = "crate::memplan::KvTiers::is_default")]
+    pub kv: crate::memplan::KvTiers,
 }
 
 /// Purpose: This function gives 1, a spec's instances when it names none.
@@ -141,6 +144,8 @@ pub struct AddOptions {
     /// How many programs may run the model at once, each with a KV cache, a spilled
     /// cache and a scratch arena of its own; the weights are shared. 1 by default.
     pub instances: u32,
+    /// How programs keep the KV cache in tiers: its VRAM budget, page and swap file.
+    pub kv: crate::memplan::KvTiers,
 }
 
 impl Default for AddOptions {
@@ -165,6 +170,7 @@ impl Default for AddOptions {
             offload_experts: 0.0,
             expert_order: None,
             instances: 1,
+            kv: crate::memplan::KvTiers::default(),
         }
     }
 }
@@ -1130,7 +1136,7 @@ pub fn spec(
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
     let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, instances: opts.instances.max(1) })
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, instances: opts.instances.max(1), kv: opts.kv })
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1457,6 +1463,7 @@ mod pure_tests {
             offload_experts: 0.25,
             expert_order: Some(PathBuf::from("/m/order.json")),
             instances: 2,
+            kv: crate::memplan::KvTiers { vram: Some(1 << 30), page: Some(64), disk: Some(0) },
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

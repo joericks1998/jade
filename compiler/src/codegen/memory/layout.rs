@@ -29,6 +29,11 @@ pub const STR_SCANNED: i64 = 2;
 pub const STR_ASCII: i64 = 4;
 /// Where the trust word holds the string's scalar count.
 pub const STR_COUNT_SHIFT: i64 = 3;
+/// The trust word's bit for a string that owns a KV cache sequence: one a
+/// prompt dereferenced, whose sequence the runtime's table of owners names
+/// (codegen/infer/owners.rs). Freeing it ends the sequence. It sits above
+/// any scalar count, and the cache keeps it when it fills in.
+pub const STR_OWNS_SEQ: i64 = 1 << 62;
 /// Byte offset of a string's first byte.
 pub const STR_DATA: i64 = 24;
 /// The bit of a char that marks it as taken from a tainted string. A char has

@@ -87,7 +87,10 @@ impl<'ctx> Cx<'ctx> {
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
             cx.infer_fill_inputs(f, tokens, n, pos);
-            let ids = cx.infer_global("jade.infer.kv_ids", Slot::Words(p.n_ctx as u32));
+            // The sequence's ids in order, which the script matches.
+            let ids = cx.infer_global("jade.infer.script_ids", Slot::Words(p.n_ctx as u32));
+            let slot = f.load_i64(cx.kv_slot());
+            cx.kv_logical_ids(f, slot, f.add(pos, n), ids);
             let plen = f.load_i64(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)));
             // Which token of the reply this step's logits pick.
             let k = f.sub(f.add(pos, n), plen);

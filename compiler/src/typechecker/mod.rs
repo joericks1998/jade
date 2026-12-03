@@ -8,6 +8,7 @@
 //! than within it.
 
 pub mod infer;
+pub mod movecheck;
 pub mod resolve;
 
 #[cfg(test)]

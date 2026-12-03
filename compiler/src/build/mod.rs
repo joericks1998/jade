@@ -135,6 +135,7 @@ fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
         }
     }
     let program = &program;
+    crate::typechecker::movecheck::check(program, &typed).map_err(|e| e.to_string())?;
     let mir = crate::mir::lower_program_with(program, &typed, m.rust.clone(), &m.sigs)
         .map_err(|e| e.to_string())?;
     crate::mir::taskcheck::check(&mir).map_err(|e| e.to_string())?;
@@ -247,6 +248,33 @@ pub fn binary(
 /// Outputs: the plan, or a message: the machine cannot run a model yet, dovata
 /// is not running, or its plan describes what the kernels cannot run.
 fn model_plan(
+    source_path: Option<&Path>,
+    named: Option<&str>,
+) -> Result<crate::infer::plan::InferPlan, String> {
+    let mut plan = model_plan_of(source_path, named)?;
+    // jade.toml's `evict`, for the program's own model.
+    let section = source_path.and_then(|p| p.parent()).and_then(|d| {
+        let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
+        crate::project::find_model_section_from(&std::path::absolute(d).ok()?)
+    });
+    let ours = section.as_ref().is_some_and(|s| named.is_none() || s.name.as_deref() == named);
+    if let Some(e) = section.and_then(|s| s.evict).filter(|_| ours) {
+        plan.evict = match e.as_str() {
+            "lru" => crate::infer::plan::Evict::Lru,
+            "none" => crate::infer::plan::Evict::None,
+            other => {
+                return Err(format!(
+                    "jade.toml's [model] evict is \"lru\" or \"none\", not {other:?}"
+                ));
+            }
+        };
+    }
+    Ok(plan)
+}
+
+/// Purpose: This function reads the plan of the model a program runs, as
+/// the scripted model or dovata gives it.
+fn model_plan_of(
     source_path: Option<&Path>,
     named: Option<&str>,
 ) -> Result<crate::infer::plan::InferPlan, String> {

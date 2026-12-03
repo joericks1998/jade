@@ -1,0 +1,21 @@
+// With `evict = "none"` in jade.toml, a program moves no conversation out of
+// VRAM to make room for another (design/dovata-paged-kv.md): a prompt that
+// finds no free page raises kv.MEMORY, and by default ContextFull.
+use dovata::kv
+
+prompt a = "Alpha: a prompt long enough to take three pages."
+prompt b = "Bravo: a prompt long enough to take three pages."
+prompt c = "Charlie: a prompt long enough to take three pages"
+
+print(?a)
+print(?b)
+try {
+    print(?c)
+} catch ContextFull e {
+    print(e.reason)
+}
+// Both conversations are still where they were.
+print(f"{kv.tier(a)} {kv.tier(b)}")
+let before = kv.tokens_read()
+let again = ?a
+print(kv.tokens_read() - before - len(again))

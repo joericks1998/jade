@@ -1,0 +1,41 @@
+// Two prompts heading one pipe. Each reply streams on a thread of its own,
+// even on the same model, and `both` reads them as handles: here all of the
+// first, then all of the second, labelling each piece.
+
+async pipe fn both(a, b) {
+    for x in a {
+        yield f"color: {x}"
+    }
+    for y in b {
+        yield f"fruit: {y}"
+    }
+}
+
+pipe fn lines(src) {
+    for x in src {
+        print(x)
+    }
+}
+
+prompt color = "Name a color, one word."
+prompt fruit = "Name a fruit, one word."
+?color, ?fruit |> both |> lines
+
+// A source can be a pipe handle as well as a prompt.
+async pipe fn count(lo, hi) {
+    let i = lo
+    while (i <= hi) {
+        yield i
+        i = i + 1
+    }
+}
+async pipe fn tagged(words, nums) {
+    for w in words {
+        yield w
+    }
+    for n in nums {
+        yield toString(n)
+    }
+}
+let nums = count(1, 3)
+?color, ?nums |> tagged |> lines

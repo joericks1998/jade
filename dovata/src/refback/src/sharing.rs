@@ -396,6 +396,8 @@ mod tests {
             dims: vec![4, 4],
             source: dovata::memplan::Source::None,
             live: None,
+            spill: None,
+            experts: None,
         };
         assert_eq!(spans(&e, [4, 16, 64, 64]).unwrap(), vec![(0, 64)]);
         e.dims = vec![2, 3];

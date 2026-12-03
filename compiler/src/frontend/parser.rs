@@ -82,6 +82,7 @@ fn first_deref(e: &Expr) -> Option<Span> {
             first_deref(left).or_else(|| first_deref(right))
         }
         ExprKind::RawPipe { value, stage } => first_deref(value).or_else(|| first_deref(stage)),
+        ExprKind::Sources { items } => first_in(items.iter()),
         ExprKind::StructLiteral { base, fields, .. } => base
             .as_deref()
             .and_then(first_deref)
@@ -538,7 +539,7 @@ impl Parser {
             _ => unreachable!("parse_assign called without leading identifier"),
         };
         self.expect(&TokenKind::Equals)?;
-        let value = self.parse_pipe()?;
+        let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
         Ok(Stmt::Assign { name, value, span })
     }
@@ -565,7 +566,7 @@ impl Parser {
         };
 
         self.expect(&TokenKind::Equals)?;
-        let value = self.parse_pipe()?;
+        let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
         let value = Self::apply_decorators(value, decorators, span)?;
@@ -1476,7 +1477,7 @@ impl Parser {
 
     /// Parse an expression used as a statement (value discarded), e.g. `obj.method(args)`.
     fn parse_expr_stmt(&mut self) -> Result<Stmt> {
-        let expr = self.parse_pipe()?;
+        let expr = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
         Ok(Stmt::Expr(expr))
     }
@@ -1521,8 +1522,56 @@ impl Parser {
         out
     }
 
+    /// A pipe that may have several sources, `?a, ?b |> f`, where a statement,
+    /// a `let` or an assignment takes its value. Anywhere else a comma
+    /// separates, so `f(?a, ?b)` keeps its meaning. Each source is a `?`,
+    /// and several must head a pipe.
+    fn parse_sourced_pipe(&mut self) -> Result<Expr> {
+        self.enter()?;
+        let out = self.parse_sourced_pipe_inner();
+        self.leave();
+        out
+    }
+
+    fn parse_sourced_pipe_inner(&mut self) -> Result<Expr> {
+        let first = self.parse_or()?;
+        if self.peek().kind != TokenKind::Comma
+            || !matches!(first.kind, ExprKind::PromptDeref { .. })
+        {
+            return self.pipe_stages(first);
+        }
+        let span = first.span;
+        let mut items = vec![first];
+        while self.peek().kind == TokenKind::Comma {
+            self.advance(); // consume `,`
+            let item = self.parse_or()?;
+            if !matches!(item.kind, ExprKind::PromptDeref { .. }) {
+                return Err(JadeError::UnexpectedToken {
+                    expected: "another source, `?x`, in `?a, ?b |> f`".to_string(),
+                    got: "an expression that is not a `?`".to_string(),
+                    span: item.span,
+                });
+            }
+            items.push(item);
+        }
+        if self.peek().kind != TokenKind::PipeGt {
+            return Err(JadeError::UnexpectedToken {
+                expected: "`|>` after several sources: `?a, ?b |> f`".to_string(),
+                got: token_kind_desc(&self.peek().kind),
+                span: self.peek().span,
+            });
+        }
+        self.pipe_stages(Expr::new(ExprKind::Sources { items }, span))
+    }
+
     fn parse_pipe_inner(&mut self) -> Result<Expr> {
-        let mut left = self.parse_or()?;
+        let left = self.parse_or()?;
+        self.pipe_stages(left)
+    }
+
+    /// Purpose: This function reads the `|> stage`s after a pipe's source.
+    fn pipe_stages(&mut self, source: Expr) -> Result<Expr> {
+        let mut left = source;
         while self.peek().kind == TokenKind::PipeGt {
             let span = left.span;
             self.advance(); // consume `|>`

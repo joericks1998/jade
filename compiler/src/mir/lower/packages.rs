@@ -87,6 +87,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                     "setup" => (InferFn::Setup, Ty::Nil),
                     "next" => (InferFn::Next, Ty::Int),
                     "conversation" => (InferFn::Conversation, Ty::Int),
+                    "seq" => (InferFn::SeqOf, Ty::Int),
                     "kv" => (InferFn::Kv, Ty::Int),
                     other => {
                         return Err(internal(
@@ -100,8 +101,8 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let mut model = model;
                 let mut args = args;
                 let arity = match m {
-                    InferFn::Kv => 3,
-                    InferFn::Data => 1,
+                    InferFn::Kv => 4,
+                    InferFn::Data | InferFn::SeqOf => 1,
                     _ => usize::MAX,
                 };
                 if arity != usize::MAX && args.len() == arity + 1 {

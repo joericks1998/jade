@@ -40,6 +40,19 @@ pub const PRELUDE_ID: u32 = u32::MAX - 7;
 /// The prelude's source.
 pub const PRELUDE: &str = include_str!("prelude.jde");
 
+/// Purpose: This function gives the prelude's source with `reply_stream`
+/// added: `reply_pieces` as an `async pipe fn`, so a source of `?a, ?b |> f`
+/// streams its reply on a thread of its own and `f` reads it as a handle.
+/// It is made from `reply_pieces`'s own text so the two never drift apart.
+fn prelude_source() -> String {
+    let head = "pipe fn reply_pieces(";
+    let start =
+        PRELUDE.find(&format!("\n{head}")).map(|i| i + 1).expect("the prelude has reply_pieces");
+    let len = PRELUDE[start..].find("\n}\n").expect("reply_pieces ends") + 3;
+    let body = &PRELUDE[start..start + len];
+    format!("{PRELUDE}\n{}", body.replacen(head, "async pipe fn reply_stream(", 1))
+}
+
 /// Purpose: This function adds the inference prelude to a program that
 /// dereferences a prompt, and rewrites each dereference into a call into it.
 ///
@@ -77,7 +90,8 @@ pub fn inject_routed(
     // The text every prompt starts with, which the prelude reads into the KV
     // cache once and pins there, as a function of the prelude's own.
     let source = format!(
-        "{PRELUDE}\n// The text every prompt of this program starts with, which\n// src/infer/rewrite.rs found; the prelude pins it in the KV cache.\nfn pinned_text() {{\n    return {}\n}}\n",
+        "{}\n// The text every prompt of this program starts with, which\n// src/infer/rewrite.rs found; the prelude pins it in the KV cache.\nfn pinned_text() {{\n    return {}\n}}\n",
+        prelude_source(),
         jade_text(&found.pinned())
     );
     let mut prelude =
@@ -120,6 +134,9 @@ struct Seen {
     decls: std::collections::HashMap<String, Start>,
     /// Every `pipe fn` and `async pipe fn` in the program, by name.
     pipe_fns: HashSet<String>,
+    /// Every `async pipe fn`, by name, with how many parameters it has
+    /// without a default: the sources `?a, ?b |> f` must give it.
+    async_pipes: std::collections::HashMap<String, usize>,
     /// The names bound to a pipe's output where the walk is: the program's
     /// globals, then the function being walked's own.
     pipe_vars: Vec<HashSet<String>>,
@@ -135,6 +152,10 @@ impl Seen {
             | Stmt::AsyncFnDef { name, kind: FnKind::Pipe, .. } = s
             {
                 seen.pipe_fns.insert(name.clone());
+            }
+            if let Stmt::AsyncFnDef { name, kind: FnKind::Pipe, params, .. } = s {
+                let positional = params.iter().filter(|(_, d)| d.is_none()).count();
+                seen.async_pipes.insert(name.clone(), positional);
             }
         }
         // A plain function whose every return is a pipe's output gives one
@@ -626,6 +647,108 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
             found.prompt(x);
             expr(x, found)?
         }
+        // `?a, ?b |> f |> …`: `f`, an `async pipe fn`, is called with each
+        // source as a handle, a prompt's reply streamed by the prelude's
+        // `reply_stream` on a thread of its own, and heads the rest.
+        ExprKind::Pipe { source, stages } if matches!(source.kind, ExprKind::Sources { .. }) => {
+            let ExprKind::Sources { items } =
+                std::mem::replace(&mut source.kind, ExprKind::Bool(false))
+            else {
+                unreachable!("matched above")
+            };
+            let span = e.span;
+            if stages.is_empty() {
+                return Err(format!(
+                    "[{}:{}] internal compiler error: several sources with no stage",
+                    span.line, span.col
+                ));
+            }
+            let mut first = stages.remove(0);
+            if let ExprKind::Identifier(n) = &first.callee.kind {
+                match found.async_pipes.get(n) {
+                    Some(&k) if k == items.len() => {}
+                    Some(&k) => {
+                        return Err(format!(
+                            "[{}:{}] '{n}' takes {k} source{}, but {} feed it: an async pipe fn \
+                             with several sources has one positional parameter for each, and its \
+                             keyword arguments are never sources",
+                            first.span.line,
+                            first.span.col,
+                            if k == 1 { "" } else { "s" },
+                            items.len()
+                        ));
+                    }
+                    None if found.pipe_fns.contains(n) => {
+                        return Err(format!(
+                            "[{}:{}] a stage with {} sources reads them on a thread of its own, so \
+                             it must be an `async pipe fn`; '{n}' is a plain pipe fn",
+                            first.span.line,
+                            first.span.col,
+                            items.len()
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            let mut args = Vec::with_capacity(items.len());
+            for item in items {
+                let ispan = item.span;
+                let ExprKind::PromptDeref {
+                    expr: inner,
+                    output_type: None,
+                    grammar_expr: None,
+                    ..
+                } = item.kind
+                else {
+                    return Err(format!(
+                        "[{}:{}] each source of a pipe with several is `?x`: a prompt, or a pipe \
+                         handle; a typed dereference gives one whole reply, not a stream",
+                        ispan.line, ispan.col
+                    ));
+                };
+                let mut inner = *inner;
+                if found.derefs_pipe(&inner) {
+                    expr(&mut inner, found)?;
+                    args.push(inner);
+                } else {
+                    found.deref(&inner);
+                    expr(&mut inner, found)?;
+                    found.any = true;
+                    let kit = kit_of(&inner, ispan);
+                    args.push(node(
+                        ExprKind::Call {
+                            callee: Box::new(node(
+                                ExprKind::Identifier(format!("reply_stream${PRELUDE_ID}")),
+                                ispan,
+                            )),
+                            args: vec![text_of(inner, ispan)],
+                            kwargs: vec![("kit".to_string(), kit)],
+                        },
+                        ispan,
+                    ));
+                }
+            }
+            for (_, v) in &mut first.kwargs {
+                expr(v, found)?;
+            }
+            **source = node(
+                ExprKind::Call { callee: Box::new(first.callee), args, kwargs: first.kwargs },
+                first.span,
+            );
+            for st in stages {
+                expr(&mut st.callee, found)?;
+                for (_, v) in &mut st.kwargs {
+                    expr(v, found)?;
+                }
+            }
+        }
+        ExprKind::Sources { .. } => {
+            return Err(format!(
+                "[{}:{}] several sources, `?a, ?b`, only head a pipe: follow them with `|>` and an \
+                 async pipe fn that takes one parameter per source",
+                e.span.line, e.span.col
+            ));
+        }
         // `?p |> f`: the source becomes the prelude's generator of the reply's
         // pieces, so the pipe calls `f` on each as the model writes it.
         ExprKind::Pipe { source, stages } => {
@@ -940,6 +1063,11 @@ fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             each_in_expr(value, f);
             each_in_expr(stage, f);
         }
+        ExprKind::Sources { items } => {
+            for x in items {
+                each_in_expr(x, f);
+            }
+        }
         ExprKind::StructLiteral { base, fields, .. } => {
             if let Some(b) = base {
                 each_in_expr(b, f);
@@ -990,8 +1118,15 @@ fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
 }
 
 /// The prelude's entry points, which a dereference becomes.
-const ENTRIES: &[&str] =
-    &["reply", "reply_int", "reply_float", "reply_bool", "reply_char", "reply_pieces"];
+const ENTRIES: &[&str] = &[
+    "reply",
+    "reply_int",
+    "reply_float",
+    "reply_bool",
+    "reply_char",
+    "reply_pieces",
+    "reply_stream",
+];
 
 /// Purpose: This function sends each dereference of a promptkit prompt to
 /// the prelude's copy for the prompt's model, which the checker's types say,
@@ -1116,7 +1251,8 @@ pub fn route(
     for (i, m) in models.iter().enumerate() {
         let start = pinned.get(m).cloned().unwrap_or_else(|| "\"\"".to_string());
         let source = format!(
-            "{PRELUDE}\n// The text {m}'s prompts start with, which src/infer/rewrite.rs\n// found; the prelude pins it in that model's KV cache.\nfn pinned_text() {{\n    return {start}\n}}\n"
+            "{}\n// The text {m}'s prompts start with, which src/infer/rewrite.rs\n// found; the prelude pins it in that model's KV cache.\nfn pinned_text() {{\n    return {start}\n}}\n",
+            prelude_source()
         );
         let mut copy =
             crate::mir::imports::namespace_source(&source, "the inference prelude", copy_id(i))

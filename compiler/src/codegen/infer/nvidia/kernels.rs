@@ -885,6 +885,27 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         let over = self.at(spill_head, self.mul(self.sub(cell, split), nb1));
         self.b.build_select(past, over, at, "").unwrap().into_pointer_value()
     }
+    /// Purpose: This function turns a sequence's cell into the cache's: an
+    /// attention op whose int 3 is a page table, the step's sequence's pages
+    /// in order as i32s, and whose int 4 is the log2 of a page's cells, finds
+    /// cell `cell` at `table[cell >> shift] << shift | cell & (page - 1)`.
+    /// With no table, int 3 0, the cell is the cache's own. See
+    /// design/dovata-paged-kv.md.
+    fn paged(&self, cell: IntValue<'ctx>) -> IntValue<'ctx> {
+        let (table, shift) = (self.iparam(3), self.iparam(4));
+        let out = self.var(cell.into());
+        self.if_(self.ne_i(table, self.c(0)), |k| {
+            let t =
+                k.b.build_int_to_ptr(table, k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "")
+                    .unwrap();
+            let at = k.mul(k.lshr(cell, shift), k.c(4));
+            let pg = k.load(k.i32t(), k.at(t, at), 4).into_int_value();
+            let pg = k.b.build_int_z_extend(pg, k.i64t(), "").unwrap();
+            let low = k.and(cell, k.sub(k.shl(k.c(1), shift), k.c(1)));
+            k.set(out, k.or(k.shl(pg, shift), low));
+        });
+        self.get_i(out)
+    }
     /// Purpose: This function gives int `i` of the op, a device address, as a
     /// pointer, offset by `off` bytes.
     fn iptr(&self, i: usize, off: IntValue<'ctx>) -> PointerValue<'ctx> {
@@ -2829,8 +2850,9 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             let kv = k.var(half8.const_zero().into());
             let vv = k.var(half8.const_zero().into());
             k.if_(ok, |k| {
-                let kp = k.at(k.cell_at(k_head, k_spill, split, cell, k_nb1), k.mul(e8, k.c(16)));
-                let vp = k.at(k.cell_at(v_head, v_spill, split, cell, v_nb1), k.mul(e8, k.c(16)));
+                let pc = k.paged(cell);
+                let kp = k.at(k.cell_at(k_head, k_spill, split, pc, k_nb1), k.mul(e8, k.c(16)));
+                let vp = k.at(k.cell_at(v_head, v_spill, split, pc, v_nb1), k.mul(e8, k.c(16)));
                 k.b.build_store(kv, k.load(half8, kp, 16)).unwrap();
                 k.b.build_store(vv, k.load(half8, vp, 16)).unwrap();
             });
@@ -3344,7 +3366,8 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     ) -> FloatValue<'ctx>| {
         let mk = k.float_at(m_row, m_nb0, mt, j);
         k.if_(k.fcmp(FloatPredicate::OGT, mk, k.cf(f64::NEG_INFINITY)), |k| {
-            let k_cell = k.cell_at(k_head, k_spill, split, j, k_nb1);
+            let pj = k.paged(j);
+            let k_cell = k.cell_at(k_head, k_spill, split, pj, k_nb1);
             let s = k.var_f(0.0);
             for (m, q) in qv.iter().enumerate() {
                 let e = elem(m as i64);
@@ -3356,7 +3379,7 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             let old_scale = k.exp(k.fsub(old, next));
             let wgt = k.exp(k.fsub(s, next));
             k.set(denom, k.fma(k.get_f(denom), old_scale, wgt));
-            let v_cell = k.cell_at(v_head, v_spill, split, j, v_nb1);
+            let v_cell = k.cell_at(v_head, v_spill, split, pj, v_nb1);
             for (m, a) in acc.iter().enumerate() {
                 let e = elem(m as i64);
                 k.if_(k.lt(e, dv), |k| {
@@ -3548,8 +3571,9 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let j = k.sel_i(ok, j, c0);
         let mk = k.float_at(m_row, m_nb0, mt, j);
         let mk = k.sel_f(ok, mk, k.cf(f64::NEG_INFINITY));
-        let kr = eight(k, k.cell_at(k_head, k_spill, split, j, k_nb1));
-        let vr = eight(k, k.cell_at(v_head, v_spill, split, j, v_nb1));
+        let pj = k.paged(j);
+        let kr = eight(k, k.cell_at(k_head, k_spill, split, pj, k_nb1));
+        let vr = eight(k, k.cell_at(v_head, v_spill, split, pj, v_nb1));
         for g in 0..g_n {
             let mut s = k.cf(0.0);
             for i in 0..8 {
@@ -3801,8 +3825,8 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     {
                         let vals = k.var(half8.const_zero().into());
                         k.if_(ok, |k| {
-                            let p =
-                                k.at(k.cell_at(src, over, split, cell, nb1), k.mul(e8, k.c(16)));
+                            let pc = k.paged(cell);
+                            let p = k.at(k.cell_at(src, over, split, pc, nb1), k.mul(e8, k.c(16)));
                             k.b.build_store(vals, k.load(half8, p, 16)).unwrap();
                         });
                         let v = k.load(half8, vals, 16).into_vector_value();
@@ -3823,13 +3847,14 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     let cell = k.add(c0, j);
                     let (kv, vv) = (k.var_f(0.0), k.var_f(0.0));
                     k.if_(k.lt(cell, n_kv), |k| {
+                        let pc = k.paged(cell);
                         k.set(
                             kv,
-                            k.elem_at(k.cell_at(k_head, k_spill, split, cell, k_nb1), k_nb0, kt, e),
+                            k.elem_at(k.cell_at(k_head, k_spill, split, pc, k_nb1), k_nb0, kt, e),
                         );
                         k.set(
                             vv,
-                            k.elem_at(k.cell_at(v_head, v_spill, split, cell, v_nb1), v_nb0, vt, e),
+                            k.elem_at(k.cell_at(v_head, v_spill, split, pc, v_nb1), v_nb0, vt, e),
                         );
                     });
                     let at = k.add(k.mul(j, row_bytes), k.mul(e, four));

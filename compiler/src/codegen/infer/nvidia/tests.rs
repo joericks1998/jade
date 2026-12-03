@@ -1310,6 +1310,143 @@ fn attention_reads_a_cache_that_spills() {
     });
 }
 
+/// Every attention kernel reads a sequence through its page table: the
+/// cache's 16-cell pages shuffled, the table in int 3 and the page's log2 in
+/// int 4, with and without a spill past the split. The output matches the
+/// same cells in order. See design/dovata-paged-kv.md.
+#[test]
+fn attention_reads_cells_through_a_page_table() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(53);
+        let (d, tokens, heads, kv_heads, cells, used, split) =
+            (128i64, 70i64, 8i64, 2i64, 128i64, 110i64, 50i64);
+        let (page, shift) = (16i64, 4i64);
+        // Logical page i is physical page table[i].
+        let table: Vec<i32> = vec![5, 2, 7, 0, 3, 6, 1, 4];
+        let phys = |l: i64| table[(l / page) as usize] as i64 * page + l % page;
+        let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+        let kv = |rng: &mut Rng| rng.floats(d * cells * kv_heads);
+        let (kf, vf) = (kv(&mut rng), kv(&mut rng));
+        // The same cells, each at its physical place.
+        let shuffle = |f: &[f32]| {
+            let mut out = vec![0f32; f.len()];
+            for h in 0..kv_heads {
+                for l in 0..cells {
+                    let (src, dst) =
+                        (((h * cells + l) * d) as usize, ((h * cells + phys(l)) * d) as usize);
+                    out[dst..dst + d as usize].copy_from_slice(&f[src..src + d as usize]);
+                }
+            }
+            out
+        };
+        let (pk, pv) = (shuffle(&kf), shuffle(&vf));
+        let part = |f: &[f32], from: i64, n: i64| {
+            let mut v = Vec::new();
+            for h in 0..kv_heads {
+                for c in from..from + n {
+                    let at = ((h * cells + c) * d) as usize;
+                    v.extend_from_slice(&f[at..at + d as usize]);
+                }
+            }
+            let mut t = T::floats(1, [d, n, kv_heads, 1], &v);
+            let row = d * kv_heads * 2;
+            t.nb = [2, row, d * 2, row * n];
+            let mut bytes = vec![0u8; (row * n) as usize];
+            for h in 0..kv_heads {
+                for c in 0..n {
+                    for e in 0..d {
+                        let src = (((h * n + c) * d + e) * 2) as usize;
+                        let dst = (c * row + h * d * 2 + e * 2) as usize;
+                        bytes[dst..dst + 2].copy_from_slice(&t.bytes[src..src + 2]);
+                    }
+                }
+            }
+            t.bytes = bytes;
+            t
+        };
+        // The mask is by position, as the step builds it on NVIDIA.
+        let mut m = T::zeros(1, [cells, tokens, 1, 1]);
+        for t in 0..tokens {
+            for j in 0..cells {
+                if j > 39 + t {
+                    let i = (t * cells + j) as usize;
+                    m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
+                }
+            }
+        }
+        let tab = T::i32s([table.len() as i64, 1, 1, 1], &table);
+        let dst = T::zeros(0, [d, heads, tokens, 1]);
+        let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let parts = super::kernels::ATTN_PARTS;
+        for (kernel, count, per) in [
+            ("k_flash_attn_tile", heads * 3, -2),
+            ("k_flash_attn_tc", heads * 2, -4),
+            ("k_flash_attn", heads * tokens, -1),
+            ("k_attn_part", kv_heads * parts * tokens, -5),
+        ] {
+            split_then(kernel, heads, tokens, d);
+            let one = run(
+                gpu,
+                kernel,
+                [Some(&q), Some(&part(&kf, 0, cells)), Some(&part(&vf, 0, cells)), Some(&m)],
+                &dst,
+                fl,
+                [0; 6],
+                count,
+                per,
+                used,
+            );
+            EXTRA.with(|e| e.borrow_mut().push((3, tab.clone())));
+            split_then(kernel, heads, tokens, d);
+            let paged = run(
+                gpu,
+                kernel,
+                [Some(&q), Some(&part(&pk, 0, cells)), Some(&part(&pv, 0, cells)), Some(&m)],
+                &dst,
+                fl,
+                [0, 0, 0, 0, shift, 0],
+                count,
+                per,
+                used,
+            );
+            EXTRA.with(|e| {
+                e.borrow_mut().extend([
+                    (1, part(&pk, split, cells - split)),
+                    (2, part(&pv, split, cells - split)),
+                    (3, tab.clone()),
+                ])
+            });
+            split_then(kernel, heads, tokens, d);
+            let first = |f: &[f32]| {
+                let mut t = part(f, 0, split);
+                t.ne[1] = cells;
+                t
+            };
+            let spilled = run(
+                gpu,
+                kernel,
+                [Some(&q), Some(&first(&pk)), Some(&first(&pv)), Some(&m)],
+                &dst,
+                fl,
+                [split, 0, 0, 0, shift, 0],
+                count,
+                per,
+                used,
+            );
+            for i in 0..(d * heads * tokens) {
+                let at = [i % d, (i / d) % heads, i / (d * heads), 0];
+                close(&format!("{kernel} paged value {at:?}"), paged.get(at), one.get(at), 1e-6);
+                close(
+                    &format!("{kernel} paged, spilled {at:?}"),
+                    spilled.get(at),
+                    one.get(at),
+                    1e-6,
+                );
+            }
+        }
+    });
+}
+
 /// Purpose: This function readies the next `run` of `k_attn_part`, and does
 /// nothing for any other kernel: its scratch, the partial softmaxes, as int
 /// 5, and `k_attn_merge` after it, one block per head and token.

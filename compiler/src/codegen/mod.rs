@@ -632,6 +632,9 @@ fn emit_c_main<'ctx>(cx: &Cx<'ctx>, top: FunctionValue<'ctx>) {
             f.call(cx.infer_init_fn(), &[]);
         }
         cx.model.set(0);
+        // Freeing a prompt's text ends its KV cache sequence.
+        let drop = cx.prompt_drop_fn().as_global_value().as_pointer_value();
+        f.store(cx.prompt_hook(), drop);
     }
     // A pthread_attr_t and a pthread_t are opaque; 128 bytes holds either on
     // every Unix this targets.

@@ -7,6 +7,7 @@ This is the middle of the pipeline. It takes the `Program` the frontend produced
 ```
 Program (AST) → resolve → Program (AST, rewritten), per file
 merged Program → infer → Typed (types and call targets per instance)
+Typed + merged Program → movecheck → a prompt used after it moved, refused
 ```
 
 There is one tree. The per-file pass rewrites a few shapes in place and gives no node a type; the whole-program checker keeps each value's type in its own table, keyed by the address of the node, and MIR reads that table. Until 2.0.6 the per-file pass built a second tree, TIR, that gave every node a type, and nothing after it read those types; part 1 of `design/v2-simplify.md` explains its removal.
@@ -37,6 +38,8 @@ It was `src/compiler/` until 2.0.1, when the crate itself became `compiler/`. Th
 - *`infer/`* is Jade 2.0's whole-program checker, with its own README. It runs after imports are merged, gives every value one concrete type by checking each function once per set of argument types, and refuses the dynamic patterns v2 drops. Its answer is the input [`src/mir/`](../mir/README.md) lowers.
 - *`mod.rs`* holds the module declarations.
 - *`tests.rs`* holds the per-file pass tests (`mod resolve`), the types the whole-program checker gives the programs the per-file pass used to type (`mod types`), and serialization tests for the tree (`mod tree`).
+
+- *`movecheck.rs`* refuses a prompt used after it moved. A prompt owns its conversation and the KV cache that holds it, so binding it to another name, passing it to a function, returning it or storing it moves it, as a `String` does in Rust. It runs after the checker, over the very tree the checker typed, since the checker's types are keyed by node address, and asks which names hold prompts, instance by instance. It follows control flow: the two sides of an `if` join, a loop body is walked twice so a move meets the next turn's use, and a branch that returns or breaks drops out. Only prompts move; every other value keeps ordinary assignment. `build::lower` runs it, so `jade build`, `run` and `check` all do.
 
 ## Who uses it
 

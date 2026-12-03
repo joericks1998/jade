@@ -1,0 +1,92 @@
+// Several sources can head one pipe: `?a, ?b |> f`. The first stage reads
+// each source on a thread of its own, so it must be an `async pipe fn`, with
+// one positional parameter per source. Inside, each parameter is a handle,
+// read with an ordinary `for` loop, in whatever order the stage likes.
+
+async pipe fn count(lo, hi) {
+    let i = lo
+    while (i <= hi) {
+        yield i
+        i = i + 1
+    }
+}
+
+// Reads all of `a`, then all of `b`. Keyword arguments configure the stage;
+// they are never sources.
+async pipe fn both(a, b, scale = 10) {
+    for x in a {
+        yield x
+    }
+    for y in b {
+        yield y * scale
+    }
+}
+
+pipe fn lines(src) {
+    for x in src {
+        print(x)
+    }
+}
+
+let low = count(1, 3)
+let high = count(4, 5)
+?low, ?high |> both(scale = 100) |> lines
+
+// A `for` loop reads a handle anywhere, and `break` lets go of it early.
+let total = 0
+for n in count(1, 1000) {
+    total = total + n
+    if (n == 10) {
+        break
+    }
+}
+print(total)
+
+// What a producer raises reaches the loop reading it.
+async pipe fn flaky() {
+    yield 1
+    raise "the producer failed"
+}
+try {
+    for n in flaky() {
+        print(n)
+    }
+} catch e {
+    print(f"caught: {e}")
+}
+
+// Three sources, three parameters.
+async pipe fn sum3(a, b, c) {
+    let s = 0
+    for x in a {
+        s = s + x
+    }
+    for x in b {
+        s = s + x
+    }
+    for x in c {
+        s = s + x
+    }
+    yield s
+}
+let one = count(1, 2)
+let two = count(3, 4)
+let three = count(5, 6)
+let sums = ?one, ?two, ?three |> sum3
+print(sums)
+
+// A stage may pass on what it reads as it is: the channel takes a reference
+// of its own to each value, so the loop variable can let go of it.
+async pipe fn words() {
+    let i = 0
+    while (i < 3) {
+        yield "word" + toString(i)
+        i = i + 1
+    }
+}
+async pipe fn relay(a) {
+    for w in a {
+        yield w
+    }
+}
+?relay(words()) |> lines

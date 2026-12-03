@@ -461,10 +461,11 @@ fn a_plain_cache_can_slide_in_place() {
     assert!(read_test(&other).unwrap().shift.is_none(), "nor does a compressed one");
 }
 
-/// On Apple's GPU the cache shifts in place on the CPU, over unified memory: a
-/// program that slides compiles the host shift, checked by LLVM's verifier.
+/// On Apple's GPU a slide turns the kept keys back on the CPU, over unified
+/// memory: a program that slides compiles the host rope and the cell copy a
+/// slide inside a page takes, checked by LLVM's verifier.
 #[test]
-fn a_slide_on_apple_compiles_the_host_shift() {
+fn a_slide_on_apple_compiles_the_host_rope() {
     let rope = json!({"op": "rope", "inputs": ["k_cur", "inp_pos"], "outputs": ["k_roped"],
         "params": {"freq_base": 1000000.0, "freq_scale": 1.0, "attn_factor": 1.0, "ext_factor": 0.0, "n_dims": 4, "mode": 2}});
     let extra = vec![
@@ -488,7 +489,9 @@ fn a_slide_on_apple_compiles_the_host_shift() {
     let mut mir = crate::mir::lower_program(&tree, &typed).unwrap();
     mir.infer = Some(plan);
     let ir = crate::codegen::ir(&mir).unwrap();
-    assert!(ir.contains("jade.infer.shift"), "the host shift is in the program");
+    assert!(ir.contains("jade.infer.rope"), "the host rope is in the program");
+    assert!(ir.contains("jade.infer.cells_copy"), "so is the cell copy");
+    assert!(ir.contains("jade.infer.page_copy"), "and the swap file's page copy");
 }
 
 /// The layout a step of one token's matmul takes on NVIDIA, for Qwen3 0.6B's

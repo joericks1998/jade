@@ -28,9 +28,13 @@ Several programs may run models at once: each gets its own CUDA context, and the
 
 ### What a prompt reads again, and what stays
 
-The cache keeps the token ids it holds. A dereference whose prompt starts with ids the cache already holds keeps those cells and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn.
+The cache is cut into pages of 256 cells, one pool for the model, and each conversation gets a sequence of its own: its pages, in order, and the token ids they hold. A prompt owns its sequence for as long as it lives, and assigning the variable, as `p = p + reply` does, keeps it, so a chat's next turn reads only the new turn; a string dereferenced as it is has one for that reply. Two prompts that take turns on one model, such as the two sources of `?a, ?b |> f`, never push each other out. A dereference keeps the cells of its sequence whose ids start its prompt and reads only the rest, so a chat's next turn, which sends the whole conversation again, reads only the new turn. A new conversation starts from whole pages another holds with the same ids, an earlier prompt's or the pinned text's, and reads from there; the partial page at the end of what matched is read again. When a reply is done its pages stay cached for the next prompt that starts the same way, until the pool needs them. `kv.tokens_read()` counts the tokens the model has read since the program started, which shows how much the cache saved. design/dovata-paged-kv.md has the design.
 
-The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins it: `kv.pinned()` says how many tokens, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs; it just overwrites it. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
+Each page is in one of three tiers: VRAM, where the conversation running now is; RAM, where recently run conversations go, and a long one's overflow; and a swap file on disk, for idle ones when RAM is full too. When VRAM runs out, a finished conversation's pages go first, then the conversation run least recently moves down a tier, and it comes back when it runs again, without reading anything again. Only when every tier is full does a conversation lose its pages and read them again on its next turn. The RAM tier is the part of the cache past what VRAM holds on an NVIDIA GPU; on Apple's unified memory the cache is one tier before the swap file. The swap file is the program's own, in the model's directory, and goes when the program does.
+
+`dovata add` sets the tiers' sizes: `--kv-vram SIZE` caps the VRAM each instance's cache takes, the rest going to RAM; `--kv-disk SIZE` caps the swap file, as large as the cache by default, and `--kv-disk 0` turns it off; `--kv-page CELLS` sets the page size. A program that must never wait for a conversation to move sets `evict = "none"` under `[model]` in `jade.toml`: then a prompt that finds no free page raises `kv.MEMORY` instead. `kv.resident(p)` keeps a prompt in VRAM until `kv.release(p)`, `kv.demote(p, kv.DISK)` moves one down now, and `kv.tier(p)` says where it is. None of them moves the prompt the way passing it to a function would.
+
+The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins it: `kv.pinned()` says how many tokens, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs, from the start. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
 
 ### With no handler: `ContextFull`
 
@@ -85,19 +89,23 @@ A handler that returns `kv.RESUME` without making room, such as one that calls n
 |------|-------------|
 | `kv.handle(signal, handler)` | Install `handler` for `signal`, replacing the one before |
 | `kv.FULL` | The signal raised when the cache cannot hold the conversation |
-| `kv.MEMORY` | The signal raised when the cache cannot get memory to grow: on an NVIDIA GPU, the cells past what VRAM holds live in host memory, which the cache takes as a conversation reaches it, and the machine had none left. With no handler, `ContextFull` with reason `"memory"` |
+| `kv.MEMORY` | The signal raised when the cache cannot get memory to grow: no tier can make room, or the host memory behind the RAM tier ran out, or `evict = "none"` and VRAM has no free page. With no handler, `ContextFull` with reason `"memory"` |
 | `kv.RESUME`, `kv.STOP` | What a handler returns |
-| `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, or after the pinned tokens when there are more, so the rest fits. Returns `drop` |
-| `kv.held()` | The tokens the cache holds now |
+| `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, or after the pinned tokens when there are more, so the rest fits. The cache drops whole pages, so up to a page more may go. Returns `drop` |
+| `kv.held()` | The tokens the conversation that ran last holds in the cache |
+| `kv.tokens_read()` | The tokens the model has read since the program started: those the cache held already were not read again |
 | `kv.pinned()` | The tokens pinned at the start of the cache: the text every prompt starts with, which a slide never drops |
-| `kv.capacity()` | The most tokens the cache can hold |
+| `kv.capacity(tier = t)` | The most tokens one conversation can hold, or, given `kv.VRAM`, `kv.RAM` or `kv.DISK`, the tokens that tier holds |
+| `kv.resident(p)`, `kv.release(p)` | Keep prompt `p`'s conversation in VRAM, bringing it there where room can be made, and let it move again |
+| `kv.demote(p, tier)` | Move `p`'s conversation down to `kv.RAM` or `kv.DISK` now, as far as that tier has room |
+| `kv.tier(p)` | The slowest tier `p` has a page in, or -1 for none |
 | `kv.clear()` | Empty the cache but for the pinned tokens; the next dereference reads its prompt again from there |
 
 ### Sliding the window
 
 `kv.slide(keep, drop)` keeps a conversation going past the cache's capacity. The first `keep` tokens stay, since every later token attends to them; the `drop` tokens after them go; the rest move up. The model forgets what was dropped, so its answer changes. That is why a slide only happens in a handler the program wrote: the program is where that trade is accepted.
 
-On an NVIDIA GPU the cache slides in place: the kept cells move down and their keys are turned back by the distance they moved, so the reply carries on at once, for llama, Qwen2 and Qwen3 models with an f16, bf16 or f32 cache. Their later tokens still carry what they read from the dropped ones, as llama.cpp's context shift does. Elsewhere, and for other models, the model reads what is left again from the start, which costs about one prompt's worth of reading, and those tokens are read as if the dropped ones had never been there. Dropping half the window at a time, as `sig.held / 2` does, pays either cost once per half a window.
+On an NVIDIA GPU and on Apple's the cache slides in place: it drops the dropped tokens' pages, a whole number of them, so up to a page more may go than asked, and the keys after them are turned back by the distance they moved, so the reply carries on at once, for llama, Qwen2 and Qwen3 models with an f16, bf16 or f32 cache. Their later tokens still carry what they read from the dropped ones, as llama.cpp's context shift does. Elsewhere, and for other models, the model reads what is left again from the start, which costs about one prompt's worth of reading, and those tokens are read as if the dropped ones had never been there. Dropping half the window at a time, as `sig.held / 2` does, pays either cost once per half a window.
 
 `dovata::kv` names only what a program may use. Its functions starting with `_` belong to the inference prelude, and a program that calls one is refused.
 

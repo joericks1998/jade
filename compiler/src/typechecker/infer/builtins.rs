@@ -591,8 +591,12 @@ impl<'a> Checker<'a> {
                 want!(0, Ty::Int, "argument");
                 Ty::Str
             }
-            ("__infer", "kv") if r.len() == 4 => {
-                for i in 0..3 {
+            ("__infer", "seq") if r.len() == 2 => {
+                want!(0, Ty::Str, "argument");
+                Ty::Int
+            }
+            ("__infer", "kv") if r.len() == 5 => {
+                for i in 0..4 {
                     want!(i, Ty::Int, "argument");
                 }
                 Ty::Int
@@ -607,7 +611,8 @@ impl<'a> Checker<'a> {
                     "setup" | "map" => (Vec::new(), Ty::Nil),
                     "next" => (vec![Ty::Array(Box::new(Ty::Int)), Ty::Int, Ty::Int], Ty::Int),
                     "conversation" => (Vec::new(), Ty::Int),
-                    "kv" => (vec![Ty::Int, Ty::Int, Ty::Int], Ty::Int),
+                    "seq" => (vec![Ty::Str], Ty::Int),
+                    "kv" => (vec![Ty::Int, Ty::Int, Ty::Int, Ty::Int], Ty::Int),
                     // A prompt's text, from a prompt or a string.
                     "text" => {
                         if !count(1..=1) {

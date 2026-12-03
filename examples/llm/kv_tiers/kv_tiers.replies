@@ -1,0 +1,6 @@
+# Replies for the scripted model (src/scripts/golden.sh). A KV cache of 8
+# pages of 16 cells, 4 in VRAM and 4 in RAM, and 8 in the swap file.
+@kv ctx=128 vram=64 disk=128
+Alpha => one
+Bravo => two
+Charlie => three

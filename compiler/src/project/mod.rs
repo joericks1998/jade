@@ -43,6 +43,7 @@ pub struct ProjectManifest {
 /// ```toml
 /// [model]
 /// name = "qwen3-0.6b"
+/// evict = "lru"
 /// ```
 ///
 /// Without it, a program runs the one model the dovata process holds.
@@ -50,6 +51,27 @@ pub struct ProjectManifest {
 pub struct ModelSection {
     /// The model's name, as `dovata status` lists it.
     pub name: Option<String>,
+    /// What the program does when the KV cache's VRAM runs out: `"lru"`, the
+    /// default, moves the sequence that ran least recently down a tier, and
+    /// `"none"` moves nothing and raises `kv.MEMORY`. See
+    /// design/dovata-paged-kv.md.
+    pub evict: Option<String>,
+}
+
+/// Purpose: This function gives the `[model]` section of the nearest jade.toml,
+/// from `start` up, that has one.
+pub fn find_model_section_from(start: &Path) -> Option<ModelSection> {
+    let mut dir = start.to_path_buf();
+    loop {
+        if let Ok(m) = read_manifest(&dir)
+            && let Some(section) = m.model
+        {
+            return Some(section);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
 }
 
 /// The `[package]` section of `jade.toml` — a project that builds itself into a

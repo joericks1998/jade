@@ -1,0 +1,6 @@
+# Replies for the scripted model (src/scripts/golden.sh): 8 pages of 16
+# cells, all in VRAM.
+@kv ctx=128
+Alpha => one
+Bravo => two
+Charlie => three

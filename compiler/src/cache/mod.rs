@@ -57,7 +57,9 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v22: no shape changed, but what the parser accepts did (2.0.24): a `?`
 ///     inside another `?`'s operand, `??p` or `?(?a + ?b)`, is refused. A
 ///     v21 tree holds such a dereference parsed, and a hit skips the parser.
-pub const CACHE_FORMAT_VERSION: u32 = 22;
+/// v23: `ExprKind::Sources` was added (2.0.25), the sources of `?a, ?b |> f`,
+///     which the parser used to refuse.
+pub const CACHE_FORMAT_VERSION: u32 = 23;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 

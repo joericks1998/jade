@@ -185,33 +185,100 @@ impl<'ctx> Cx<'ctx> {
         f.at(base, f.i64(a.offset))
     }
 
-    /// Purpose: This function returns `jade.infer.shift(keep, drop, held)` on
-    /// Apple's GPU: `kv.slide` in place, on the CPU, since the cache is unified
-    /// memory both read. In every layer the cells after the first `keep +
-    /// drop` move down by `drop`, K's and V's, with `memmove`, and the moved
-    /// keys turn back by `drop` positions, as `k_rope` would turn them, pair by
-    /// pair. Called with the lock held, between steps, so no command buffer is
-    /// reading the cache.
-    pub(super) fn host_shift_fn(&self) -> FunctionValue<'ctx> {
+    /// Purpose: This function returns `jade.infer.page_copy(src, dst) -> int`
+    /// on Apple's GPU: a page of the KV cache moves between unified memory and
+    /// the swap file (codegen/infer/tiers.rs), every cache tensor's rows for
+    /// its cells, on the CPU. Called with the lock held, between steps, so no
+    /// command buffer is reading the cache.
+    ///
+    /// Outputs: 0, or -3 when the swap file could not take it.
+    pub(super) fn host_page_copy_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.infer.page_copy", Some(i64t.into()), &[i64t.into(), i64t.into()], |f| {
+            let cx = f.cx;
+            let plan = cx.plan().clone();
+            let (src, dst) = (f.param_int(0), f.param_int(1));
+            let page = plan.page;
+            let pool = plan.n_ctx / page;
+            let total = cx.kv_page_bytes();
+            let to_disk = f.sge(dst, f.i64(pool));
+            let from_disk = f.sge(src, f.i64(pool));
+            let mut prefix = 0i64;
+            for t in &plan.cache {
+                let bytes = t.row * page;
+                let base = cx.host_addr(f, t.at);
+                let cell = |f: &F<'_, 'ctx>, e: inkwell::values::IntValue<'ctx>| {
+                    f.at(base, f.mul(e, f.i64(bytes)))
+                };
+                let file = |f: &F<'_, 'ctx>, e: inkwell::values::IntValue<'ctx>| {
+                    f.add(f.mul(f.sub(e, f.i64(pool)), f.i64(total)), f.i64(prefix))
+                };
+                f.if_else(
+                    to_disk,
+                    |f| {
+                        let ok = cx.kv_swap_io(f, true, cell(f, src), f.i64(bytes), file(f, dst));
+                        f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
+                    },
+                    |f| {
+                        f.if_else(
+                            from_disk,
+                            |f| {
+                                let ok = cx.kv_swap_io(
+                                    f,
+                                    false,
+                                    cell(f, dst),
+                                    f.i64(bytes),
+                                    file(f, src),
+                                );
+                                f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
+                            },
+                            |f| {
+                                f.b.build_memcpy(cell(f, dst), 1, cell(f, src), 1, f.i64(bytes))
+                                    .expect("positioned");
+                            },
+                        );
+                    },
+                );
+                prefix += bytes;
+            }
+            f.ret(f.i64(0));
+        })
+    }
+
+    /// Purpose: This function returns `jade.infer.cells_copy(src, dst, n)` on
+    /// Apple's GPU: `n` cells, every cache tensor's rows, copy from physical
+    /// cell `src` to `dst`, for `kv.slide` on pages, on the CPU. Called with
+    /// the lock held, between steps.
+    pub(super) fn host_cells_copy_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
         let params = [i64t.into(), i64t.into(), i64t.into()];
-        self.support("jade.infer.shift", None, &params, |f| {
+        self.support("jade.infer.cells_copy", None, &params, |f| {
+            let cx = f.cx;
+            let (src, dst, n) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            for t in &cx.plan().cache.clone() {
+                let base = cx.host_addr(f, t.at);
+                let to = f.at(base, f.mul(dst, f.i64(t.row)));
+                let from = f.at(base, f.mul(src, f.i64(t.row)));
+                f.b.build_memcpy(to, 1, from, 1, f.mul(n, f.i64(t.row))).expect("positioned");
+            }
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns `jade.infer.rope(cell, n, delta)` on
+    /// Apple's GPU, for `kv.slide` on pages (codegen/infer/slide.rs): the keys
+    /// of cells `cell` to `cell + n` of every layer turn by `delta` positions,
+    /// as `k_rope` would turn them, pair by pair, on the CPU, since the cache
+    /// is unified memory both read. Called with the lock held, between steps,
+    /// so no command buffer is reading the cache.
+    pub(super) fn host_rope_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.infer.rope", None, &params, |f| {
             let cx = f.cx;
             let sh = cx.plan().shift.clone().expect("a model whose cache can shift");
-            let (keep, drop, held) = (f.param_int(0), f.param_int(1), f.param_int(2));
-            let moved = f.sub(held, f.add(keep, drop));
-            let ptr = cx.ptrt();
-            let memmove =
-                cx.ext("memmove", ptr.fn_type(&[ptr.into(), ptr.into(), i64t.into()], false));
-            for l in &sh.layers {
-                for (a, row) in [(l.k, l.k_row), (l.v, l.v_row)] {
-                    let base = cx.host_addr(f, a);
-                    let dst = f.at(base, f.mul(keep, f.i64(row)));
-                    let src = f.at(base, f.mul(f.add(keep, drop), f.i64(row)));
-                    f.call(memmove, &[dst.into(), src.into(), f.mul(moved, f.i64(row)).into()]);
-                }
-            }
-            // Each pair's angle back: -drop positions, at the pair's frequency,
+            let (keep, moved, delta) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            // Each pair's angle: delta positions, at the pair's frequency,
             // base^(-2 pair / n_dims), scaled as the rope scales it.
             let base = f32::from_bits((sh.floats[0] & 0xffff_ffff) as u32) as f64;
             let scale = f32::from_bits(((sh.floats[0] >> 32) & 0xffff_ffff) as u32) as f64;
@@ -221,7 +288,7 @@ impl<'ctx> Cx<'ctx> {
             let un = |name: &str| cx.ext(name, f64t.fn_type(&[f64t.into()], false));
             let (cos, sin) = (un("cos"), un("sin"));
             let cs = f.alloca(f32t.array_type((pairs * 2).max(1) as u32));
-            let back = f.fmul(f.itof(f.sub(f.i64(0), drop)), f.f64(scale));
+            let back = f.fmul(f.itof(delta), f.f64(scale));
             for p in 0..pairs {
                 let freq = base.powf(-2.0 * p as f64 / sh.n_dims as f64);
                 let th = f.fmul(back, f.f64(freq));
@@ -327,7 +394,20 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
-            cx.infer_fill_inputs(f, tokens, n, pos);
+            let hi = cx.infer_fill_inputs(f, tokens, n, pos);
+            // The step's sequence's page table, an i32 per page, which
+            // `setBytes` copies into each attention op as it is encoded.
+            let pages = p.n_ctx / p.page;
+            // At most 4 KB, as `setBytes` takes: the plan keeps to 1024 pages.
+            let table_bytes = (pages * 4).max(4);
+            let shift = p.page.trailing_zeros() as i64;
+            let page_table =
+                cx.infer_global("jade.infer.mtl_pages", Slot::Words(pages.max(1) as u32));
+            let slot = f.load_i64(cx.kv_slot());
+            f.for_range(f.i64(0), f.i64(pages), |f, i, _| {
+                let pg = cx.kv_page(f, slot, i);
+                f.store(f.elem(cx.i32t(), page_table, i), f.trunc(pg, cx.i32t()));
+            });
 
             // One command buffer: every op, in order.
             let queue = f.load_ptr(cx.infer_obj("queue"));
@@ -366,7 +446,7 @@ impl<'ctx> Cx<'ctx> {
                     f.store(f.at_c(args, 512 + k * 8), word(f, 65 + k));
                 }
                 // The cache cells that hold tokens once this step writes its own.
-                f.store(f.at_c(args, 512 + 6 * 8), f.add(pos, n));
+                f.store(f.at_c(args, 512 + 6 * 8), hi);
                 let ne = |f: &F<'_, 'ctx>, slot: i64, d: i64| {
                     f.load_i64(f.at_c(args, slot * 96 + d * 8))
                 };
@@ -429,6 +509,21 @@ impl<'ctx> Cx<'ctx> {
                         );
                     });
                 }
+                // Attention reads the step's sequence through its page table,
+                // buffer 6: `i[3]` says it is there, `i[4]` is the log2 of a
+                // page's cells.
+                let attends = f.eq(rule, f.i64(threads::ATTENTION));
+                f.if_(attends, |f| {
+                    f.store(f.at_c(args, 512 + 3 * 8), f.i64(1));
+                    f.store(f.at_c(args, 512 + 4 * 8), f.i64(shift));
+                    cx.send(
+                        f,
+                        None,
+                        enc,
+                        "setBytes:length:atIndex:",
+                        &[page_table.into(), f.i64(table_bytes).into(), f.i64(6).into()],
+                    );
+                });
                 cx.send(
                     f,
                     None,

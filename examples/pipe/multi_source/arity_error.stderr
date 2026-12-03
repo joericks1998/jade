@@ -1,0 +1,1 @@
+examples/pipe/multi_source/arity_error.jde: [27:11] 'one' takes 1 source, but 2 feed it: an async pipe fn with several sources has one positional parameter for each, and its keyword arguments are never sources

@@ -548,6 +548,11 @@ fn fill_in_expr(
             fill_in_expr(value, defs, filling)?;
             fill_in_expr(stage, defs, filling)?;
         }
+        ExprKind::Sources { items } => {
+            for x in items {
+                fill_in_expr(x, defs, filling)?;
+            }
+        }
         ExprKind::StructLiteral { type_name, base, fields, .. } => {
             if let Some(b) = base.as_mut() {
                 fill_in_expr(b, defs, filling)?;
@@ -1246,12 +1251,14 @@ fn check_fn_kind(
             if required.len() > 1 && !is_async {
                 return rule(format!(
                     "pipe fn '{name}' takes at most one parameter without a default, the stream \
-                     coming in, and gives every other a default; it has {}",
+                     coming in, and gives every other a default; it has {}. A stage with several \
+                     sources, `?a, ?b |> {name}`, is an `async pipe fn`",
                     required.len()
                 ));
             }
             // An async pipe fn is always a source: its parameters are ordinary
-            // arguments, `tail("app.log")`.
+            // arguments, `tail("app.log")`, or, after `?a, ?b |>`, a handle
+            // for each source.
             if is_async {
                 if !yields {
                     return rule(format!(
@@ -1450,6 +1457,11 @@ pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             visit_expr(value, f);
             visit_expr(stage, f);
         }
+        ExprKind::Sources { items } => {
+            for x in items {
+                visit_expr(x, f);
+            }
+        }
         ExprKind::Integer(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
@@ -1636,6 +1648,9 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
 
         // ── Pipes ─────────────────────────────────────────────────────────────
         ExprKind::RawPipe { value, stage } => return resolve_pipe(*value, *stage, span, ctx),
+        ExprKind::Sources { items } => ExprKind::Sources {
+            items: items.into_iter().map(|x| resolve_expr(x, ctx)).collect::<Result<Vec<_>>>()?,
+        },
 
         // A pipe already flattened, which a tree this pass has rewritten once
         // holds.
@@ -2048,6 +2063,37 @@ fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result
     }
     raw.reverse();
 
+    // `?a, ?b |> f`: f reads each source on a thread of its own, so it must
+    // be an `async pipe fn`. Whether it takes one positional parameter per
+    // source is the inference rewrite's question, which sees every file.
+    if let ExprKind::Sources { items } = &source.kind {
+        let first = &raw[0];
+        let name = match &first.kind {
+            ExprKind::Call { callee, .. } => extract_type_name(callee),
+            ExprKind::Identifier(n) => Some(n.clone()),
+            _ => None,
+        };
+        let plain = |what: String| JadeError::FnKindRule {
+            reason: format!(
+                "a stage with {} sources reads them on a thread of its own, so it must be an \
+                 `async pipe fn`, one positional parameter per source; {what}",
+                items.len()
+            ),
+            span: first.span,
+        };
+        if matches!(first.kind, ExprKind::PromptDeref { .. }) {
+            return Err(plain("a tap is not one".to_string()));
+        }
+        if let Some(n) = &name {
+            match ctx.get(n) {
+                Some(NameKind::AsyncFunction) | None => {}
+                Some(NameKind::Function | NameKind::Generator) => {
+                    return Err(plain(format!("'{n}' is a plain fn or pipe fn")));
+                }
+                Some(_) => return Err(plain(format!("'{n}' is not a function"))),
+            }
+        }
+    }
     let from_prompt = matches!(source.kind, ExprKind::PromptDeref { .. });
     if from_prompt && let Some((stage, fix)) = whole_reply_stage(&raw[0], ctx) {
         return Err(JadeError::WholeReplyStage { stage, fix, span: raw[0].span });

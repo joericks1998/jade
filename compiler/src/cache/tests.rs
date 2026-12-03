@@ -286,6 +286,7 @@ fn cache_format_version_is_stable() {
     // new, so a cached tree from 17 would not read back as what it was.
     // 22 in 2.0.24: the parser refuses a `?` inside another's operand, and a
     // cache hit skips the parser.
-    assert_eq!(CACHE_FORMAT_VERSION, 22);
+    // 23 in 2.0.25: `ExprKind::Sources`, the sources of `?a, ?b |> f`, is new.
+    assert_eq!(CACHE_FORMAT_VERSION, 23);
     assert!(!JADE_VERSION.is_empty());
 }

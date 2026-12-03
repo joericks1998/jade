@@ -1,0 +1,27 @@
+// A stage with several sources has one positional parameter for each. `one`
+// takes one, but two sources feed it, so the build is refused. Keyword
+// arguments never count: they configure the stage, and are never sources.
+
+async pipe fn count(lo, hi) {
+    let i = lo
+    while (i <= hi) {
+        yield i
+        i = i + 1
+    }
+}
+
+async pipe fn one(a, scale = 2) {
+    for x in a {
+        yield x * scale
+    }
+}
+
+pipe fn lines(src) {
+    for x in src {
+        print(x)
+    }
+}
+
+let a = count(1, 2)
+let b = count(3, 4)
+?a, ?b |> one |> lines

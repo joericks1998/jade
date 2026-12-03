@@ -28,9 +28,9 @@ class Signal {
 
 // The cache cannot hold the conversation.
 let FULL = 0
-// The cache could not get memory to grow: on an NVIDIA GPU, the part of the
-// cache past what VRAM holds lives in host memory, which it takes as a
-// conversation reaches it, and the machine had none left.
+// The cache could not get memory to grow: every tier is full, or on an NVIDIA
+// GPU the host memory behind the RAM tier ran out, or the program said
+// `evict = "none"` in jade.toml and VRAM has no free page.
 let MEMORY = 1
 
 // ── what a handler returns ──────────────────────────────────────────────────
@@ -59,25 +59,93 @@ fn handle(signal, handler) {
 
 // Purpose: This function gives the tokens the cache holds now.
 fn held(model = "") {
-    return __infer.kv(0, 0, 0, model)
+    return __infer.kv(0, 0, 0, 0, model)
 }
 
-// Purpose: This function gives the most tokens the cache can hold.
-fn capacity(model = "") {
-    return __infer.kv(1, 0, 0, model)
+// Purpose: This function gives how many tokens the model has read since the
+// program started. A prompt's cache keeps what it read, and a new prompt
+// starts from whole pages another holds with the same tokens, so those are not
+// read again: this shows how much was.
+fn tokens_read(model = "") {
+    return __infer.kv(15, 0, 0, 0, model)
+}
+
+// Purpose: This function gives the most tokens one conversation can hold,
+// or, given a tier, the tokens that tier holds across every conversation:
+// `kv.VRAM`, `kv.RAM` or `kv.DISK`, 0 for a tier the model's cache has not.
+fn capacity(model = "", tier = -1) {
+    if (tier == -1) {
+        return __infer.kv(1, 0, 0, 0, model)
+    }
+    _tier_check("kv.capacity", tier)
+    return __infer.kv(20, tier, 0, 0, model)
+}
+
+// ── tiers ───────────────────────────────────────────────────────────────────
+//
+// Each prompt's conversation is a sequence of pages, and each page is in one
+// of three tiers: VRAM, the GPU's own memory, where the prompts that run now
+// are; RAM, where recently run ones and an active one's overflow go; and a
+// swap file on disk, for idle ones when RAM is full too. A program keeps the
+// prompt it runs in VRAM and moves the one it ran least recently down when
+// VRAM runs out; these let it say which. design/dovata-paged-kv.md has the
+// whole design.
+
+// The tiers, fastest first.
+let VRAM = 0
+let RAM = 1
+let DISK = 2
+
+// Purpose: This function refuses a number that is not a tier.
+fn _tier_check(what, tier) {
+    if (tier != VRAM and tier != RAM and tier != DISK) {
+        raise f"{what}: {tier} is not a tier; give kv.VRAM, kv.RAM or kv.DISK"
+    }
+}
+
+// Purpose: This function keeps a prompt's conversation in VRAM, bringing its
+// pages there where room can be made, until `kv.release`: for a prompt the
+// program knows it will run again soon, such as a chat's history. It gives
+// the slowest tier the prompt has a page in, -1 for none yet.
+fn resident(p, model = "") {
+    return __infer.kv(16, 0, 0, __infer.seq(__infer.text(p), model), model)
+}
+
+// Purpose: This function lets a prompt `kv.resident` kept move down again.
+fn release(p, model = "") {
+    return __infer.kv(17, 0, 0, __infer.seq(__infer.text(p), model), model)
+}
+
+// Purpose: This function moves a prompt's conversation down to a tier now,
+// `kv.RAM` or `kv.DISK`, as far as that tier has room: for a prompt the
+// program knows it is done with for a while. Pages it shares with other
+// prompts, such as the pinned prefix, stay. It gives the slowest tier the
+// prompt has a page in.
+fn demote(p, tier, model = "") {
+    if (tier != RAM and tier != DISK) {
+        raise f"kv.demote: {tier} is not a tier below VRAM; give kv.RAM or kv.DISK"
+    }
+    return __infer.kv(18, tier, 0, __infer.seq(__infer.text(p), model), model)
+}
+
+// Purpose: This function says where a prompt's conversation is: the slowest
+// tier it has a page in, `kv.VRAM`, `kv.RAM` or `kv.DISK`, or -1 when it
+// holds none. A prompt about to run comes back to VRAM first.
+fn tier(p, model = "") {
+    return __infer.kv(19, 0, 0, __infer.seq(__infer.text(p), model), model)
 }
 
 // Purpose: This function gives the tokens pinned at the start of the cache:
 // the text every prompt of the program starts with, which the compiler found
 // and the program read in when it set the model up. A slide never drops them.
 fn pinned(model = "") {
-    return __infer.kv(9, 0, 0, model)
+    return __infer.kv(9, 0, 0, 0, model)
 }
 
 // Purpose: This function empties the cache but for the pinned tokens. The
 // next dereference reads its prompt again from there.
 fn clear(model = "") {
-    __infer.kv(2, 0, 0, model)
+    __infer.kv(2, 0, 0, 0, model)
 }
 
 // Purpose: This function drops `drop` tokens of the conversation that ran
@@ -85,12 +153,13 @@ fn clear(model = "") {
 // are more of those, so the rest fits: the first tokens,
 // which every later one attends to, stay, and the oldest after them go. The
 // model forgets what was dropped. Call it from a handler, then return
-// `kv.RESUME`. It returns how many tokens it will drop.
+// `kv.RESUME`. It returns how many tokens it asked to drop: the cache drops
+// whole pages, so up to a page more may go.
 fn slide(keep, drop) {
     if (keep < 0 or drop < 1) {
         raise f"kv.slide: keep ({keep}) must be at least 0 and drop ({drop}) at least 1"
     }
-    return __infer.kv(3, keep, drop, "*")
+    return __infer.kv(3, keep, drop, 0, "*")
 }
 
 // Purpose: This function runs the handler installed for a signal, for the
@@ -106,12 +175,12 @@ fn _raise(signal, held, capacity, partial) {
 fn _take_slides() {
     let out = [0]
     out.pop()
-    let n = __infer.kv(4, 0, 0, "*")
+    let n = __infer.kv(4, 0, 0, 0, "*")
     let k = 0
     while (k < n) {
-        out.push(__infer.kv(5, k, 0, "*"))
+        out.push(__infer.kv(5, k, 0, 0, "*"))
         k = k + 1
     }
-    __infer.kv(6, 0, 0, "*")
+    __infer.kv(6, 0, 0, 0, "*")
     return out
 }
