@@ -131,6 +131,9 @@ struct Stage {
     logits: i64,
     /// A quantized cache's rotations, after the logits.
     rot: Vec<i64>,
+    /// The step's sequence's page table, an i32 per page, which attention
+    /// reads its cells through.
+    pages: i64,
     bytes: i64,
 }
 
@@ -155,7 +158,21 @@ impl<'ctx> Cx<'ctx> {
             rot.push(at);
             at = up(at + n * n * 4);
         }
-        Stage { tokens, positions, k_cells, v_cells, mask, out_ids, cells, logits, rot, bytes: at }
+        let pages = at;
+        let at = up(pages + (p.n_ctx / p.page) * 4);
+        Stage {
+            tokens,
+            positions,
+            k_cells,
+            v_cells,
+            mask,
+            out_ids,
+            cells,
+            logits,
+            rot,
+            pages,
+            bytes: at,
+        }
     }
 
     /// Purpose: This function returns where the step writes input `a` before
@@ -752,6 +769,17 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's state could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.cells", Slot::Word(0)), f.load_i64(cells));
+            // The step's page table, on the GPU, at one address for every step,
+            // so a recorded step reads the next one's.
+            let table = f.var(f.i64(0));
+            let bytes = ((cx.plan().n_ctx / cx.plan().page) * 4).max(256);
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[table.into(), f.i64(bytes).into()],
+                "VRAM for the step's page table could not be allocated: ",
+            );
+            f.store(cx.infer_global("jade.cu.pages", Slot::Word(0)), f.load_i64(table));
             // A mixture of experts' pick counts, from zero.
             let (layers, experts) = cx.plan().expert_picks;
             let n = (layers * experts).max(1);
@@ -1074,8 +1102,15 @@ impl<'ctx> Cx<'ctx> {
             let hi = cx.infer_fill_inputs(f, tokens, n, pos);
             let s = cx.cu_stage_layout();
             let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
-            // The cache cells that hold tokens once this step writes its own.
+            // The cells the sequence holds once this step writes its own, which
+            // attention reads through its page table.
             f.store(f.at_c(stage, s.cells), hi);
+            let slot = f.load_i64(cx.kv_slot());
+            let pages = cx.plan().n_ctx / cx.plan().page;
+            f.for_range(f.i64(0), f.i64(pages), |f, i, _| {
+                let pg = cx.kv_page(f, slot, i);
+                f.store(f.elem(cx.i32t(), f.at_c(stage, s.pages), i), f.trunc(pg, cx.i32t()));
+            });
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
             let graph_at = cx.infer_global("jade.cu.graph", Slot::Ptr);
             let one = f.eq(n, f.i64(1));
@@ -1149,6 +1184,9 @@ impl<'ctx> Cx<'ctx> {
             }
             let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
             up(f, cells, f.at_c(stage, s.cells), f.i64(8));
+            let table_dev = f.load_i64(cx.infer_global("jade.cu.pages", Slot::Word(0)));
+            let table_bytes = (cx.plan().n_ctx / cx.plan().page) * 4;
+            up(f, table_dev, f.at_c(stage, s.pages), f.i64(table_bytes));
 
             // One launch per op, in order, each with its parameters packed
             // into one buffer.
@@ -1277,6 +1315,13 @@ impl<'ctx> Cx<'ctx> {
                             addr(f, word(f, 68), word(f, 69)),
                         );
                     });
+                });
+                // Attention reads the step's sequence through its page table:
+                // int 3 its address, int 4 the log2 of a page's cells.
+                f.if_(attends, |f| {
+                    f.store(f.at_c(params, word_at(abi::INTS + 3)), table_dev);
+                    let shift = cx.plan().page.trailing_zeros() as i64;
+                    f.store(f.at_c(params, word_at(abi::INTS + 4)), f.i64(shift));
                 });
                 let ne = |f: &F<'_, 'ctx>, slot: usize, d: usize| {
                     f.load_i64(f.at_c(params, word_at(abi::tensor(slot) + d)))

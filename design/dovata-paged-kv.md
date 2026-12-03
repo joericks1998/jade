@@ -164,6 +164,28 @@ sequences leave it. Both are explicit.
   after another reads only its reply, 30 tokens; a chat loop reads only each new
   turn; text identical to the single cache.
 
+## As built: step 4, NVIDIA attention reads through the table
+
+- The step writes its sequence's page table, an i32 per page, into the staging
+  buffer and copies it to a VRAM buffer allocated once, `jade.cu.pages`, with the
+  other inputs, so a recorded CUDA graph copies and reads the next step's.
+- Every attention op gets the table's address in int 3 and the log2 of a page's
+  cells in int 4, ints the attention kernels did not use. `K::paged` turns a
+  sequence's cell into the cache's, `table[cell >> shift] << shift | low bits`,
+  before `cell_at`, which applies the spill split to the physical cell as before.
+  The four kernels, tile, tensor-core, one-token and split, look up each cell
+  they load; every lookup is bounds-guarded.
+- On NVIDIA the mask is by position again and attention reads the sequence's
+  `pos + n` cells, none of another's. Apple keeps step 2's mask until step 5.
+- Pages need only be a power of two dividing the cache: each cell is looked up
+  on its own, so a page may be smaller than a kernel's tile.
+- `attention_reads_cells_through_a_page_table` runs all four kernels over a cache
+  with shuffled 16-cell pages, with and without a spill, against the same cells
+  in order; it fails with the lookup removed.
+- Measured on the RTX 3090 with qwen3-0.6b: a short prompt decoding beside a
+  live 3,700-token one, 3.45 ms a token before, 2.72 after; one long prompt
+  alone, no change (5.55 against 5.49). Text identical to the single cache.
+
 ## Layout
 
 ```

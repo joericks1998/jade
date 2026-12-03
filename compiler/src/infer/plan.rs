@@ -1476,16 +1476,14 @@ fn pre_tokenizer(p: &serde_json::Value) -> Option<i64> {
 mod tests;
 
 /// Purpose: This function gives a KV cache's page size: the largest power of
-/// two up to `most` that divides `n_ctx`, so the pages tile the cache, and at
-/// least 16, the attention kernels' smallest tile, or the whole cache as one
-/// page when none is. See design/dovata-paged-kv.md.
+/// two up to `most` that divides `n_ctx`, so the pages tile the cache and a
+/// kernel finds a cell's page with a shift. Attention looks each cell up on
+/// its own, so a page may be smaller than a kernel's tile. See
+/// design/dovata-paged-kv.md.
 pub fn page_cells(n_ctx: i64, most: i64) -> i64 {
-    let mut p = most;
-    while p >= 16 {
-        if n_ctx % p == 0 {
-            return p;
-        }
+    let mut p = most.max(1);
+    while p > 1 && n_ctx % p != 0 {
         p /= 2;
     }
-    n_ctx.max(1)
+    p
 }

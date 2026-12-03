@@ -499,8 +499,9 @@ impl<'ctx> Cx<'ctx> {
     /// - `n`: how many.
     /// - `pos`: the first one's position, in the sequence `jade.infer.kv.slot`.
     ///
-    /// Outputs: how many cache cells attention reads, one past the highest the
-    /// sequence uses.
+    /// Outputs: how many cells attention reads: on NVIDIA the sequence's own,
+    /// through its page table; elsewhere the cache's, up to one past the
+    /// highest the sequence uses.
     fn infer_fill_inputs(
         &self,
         f: &F<'_, 'ctx>,
@@ -518,9 +519,16 @@ impl<'ctx> Cx<'ctx> {
         );
         let mp = self.gpu_input(f, p.mask);
         // The sequence the step runs on: its cells are where its table puts
-        // them, and attention reads up to the highest of them.
+        // them. NVIDIA's attention reads them through the table, so it reads
+        // the sequence's cells in order and the mask is by position. Apple's
+        // reads the cache's cells up to the highest the sequence uses, and the
+        // mask hides every other.
         let slot = f.load_i64(self.kv_slot());
-        let hi = self.kv_hi(f, slot, f.add(pos, n));
+        let through_table = p.gpu == Gpu::Nvidia;
+        let hi = if through_table { f.add(pos, n) } else { self.kv_hi(f, slot, f.add(pos, n)) };
+        let col = |f: &F<'_, 'ctx>, l: IntValue<'ctx>| {
+            if through_table { l } else { self.kv_phys(f, slot, l) }
+        };
         f.for_range(f.i64(0), n, |f, k, _| {
             let id = f.load_i64(f.elem(i64t, tokens, k));
             f.store(f.elem(i32t, tp, k), f.trunc(id, i32t));
@@ -541,13 +549,13 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.elem(i16t, first, j), i16t.const_int(0xFC00, false));
         });
         f.for_range(f.i64(0), f.add(pos, f.i64(1)), |f, l, _| {
-            f.store(f.elem(i16t, first, self.kv_phys(f, slot, l)), i16t.const_zero());
+            f.store(f.elem(i16t, first, col(f, l)), i16t.const_zero());
         });
         f.for_range(f.i64(1), n, |f, k, _| {
             let this = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
             let prev = f.at(mp, f.mul(f.sub(k, f.i64(1)), f.i64(p.n_ctx * 2)));
             f.b.build_memcpy(this, 2, prev, 2, f.mul(hi, f.i64(2))).expect("positioned");
-            let cell = self.kv_phys(f, slot, f.add(pos, k));
+            let cell = col(f, f.add(pos, k));
             f.store(f.elem(i16t, this, cell), i16t.const_zero());
         });
         let oi = self.gpu_input(f, p.out_ids);
