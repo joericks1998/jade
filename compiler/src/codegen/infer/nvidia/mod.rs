@@ -1466,12 +1466,22 @@ impl<'ctx> Cx<'ctx> {
                 // block's rows. Otherwise k_mul_mat, a warp for every output.
                 let mul_mat =
                     KERNELS.iter().position(|k| *k == "k_mul_mat").expect("k_mul_mat") as i64;
+                // Only a mul_mat's record holds a layout there: attention's
+                // ints 3 and 4 are where V spills, when the cache spills, and
+                // read as a layout they divided by zero.
                 let mv_rows = word(f, 65 + 3);
                 let slices = word(f, 65 + 4);
-                let chosen = f.and(f.sgt(mv_rows, f.i64(0)), f.sgt(slices, f.i64(0)));
+                let chosen = f.and(
+                    f.eq(word(f, 0), f.i64(mul_mat)),
+                    f.and(
+                        f.sgt(mv_rows, f.i64(0)),
+                        f.and(f.sgt(slices, f.i64(0)), f.sle(slices, f.i64(kernels::MV_WARPS))),
+                    ),
+                );
                 let mv_rows = f.select_int(chosen, mv_rows, f.i64(1));
                 let slices = f.select_int(chosen, slices, f.i64(1));
                 let per_block = f.mul(mv_rows, f.sdiv(f.i64(kernels::MV_WARPS), slices));
+                let per_block = f.select_int(f.sgt(per_block, f.i64(0)), per_block, f.i64(1));
                 let wt = ne(f, 0, 8);
                 let wide = f.or(
                     f.or(f.eq(wt, f.i64(12)), f.eq(wt, f.i64(13))),
