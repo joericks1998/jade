@@ -43,19 +43,16 @@ The repository has four main parts:
 - *Documentation.* When you add a feature or change one, update the README documentation to match the changes you made to the code. Do not add new sections to a README. Each README follows `README_TEMPLATE.md` at the repository root, which is structured so that code reviewers can follow it, and a new folder's README starts as a copy of that template.
 - *Implementation do's and don'ts.*
   - *Do:*
-    - In C++, write a header file for each implementation file.
     - Keep classes and objects as simple as possible.
     - Structure process code, which most features here need, in three parts: handlers, helper functions and `main`.
     - In every handler you write, save `errno` before any other call can overwrite it.
     - Give everything that has a name a clear name, including functions, classes, files and variables. Use the same names in your commit messages, so that the history reads clearly.
     - *Write many tests. Tests are essential to a good implementation.* If you are not sure what to test, ask the repository administrators and owners what test coverage the feature requires.
   - *Don't:*
-    - Do not write verbose C++, including `const` qualifiers the code does not need.
     - Do not write more helper functions than you need. They are hard to review and are often unnecessary, so make sure each function does real work in the implementation.
     - Do not write kernel code unless you must. Keep any kernel code that enters the OS inside `oskernel/`.
     - Do not write complex Boolean expressions on a single line. Conditions should be easy to read, so prefer `if`, `else` and `case` statements to inline Boolean logic.
     - Do not use many closures in Rust. They are hard to review and can behave in unexpected ways.
-    - Do not cast types in the apps: the program folders, `applibs/` and `appkit/`. A `static_cast`, `qobject_cast`, `reinterpret_cast` or C-style cast to reach an object's real type hides a type the code should already know, so give the object's owner a typed member or accessor instead. Converting a number, such as `int(value)`, is not a cast for this rule. The compositor and the daemons may cast where they need to.
 
 ## Repository map
 
