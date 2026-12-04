@@ -6,8 +6,10 @@ sidebar_label: Changelog
 
 ## v2.0.26
 
+*Replies running at once share a model's steps,* with dovata 3.5.0. 2.0.25 was not released on its own, so its changes, below, ship in this release too.
+
 - *Replies running at once on one model share its steps.* Prompts dereferenced in several async functions, or the sources of `?a, ?b |> f`, each generate a token per step, and on NVIDIA each step now runs a token of every reply, reading the model's weights once for all of them. On an RTX 3090, eight replies on Qwen3 14B run about 150 tokens a second together, against 55 for one; thirty-two on Qwen3 0.6B about 1,300, against 220. Each reply is the text it would be alone. A program with one prompt runs as before. `kv.batched()` counts the tokens generated in shared steps. See design/dovata-batching.md.
-- *dovata plans 32 rows of logits a step by default,* the most replies a step shares, set with `--outputs`. A model added with an earlier dovata runs its replies one step each until it is added again.
+- *dovata 3.5.0 plans 32 rows of logits a step by default,* the most replies a step shares, set with `--outputs`. A model added with an earlier dovata runs its replies one step each until it is added again.
 
 ## v2.0.25
 
