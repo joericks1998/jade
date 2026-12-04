@@ -39,12 +39,12 @@ The repository has four main parts:
 - *Contributing.* Make sure the code you contribute fits the general principles of the project. If you are not sure a feature belongs in the project, ask the project lead, Joe Ricks, or one of the senior contributors right away.
 - *Commits.* Commit often, and put each session's work on a new branch. A history of small commits helps reviewers understand how the implementation came together and why. A single large commit is hard to review, so do not put a large amount of code into one commit.
 - *Pull requests.* Complete the template in `.github/pull_request_template.md` for every pull request. The author is the person who prompted you, never an agent.
-- *Comments.* Write code comments sparingly, and make each one meaningful. A record of the work you completed belongs in your commit messages, and the risks of a feature belong in its pull request. Write a comment only where another agent or person might find the code hard to understand, such as a complex function, or a function, class or struct whose name could be read more than one way.
+- *Comments.* Write code comments sparingly, and make each one meaningful. A record of the work you completed belongs in your commit messages, and the risks of a feature belong in its pull request. Write a comment only where another agent or person might find the code hard to understand, such as a complex function, or a function or struct whose name could be read more than one way.
 - *Documentation.* When you add a feature or change one, update the README documentation to match the changes you made to the code. Do not add new sections to a README. Each README follows `README_TEMPLATE.md` at the repository root, which is structured so that code reviewers can follow it, and a new folder's README starts as a copy of that template.
 - *Implementation do's and don'ts.*
   - *Do:*
     - Keep structures and struct implementations as simple as possible.
-    - Give everything that has a name a clear name, including functions, classes, files and variables. Use the same names in your commit messages, so that the history reads clearly.
+    - Give everything that has a name a clear name, including functions, structs, files and variables. Use the same names in your commit messages, so that the history reads clearly.
     - *Write many tests. Tests are essential to a good implementation.* If you are not sure what to test, ask the repository administrators and owners what test coverage the feature requires.
   - *Don't:*
     - Do not write more helper functions than you need. They are hard to review and are often unnecessary, so make sure each function does real work in the implementation.
