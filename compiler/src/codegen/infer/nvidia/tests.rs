@@ -569,6 +569,7 @@ fn run(
             assert_eq!((gpu.get_fn)(&mut g, gpu.module, name.as_ptr().cast()), 0);
             let (blocks, width) = match per {
                 -5 => (count, super::kernels::SPLIT_THREADS),
+                p if p <= -2000 => (count, -p - 2000),
                 _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
             };
             let mut words2 = words;
@@ -756,7 +757,8 @@ fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
 }
 
 /// Every `k_mul_mv_cols` kernel, a batch step's matmul of a few tokens,
-/// matches the CPU for every weight type and for batches that fill its
+/// matches the CPU for every block type, within the rounding of its columns
+/// to bytes, and for batches that fill its
 /// columns, leave some empty, and take several passes.
 #[test]
 fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
@@ -764,6 +766,9 @@ fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
         let mut rng = Rng(67);
         let per_block = super::kernels::MVC_ROWS * super::kernels::MVC_WARPS;
         for &(ty, name, short) in TYPES {
+            if !super::kernels::MVC_TYPES.contains(&ty) {
+                continue;
+            }
             let k = 3072 + short;
             let rows = 64;
             let w = weights(&mut rng, ty, [k, rows, 1, 1]);
@@ -774,19 +779,35 @@ fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
                     let blocks = rows / per_block * ((n + cols - 1) / cols);
                     let width = 32 * super::kernels::MVC_WARPS;
                     let srcs = [Some(&w), Some(&x), None, None];
-                    let out =
-                        run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], blocks, -2000 - width, 0);
+                    // k_mul_mv_q8 readies the columns at int 5 first.
+                    let entries = n * (k / 32);
+                    let groups = n * ((k + 1023) / 1024);
+                    let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
+                    EXTRA.with(|e| e.borrow_mut().push((5, q8)));
+                    THEN.with(|t| *t.borrow_mut() = Some((kernel, blocks, -2000 - width)));
+                    let out = run(gpu, "k_mul_mv_q8", srcs, &dst, [0.0; 8], [0; 6], entries, 1, 0);
                     for r in 0..rows {
                         let wr = w.row(r, 0, 0);
                         for c in 0..n {
                             let xr = x.row(c, 0, 0);
                             let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
                             let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                            // Each 32 values of the column are rounded to a
+                            // 127th of their largest, so each is off by at most
+                            // half that.
+                            let rounding: f64 = wr
+                                .chunks(32)
+                                .zip(xr.chunks(32))
+                                .map(|(w, x)| {
+                                    let step = x.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 127.0;
+                                    w.iter().map(|v| v.abs()).sum::<f64>() * step / 2.0
+                                })
+                                .sum();
                             close(
                                 &format!("{kernel} {name} row {r} token {c} of {n}"),
                                 out.get([r, c, 0, 0]),
                                 want,
-                                mag * 1e-5 + 1e-6,
+                                rounding * 1.01 + mag * 1e-5 + 1e-6,
                             );
                         }
                     }
@@ -2922,6 +2943,35 @@ fn time_a_long_prompt_step() {
                 -3,
                 0,
             );
+        }
+    });
+}
+
+/// How long each `k_mul_mv_cols` kernel takes on a matrix the size of Qwen3
+/// 14B's gate projection, 17,408 rows of 5,120, for each batch it takes. Run
+/// with `JADE_KERNEL_TIME=1 cargo test --release time_batch_matmul --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn time_batch_matmul() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(71);
+        let per_block = super::kernels::MVC_ROWS * super::kernels::MVC_WARPS;
+        let (k, rows) = (5120i64, 17408i64);
+        for (ty, name) in [(12i64, "q4_K"), (Q4_K_R, "q4_K_r"), (Q6_K_R, "q6_K_r")] {
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            for (kernel, cols) in super::kernels::MVC_KERNELS {
+                let n = cols;
+                eprint!("{name} n={n} ");
+                let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+                let dst = T::zeros(0, [rows, n, 1, 1]);
+                let groups = n * ((k + 1023) / 1024);
+                let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
+                EXTRA.with(|e| e.borrow_mut().push((5, q8)));
+                let width = 32 * super::kernels::MVC_WARPS;
+                let srcs = [Some(&w), Some(&x), None, None];
+                run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], rows / per_block, -2000 - width, 0);
+            }
         }
     });
 }

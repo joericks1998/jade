@@ -165,6 +165,7 @@ fn build() -> Result<String, String> {
     for (name, cols) in MVC_KERNELS {
         k_mul_mv_cols(&ctx, &m, name, cols);
     }
+    k_mul_mv_q8(&ctx, &m);
     k_attn_merge(&ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
     m.run_passes(PIPELINE, &tm, PassBuilderOptions::create())
@@ -1316,6 +1317,10 @@ fn device_fns<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// The weight types whose blocks `decode32` and `dot32` read.
 const QUANTS: [i64; 7] = [T_Q8_0, T_Q4_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
 
+/// A weight's quant as its decoder reads it: an integer from 0 to 255 and the
+/// bias its value is lowered by, the value being `q - bias`.
+type Q<'ctx> = (IntValue<'ctx>, f64);
+
 impl<'ctx> K<'_, 'ctx> {
     /// Purpose: This function reads 32 values of an f32, f16 or bf16 row,
     /// checking its type and layout once for all 32.
@@ -1378,6 +1383,27 @@ impl<'ctx> K<'_, 'ctx> {
         wt: i64,
         k0: IntValue<'ctx>,
     ) -> (Vec<FloatValue<'ctx>>, [FloatValue<'ctx>; 2], FloatValue<'ctx>) {
+        let (q, scale, low) = self.quants32_raw(w, wt, k0);
+        (q.into_iter().map(|(v, bias)| self.small_f(v, bias)).collect(), scale, low)
+    }
+    /// Purpose: This function, as the float version but with each quant left
+    /// an integer and the bias it is lowered by,  decodes the 32 quants of a weight row's values
+    /// `k0` to `k0 + 31` and gives each 32's scale, for every block type: the
+    /// values are `scale[l / 16] * q[l] - low` for value `l`.
+    ///
+    /// Inputs:
+    /// - `w`: the weight row's first byte, 16-byte aligned.
+    /// - `wt`: one of [`QUANTS`].
+    /// - `k0`: a multiple of 32.
+    ///
+    /// Outputs: the quants as floats, two scales, one for each 16 values, and
+    /// the amount every value is lowered by.
+    fn quants32_raw(
+        &self,
+        w: PointerValue<'ctx>,
+        wt: i64,
+        k0: IntValue<'ctx>,
+    ) -> (Vec<Q<'ctx>>, [FloatValue<'ctx>; 2], FloatValue<'ctx>) {
         let zero = self.cf(0.0);
         match wt {
             T_Q8_0 => {
@@ -1387,7 +1413,7 @@ impl<'ctx> K<'_, 'ctx> {
                 let q = self.bytes32(self.at(b, self.c(2)), 2);
                 let q = q
                     .iter()
-                    .map(|u| self.small_f(self.b.build_xor(*u, self.c32(0x80), "").unwrap(), 128.0))
+                    .map(|u| (self.b.build_xor(*u, self.c32(0x80), "").unwrap(), 128.0))
                     .collect();
                 (q, [d, d], zero)
             }
@@ -1397,10 +1423,10 @@ impl<'ctx> K<'_, 'ctx> {
                 let bytes = self.bytes32(self.at(b, self.c(2)), 2);
                 let mut q = Vec::new();
                 for v in &bytes[..16] {
-                    q.push(self.small_f(self.and(*v, self.c32(0xF)), 8.0));
+                    q.push((self.and(*v, self.c32(0xF)), 8.0));
                 }
                 for v in &bytes[..16] {
-                    q.push(self.small_f(self.lshr(*v, self.c32(4)), 8.0));
+                    q.push((self.lshr(*v, self.c32(4)), 8.0));
                 }
                 (q, [d, d], zero)
             }
@@ -1433,7 +1459,7 @@ impl<'ctx> K<'_, 'ctx> {
                             ),
                             None => lo,
                         };
-                        self.small_f(v, 0.0)
+                        (v, 0.0)
                     })
                     .collect();
                 (q, [scale, scale], low)
@@ -1464,7 +1490,7 @@ impl<'ctx> K<'_, 'ctx> {
                     .map(|l| {
                         let lo = self.and(self.lshr(ql[l], lo_shift), self.c32(0xF));
                         let hi = self.and(self.lshr(qh[l], hi_shift), self.c32(3));
-                        self.small_f(self.or(lo, self.shl(hi, self.c32(4))), 32.0)
+                        (self.or(lo, self.shl(hi, self.c32(4))), 32.0)
                     })
                     .collect();
                 // The first 16 values have one scale and the last 16 the next.
@@ -1485,8 +1511,11 @@ impl<'ctx> K<'_, 'ctx> {
                         self.mul(self.udiv(k0, self.c(256)), self.c(16)),
                     ),
                 );
-                let (q, scale, low) =
-                    self.q4kr32(self.at(w, self.mul(c, self.c(16))), hdr, self.urem(c, self.c(8)));
+                let (q, scale, low) = self.q4kr32_raw(
+                    self.at(w, self.mul(c, self.c(16))),
+                    hdr,
+                    self.urem(c, self.c(8)),
+                );
                 (q, [scale, scale], low)
             }
             T_Q6_K_R => {
@@ -1501,7 +1530,7 @@ impl<'ctx> K<'_, 'ctx> {
                     self.udiv(self.mul(n, self.c(13)), self.c(16)),
                     self.mul(self.udiv(k0, self.c(256)), self.c(2)),
                 );
-                let (q, scales) = self.q6kr32(
+                let (q, scales) = self.q6kr32_raw(
                     self.at(w, self.mul(c, self.c(16))),
                     self.at(w, hi_at),
                     self.at(w, sc_at),
@@ -1661,13 +1690,30 @@ impl<'ctx> K<'_, 'ctx> {
         hdr: PointerValue<'ctx>,
         is: IntValue<'ctx>,
     ) -> (Vec<FloatValue<'ctx>>, FloatValue<'ctx>, FloatValue<'ctx>) {
+        let (q, scale, low) = self.q4kr32_raw(qs, hdr, is);
+        (q.into_iter().map(|(v, bias)| self.small_f(v, bias)).collect(), scale, low)
+    }
+    /// Purpose: This function, as the float version but with each quant left
+    /// an integer and the bias it is lowered by,  decodes 32 values of a `q4_K_r` row: their 16 bytes
+    /// of quants at `qs`, and their block's 16 bytes of factors and packed
+    /// scales at `hdr`, the 32 being the block's `is`-th, from global or shared
+    /// memory.
+    ///
+    /// Outputs: the quants as floats, the scale they share, and what each is
+    /// lowered by.
+    fn q4kr32_raw(
+        &self,
+        qs: PointerValue<'ctx>,
+        hdr: PointerValue<'ctx>,
+        is: IntValue<'ctx>,
+    ) -> (Vec<Q<'ctx>>, FloatValue<'ctx>, FloatValue<'ctx>) {
         let bytes = self.bytes_n(qs, 16);
         let (s, mn) = self.scale_min(self.at(hdr, self.c(4)), self.narrow(is));
         let scale = self.fmul(self.h(hdr, self.c(0)), self.itof(s));
         let low = self.fmul(self.h(hdr, self.c(2)), self.itof(mn));
         let q = (0..32)
             .map(|l| {
-                self.small_f(
+                (
                     self.and(
                         self.lshr(bytes[l % 16], self.c32(4 * (l as i64 / 16))),
                         self.c32(0xF),
@@ -1692,6 +1738,23 @@ impl<'ctx> K<'_, 'ctx> {
         sc: PointerValue<'ctx>,
         d: PointerValue<'ctx>,
     ) -> (Vec<FloatValue<'ctx>>, [FloatValue<'ctx>; 2]) {
+        let (q, scales) = self.q6kr32_raw(lo, hi, sc, d);
+        (q.into_iter().map(|(v, bias)| self.small_f(v, bias)).collect(), scales)
+    }
+    /// Purpose: This function, as the float version but with each quant left
+    /// an integer and the bias it is lowered by,  decodes 32 values of a `q6_K_r` row from its parts:
+    /// their 16 bytes of low nibbles, 8 of high bits, 2 scales and the block's
+    /// factor, from global or shared memory.
+    ///
+    /// Outputs: the quants as floats, less 32, and the two scales, each times
+    /// the factor.
+    fn q6kr32_raw(
+        &self,
+        lo: PointerValue<'ctx>,
+        hi: PointerValue<'ctx>,
+        sc: PointerValue<'ctx>,
+        d: PointerValue<'ctx>,
+    ) -> (Vec<Q<'ctx>>, [FloatValue<'ctx>; 2]) {
         let lo = self.bytes_n(lo, 16);
         let hi = self.bytes_n(hi, 8);
         let sc = self.load(self.ctx.i16_type(), sc, 2).into_int_value();
@@ -1707,7 +1770,7 @@ impl<'ctx> K<'_, 'ctx> {
                     self.and(self.lshr(lo[l % 16], self.c32(4 * (l as i64 / 16))), self.c32(0xF));
                 let high =
                     self.and(self.lshr(hi[l % 8], self.c32(2 * (l as i64 / 8))), self.c32(3));
-                self.small_f(self.or(low, self.shl(high, self.c32(4))), 32.0)
+                (self.or(low, self.shl(high, self.c32(4))), 32.0)
             })
             .collect();
         (q, [self.fmul(d, self.itof(s0)), self.fmul(d, self.itof(s1))])
@@ -1847,82 +1910,104 @@ impl<'ctx> K<'_, 'ctx> {
         outs.iter().map(|o| self.get_f(*o)).collect()
     }
 
-    /// Purpose: This function gives [`K::dot32_rows`] for several columns at
-    /// once: each row's 32 values of K are decoded once, then multiplied by
-    /// every column's, one column at a time and four of its values at a time,
-    /// so a column adds a few registers to the decoded values.
+    /// Purpose: This function gives `dp4a`: `c` plus the dot product of `a`'s
+    /// four unsigned bytes with `b`'s four signed ones, in one instruction.
+    fn dp4a(&self, a: IntValue<'ctx>, b: IntValue<'ctx>, c: IntValue<'ctx>) -> IntValue<'ctx> {
+        let i = self.i32t();
+        let ty = i.fn_type(&[i.into(), i.into(), i.into()], false);
+        let asm = self.ctx.create_inline_asm(
+            ty,
+            "dp4a.u32.s32 $0, $1, $2, $3;".to_string(),
+            "=r,r,r,r".to_string(),
+            false,
+            false,
+            None,
+            false,
+        );
+        match self
+            .b
+            .build_indirect_call(ty, asm, &[a.into(), b.into(), c.into()], "")
+            .unwrap()
+            .try_as_basic_value()
+        {
+            inkwell::values::ValueKind::Basic(v) => v.into_int_value(),
+            inkwell::values::ValueKind::Instruction(_) => unreachable!("dp4a gives a value"),
+        }
+    }
+
+    /// Purpose: This function gives each of several rows' dot products with
+    /// several columns over 32 values of K, in integers: each row's 32 quants
+    /// are decoded once and packed four to a word, and each column's 32 values
+    /// come as signed bytes with their scale ([`MVC_ENTRY`]), so a row and a
+    /// column meet in eight `dp4a`s.
     ///
-    /// Inputs: as [`K::dot32_rows`], with `x(k, c, i)` values `4i` to `4i +
-    /// 3` of column `c`'s 32, `x_sum(k, c)` the sum of the 32, and `live`
-    /// whether each column is one the op has; a column it lacks adds nothing
-    /// and reads nothing.
+    /// Inputs:
+    /// - `ws`: each row's first byte, 16-byte aligned.
+    /// - `wt`: the weights' block type, one of [`QUANTS`].
+    /// - `entry(k, c, k0)`: column `c`'s entry for the 32 values from `k0`, its
+    ///   12 words.
+    /// - `cols`: the columns; each reads, without a branch, so their reads
+    ///   are in flight together, and the caller keeps only those the op has.
+    /// - `k0`: a multiple of 32.
     ///
-    /// Outputs: `out[c][r]`, column `c`'s dot product with row `r` over the
-    /// 32 values.
-    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn dot32_rows_cols(
+    /// Outputs: `out[c][r]`, column `c`'s dot product with row `r`.
+    fn dot32_rows_cols_q8(
         &self,
         ws: &[PointerValue<'ctx>],
         wt: IntValue<'ctx>,
-        wnb: IntValue<'ctx>,
-        x: &dyn Fn(&K<'_, 'ctx>, usize, i64) -> [FloatValue<'ctx>; 4],
-        x_sum: &dyn Fn(&K<'_, 'ctx>, usize) -> FloatValue<'ctx>,
-        live: &[IntValue<'ctx>],
+        entry: &dyn Fn(&K<'_, 'ctx>, usize, IntValue<'ctx>) -> Vec<IntValue<'ctx>>,
+        cols: usize,
         k0: IntValue<'ctx>,
-        len: IntValue<'ctx>,
     ) -> Vec<Vec<FloatValue<'ctx>>> {
         let outs: Vec<Vec<PointerValue>> =
-            live.iter().map(|_| ws.iter().map(|_| self.var_f(0.0)).collect()).collect();
-        let float_ty = self.lor(
-            self.eq(wt, self.c(T_F32)),
-            self.lor(self.eq(wt, self.c(T_F16)), self.eq(wt, self.c(T_BF16))),
-        );
-        self.if_(float_ty, |k| {
-            for (c, (ok, out)) in live.iter().zip(&outs).enumerate() {
-                k.if_(*ok, |k| {
-                    for i in 0..8i64 {
-                        let x4 = x(k, c, i);
-                        for (w, o) in ws.iter().zip(out) {
-                            for (m, xl) in x4.iter().enumerate() {
-                                let l = i * 4 + m as i64;
-                                k.if_(k.lt(k.c(l), len), |k| {
-                                    let wv = k.float_at(*w, wnb, wt, k.add(k0, k.c(l)));
-                                    k.set(*o, k.fma(wv, *xl, k.get_f(*o)));
-                                });
-                            }
-                        }
-                    }
-                });
-            }
-        });
+            (0..cols).map(|_| ws.iter().map(|_| self.var_f(0.0)).collect()).collect();
         for t in QUANTS {
             self.if_(self.eq(wt, self.c(t)), |k| {
-                let rows: Vec<_> = ws.iter().map(|w| k.quants32(*w, t, k0)).collect();
-                let lows = t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R;
-                for (c, (ok, out)) in live.iter().zip(&outs).enumerate() {
-                    k.if_(*ok, |k| {
-                        let sum = if lows { x_sum(k, c) } else { k.cf(0.0) };
-                        let mut first: Vec<FloatValue> = rows.iter().map(|_| k.cf(0.0)).collect();
-                        let mut second = first.clone();
-                        for i in 0..8i64 {
-                            let x4 = x(k, c, i);
-                            for (m, xl) in x4.iter().enumerate() {
-                                let l = (i * 4) as usize + m;
-                                for (r, (q, _, _)) in rows.iter().enumerate() {
-                                    if l < 16 {
-                                        first[r] = k.fma(q[l], *xl, first[r]);
-                                    } else {
-                                        second[r] = k.fma(q[l], *xl, second[r]);
-                                    }
+                let rows: Vec<_> = ws
+                    .iter()
+                    .map(|w| {
+                        let (q, scale, low) = k.quants32_raw(*w, t, k0);
+                        let bias = q[0].1;
+                        let words: Vec<IntValue> = q
+                            .chunks(4)
+                            .map(|four| {
+                                let mut word = four[0].0;
+                                for (b, (v, _)) in four.iter().enumerate().skip(1) {
+                                    word = k.or(word, k.shl(*v, k.c32(8 * b as i64)));
                                 }
+                                word
+                            })
+                            .collect();
+                        (words, scale, low, bias)
+                    })
+                    .collect();
+                let lows = t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R;
+                let entries: Vec<_> = (0..cols).map(|c| entry(k, c, k0)).collect();
+                for (e, out) in entries.iter().zip(&outs) {
+                    {
+                        let f32_of = |v: IntValue<'ctx>| {
+                            k.b.build_bit_cast(v, k.f32t(), "").unwrap().into_float_value()
+                        };
+                        let (d, x_sum) = (f32_of(e[8]), f32_of(e[9]));
+                        let (isum0, isum1) = (k.itof(e[10]), k.itof(e[11]));
+                        for ((words, scale, low, bias), o) in rows.iter().zip(out) {
+                            let mut halves = [k.c32(0), k.c32(0)];
+                            for (wi, w) in words.iter().enumerate() {
+                                halves[wi / 4] = k.dp4a(*w, e[wi], halves[wi / 4]);
                             }
-                        }
-                        for (r, ((_, scale, low), o)) in rows.iter().zip(out).enumerate() {
-                            let v = k.fadd(k.fmul(scale[0], first[r]), k.fmul(scale[1], second[r]));
-                            let v = if lows { k.fsub(v, k.fmul(*low, sum)) } else { v };
+                            let half = |h: usize, isum: FloatValue<'ctx>| {
+                                let v = k.itof(halves[h]);
+                                if *bias == 0.0 { v } else { k.fsub(v, k.fmul(k.cf(*bias), isum)) }
+                            };
+                            let v = k.fadd(
+                                k.fmul(scale[0], half(0, isum0)),
+                                k.fmul(scale[1], half(1, isum1)),
+                            );
+                            let v = k.fmul(d, v);
+                            let v = if lows { k.fsub(v, k.fmul(*low, x_sum)) } else { v };
                             k.set(*o, v);
                         }
-                    });
+                    }
                 }
             });
         }
@@ -2209,14 +2294,14 @@ pub const MVC_KERNELS: [(&str, i64); 3] =
 pub const MVC_ROWS: i64 = 2;
 pub const MVC_WARPS: i64 = 8;
 /// The `k_mul_mv_cols` blocks a multiprocessor should hold at once, so that
-/// some warps load the next weights while others multiply.
+/// some warps load the next weights while others multiply. At two, the kernel
+/// of 8 columns spills a few registers and still runs faster on Qwen3 14B than
+/// at one.
 const MVC_BLOCKS_PER_SM: i64 = 2;
-// A block sums each 32 values of each column with a thread apiece.
-const _: () = assert!(MVC_WARPS * 32 >= 8 * 32, "a k_mul_mv_cols block sums 8 columns' values");
 
 /// The most tokens a batch step's `mul_mat` runs on `k_mul_mv_cols`; more
 /// run on the tensor cores.
-pub const MVC_MAX_TOKENS: i64 = 16;
+pub const MVC_MAX_TOKENS: i64 = 32;
 
 impl<'a, 'ctx> K<'a, 'ctx> {
     /// Purpose: This function finds output `out` of a `mul_mat`: its index in
@@ -2308,25 +2393,105 @@ fn k_mul_mv<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, rows: i64, s
     k.finish();
 }
 
+/// The words of a column's entry for 32 values, as `k_mul_mv_q8` writes it
+/// for `k_mul_mv_cols`: the 32 values as signed bytes, four to a word, their
+/// scale and sum as f32s, and the sums of the first and the last 16 bytes.
+/// Twelve words, three pieces of 16 bytes. The entries of each 32 next to each
+/// other, the 1024 values a warp reads at once, lie in three planes, each
+/// one piece of every entry, so a warp's read of a piece is 512 bytes in a
+/// row: read whole, an entry's 48 bytes a lane spread each read over three
+/// times the cache lines.
+pub const MVC_ENTRY: i64 = 12;
+
+/// The bytes of a column's entries for each 1024 values of K.
+pub const MVC_GROUP_BYTES: i64 = 32 * MVC_ENTRY * 4;
+
+/// The weight types `k_mul_mv_cols` takes: the block types.
+pub const MVC_TYPES: [i64; 7] = QUANTS;
+
+/// Purpose: This function defines `k_mul_mv_q8`, which readies a batch step's
+/// columns for `k_mul_mv_cols`: a thread to each 32 values of each column,
+/// whose largest size sets the scale, each value becoming the nearest of -127
+/// to 127 times it, as llama.cpp's `q8_1` does. It writes [`MVC_ENTRY`]
+/// words for each at int 5, column after column, [`MVC_GROUP_BYTES`] for each
+/// 1024 values. Int 7, the count, is the threads, `N * K / 32`; the columns are
+/// f32, K a multiple of 32 and each column on 16 bytes.
+fn k_mul_mv_q8<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let k = K::kernel(ctx, m, "k_mul_mv_q8");
+    let t = k.gid();
+    k.if_(k.ge(t, k.count()), |k| k.ret());
+    let chunks = k.udiv(k.ne(0, 0), k.c(32));
+    let (c, chunk) = (k.udiv(t, chunks), k.urem(t, chunks));
+    let src = k.at(k.tp(1), k.add(k.mul(c, k.nb(1, 1)), k.mul(chunk, k.c(128))));
+    let x: Vec<FloatValue> = (0..8).flat_map(|i| k.f4(src, k.c(i * 16))).collect();
+    let mut amax = k.cf(0.0);
+    let mut total = k.cf(0.0);
+    for v in &x {
+        amax = k.fmax(amax, k.fabs(*v));
+        total = k.fadd(total, *v);
+    }
+    let d = k.fdiv(amax, k.cf(127.0));
+    let inv =
+        k.sel_f(k.fcmp(FloatPredicate::OGT, amax, k.cf(0.0)), k.fdiv(k.cf(127.0), amax), k.cf(0.0));
+    let f = k.f32t();
+    let rint = k.intrinsic("llvm.rint.f32", f.fn_type(&[f.into()], false));
+    let q: Vec<IntValue> = x
+        .iter()
+        .map(|v| {
+            let r = k.callf(rint, &[k.fmul(*v, inv).into()]);
+            k.b.build_float_to_signed_int(r, k.i32t(), "").unwrap()
+        })
+        .collect();
+    let f2i = |v: FloatValue<'ctx>| k.b.build_bit_cast(v, k.i32t(), "").unwrap().into_int_value();
+    let mut words = Vec::new();
+    for four_q in q.chunks(4) {
+        let mut w = k.and(four_q[0], k.c32(0xFF));
+        for (b, v) in four_q.iter().enumerate().skip(1) {
+            w = k.or(w, k.shl(k.and(*v, k.c32(0xFF)), k.c32(8 * b as i64)));
+        }
+        words.push(w);
+    }
+    let isum = |h: usize| q[h * 16..h * 16 + 16].iter().fold(k.c32(0), |a, v| k.add(a, *v));
+    words.extend([f2i(d), f2i(total), isum(0), isum(1)]);
+    let v4 = k.i32t().vec_type(4);
+    let dst = mvc_entry_at(&k, c, chunk);
+    for (i, part) in words.chunks(4).enumerate() {
+        let mut v = v4.get_undef();
+        for (j, w) in part.iter().enumerate() {
+            v = k.b.build_insert_element(v, *w, k.c32(j as i64), "").unwrap();
+        }
+        let st = k.b.build_store(k.iptr(5, k.add(dst, k.c(i as i64 * 32 * 16))), v).unwrap();
+        st.set_alignment(16).unwrap();
+    }
+    k.finish();
+}
+
+/// Purpose: This function gives where the first piece of column `c`'s entry
+/// for its `chunk`-th 32 values lies, in bytes from int 5: its group of 32
+/// entries' planes, then the entry's place in the first.
+fn mvc_entry_at<'ctx>(k: &K<'_, 'ctx>, c: IntValue<'ctx>, chunk: IntValue<'ctx>) -> IntValue<'ctx> {
+    let groups = k.udiv(k.add(k.ne(0, 0), k.c(1023)), k.c(1024));
+    let group = k.add(k.mul(c, groups), k.udiv(chunk, k.c(32)));
+    k.add(k.mul(group, k.c(MVC_GROUP_BYTES)), k.mul(k.urem(chunk, k.c(32)), k.c(16)))
+}
+
 /// Purpose: This function defines a `k_mul_mv_cols` kernel, `mul_mat` for a
 /// batch step of a few tokens: [`k_mul_mv`]'s warp of [`MVC_ROWS`] rows, for
-/// `cols` columns at once. Each 32 values of each row's weights are decoded
-/// once for all of them ([`K::dot32_rows_cols`]), so a batch of up to `cols`
-/// tokens reads the weights once. A block of [`MVC_WARPS`] warps works
-/// `MVC_ROWS * MVC_WARPS` rows next to each other; block `b` works rows `b %
-/// row_blocks` and columns `cols * (b / row_blocks)` on. The block copies each
-/// 1024 values of K of its columns into shared memory once, coalesced, and
-/// every warp reads them there: read by each warp from global memory, the
-/// columns cost several times the weights' traffic. Each thread's 32 values
-/// sit 36 floats apart, so a quarter warp's 16-byte reads touch every bank
-/// once. Int 7, the count, is the blocks. The destination is `[M, N]`, M a
-/// multiple of the block's rows, every row reads whole, and the columns are
-/// f32, K a multiple of 4 and each column on 16 bytes.
+/// `cols` columns at once. A block of [`MVC_WARPS`] warps works `MVC_ROWS *
+/// MVC_WARPS` rows next to each other; block `b` works rows `b % row_blocks`
+/// and columns `cols * (b / row_blocks)` on. Each warp decodes each 32 of its
+/// rows' quants once and multiplies them by every column in `dp4a`s
+/// ([`K::dot32_rows_cols_q8`]), the columns as `k_mul_mv_q8` left them at int
+/// 5, read straight from there: a block's warps read the same entries, so
+/// they come from L1. Staged in shared memory instead, each 1024 values of K
+/// behind a barrier, the columns kept a block's warps in step, none loading
+/// weights while the others multiplied, and the kernel ran at a third of the
+/// weights' bandwidth. Int 7, the count, is the blocks. The weights are a
+/// block type of [`QUANTS`], M a multiple of the block's rows, and every row
+/// reads whole.
 fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i64) {
     device_fns(ctx, m);
-    const PAD: i64 = 36;
-    let xs = shared_array(m, ctx.f32_type(), cols * 32 * PAD, &format!("{name}_x"));
-    let x_sums = shared_array(m, ctx.f32_type(), cols * 32, &format!("{name}_xsum"));
     let k = K::kernel(ctx, m, name);
     max_threads(ctx, m, k.func, 32 * MVC_WARPS);
     min_blocks(ctx, m, k.func, MVC_BLOCKS_PER_SM);
@@ -2337,72 +2502,38 @@ fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i
     let row_blocks = k.udiv(m_rows, k.c(per_block));
     let rb = k.urem(k.block_id(), row_blocks);
     let c0 = k.mul(k.udiv(k.block_id(), row_blocks), k.c(cols));
-    let tid = k.tid();
-    let warp = k.lshr(tid, k.c(5));
+    let warp = k.lshr(k.tid(), k.c(5));
     let r0 = k.add(k.mul(rb, k.c(per_block)), k.mul(warp, k.c(MVC_ROWS)));
     let ws: Vec<PointerValue> =
         (0..MVC_ROWS).map(|j| k.at(k.tp(0), k.mul(k.add(r0, k.c(j)), k.nb(0, 1)))).collect();
     let live: Vec<IntValue> = (0..cols).map(|c| k.lt(k.add(c0, k.c(c)), n_cols)).collect();
-    let n_live = k.min(k.c(cols), k.sub(n_cols, c0));
     let lane = k.lane();
     let k_n = k.ne(0, 0);
-    let (wt, wnb) = (k.ty(0), k.nb(0, 0));
-    let x_nb1 = k.nb(1, 1);
+    let wt = k.ty(0);
     let sums: Vec<Vec<PointerValue>> =
         (0..cols).map(|_| (0..MVC_ROWS).map(|_| k.var_f(0.0)).collect()).collect();
-    let four = k.c(4);
-    // Values 4i to 4i + 3 of thread `lane`'s 32 of column `c`, from shared
-    // memory.
-    let mine = |k: &K<'_, 'ctx>, c: usize, i: i64| -> [FloatValue<'ctx>; 4] {
-        let at = k.mul(k.add(k.mul(k.c(c as i64 * 32), k.c(PAD)), k.mul(lane, k.c(PAD))), four);
-        k.f4(xs, k.add(at, k.c(i * 16)))
+    let v4 = k.i32t().vec_type(4);
+    // Column `c`'s entry for the 32 values from `k0`.
+    let entry = |k: &K<'_, 'ctx>, c: usize, k0: IntValue<'ctx>| -> Vec<IntValue<'ctx>> {
+        // A column past the batch reads the last one, and is not kept.
+        let col = k.min(k.add(c0, k.c(c as i64)), k.sub(n_cols, k.c(1)));
+        let at = mvc_entry_at(k, col, k.udiv(k0, k.c(32)));
+        (0..3)
+            .flat_map(|i| {
+                let v = k.load(v4, k.iptr(5, k.add(at, k.c(i * 32 * 16))), 16).into_vector_value();
+                (0..4).map(move |w| {
+                    k.b.build_extract_element(v, k.c32(w), "").unwrap().into_int_value()
+                })
+            })
+            .collect()
     };
-    let mine_sum = |k: &K<'_, 'ctx>, c: usize| -> FloatValue<'ctx> {
-        k.f(x_sums, k.mul(k.add(k.c(c as i64 * 32), lane), four))
-    };
-    k.for_(k.c(0), k_n, k.c(32 * 32), |k, base| {
-        // The block's columns' next 1024 values, four at a time; past K, or
-        // past the batch, zeros.
-        k.barrier();
-        let quads = k.mul(n_live, k.c(256));
-        k.for_(tid, quads, k.c(32 * MVC_WARPS), |k, q| {
-            let (c, e) = (k.udiv(q, k.c(256)), k.mul(k.urem(q, k.c(256)), four));
-            let at = k.add(base, e);
-            let v = k.var(k.f32t().vec_type(4).const_zero().into());
-            k.if_(k.lt(at, k_n), |k| {
-                let src = k.at(k.tp(1), k.add(k.mul(k.add(c0, c), x_nb1), k.mul(at, four)));
-                let x4 = k.load(k.f32t().vec_type(4), src, 16);
-                k.b.build_store(v, x4).unwrap();
-            });
-            let (t, l) = (k.udiv(e, k.c(32)), k.urem(e, k.c(32)));
-            let dst = k.mul(k.add(k.mul(k.add(k.mul(c, k.c(32)), t), k.c(PAD)), l), four);
-            let st = k.b.build_store(k.at(xs, dst), k.load(k.f32t().vec_type(4), v, 16)).unwrap();
-            st.set_alignment(16).unwrap();
-        });
-        k.barrier();
-        // Each 32 values' sum, which q4_K and q5_K rows take once for all
-        // their rows.
-        k.if_(k.lt(tid, k.mul(n_live, k.c(32))), |k| {
-            let row = k.mul(k.mul(tid, k.c(PAD)), four);
-            let mut total = k.cf(0.0);
-            for i in 0..8 {
-                for v in k.f4(xs, k.add(row, k.c(i * 16))) {
-                    total = k.fadd(total, v);
-                }
+    k.for_(k.mul(lane, k.c(32)), k_n, k.c(32 * 32), |k, k0| {
+        let d = k.dot32_rows_cols_q8(&ws, wt, &entry, cols as usize, k0);
+        for (col, dc) in sums.iter().zip(d) {
+            for (s, d) in col.iter().zip(dc) {
+                k.set(*s, k.fadd(k.get_f(*s), d));
             }
-            k.st_f(x_sums, k.mul(tid, four), total);
-        });
-        k.barrier();
-        let k0 = k.add(base, k.mul(lane, k.c(32)));
-        k.if_(k.lt(k0, k_n), |k| {
-            let len = k.min(k.sub(k_n, k0), k.c(32));
-            let d = k.dot32_rows_cols(&ws, wt, wnb, &mine, &mine_sum, &live, k0, len);
-            for (col, dc) in sums.iter().zip(d) {
-                for (s, d) in col.iter().zip(dc) {
-                    k.set(*s, k.fadd(k.get_f(*s), d));
-                }
-            }
-        });
+        }
     });
     for (c, col) in sums.iter().enumerate() {
         let totals: Vec<FloatValue> = col.iter().map(|s| k.warp_sum(k.get_f(*s))).collect();
@@ -3718,6 +3849,12 @@ pub const SPLIT_MAX_HEAD: i64 = 128;
 /// The cells a `k_attn_part` block reads at once: two to a warp.
 const SPLIT_SLOTS: i64 = SPLIT_THREADS / 16;
 
+/// The fewest cells a `k_attn_part` piece takes: a short sequence fills fewer
+/// pieces, and the rest leave at once, rather than every block setting up and
+/// merging for a handful of cells. A batch step runs a block for every piece
+/// of every token, nearly all of them over short sequences.
+const SPLIT_MIN_CELLS: i64 = 32;
+
 /// Purpose: This function defines `k_attn_part`, the first half of a step of
 /// one token's attention, split along the cache as flash-decoding splits it.
 /// Same parameters as `k_flash_attn`, plus int 5, the address of the partial
@@ -3763,8 +3900,27 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let n_kv = k.own_cells(t, k.min(k.ne(1, 1), cells));
     // This piece's cells, [c0, c1).
     let per = k.udiv(k.add(n_kv, k.c(ATTN_PARTS - 1)), k.c(ATTN_PARTS));
+    let per = k.sel_i(k.lt(per, k.c(SPLIT_MIN_CELLS)), k.c(SPLIT_MIN_CELLS), per);
     let c0 = k.min(k.mul(part, per), n_kv);
     let c1 = k.min(k.add(c0, per), n_kv);
+    // A piece past the sequence's end is empty: no score, a sum of zero.
+    let rec = k.add(k.ne(0, 0), k.c(2));
+    k.if_(k.ge(c0, c1), |k| {
+        let first = k.add(k.mul(hkv, group), k.mul(sub, k.c(SPLIT_GROUP)));
+        for g in 0..g_n as i64 {
+            let ok = k.lt(k.add(k.mul(sub, k.c(SPLIT_GROUP)), k.c(g)), group);
+            let h = k.add(first, k.c(g));
+            let at = k.mul(k.add(k.mul(t, heads), h), k.c(ATTN_PARTS));
+            let out = k.mul(k.mul(k.add(at, part), rec), k.c(4));
+            k.for_(tid, rec, k.c(SPLIT_THREADS), |k, e| {
+                k.if_(ok, |k| {
+                    let v = k.sel_f(k.eq(e, k.c(0)), k.cf(f64::NEG_INFINITY), k.cf(0.0));
+                    k.st_f(k.iptr(5, out), k.mul(e, k.c(4)), v);
+                });
+            });
+        }
+        k.ret();
+    });
     // This thread's eight values of a row, and whether the head has them.
     let e0 = k.mul(sl, k.c(8));
     let mine = k.lt(e0, d);

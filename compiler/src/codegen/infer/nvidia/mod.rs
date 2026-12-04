@@ -716,6 +716,7 @@ impl<'ctx> Cx<'ctx> {
             // The mul_mat kernels for one token that read several rows at a
             // time, and for a batch step of a few tokens.
             let mvc = kernels::MVC_KERNELS.iter().map(|(name, _)| *name);
+            let mvc = mvc.chain(["k_mul_mv_q8"]);
             for name in kernels::MV_KERNELS.iter().map(|(name, _, _)| *name).chain(mvc) {
                 cx.cu_check(
                     f,
@@ -758,6 +759,30 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's attention could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.scratch", Slot::Word(0)), f.load_i64(scratch));
+            // A batch step's columns as k_mul_mv_q8 readies them for
+            // k_mul_mv_cols: an entry for each 32 values of the widest matmul,
+            // for each token of the largest batch it takes.
+            if cx.batch_max() > 1 {
+                let widest = cx
+                    .plan()
+                    .ops
+                    .iter()
+                    .filter(|r| r[73] == threads::MAT)
+                    // Tensor 0's words start at 1: its ne[0], K, is word 3.
+                    .map(|r| r[3])
+                    .max()
+                    .unwrap_or(0);
+                let tokens = cx.batch_max().min(kernels::MVC_MAX_TOKENS);
+                let bytes = (widest + 1023) / 1024 * kernels::MVC_GROUP_BYTES * tokens;
+                let q8 = f.var(f.i64(0));
+                cx.cu_check(
+                    f,
+                    "cuMemAlloc_v2",
+                    &[q8.into(), f.i64(bytes.max(256)).into()],
+                    "VRAM for a batch step's matmuls could not be allocated: ",
+                );
+                f.store(cx.infer_global("jade.cu.q8", Slot::Word(0)), f.load_i64(q8));
+            }
             let stage = f.var(f.null());
             let bytes = cx.cu_stage_layout().bytes;
             cx.cu_check(
@@ -1778,13 +1803,18 @@ impl<'ctx> Cx<'ctx> {
                 // in whole blocks; the tensor cores' tiles would be mostly empty.
                 let mvc_rows = kernels::MVC_ROWS * kernels::MVC_WARPS;
                 let mvc = if batched {
-                    // Columns of f32 on 16 bytes, packed, K a multiple of 4.
+                    // Columns of f32 on 16 bytes, packed, K a multiple of 32,
+                    // and weights of a block type.
                     let x_addr = f.load_i64(f.at_c(params, word_at(1)));
+                    let mut quant = f.bool(false);
+                    for t in kernels::MVC_TYPES {
+                        quant = f.or(quant, f.eq(ne(f, 0, 8), f.i64(t)));
+                    }
                     let x_ok = f.and(
                         f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
                         f.and(
                             f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
-                            f.eq(f.srem(ne(f, 0, 0), f.i64(4)), f.i64(0)),
+                            f.and(f.eq(f.srem(ne(f, 0, 0), f.i64(32)), f.i64(0)), quant),
                         ),
                     );
                     let shape = f.and(
@@ -1850,6 +1880,34 @@ impl<'ctx> Cx<'ctx> {
                             .expect("positioned")
                             .into_pointer_value();
                 }
+                // k_mul_mv_cols reads its columns as k_mul_mv_q8 readies them.
+                f.if_(f.and(mvc, f.sgt(count, f.i64(0))), |f| {
+                    let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
+                    let threads = f.mul(n, f.sdiv(ne(f, 0, 0), f.i64(32)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
+                    let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
+                    let one = f.i32(1);
+                    checked(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            f.load_ptr(cx.infer_global("jade.cu.k_mul_mv_q8", Slot::Ptr)).into(),
+                            f.trunc(q8_blocks, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(256).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                        "the GPU would not run a kernel of the model's step: ",
+                    );
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), mvc_blocks);
+                });
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);
                     checked(
