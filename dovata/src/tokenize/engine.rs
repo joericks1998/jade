@@ -62,8 +62,9 @@ fn turns_of(
     #[cfg(feature = "template")]
     {
         let Some(t) = meta.string("tokenizer.chat_template") else { return super::Turns::None };
-        let text = |id: Option<u32>| id.and_then(|i| tokenizer.id_to_token(i));
-        crate::template::turns::find(t, text(bos).as_deref(), text(eos).as_deref())
+        let bos_text = bos.and_then(|i| tokenizer.id_to_token(i));
+        let eos_text = eos.and_then(|i| tokenizer.id_to_token(i));
+        crate::template::turns::find(t, bos_text.as_deref(), eos_text.as_deref())
     }
     #[cfg(not(feature = "template"))]
     {

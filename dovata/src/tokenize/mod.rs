@@ -159,9 +159,8 @@ impl fmt::Display for TokenizeError {
                     "tokenizer.json does not match the GGUF: the GGUF has {} tokens, tokenizer.json defines ids up to {}, and {} ids disagree",
                     v.gguf, v.tokenizer, v.count
                 )?;
-                let show = |s: &Option<String>| s.as_ref().map_or_else(|| "no such id".to_owned(), |s| format!("{s:?}"));
                 for m in &v.examples {
-                    write!(f, "; id {}: GGUF {}, tokenizer.json {}", m.id, show(&m.gguf), show(&m.tokenizer))?;
+                    write!(f, "; id {}: GGUF {}, tokenizer.json {}", m.id, token_text_or_missing(&m.gguf), token_text_or_missing(&m.tokenizer))?;
                 }
                 Ok(())
             }
@@ -171,6 +170,17 @@ impl fmt::Display for TokenizeError {
 }
 
 impl std::error::Error for TokenizeError {}
+
+/// Purpose: This function shows one side's text for a token id in a vocabulary mismatch.
+///
+/// Inputs:
+/// - `s`: the token's text, or `None` when that side has no such id.
+///
+/// Outputs: the quoted text, or "no such id".
+fn token_text_or_missing(s: &Option<String>) -> String
+{
+    s.as_ref().map_or_else(|| "no such id".to_owned(), |s| format!("{s:?}"))
+}
 
 /// Purpose: This function reads a GGUF's vocabulary.
 ///

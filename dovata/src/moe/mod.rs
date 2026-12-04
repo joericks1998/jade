@@ -131,7 +131,10 @@ pub fn placement(
         return Ok(crate::memplan::Experts { order: Vec::new(), offload });
     };
     let o = ExpertOrder::load(&path.to_string_lossy()).map_err(|e| format!("{}: {e}", path.display()))?;
-    let order = (0..o.n_layers).map(|l| o.layer(l).iter().map(|e| *e as u16).collect()).collect();
+    let mut order = Vec::with_capacity(o.n_layers);
+    for l in 0..o.n_layers {
+        order.push(o.layer(l).iter().map(|e| *e as u16).collect());
+    }
     Ok(crate::memplan::Experts { order, offload })
 }
 

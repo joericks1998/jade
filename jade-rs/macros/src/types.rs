@@ -72,13 +72,22 @@ pub(crate) fn find_impl_trait(t: &syn::Type) -> Option<&syn::TypeImplTrait> {
         syn::Type::Paren(p) => find_impl_trait(&p.elem),
         syn::Type::Group(g) => find_impl_trait(&g.elem),
         syn::Type::Tuple(t) => t.elems.iter().find_map(find_impl_trait),
-        syn::Type::Path(p) => p.path.segments.iter().find_map(|s| match &s.arguments {
-            syn::PathArguments::AngleBracketed(a) => a.args.iter().find_map(|g| match g {
-                syn::GenericArgument::Type(t) => find_impl_trait(t),
-                _ => None,
-            }),
-            _ => None,
-        }),
+        syn::Type::Path(p) => p.path.segments.iter().find_map(find_impl_trait_in_arguments),
         _ => None,
     }
+}
+
+/// Purpose: This function finds an `impl Trait` inside a path segment's type arguments.
+fn find_impl_trait_in_arguments(s: &syn::PathSegment) -> Option<&syn::TypeImplTrait> {
+    let syn::PathArguments::AngleBracketed(a) = &s.arguments else {
+        return None;
+    };
+    for g in &a.args {
+        if let syn::GenericArgument::Type(t) = g {
+            if let Some(found) = find_impl_trait(t) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }

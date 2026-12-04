@@ -215,24 +215,19 @@ pub(crate) mod tests {
     {
         let mut kvs: Vec<(String, u32, Vec<u8>)> = Vec::new();
 
-        let push_str = |kvs: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: &str| {
-            let mut p = (v.len() as u64).to_le_bytes().to_vec();
-            p.extend_from_slice(v.as_bytes());
-            kvs.push((k.to_owned(), 8, p));
-        };
         let push_u32 = |kvs: &mut Vec<(String, u32, Vec<u8>)>, k: &str, v: u32| {
             kvs.push((k.to_owned(), 4, v.to_le_bytes().to_vec()));
         };
 
-        push_str(&mut kvs, "general.architecture", arch);
+        push_string_kv(&mut kvs, "general.architecture", arch);
         if let Some(n) = name {
-            push_str(&mut kvs, "general.name", n);
+            push_string_kv(&mut kvs, "general.name", n);
         }
         push_u32(&mut kvs, &format!("{arch}.block_count"), 48);
         push_u32(&mut kvs, &format!("{arch}.context_length"), 262_144);
         push_u32(&mut kvs, &format!("{arch}.embedding_length"), 2048);
         push_u32(&mut kvs, &format!("{arch}.attention.head_count"), 32);
-        push_str(&mut kvs, "tokenizer.ggml.model", "gpt2");
+        push_string_kv(&mut kvs, "tokenizer.ggml.model", "gpt2");
         // tokenizer.ggml.tokens: a one-element string array is enough to be "present".
         let mut toks = 8u32.to_le_bytes().to_vec();
         toks.extend_from_slice(&1u64.to_le_bytes());
@@ -254,6 +249,25 @@ pub(crate) mod tests {
             b.extend_from_slice(payload);
         }
         b
+    }
+
+    /// Purpose: This function adds one string entry to a test header's metadata.
+    ///
+    /// Inputs:
+    /// - `kvs`: the entries so far, as `(key, type tag, encoded value)`.
+    /// - `k`: the key.
+    /// - `v`: the string value.
+    ///
+    /// Outputs: none.
+    fn push_string_kv(
+        kvs: &mut Vec<(String, u32, Vec<u8>)>,
+        k: &str,
+        v: &str,
+    )
+    {
+        let mut p = (v.len() as u64).to_le_bytes().to_vec();
+        p.extend_from_slice(v.as_bytes());
+        kvs.push((k.to_owned(), 8, p));
     }
 
     #[test]

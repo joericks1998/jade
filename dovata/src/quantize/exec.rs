@@ -61,7 +61,7 @@ pub fn quantize(
     }
     let declared = written.meta().file_type();
     if declared != Some(spec.ftype.value()) {
-        let found = declared.map_or_else(|| "none".to_owned(), |v| Ftype::from_file_type(v).map_or(v.to_string(), |f| f.to_string()));
+        let found = declared.map_or_else(|| "none".to_owned(), |v| Ftype::from_file_type(v).as_ref().map_or(v.to_string(), ToString::to_string));
         return Err(QuantError::Llama(format!(
             "{} declares general.file_type {found}, not {}",
             job.outputs[0].display(),
@@ -101,9 +101,15 @@ pub(crate) fn find_program() -> Option<PathBuf>
 fn on_path() -> Option<PathBuf>
 {
     let names: &[&str] = if cfg!(windows) { &["llama-quantize.exe"] } else { &[PROGRAM] };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
-        .find(|p| p.is_file())
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for n in names {
+            let p = dir.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Purpose: This function builds the command-line arguments for `llama-quantize`.
@@ -120,9 +126,6 @@ fn arguments(
     spec: &QuantSpec,
 ) -> Result<Vec<OsString>, QuantError>
 {
-    let absolute = |p: &Path| {
-        std::path::absolute(p).map_err(|e| QuantError::BadInput(format!("cannot make {} absolute: {e}", p.display())))
-    };
     let mut args: Vec<OsString> = Vec::new();
     if spec.allow_requantize {
         args.push("--allow-requantize".into());
@@ -144,6 +147,19 @@ fn arguments(
         args.push(spec.nthread.to_string().into());
     }
     Ok(args)
+}
+
+/// Purpose: This function makes a path absolute for `llama-quantize`.
+///
+/// Inputs:
+/// - `p`: the path.
+///
+/// Outputs: the absolute path, or a [`QuantError::BadInput`] naming it.
+fn absolute(
+    p: &Path,
+) -> Result<PathBuf, QuantError>
+{
+    std::path::absolute(p).map_err(|e| QuantError::BadInput(format!("cannot make {} absolute: {e}", p.display())))
 }
 
 /// Purpose: This function runs `llama-quantize`, showing its log on standard error as it

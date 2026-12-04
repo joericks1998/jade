@@ -224,19 +224,34 @@ pub fn r_to_q4k(
 mod tests {
     use super::*;
 
+    /// Purpose: This function makes deterministic pseudo-random test bytes with xorshift.
+    ///
+    /// Inputs:
+    /// - `seed`: the generator's starting state.
+    /// - `len`: how many bytes to make.
+    ///
+    /// Outputs: the bytes.
+    fn xorshift_bytes(
+        seed: u32,
+        len: usize,
+    ) -> Vec<u8>
+    {
+        let mut x = seed;
+        let mut bytes = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            bytes.push(x as u8);
+        }
+        bytes
+    }
+
     #[test]
     fn a_q6k_row_survives_repacking_both_ways()
     {
         for k in [256usize, 768, 2048] {
-            let mut x = 0x9E37_79B9u32;
-            let src: Vec<u8> = (0..k / 256 * 210)
-                .map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 17;
-                    x ^= x << 5;
-                    x as u8
-                })
-                .collect();
+            let src = xorshift_bytes(0x9E37_79B9u32, k / 256 * 210);
             let mut r = vec![0xAAu8; q6k_r_row_bytes(k as u64) as usize];
             q6k_to_r(&src, k, &mut r);
             let mut back = vec![0u8; src.len()];
@@ -253,15 +268,7 @@ mod tests {
     fn a_q4k_row_survives_repacking_both_ways()
     {
         for k in [256usize, 768, 2048] {
-            let mut x = 0x1234_5678u32;
-            let src: Vec<u8> = (0..k / 256 * 144)
-                .map(|_| {
-                    x ^= x << 13;
-                    x ^= x >> 17;
-                    x ^= x << 5;
-                    x as u8
-                })
-                .collect();
+            let src = xorshift_bytes(0x1234_5678u32, k / 256 * 144);
             let (from, to) = rows_of(Q4_K_R, k as u64).unwrap();
             assert_eq!((from, to), (src.len() as u64, src.len() as u64), "the same size");
             let mut r = vec![0u8; to as usize];
