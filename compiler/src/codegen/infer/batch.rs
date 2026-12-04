@@ -50,7 +50,9 @@ impl<'ctx> Cx<'ctx> {
         let p = self.plan();
         let runs = match p.gpu {
             Gpu::Scripted => true,
-            Gpu::Nvidia | Gpu::Apple => false,
+            // Experts in host memory are staged for a prompt step only.
+            Gpu::Nvidia => p.expert_tensors.is_empty(),
+            Gpu::Apple => false,
         };
         if runs { p.n_outputs.clamp(1, BATCH_MAX) } else { 1 }
     }
@@ -151,6 +153,7 @@ impl<'ctx> Cx<'ctx> {
                         f.eq(f.load_i64(leader), f.i64(0)),
                         |f| {
                             f.store(leader, f.i64(1));
+                            cx.batch_let_in(f);
                             f.call(cx.batch_lead_fn(), &[]);
                             f.store(leader, f.i64(0));
                             cx.wake_all(f);
@@ -162,6 +165,26 @@ impl<'ctx> Cx<'ctx> {
             );
             f.ret(f.load_i64(f.at_c(req, REQ_OUT)));
         })
+    }
+
+    /// Purpose: This function lets in a task waiting for the model's lock
+    /// before the leader runs its batch: a prompt to read, whose sequence
+    /// then joins the batches, or a decode about to post. The lock goes to
+    /// whoever takes it first, and a task that just had its token comes
+    /// back for the next before a waiting one wakes, so without this the
+    /// first reply would run to its end alone.
+    fn batch_let_in(&self, f: &F<'_, 'ctx>) {
+        let waiting = self.infer_global("jade.infer.lock_waiters", Slot::Word(0));
+        f.if_(f.sgt(f.atomic_add(waiting, 0), f.i64(0)), |f| {
+            let end = f.add(self.now_ns(f), f.i64(WAIT_MIN_NS));
+            let ts = f.alloca(self.i64t().array_type(2));
+            f.store(f.at_c(ts, 0), f.sdiv(end, f.i64(1_000_000_000)));
+            f.store(f.at_c(ts, 8), f.srem(end, f.i64(1_000_000_000)));
+            f.call(
+                self.libc("pthread_cond_timedwait"),
+                &[self.batch_cv().into(), self.infer_mutex().into(), ts.into()],
+            );
+        });
     }
 
     /// Purpose: This function gives how many sequences are generating a
@@ -322,30 +345,55 @@ impl<'ctx> Cx<'ctx> {
             let m = f.load_i64(m);
             // The members' tokens, by row of the step's logits.
             let tokens = f.alloca(i64t.array_type(BATCH_MAX as u32));
-            f.for_range(f.i64(0), m, |f, j, _| {
-                let r = f.load_ptr(f.elem(ptr, members, j));
-                let slot = f.load_i64(f.elem(i64t, b_slots, j));
-                f.store(cx.kv_slot(), slot);
-                f.store(cx.kv_current(), f.load_i64(f.at_c(r, REQ_SEQ)));
-                if p.gpu == Gpu::Scripted {
-                    let plen = f.load_i64(f.at_c(r, REQ_PLEN));
-                    f.store(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)), plen);
-                }
-                let first = f.elem(i64t, b_ids, j);
-                let pos = f.load_i64(f.elem(i64t, b_pos, j));
-                f.call(cx.gpu_step_fn(), &[first.into(), f.i64(1).into(), pos.into()]);
-                f.if_(f.err_pending(), |f| {
-                    // The leader raises; every member runs its own step again.
+            // The leader raises; every member runs its own step again.
+            let failed = |f: &F<'_, 'ctx>| {
+                f.for_range(f.i64(0), m, |f, j, _| {
+                    let r = f.load_ptr(f.elem(ptr, members, j));
+                    let slot = f.load_i64(f.elem(i64t, b_slots, j));
+                    f.store(cx.kv_word(f, slot, BATCH), f.i64(0));
+                    answer(f, r, f.i64(ALONE));
+                });
+                f.ret_void();
+            };
+            // One step for every member, on NVIDIA; elsewhere, and for a batch
+            // of one, a step each.
+            let together = match p.gpu {
+                Gpu::Nvidia => f.sgt(m, f.i64(1)),
+                Gpu::Scripted | Gpu::Apple => f.bool(false),
+            };
+            f.if_else(
+                together,
+                |f| {
+                    let step = cx.cu_batch_step_fn();
+                    f.call(step, &[f.null().into(), m.into(), f.i64(0).into()]);
+                    f.if_(f.err_pending(), failed);
+                    f.for_range(f.i64(0), m, |f, j, _| {
+                        let next = f.call_int(cx.infer_argmax_fn(), &[j.into()]);
+                        f.store(f.elem(i64t, tokens, j), next);
+                    });
+                },
+                |f| {
                     f.for_range(f.i64(0), m, |f, j, _| {
                         let r = f.load_ptr(f.elem(ptr, members, j));
                         let slot = f.load_i64(f.elem(i64t, b_slots, j));
-                        f.store(cx.kv_word(f, slot, BATCH), f.i64(0));
-                        answer(f, r, f.i64(ALONE));
+                        f.store(cx.kv_slot(), slot);
+                        if p.gpu == Gpu::Scripted {
+                            let plen = f.load_i64(f.at_c(r, REQ_PLEN));
+                            f.store(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)), plen);
+                        }
+                        let first = f.elem(i64t, b_ids, j);
+                        let pos = f.load_i64(f.elem(i64t, b_pos, j));
+                        f.call(cx.gpu_step_fn(), &[first.into(), f.i64(1).into(), pos.into()]);
+                        f.if_(f.err_pending(), failed);
+                        let next = f.call_int(cx.infer_argmax_fn(), &[f.i64(0).into()]);
+                        f.store(f.elem(i64t, tokens, j), next);
                     });
-                    f.ret_void();
-                });
-                let next = f.call_int(cx.infer_argmax_fn(), &[]);
-                f.store(f.elem(i64t, tokens, j), next);
+                },
+            );
+            // `dovata::kv`'s functions act on the last member.
+            f.if_(f.sgt(m, f.i64(0)), |f| {
+                let last = f.load_ptr(f.elem(ptr, members, f.sub(m, f.i64(1))));
+                f.store(cx.kv_current(), f.load_i64(f.at_c(last, REQ_SEQ)));
             });
             f.if_(f.sgt(m, f.i64(1)), |f| {
                 let at = cx.batch_tokens();

@@ -464,7 +464,7 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function returns where the host reads the last step's
-    /// logits.
+    /// logits: row 0, and after a batch step each member's row after it.
     fn gpu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.host_addr(f, self.plan().logits),
@@ -572,6 +572,52 @@ impl<'ctx> Cx<'ctx> {
             f.b.build_memcpy(dst, 4, g.as_pointer_value(), 4, f.i64(size * size * 4))
                 .expect("positioned");
         }
+        hi
+    }
+
+    /// Purpose: This function fills a batch step's inputs: for each of the
+    /// `m` members `jade.infer.batch.*` name (batch.rs), its token's id,
+    /// position and cache cell, a mask row that lets it see its own
+    /// sequence's cells up to itself, and its row of logits.
+    ///
+    /// Outputs: how many cells attention reads: the longest member's. Each
+    /// token reads its own sequence through its page table.
+    fn infer_fill_batch(&self, f: &F<'_, 'ctx>, m: IntValue<'ctx>) -> IntValue<'ctx> {
+        let p = self.plan().clone();
+        let (i64t, i32t, i16t) = (self.i64t(), self.i32t(), self.ctx.i16_type());
+        let (tp, pp, kp, vp) = (
+            self.gpu_input(f, p.tokens),
+            self.gpu_input(f, p.positions),
+            self.gpu_input(f, p.k_cells),
+            self.gpu_input(f, p.v_cells),
+        );
+        let (mp, oi) = (self.gpu_input(f, p.mask), self.gpu_input(f, p.out_ids));
+        let [b_ids, b_slots, b_pos] = self.batch_inputs();
+        let hi = f.var(f.i64(0));
+        f.for_range(f.i64(0), m, |f, j, _| {
+            let at = f.load_i64(f.elem(i64t, b_pos, j));
+            let h = f.load_i64(hi);
+            f.store(hi, f.select_int(f.sgt(f.add(at, f.i64(1)), h), f.add(at, f.i64(1)), h));
+        });
+        let hi = f.load_i64(hi);
+        f.for_range(f.i64(0), m, |f, j, _| {
+            let id = f.load_i64(f.elem(i64t, b_ids, j));
+            let slot = f.load_i64(f.elem(i64t, b_slots, j));
+            let at = f.load_i64(f.elem(i64t, b_pos, j));
+            f.store(f.elem(i32t, tp, j), f.trunc(id, i32t));
+            f.store(f.elem(i32t, pp, j), f.trunc(at, i32t));
+            let cell = self.kv_phys(f, slot, at);
+            f.store(f.elem(i64t, kp, j), cell);
+            f.store(f.elem(i64t, vp, j), cell);
+            f.store(f.elem(i32t, oi, j), f.trunc(j, i32t));
+            // Zero up to the token itself, minus infinity past it.
+            let row = f.at(mp, f.mul(j, f.i64(p.n_ctx * 2)));
+            f.for_range(f.i64(0), hi, |f, c, _| {
+                let seen = f.sle(c, at);
+                let v = f.select_int(seen, i16t.const_zero(), i16t.const_int(0xFC00, false));
+                f.store(f.elem(i16t, row, c), v);
+            });
+        });
         hi
     }
 
@@ -698,7 +744,12 @@ impl<'ctx> Cx<'ctx> {
             body(f, &ps);
         });
         self.support(&format!("jade.infer.{name}"), ret, params, |f| {
+            // Counted while it waits, so a batch's leader lets it in between
+            // steps rather than taking the lock back first (batch.rs).
+            let waiting = f.cx.infer_global("jade.infer.lock_waiters", Slot::Word(0));
+            f.atomic_add(waiting, 1);
             f.call(f.cx.libc("pthread_mutex_lock"), &[f.cx.infer_mutex().into()]);
+            f.atomic_add(waiting, -1);
             let ps: Vec<BasicValueEnum> = (0..params.len() as u32).map(|i| f.param(i)).collect();
             let r = f.call(inner, &ps);
             f.call(f.cx.libc("pthread_mutex_unlock"), &[f.cx.infer_mutex().into()]);
