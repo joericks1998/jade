@@ -33,6 +33,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: jade-linux-x86_64.tar.gz
             binary: jade
+            # The name compiler/ld/ is shipped under; LLD picks its driver from it.
+            linker: ld.lld
             # Provider `.so`s on `providers-latest` are named `<name>-<platform>.so`,
             # where <platform> is the pkg-fetcher tag (fetch::platform_tag), NOT the
             # archive's `linux-x86_64` label — they happen to match here but not on macOS.
@@ -47,6 +49,7 @@ jobs:
             target: aarch64-apple-darwin
             archive: jade-macos-arm64.tar.gz
             binary: jade
+            linker: ld64.lld
 
     steps:
       - uses: actions/checkout@v4
@@ -77,15 +80,36 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
-      # The tarball holds the one binary. Until Jade 2.0 it also shipped the two
-      # runtime archives every program linked against; a program now links the
-      # C library alone, through the LLD inside `jade`, so there is nothing else
-      # to install.
+      # The linker `jade build` runs, built from the same static LLD and LLVM
+      # libraries as `jade`, so it needs nothing `jade` does not. LLVM's own
+      # prebuilt ld.lld needs libtinfo.so.5, which current Linux distributions
+      # no longer ship, and apt's needs a shared libLLVM.
+      - name: Build the linker
+        run: |
+          compiler/ld/build.sh "$LLVM_SYS_180_PREFIX" lld
+          if [ "$RUNNER_OS" = Linux ]; then strip lld; fi
+
+      # The tarball holds `jade` and `lib/<linker>`. install.sh and `jade upgrade`
+      # put `lib/` in `<prefix>/lib/jade/`, beside `<prefix>/bin/jade`, so the
+      # linker is never on PATH; `src/link/mod.rs` looks for it there first.
       - name: Package
         run: |
-          mkdir -p dist
+          mkdir -p dist/lib
           cp target/${{ matrix.target }}/release/${{ matrix.binary }} dist/jade
+          cp lld dist/lib/${{ matrix.linker }}
           tar -czf ${{ matrix.archive }} -C dist .
+
+      # The installed layout, then a program built with it: the shipped linker
+      # is the first place `jade` looks, so this links with it.
+      - name: Smoke test
+        run: |
+          mkdir -p smoke/bin smoke/lib/jade
+          cp dist/jade smoke/bin/jade
+          cp dist/lib/${{ matrix.linker }} smoke/lib/jade/
+          smoke/bin/jade run examples/strings/fstrings/fstrings.jde
+          # What the shipped programs load, for a reviewer to check nothing
+          # outside the operating system's own libraries is needed.
+          if [ "$RUNNER_OS" = Linux ]; then ldd dist/jade dist/lib/*; else otool -L dist/jade dist/lib/*; fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
