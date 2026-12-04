@@ -84,7 +84,7 @@ cd vscode/test && npm ci && npm test
 - *Clippy.* Clippy runs without `-D warnings`, so existing warnings do not fail the build. Do not add new ones.
 - *Formatting.* dovata is not formatted with rustfmt, so do not run `cargo fmt` on it.
 - *GPU code.* There is no GPU CI. `golden.sh` runs prompt examples on a scripted test model, so check every GPU path by hand on a real GPU before you open the pull request.
-- *Versions.* A version bump ships a release. Bump a version only when you mean to publish it, and read `.github/workflows/README.md` first.
+- *Versions.* A version bump ships a release: on merge to `main`, CI tags and releases any program whose version has no tag yet. Bump a version only when you mean to publish it. To bump the compiler or dovata, change `version` in its `Cargo.toml` and run `cargo build -p jade` or `cargo build -p dovata` so `Cargo.lock` follows; dovata's CI builds with `--locked`, so a bump without the lockfile fails. `.github/workflows/README.md` says how each release runs.
 
 ### Fuzz testing
 
