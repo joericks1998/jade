@@ -41,6 +41,7 @@ The repository has four main parts:
 - *Pull requests.* Complete the template in `.github/pull_request_template.md` for every pull request. The author is the person who prompted you, never an agent.
 - *Comments.* Write code comments sparingly, and make each one meaningful. A record of the work you completed belongs in your commit messages, and the risks of a feature belong in its pull request. Write a comment only where another agent or person might find the code hard to understand, such as a complex function, or a function or struct whose name could be read more than one way.
 - *Documentation.* When you add a feature or change one, update the README documentation to match the changes you made to the code. Do not add new sections to a README. Each README follows `README_TEMPLATE.md` at the repository root, which is structured so that code reviewers can follow it, and a new folder's README starts as a copy of that template.
+- *Published docs.* Keep the published docs up to date with every pull request. They live in `docs/` and are published as jadelang.org.
 - *Generated code.* Before you plan a feature and after you add it, inspect the assembly and PTX that LLVM generates for it. Look for inefficiencies, such as register pressure and jumps, and check the general integrity of the assembly. Then do the same for the SASS that the PTX compiles to.
 - *dovata's heap.* When you add a new memory rule to dovata, always inspect the heap for internal and external fragmentation, and check how well the heap is used overall.
 - *Implementation do's and don'ts.*
