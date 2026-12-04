@@ -1,26 +1,20 @@
-# `src/array/`: `std::array` and the array methods
+# `compiler/src/array/`
 
-## What this subtree is
+## Purpose
 
-`use std::array` binds `array`, whose functions take an array first: `map`, `filter`, `sort`, `reverse` and `join`. An array value also has methods, such as `a.push(x)` and `a.len()`, which need no import.
+array holds the names of `std::array` and of the methods an array value has, and nothing that runs. `use std::array` binds `array`, whose functions take an array first, while an array's methods, such as `a.push(x)`, need no import. The package functions never change the array they are given, so `array.sort(a)` returns a sorted copy while `a.sort()` sorts in place, and `typechecker/infer/builtins.rs` names the receiver-first functions one by one rather than routing every one to its method.
 
-This directory holds only names. Nothing here runs: the code each function runs is support code the backend writes into the program that calls it. Until v1.4.8 this directory also held the bytecode VM's half of the package, and until 2.0.6 a function that registered the package's name with the per-file pass, which now binds the name itself.
+## Dependencies
 
-## Why it was built
+- [`src/builtins/`](../builtins/README.md): `Package`, the shape of its entry.
 
-Each std package is a flat top-level module, so the registry in `src/builtins/` can list every package in one table, and the checker, MIR and the backend can each find a package's functions by name. The package functions take the *functional* style, so `array.sort(a)` returns a sorted copy while `a.sort()` sorts in place. `typechecker/infer/builtins.rs` names the receiver-first functions one by one for that reason; see `src/builtins/README.md`.
+## Files
 
-## What each file does
-
-- *`mod.rs`* holds `ARRAY_PKG`, the `Package` entry that names the package's import path, the global it binds, and its functions, and `ARRAY_METHODS`, the names of the methods a `array` value has.
+- `mod.rs`: `ARRAY_PKG`, the package entry, whose functions are `map`, `filter`, `sort`, `reverse` and `join`, and `ARRAY_METHODS`, the methods an array has, such as `push`, `pop` and `contains`.
 
 ## Who uses it
 
-*Depends on:* `builtins::Package`, the shape of its entry.
-
-*Used by:*
-
-- [`src/builtins/`](../builtins/README.md) lists `ARRAY_PKG` in the package table, which the per-file pass in `typechecker/resolve.rs` reads to bind the `array` name where a `use` names the package and to refuse a function the package does not have.
-- `typechecker/infer/builtins.rs` gives each call its static type, and `mir/lower/packages.rs` and `mir/lower/ops.rs` lower it to a MIR operation.
-- `src/codegen/support/collections.rs` emits the code, into a program only when that program uses it.
-- `builtins::primitive_method_tables` lists `ARRAY_METHODS` under `array`, and `builtins::primitive_method_arity` holds each method's argument count.
+- [`src/builtins/`](../builtins/README.md): lists `ARRAY_PKG` in `PACKAGES`, which the per-file pass in `typechecker/resolve.rs` reads to bind the `array` name and refuse a function the package does not have, and lists `ARRAY_METHODS` in `primitive_method_tables`.
+- `src/typechecker/infer/builtins.rs`: reads `ARRAY_METHODS` to know which methods an array has, and types each call.
+- `src/mir/lower/packages.rs` and `src/mir/lower/ops.rs`: lower each call to a MIR operation.
+- [`src/codegen/support/`](../codegen/support/README.md): emits the code, chiefly in `collections.rs`, into a program only when it uses it.

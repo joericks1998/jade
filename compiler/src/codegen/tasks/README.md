@@ -1,38 +1,35 @@
-# `src/codegen/tasks/`: async functions and their futures
+# `compiler/src/codegen/tasks/`
 
-## What this subtree is
+## Purpose
 
-This directory is the code behind `async fn`, `await`, `join`, `wait`, `cancel` and the concurrency limit. A call to an async function makes a *job*, which is also the future the call returns, and puts it on one queue. Worker threads, made as they are needed up to `max_tasks()`, take jobs off the queue and run them. One mutex and one condition variable guard the queue and every job's state, and a job that finishes wakes everyone waiting, who each look again at what they wait for.
+tasks is the code behind `async fn`, `await`, `join`, `wait`, `cancel`, the concurrency limit and `async pipe fn`. A call to an async function makes a job, which is also the future it returns, and queues it; worker threads, made as they are needed up to `max_tasks()`, run jobs, and one mutex and one condition variable guard the queue, every job's state and every channel. Awaiting a job that has not started runs it on the awaiting thread, so a chain of tasks each awaiting the next never waits for a free worker.
 
-```
-async call → job on the queue → a worker runs it → its state is done or failed → await reads the value
-```
+## Dependencies
 
-Two rules keep this from deadlocking or flooding the machine with threads. *Awaiting a job that has not started runs it on the awaiting thread*, so a chain of 2,000 tasks each awaiting the next runs on one thread. *A job holds its worker while it sleeps*, so `max_tasks` limits how many tasks are in flight.
+- `inkwell`: the LLVM types and builder calls.
+- The C library's pthread calls: the worker threads, each with a 256 MiB stack, the mutex and the condition variable.
+- [`../libcache/`](../libcache/README.md): `Cx::state`, for the queue, the lock and the limit, which the program defines once so a cached library object uses the program's queue.
+- [`../memory/`](../memory/README.md): layouts and reference counting.
+- [`../func/`](../func/README.md): `F`, and raising a task's error in the task that settles it.
+- [`../sys/`](../sys/README.md): `sleep_fn`, for the job behind `time.after`.
 
-## Why it is a directory
+## Files
 
-It was `support/tasks.rs` until 2.0.13. Tasks are not support code for one kind of value, as the rest of `support/` is: they are threads, a queue and their own state, so they got a directory of their own. The name follows Jade's own word, as in `max_tasks()` and `mir/taskcheck.rs`; a future is what one call returns.
+- `mod.rs`: what a job is: its layout, `{ i64 rc, i64 state, i64 cancel, ptr err, ptr next, ptr entry, ptr args, ptr free, T value }`, the offsets other files read, its states, queued, running, done or failed, the struct its arguments are packed in, and `task_free_fn`, generated per result type so the queue can release a future without knowing what it holds; also the lock, `cancelled` and the limit.
+- `spawn.rs`: starts tasks: `new_job` makes a job and queues it, the worker loop and `run` run jobs, and `task_entry_fn` is the function generated for each async function, which unpacks the arguments, calls it, and records the value or the error.
+- `wait.rs`: `settle`, which waits for a job and runs it here if it has not started, and `await`, `join`, `join_settled`, `wait` and `after` built on it.
+- `chan.rs`: the channel an `async pipe fn` returns: a ring buffer of `CAP` values that `yield` fills and `?h` drains, and the producer job that runs the body on a thread of its own, outside `max_tasks()`.
 
-## What each file does
-
-- *`mod.rs`* has what a job is: its layout, `{ i64 rc, i64 state, i64 cancel, ptr err, ptr next, ptr entry, ptr args, ptr free, T value }`, with the offsets other files read, its states, queued, running, done or failed, the struct its arguments are packed in, and its free function, generated per result type so the queue can release a future without knowing what it holds. It also has the lock and the condition variable, `cancelled`, and the concurrency limit.
-- *`spawn.rs`* starts tasks: `new_job` makes a job and queues it, `submit` makes a worker when the queue needs one, `worker` is a worker thread's loop, `run` runs one job, and `entry` is the function generated for each async function, which unpacks the arguments, calls it, and records the value or the error. Each worker gets a 256 MiB stack, as the main thread does.
-- *`wait.rs`* waits on tasks: `settle` waits for a job, running it here if it has not started, and `await`, `join`, `join_settled`, `wait` and `after` are built on it. `after` is the task behind `time.after`, which `src/lib/time.jde` starts through a hook.
-
-## Who uses it
-
-*Used by:* `../func/`, which lowers each MIR operation on a task to a call here, `../memory/rc.rs`, which releases a future through its free function, and `../sys/` for `time.after`.
-
-*Depends on:* `../libcache/shared.rs` for the queue, the lock and the limit, which are state the program defines once, and `../memory/` for layouts and reference counting.
-
-## Gotchas
-
-*The queue's state goes through `Cx::state`.* A cached library object that starts a task must use the program's queue, not a copy of its own.
-
-## Building and testing
+## Build and test
 
 ```sh
 cargo test codegen::
 ./target/debug/jade run examples/async/<name>/<name>.jde
 ```
+
+## Who uses it
+
+- `../func/mod.rs`: lowers each MIR operation on a task or a channel to a call here, and reads a job's state for `cancel`.
+- `../mod.rs`: the C `main` calls `task_init_fn`.
+- `../memory/rc.rs`: releases a future through its free function at `tasks::FREE`.
+- `../sys/mod.rs`: the `After` hook, behind `time.after` in `src/lib/time.jde`.

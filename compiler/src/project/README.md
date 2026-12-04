@@ -1,60 +1,33 @@
-# `src/project/`: `jade.toml` and import resolution
+# `compiler/src/project/`
 
-## What this subtree is
+## Purpose
 
-This holds everything about a Jade *project*, as opposed to a single file: finding the project root, parsing `jade.toml`, and turning a `use` path into a file on disk.
+project holds everything about a Jade project, as opposed to a single file: finding the project root, parsing `jade.toml`, and turning a `use` path into a file, a std package or a Rust package. The resolution rules live here once so the build, through `mir/imports.rs`, and the import walk `jade check` runs give the same answer; a `[lib.<name>]` section registers a directory of `.jde` modules under a name anchored at the root, so `use utils.math` works from anywhere in the tree. The package manager reuses that mechanism, returning each dependency as a `LibraryEntry` merged into the `[lib]` map, and a Rust package's entry carries its name in `rust`, which `resolve_library_import` answers with `ImportKind::Rust`.
 
-## Why it exists
+## Dependencies
 
-Import resolution has to give the same answer every time a `use` is read. The compiler resolves imports at compile time, and `jade check` walks them without building anything. So the resolution *rules* live here, in one place, and both `mir/imports.rs` and the import walk call into them. Until v1.4.8 the VM also resolved imports, at run time, through `vm/chunk.rs`. When it and the compiler disagreed, a program ran one way and compiled another, and the failure stayed silent until someone tried both.
+- `serde`, `toml`: parse `jade.toml`.
+- [`frontend/`](../frontend/README.md): the walk lexes and parses each module to find its own imports.
+- [`builtins/`](../builtins/README.md): `is_std_package`, which names the packages compiled into `jade`.
 
-The `[lib]` mechanism is why this module is more than a TOML parser. A `[lib.<name>]` section registers a directory and its modules under a name, anchored at the project root. So `use utils.math` works from anywhere in the tree, rather than only from a sibling directory.
+## Files
 
-The `files` list carries the `.jde` extension, which separates modules from the other files in the directory. A `[lib]` holds Jade modules alone. Until 2.0.5 it could list a `.dylib` or `.so` loaded with `dlopen`; one listed now is refused with a message naming Rust packages, the replacement.
+- `mod.rs`: the manifest types, `ProjectManifest`, `ProjectSection`, `PackageSection`, `ModelSection`, `LibraryEntry`, `DependencyEntry` and `Abi`, whose deserializer refuses the removed `"c"` and `"jade"` kinds; `PackageSection::validate` and `DependencyEntry::validate`, which refuses a missing `abi`; `find_project_root` and `find_project_root_from`, which walk up to a `jade.toml` with a `[project]` or `[package]` section; `load_project`; `find_model_name_from` and `find_model_section_from`, the nearest `[model]` name and `evict`; `resolve_library_import`, `resolve_relative_import` and `ambiguous_bare_import`; and `find_test_files` for `jade test`.
+- `imports.rs`: `resolve_import`, the one answer to what a `use` names, as an `ImportTarget`; `walk_imports`, which resolves every import reachable from a file and returns the first one it cannot, with its span; `reachable_jade_modules`, the same walk keeping the modules it visits; and `program_import_paths`.
+- `tests.rs`: resolution tests and import-walk tests for missing modules, breakage several levels down, cycles and per-module directories.
 
-The package manager reuses that mechanism rather than adding a second one beside it. Resolved dependencies come back from `pkg/` as synthetic `LibraryEntry` values, which are merged into the `[lib]` map. A Rust package's entry carries its dependency's name in `rust`, which no manifest can write, and `resolve_library_import` answers it with `ImportKind::Rust`, so the build knows to read its functions out of the compiled crate (`rustpkg/`).
-
-A `[dependencies]` entry says what kind of package it is with `abi`, `"source"` or `"rust"`, and must say it. `Abi`'s deserializer refuses `"c"` and `"jade"`, the two prebuilt kinds 2.0.5 removed, on the manifest's own line, naming the replacement. A Rust entry comes from a `path`, a `git` repository or a crates.io `version`, and may give the Rust package's own name as `package`, since a Jade name is an identifier and a Rust package's name may hold a `-`.
-
-A `[lib]` entry may also name an `entry` module, which a bare `use <name>` resolves to, and `exports`, the entry module's names other projects may use. A source package's `[lib]` entry, which `pkg/` builds from its lock entry, carries both. A file inside a source package resolves its imports against the package's own `jade.toml` first, so the package's `[lib]` entries work wherever it is installed.
-
-`[model]` names the model a program that dereferences a prompt runs, by its name in the dovata process: `[model] name = "qwen3-0.6b"`. Without it, a program runs the one model dovata holds.
-
-`[package]` covers the other direction: a project that *is* a package, rather than one that uses packages. It names the entry module, the file list, and the exported functions, so `jade build --lib` reads a package's shape from the manifest rather than from flags. `[dependencies]` and `[package]` can both appear, because a package can depend on another package.
-
-## What each file does
-
-- *`mod.rs`* holds the manifest types, which are `ProjectManifest`, `ProjectSection`, `PackageSection`, `LibraryEntry`, `DependencyEntry`, `Abi`, and `CSymbol`. It also holds the resolution API:
-  - `PackageSection::validate` checks a `[package]` before a build reads it. The name has to be a valid identifier, because it becomes both a filename and the name `use` binds. An empty `sources` or `exports` is rejected, rather than silently meaning the opposite of the default.
-  - `find_project_root` and `find_project_root_from` walk up the directory tree looking for a `jade.toml` with a `[project]` or a `[package]` section. A package counts so that its author can install its dependencies and build it in place, and so that its files resolve imports against it.
-  - `load_project` parses the manifest.
-  - `resolve_library_import` resolves a `use <lib>.<module>` path against the `[lib]` map.
-  - `resolve_relative_import` resolves a sibling-file import.
-  - `ambiguous_bare_import` detects a bare name that could mean two things, so the error can name the ambiguity rather than silently picking one.
-  - `find_test_files` finds every `test_*.jde` and `*_test.jde` for `jade test`.
-- *`imports.rs`* gives one answer to "what does this `use` name?", plus the graph walk `check` runs:
-  - `resolve_import` is the single resolver, built on the three primitives above. It returns an `ImportTarget`, which is either a built-in `std::*` package, a Rust package, or a Jade source file. A std package written in Jade, such as `std::path`, counts as built in: it is embedded in the compiler (`src/lib/`), not a file on disk. `walk_imports` and `reachable_jade_modules` both go through it. The import pass's `resolve_use` in `mir/imports.rs` is built on the same three primitives rather than on this function. Until v1.4.8 the VM reached it through a thin adapter in `vm/chunk.rs`.
-  - `walk_imports` resolves every import reachable from a file, following Jade modules through as many levels as they go, and returns the first one it cannot resolve along with its span. It loads nothing. A Rust package is left to the build that types the program, which reports one that does not compile.
-  - `reachable_jade_modules` is the same walk, except it keeps the set of modules it visits rather than discarding it. `jade build --lib` checks a `[package]`'s declared `sources` against that set. Asking the frontend rather than the LLVM backend keeps the check off the compile path, which is right: what a package contains is a property of the import graph, not of code generation.
-  - `program_import_paths` returns the `use` and `from … use` paths of a parsed program.
-- *`tests.rs`* holds the resolution tests, plus the import-walk tests covering missing modules, breakage several levels down, cycles, and per-module directory resolution.
-
-## Who uses it
-
-*Depends on:* `serde` and `toml`, plus `frontend/` and `builtins/` for the import walk. The walk needs the lexer and parser to find a module's own imports, and the built-in package list to know which names are compiled in. `mod.rs` on its own stays at the bottom of the stack.
-
-*Used by:* `mir/imports.rs` for import resolution at compile time, `cli/check.rs` for the import walk, and `pkg/`, which contributes `LibraryEntry` values. Most of `cli/` uses it too, because `run`, `test`, `build`, `env`, and `pkg` all start by finding the project root.
-
-## Gotchas
-
-Any change to resolution behavior must be checked against `examples/imports/`. `./compiler/src/scripts/golden.sh` builds those fixtures and compares their output with what was recorded, and `jade check` over the same fixtures covers the import walk.
-
-`DependencyEntry::validate` is what refuses a missing `abi`, not deserialization. A manifest with an incomplete entry still loads, so `jade pkg list` and `jade pkg remove` keep working on it, and every command that would use the entry refuses it by name.
-
-A `[scripts]` entry is a shell string that `jade run <name>` executes. It is not Jade code.
-
-## Building and testing
+## Build and test
 
 ```sh
 cargo test project::
+./compiler/src/scripts/golden.sh   # builds examples/imports/ among the rest
 ```
+
+## Who uses it
+
+- `mir/imports.rs`: resolves each `use` at compile time.
+- `cli/check.rs`: `walk_imports`.
+- `cli/build.rs`: the project root and entry file, and `reachable_jade_modules` to hold a `[package]`'s `sources` to what its entry imports.
+- `cli/run.rs`, `cli/test.rs`, `cli/env.rs` and `cli/pkg.rs`: find the project root and read its manifest, scripts and test files.
+- `build/mod.rs`: the `[model]` name and `evict` setting.
+- [`pkg/`](../pkg/README.md) and [`rustpkg/`](../rustpkg/README.md): the manifest and dependency types.

@@ -1,23 +1,30 @@
-# `src/scripts/ffi-gate/`: the FFI gate's package and programs
+# `compiler/src/scripts/ffi-gate/`
 
-## What this subtree is
+## Purpose
 
-The Rust package and the two Jade programs `../ffi-gate.sh` builds. The script writes a project in a scratch directory whose `jade.toml` names this directory as a Rust dependency, so nothing here is built by `cargo build` or by the examples check.
+ffi-gate is the Rust package and the two Jade programs `../ffi-gate.sh` builds to run code nobody here wrote through the whole Rust package path: cargo fetching a crate graph from crates.io, `#[jade::export]` bridging it, and LLD linking a staticlib that imports a system library. The script writes a project in a scratch directory whose `jade.toml` names this folder as a Rust dependency, so neither `cargo build` nor the examples check builds anything here.
 
-## Why it was built
+## Dependencies
 
-The gate exists to run code nobody here wrote through the whole Rust package path: cargo fetching a crate graph from crates.io, `#[jade::export]` bridging it, and LLD linking a staticlib that imports a system library. `regex` is the large, ordinary crate, and `libz-sys` with its default features links the machine's own zlib rather than carrying one, which is the case the examples, whose zlib is built in, do not reach. `../README.md` says what each check catches.
+- [`jade-rs`](../../../../jade-rs/README.md), by path: `#[jade::export]`.
+- `regex`, from crates.io: a large, ordinary crate.
+- `libz-sys`: with its default features it links the machine's own zlib, which on Linux means the zlib development package, found with pkg-config.
+- cargo, and the network for the first fetch.
 
-## What each file does
+## Files
 
-- *`Cargo.toml`* names the package `gate` and its dependencies: `jade-rs` by path, `regex`, and `libz-sys`.
-- *`src/lib.rs`* exports the functions: `find_all`, `is_match` and `replace_all` over `regex`, `deflate`, `inflate` and `zlib_version` over the system zlib, and `echo` and `words`, which the long run calls to show that what Rust returns is freed.
-- *`gate.jde`* calls each function once, including a pattern `regex` refuses and data zlib refuses, each caught as a raise.
-- *`gate.expected`* is what `gate.jde` prints, which the gate compares.
-- *`loop.jde`* calls `echo` and `words` `JADE_FFI_LOOP_ITERS` times, 100,000 by default, comparing every answer, and prints the count and how many were wrong.
+- `Cargo.toml`: the package `gate` and its dependencies.
+- `src/lib.rs`: the exports, `find_all`, `is_match` and `replace_all` over `regex`, `deflate`, `inflate` and `zlib_version` over the system zlib, and `echo` and `words`, which the long run calls to show that what Rust returns is freed.
+- `gate.jde`: calls each function once, including a pattern `regex` refuses and data zlib refuses, each caught as a raise.
+- `gate.expected`: what `gate.jde` prints, which the gate compares.
+- `loop.jde`: calls `echo` and `words` `JADE_FFI_LOOP_ITERS` times, 100,000 by default, compares every answer, and prints the count and how many were wrong.
+
+## Build and test
+
+```sh
+./compiler/src/scripts/ffi-gate.sh                    # or pass a path to a jade binary
+```
 
 ## Who uses it
 
-*Used by:* `../ffi-gate.sh`, which CI runs on every pull request.
-
-*Depends on:* [`jade-rs`](../../../../jade-rs/README.md), cargo, the network for the first fetch, and on Linux the zlib development package, which `libz-sys` finds with pkg-config.
+- `../ffi-gate.sh`: builds the package and both programs, which the build job in `.github/workflows/ci.yml` runs.
