@@ -94,7 +94,6 @@ cd vscode/test && npm ci && npm test
 - *Run the quick fuzzer.* `cargo test` runs `compiler/src/cli/check_fuzz.rs`, which mutates every example in a few seconds.
 - *Run the real fuzzer.* Run cargo-fuzz on the `check` target, as `compiler/fuzz/README.md` describes. It needs a nightly toolchain.
 - *Fix what it finds.* Make each crash small, fix the compiler so the input gets an ordinary error, and add the small input to `compiler/fuzz/regressions/`. Wrapping a stage in `catch_unwind` is not a fix.
-- *Cover new ground.* The fuzzers reach only what `jade check` runs: the lexer through MIR lowering. When a feature lives past that, in codegen, linking or dovata, add a fuzz target for it in `compiler/fuzz/fuzz_targets/`.
 
 ## Repository map
 
