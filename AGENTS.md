@@ -49,7 +49,6 @@ The repository has four main parts:
     - *Write many tests. Tests are essential to a good implementation.* If you are not sure what to test, ask the repository administrators and owners what test coverage the feature requires.
   - *Don't:*
     - Do not write more helper functions than you need. They are hard to review and are often unnecessary, so make sure each function does real work in the implementation.
-    - Do not write kernel code unless you must. Keep any kernel code that enters the OS inside `oskernel/`.
     - Do not write complex Boolean expressions on a single line. Conditions should be easy to read, so prefer `if`, `else` and `case` statements to inline Boolean logic.
     - Do not use many closures in Rust. They are hard to review and can behave in unexpected ways.
 
