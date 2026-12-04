@@ -43,7 +43,7 @@ The repository has four main parts:
 - *Documentation.* When you add a feature or change one, update the README documentation to match the changes you made to the code. Do not add new sections to a README. Each README follows `README_TEMPLATE.md` at the repository root, which is structured so that code reviewers can follow it, and a new folder's README starts as a copy of that template.
 - *Implementation do's and don'ts.*
   - *Do:*
-    - Keep classes and objects as simple as possible.
+    - Keep structures and struct implementations as simple as possible.
     - Give everything that has a name a clear name, including functions, classes, files and variables. Use the same names in your commit messages, so that the history reads clearly.
     - *Write many tests. Tests are essential to a good implementation.* If you are not sure what to test, ask the repository administrators and owners what test coverage the feature requires.
   - *Don't:*
