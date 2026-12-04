@@ -1,29 +1,29 @@
-# `tools/chat/`: a chat REPL over the model dovata holds
+# `tools/chat/`
 
-## What this is
+## Purpose
 
-`chat.jde` is a small chat program for trying a model and its KV cache by hand. It keeps the conversation, renders it with the ChatML template Qwen and SmolLM2 use, streams each reply as the model writes it, and shows what happens when the conversation outgrows the cache. It is a tool, not a fixture: CI does not check it, and it is not part of a release.
+chat is a REPL written in Jade for trying the model dovata holds, and its KV cache, by hand: it keeps the conversation, renders it as ChatML, the template Qwen and SmolLM2 use, streams each reply, and on a full cache compacts the conversation, slides the window through a `dovata::kv` handler, or stops, as `/mode` picks. It is a tool, not a fixture: CI does not build or check it, and no release ships it.
+
+## Dependencies
+
+- `jade`: builds the program, against the model dovata holds at build time.
+- A running dovata with a model added, and its tokenizer: answers each turn.
+- `dovata::kv`: the handler for a full cache, `kv.slide`, `kv.RESUME` and `kv.STOP`.
+- `std::time`: the reply time `/stats` shows.
+
+## Files
+
+- `chat.jde`: the REPL, with the commands `/mode compact|slide|stop`, `/think on|off`, `/max N`, `/system TEXT`, `/stats`, `/history`, `/clear`, `/help` and `/quit`.
+
+## Build and test
 
 ```sh
 dovata start
 dovata add ~/.cache/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/*/Qwen3-0.6B-Q4_K_M.gguf \
     --tokenizer ~/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/*/tokenizer.json
-jade build tools/chat/chat.jde -o chat && ./chat
+jade build tools/chat/chat.jde -o chat && ./chat   # build again after adding the model again
 ```
 
-Add the model with a small `--ctx`, such as `--ctx 256`, to watch the cache fill within a few turns. A program is built against the model dovata holds, so build it again after adding the model again.
+## Who uses it
 
-## Commands
-
-| Command | Does |
-|---|---|
-| `/mode compact` | A full cache drops the oldest exchange and asks again (the default) |
-| `/mode slide` | A full cache slides the window inside the reply, through a `dovata::kv` handler |
-| `/mode stop` | A full cache only reports `ContextFull` |
-| `/think on\|off` | Let Qwen3 think before answering; off appends `/no_think` |
-| `/max N` | The most tokens a reply runs to |
-| `/system TEXT` | Set the system prompt |
-| `/stats` | The KV cache's tokens held and capacity, the turns, slides and compactions, and the last reply's time |
-| `/history`, `/clear`, `/help`, `/quit` | |
-
-Each turn is a new dereference, which reads the whole conversation again, since a `?` is stateless. `/stats` shows how full the cache is after it.
+- People working on inference or dovata's KV cache: add the model with a small `--ctx`, such as `--ctx 256`, to watch the cache fill within a few turns.

@@ -1,38 +1,28 @@
-# `docs/`: the jadelang.org site
+# `docs/`
 
-## What this subtree is
+## Purpose
 
-This is the Docusaurus site published at [jadelang.org](https://jadelang.org). It is the *user-facing* documentation: install instructions, the language reference, the standard library, and the changelog. The repository root `README.md` serves the opposite audience, meaning people working on the compiler.
+docs is the Docusaurus site published at jadelang.org, the documentation for people who use Jade: install steps, the language reference, the standard library, dovata and the changelog. It also serves the compiler's installer, `static/install.sh`, which `curl -fsSL https://jadelang.org/install.sh | sh` fetches and which is the only copy of it. Nothing in the Rust tree reads the site, but its pages describe the language, so a change to the language or the toolchain updates the matching page in the same pull request.
 
-The site also serves two things that are not documentation. `static/install.sh` is what `curl -fsSL https://jadelang.org/install.sh | sh` fetches. And the deploy workflow puts the prebuilt provider `.so` packages into the site root, so that `jade pkg add --url 'https://www.jadelang.org/<name>-{platform}.so'` resolves.
+## Dependencies
 
-`static/install.sh` is the *only* copy of the installer. An identical one sat at the repository root until v1.1.32, kept in step by hand and served by nothing. An edit reaching one and not the other would have changed what the docs promised without changing what users got. Edit it here.
+- Node 18 or newer and `npm`: the build, with the packages pinned in `package-lock.json`.
+- Docusaurus 3 (`@docusaurus/core`, `@docusaurus/preset-classic`) and React 18: the site generator and its theme.
+- `dovata/install.sh`: copied into the built site as `/dovata/install.sh` by the deploy workflow.
 
-## What each part does
+## Files
 
-- *`docs/`* holds the content, one Markdown file per topic: `index`, `quickstart`, `cli`, `variables`, `types`, `expressions`, `operators`, `control-flow`, `functions`, `structs`, `exceptions`, `async`, `imports`, `llm`, `packages`, `stdlib`, and `changelog`.
-- *`docusaurus.config.js`* holds the site configuration.
-- *`sidebars.js`* sets the navigation order.
-- *`src/css/`* holds the theme overrides.
-- *`static/`* is served unchanged. It holds `CNAME` for the custom domain, `install.sh` for the install one-liner and the only copy of it, and `extras/`.
-- *`plugins/llms-txt.js`* generates an `llms.txt` so models can read the docs.
-- *`build/`, `.docusaurus/`, and `node_modules/`* are generated. Never edit them.
+- `docs/`: the pages, one Markdown file per topic: `index`, `quickstart`, `cli`, `variables`, `types`, `expressions`, `operators`, `control-flow`, `functions`, `structs`, `exceptions`, `async`, `imports`, `llm`, `dovata`, `packages`, `stdlib` and `changelog`. Shipped work in the changelog goes under a `## vX.Y.Z` heading.
+- `docusaurus.config.js`: the site's configuration, navbar and footer.
+- `sidebars.js`: the order of the pages in the navigation.
+- `plugins/llms-txt.js`: writes `/llms.txt` on `npm run build`, every page as raw Markdown in sidebar order.
+- `src/css/custom.css`: the theme overrides.
+- `static/`: served unchanged: `CNAME` for the custom domain, `install.sh`, and `extras/logo.png`.
+- `babel.config.js`: the Babel preset Docusaurus builds with.
+- `package.json`, `package-lock.json`: the npm scripts and the pinned packages.
+- `.gitignore`: keeps out `node_modules/` and the generated `build/` and `.docusaurus/`.
 
-## Who uses it
-
-*Deployed by:* `.github/workflows/deploy-docs.yml`, which runs on pushes to `main` that touch `docs/**`. It builds the site with `npm run build` and publishes the *compiled* output.
-
-*Depends on:* nothing in the Rust tree at build time. The content still tracks it, so a language change usually needs a docs change in the same pull request.
-
-## Gotchas
-
-*Only `deploy-docs.yml` may publish to GitHub Pages.* A second deploy job used to live in `ci.yml`, and it uploaded the raw, unbuilt `docs/` tree. On a code-only release, `deploy-docs.yml` is skipped by its path filter, so that job would overwrite Pages with source files and 404 the whole site. It was removed. Do not add a Pages deploy back into `ci.yml`.
-
-The workflow only fires on `docs/**` changes. A docs edit bundled into a commit that touches no path under `docs/` will not deploy until something under `docs/` changes, or until someone triggers the workflow by hand.
-
-Keep the changelog in step with the release process. Shipped work goes under a `## vX.Y.Z` heading, never under "Unreleased".
-
-## Building and running locally
+## Build and test
 
 ```sh
 cd docs
@@ -42,4 +32,7 @@ npm run build    # what CI publishes
 npm run serve    # preview the built site
 ```
 
-Node 18 or newer.
+## Who uses it
+
+- `.github/workflows/deploy-docs.yml`: builds the site with `npm run build` and publishes `build/` to GitHub Pages when `docs/` or `dovata/install.sh` changes on `main`; it is the only workflow that publishes to Pages.
+- Users installing `jade`: run `static/install.sh` from jadelang.org, which downloads the latest release from GitHub.

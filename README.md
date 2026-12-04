@@ -62,7 +62,7 @@ cargo build              # the compiler, at target/debug/jade
 cargo build -p dovata    # dovata, at target/debug/dovata
 ```
 
-The compiler needs Rust 1.85 or later and LLVM 18; [`compiler/README.md`](compiler/README.md#build-from-source) says how to install them. dovata needs no LLVM.
+The compiler needs Rust 1.85 or later and LLVM 18; [`compiler/README.md`](compiler/README.md#build-and-test) says how to install them. dovata needs no LLVM.
 
 ---
 
@@ -73,18 +73,26 @@ Open an issue before starting anything substantial. Bug fixes and small improvem
 Run these before you open it:
 
 ```sh
-# The compiler
+# The compiler and jade-rs
 cargo build
 cargo test
+cargo test -p jade-rs -p jade-rs-macros
 cargo clippy --all-targets
-cargo fmt -p jade --check
+cargo clippy -p jade-rs -p jade-rs-macros --all-targets
+cargo fmt -p jade -p jade-rs -p jade-rs-macros --check
+./compiler/src/scripts/errors.sh
+./compiler/src/scripts/golden.sh
+./compiler/src/scripts/ffi-gate.sh
 
 # dovata, if you changed it
 cargo test -p dovata -p dovata-chat-template -p refback
 cargo clippy -p dovata -p dovata-chat-template -p refback --all-targets
+
+# The VS Code extension, if you changed it
+cd vscode/test && npm ci && npm test
 ```
 
-CI is defined in `.github/workflows/`, one workflow per program, and runs on every pull request against `main` that touches that program. The compiler's, `ci.yml`, runs its four commands above, then `jade check` and `jade fmt --check` over every fixture in `examples/`, then its gates: `compiler/src/scripts/errors.sh`, which holds each rejected-program fixture to its recorded diagnostic; `compiler/src/scripts/golden.sh`, which builds every example and compares its output with the recorded `.expected` file, running prompt examples on a scripted test model so no dovata or GPU is needed; and `compiler/src/scripts/ffi-gate.sh`, which builds and runs a real Rust package wrapping a crates.io crate and the system zlib. Parallel jobs run the tests and gates on macOS, every golden example under AddressSanitizer, a minute of fuzzing `jade check`, and on a pull request a speed comparison against the merge base; `compiler/tests/` runs the `jade` command line end to end and fuzzes its arguments.
+CI is defined in `.github/workflows/`, one workflow per program, and runs on every pull request against `main` that touches that program. The compiler's, `ci.yml`, runs the cargo commands above, then `jade check` and `jade fmt --check` over every fixture in `examples/`, then its gates: `compiler/src/scripts/errors.sh`, which holds each rejected-program fixture to its recorded diagnostic; `compiler/src/scripts/golden.sh`, which builds every example and compares its output with the recorded `.expected` file, running prompt examples on a scripted test model so no dovata or GPU is needed; and `compiler/src/scripts/ffi-gate.sh`, which builds and runs a real Rust package wrapping a crates.io crate and the system zlib. Parallel jobs run the tests and gates on macOS, every golden example under AddressSanitizer, a minute of fuzzing `jade check`, and on a pull request a speed comparison against the merge base; `compiler/tests/` runs the `jade` command line end to end and fuzzes its arguments.
 
 Clippy runs without `-D warnings`, so existing warnings do not fail the build. Do not add new ones.
 
