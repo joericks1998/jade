@@ -1859,7 +1859,7 @@ impl<'ctx> K<'_, 'ctx> {
     ///
     /// Outputs: `out[c][r]`, column `c`'s dot product with row `r` over the
     /// 32 values.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn dot32_rows_cols(
         &self,
         ws: &[PointerValue<'ctx>],

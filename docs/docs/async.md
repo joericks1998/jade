@@ -69,6 +69,8 @@ async fn summarize(text) {
 }
 ```
 
+Prompts on the same model that run at once share its steps: each step generates a token of every reply in flight, reading the model's weights once for all of them, so a fan-out of eight prompts finishes in a fraction of eight times one. See [dovata](dovata).
+
 ### Awaiting at the top level
 
 `await` can also appear at the top level, to collect results from async calls you started earlier.

@@ -1,6 +1,6 @@
 # dovata: batching concurrent replies
 
-Status: agreed 2026-12-04 with Joe, building for jade 2.0.26.
+Status: agreed 2026-12-04 with Joe, built for jade 2.0.26.
 
 ## The problem
 
@@ -108,3 +108,30 @@ Each lands as its own commit, tested before the next.
    the RTX 3090 against unbatched replies.
 5. Measure. `k_mul_mv` with columns if the tensor cores are slow for small batches.
 6. Docs.
+
+## As built
+
+- The queue, the gather and the leader are `compiler/src/codegen/infer/batch.rs`. The
+  leader waits for every sequence that was in the last batch, up to a quarter of the
+  last batch step, 50 µs to 5 ms. A thread that just finished a step took the model's
+  lock back before any waiter woke, so no prompt ever joined; the lock now counts its
+  waiters, and a leader with any lets them in for 50 µs first.
+- Small batches measured slow on the tensor cores, about 29 µs a matmul for Qwen3 0.6B
+  at two tokens, so up to 16 tokens run on `k_mul_mv_cols`, which decodes each 32
+  weights once for 2, 4 or 8 columns and stages the columns in shared memory. More
+  tokens run on the tensor cores.
+- Measured on the RTX 3090, 128 tokens generated per reply, wall time with start-up:
+
+  | replies | Qwen3 0.6B | Qwen3 14B |
+  |---|---|---|
+  | 1 | 0.59 s, 220 tok/s | 2.31 s, 55 tok/s |
+  | 2 | 0.65 s | 2.99 s |
+  | 4 | 0.81 s | 4.20 s |
+  | 8 | 1.15 s, 890 tok/s | 6.83 s, 150 tok/s |
+  | 16 | 1.71 s | 12.7 s |
+  | 32 | 3.10 s, 1,320 tok/s | 17.5 s, 230 tok/s |
+
+  Every batched reply matched the same prompt run alone. On 14B at 8 replies
+  `k_mul_mv_cols` is three quarters of a 54 ms step against the weights' 12 ms; llama.cpp
+  runs its step in 13.8. That kernel is the next to tune: occupancy at 128 registers,
+  and the 14B's repacked q4_K and q6_K rows.

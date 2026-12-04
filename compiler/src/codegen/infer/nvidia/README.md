@@ -36,6 +36,8 @@ tests.rs    each kernel run on this machine's GPU and checked against the CPU
 
 *A step of one token replays a CUDA graph.* Every token of a reply after the first launches the same kernels with the same parameters: the position reaches the GPU only through the inputs, and attention reads the cache cells in use from VRAM rather than from a parameter. So the first such step is captured as a graph, the copies and some 510 launches for Qwen3 0.6B, and every later one is one `cuGraphLaunch`.
 
+*A batch step runs a token of each of several replies.* The page table begins with two words a token, where its sequence's table starts and the cells that sequence holds, so `k_attn_part` and `k_attn_merge`, launched over every token, each read their own sequence; a prompt step writes the same header with every token pointing at one table. The logits come back a row a member, and a graph is captured for each size of batch. Up to 16 tokens multiply on `k_mul_mv_cols`, `k_mul_mv`'s rows for 2, 4 or 8 columns: each 32 weights are decoded once for every column, and a block stages each 1024 values of its columns in shared memory, which every warp reads. Read from global memory by each warp instead, the columns cost several times the weights' traffic. The kernel is held to two blocks a multiprocessor; three spill registers and run slower. On Qwen3 14B at 8 replies these matmuls are still three quarters of the step, about 50 ms against the 12 ms the weights' bandwidth allows, so a batch runs about three times one reply's tokens where llama.cpp runs seven: the next thing to tune.
+
 ## How the kernels are tuned
 
 What made a token fast, in the order it mattered, measured on an RTX 3090 with Qwen3 0.6B at Q4_K_M:
