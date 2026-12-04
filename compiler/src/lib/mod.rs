@@ -12,8 +12,6 @@
 //! What Jade cannot do on its own, such as reading a clock or calling an LLVM
 //! intrinsic, a library module asks of `__sys`, the hook package: see
 //! `SysFn` in `mir/mod.rs`. Only library modules can name it.
-//!
-//! `README.md` beside this file says how to add a package.
 
 use std::sync::OnceLock;
 

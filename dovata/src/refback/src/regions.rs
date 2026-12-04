@@ -90,8 +90,7 @@ impl Memory {
             Target::Apple { .. } => true,
             Target::Cuda { .. } => {
                 return Err(StartError::Unsupported(
-                    "the plan is for CUDA, which refback does not cover yet: this Mac has no NVIDIA GPU. \
-                     src/refback/README.md says where CUDA goes"
+                    "the plan is for CUDA, which refback does not cover yet: this Mac has no NVIDIA GPU."
                         .into(),
                 ))
             }

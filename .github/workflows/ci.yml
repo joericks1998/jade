@@ -243,7 +243,7 @@ jobs:
   # Compares this pull request's compiler with its merge base's on one runner:
   # how fast the programs they build run, and how long `jade build` takes. A
   # stored baseline would mean nothing on a shared runner, so both compilers are
-  # measured side by side in one job; see bench/README.md. Only the base
+  # measured side by side in one job. Only the base
   # compiler's binary is cached, keyed by its commit and the LLVM it links, to
   # save building it again.
   perf:

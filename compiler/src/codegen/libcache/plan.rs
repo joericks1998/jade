@@ -38,8 +38,7 @@
 //! inlined 45 of the 46 instances this rule copies in every example that
 //! called them, and kept out of line most of the instances that call a string
 //! or file hook, whose bodies are calls themselves. With nothing copied, a
-//! loop of `math` calls ran six times slower; see `codegen/README.md` for the
-//! measurement.
+//! loop of `math` calls ran six times slower.
 
 use sha2::{Digest, Sha256};
 
