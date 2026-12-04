@@ -203,7 +203,7 @@ print(raw)                                          // 17 × 3 = 51.<|im_end|>
 
 ### Several models in one program
 
-Every model a program names with `promptkit.model` runs in it, each with a runtime of its own (its KV cache, tokenizer, turn format and lock) in one GPU context. dovata must hold each one, and each plan must have a turn format. An undecorated prompt goes to the program's own model, the one dovata holds or the one `[model] name` in `jade.toml` picks; a program whose prompts all name a model needs no `jade.toml` model.
+Every model a program names with `promptkit.model` runs in it, each with a runtime of its own (its KV cache, tokenizer, turn format and lock) in one GPU context. dovata must hold each one, and each plan must have a turn format. An undecorated prompt goes to the program's own model, the one `[model] name` in `jade.toml` picks, or else the one dovata added first; a program whose prompts all name a model needs no `jade.toml` model.
 
 ```jade
 use dovata::promptkit

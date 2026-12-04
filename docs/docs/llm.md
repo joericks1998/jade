@@ -249,7 +249,7 @@ When dovata adds a model it works out the text the model's template wraps each t
 - A model name that is not a literal is refused: `promptkit.model takes the model's name as a literal, as dovata knows it: promptkit.model("qwen3-14b")`.
 
 :::note
-A program runs every model it names with `promptkit.model`, each with its own KV cache, and sends an undecorated prompt to its own model, the one dovata holds or the one `[model] name` in `jade.toml` picks. See [several models in one program](dovata.md#several-models-in-one-program).
+A program runs every model it names with `promptkit.model`, each with its own KV cache, and sends an undecorated prompt to its own model, the one `[model] name` in `jade.toml` picks, or else the one dovata added first. See [several models in one program](dovata.md#several-models-in-one-program).
 :::
 
 ### What `?` adds, and thinking

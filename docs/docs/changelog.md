@@ -4,6 +4,10 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.27
+
+- *A program runs the model dovata added first* when dovata holds several and `jade.toml` names none, rather than refusing to build. A note on stderr says which it chose; `[model] name` still picks another.
+
 ## v2.0.26
 
 *Replies running at once share a model's steps,* with dovata 3.5.0. 2.0.25 was not released on its own, so its changes, below, ship in this release too.
