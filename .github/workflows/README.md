@@ -17,7 +17,7 @@ The workflows test and release the three parts of the repo that ship: `jade`, th
 ## Files
 
 - `ci.yml`: the compiler's CI, for every change but `vscode/` and the parts of dovata the compiler does not link. It builds, tests and lints the compiler and `jade-rs`, checks every example, and runs `errors.sh`, `golden.sh` and `ffi-gate.sh`; beside that it runs the tests and gates on macOS, `memcheck.sh` under AddressSanitizer, a minute of fuzzing, and on a pull request `bench/compare.py` against the merge base. On `main`, `tag-release` tags `v<version>` and dispatches `release`.
-- `release.yml`: builds `jade` for Linux x86_64 and Apple Silicon and publishes it as the latest release, on a `v*` tag, the `release` dispatch or a manual run.
+- `release.yml`: builds `jade` and the linker in `compiler/ld/` for Linux x86_64 and Apple Silicon, links a program with them, and publishes them as the latest release, on a `v*` tag, the `release` dispatch or a manual run.
 - `dovata-ci.yml`: for changes to `dovata/`, the root `Cargo.toml` or `Cargo.lock`, builds and tests dovata, dovata-chat-template and refback with `--locked` on Ubuntu and macOS, with every feature off, refback on Metal, and clippy. On `main`, `tag-release` tags `dovata-v<version>` and dispatches `release-dovata`.
 - `dovata-release.yml`: builds `dovata` and `gguf-inspect` for Linux x86_64 and Apple Silicon, checks that `dovata --version` matches the tag, and publishes them.
 - `vscode-ci.yml`: for changes to `vscode/`, `examples/` or the `.jde` files in `compiler/src/`, checks that the extension's JSON files parse, runs `vscode/test/` and packages the extension with `vsce`. On `main`, `tag-release` tags `vscode-v<version>` and dispatches `release-vscode`.

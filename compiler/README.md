@@ -2,12 +2,12 @@
 
 ## Purpose
 
-compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code generator, linker, package manager and CLI, written in Rust. Source flows one way through it, from `src/frontend/` to `src/typechecker/`, `src/mir/`, `src/codegen/` and `src/link/`, and `src/build/` runs those steps in order inside one process, with no build daemon and no system linker. A program `jade build` emits links only the C library, through the LLD built into `jade`, so a built `jade` binary needs nothing installed beside it.
+compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code generator, linker, package manager and CLI, written in Rust. Source flows one way through it, from `src/frontend/` to `src/typechecker/`, `src/mir/`, `src/codegen/` and `src/link/`, and `src/build/` runs those steps in order inside one process, with no build daemon and no system linker. A program `jade build` emits links only the C library, through LLD's `ld.lld` or `ld64.lld`, which a release installs in `<prefix>/lib/jade/`, so a released `jade` needs nothing else installed.
 
 ## Dependencies
 
 - LLVM 18, through `inkwell` and `llvm-sys`: `src/codegen/` generates code through it, and `jade build` cannot work without it.
-- LLD 18, from the same LLVM install: `build.rs` compiles `src/link/lld.cpp` against LLD's static libraries with the `cc` crate.
+- LLD 18, the `ld.lld` or `ld64.lld` program from the same LLVM install: `src/link/` runs it to link every program, and `build.rs` records the install's `bin/` so a build from source finds it.
 - Rust 1.85 or later: the crate uses edition 2024.
 - [`dovata/`](../dovata/README.md), with no default features: reads the dovata process's records, which models it holds, where each one's memory is, and its plan.
 - `clap`: parses the command line in `src/main.rs`.
@@ -25,6 +25,7 @@ compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code ge
 - `rustfmt.toml`: the formatting `cargo fmt -p jade` holds the code to.
 - [`src/`](src/README.md): `main.rs`, the `jade` binary's command-line definition, `lib.rs`, the library the binary and the tests use, and one folder per compiler stage or `std` package.
 - [`fuzz/`](fuzz/README.md): the cargo-fuzz target for `jade check` and the crashes it found.
+- [`ld/`](ld/README.md): the linker a release ships beside `jade`, LLD with only its ELF and Mach-O drivers, and the script that builds it.
 - `tests/`: end-to-end tests that run the real `jade` binary in a sandbox: `cli.rs`, `cli_fuzz.rs`, which fuzzes command lines, `common/`, the sandbox, and `cli_help/`, the recorded help text of each subcommand.
 
 ## Build and test
@@ -32,7 +33,7 @@ compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code ge
 ```sh
 # LLVM 18
 brew install llvm@18                                                         # macOS
-sudo apt-get install llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev  # Debian and Ubuntu
+sudo apt-get install llvm-18-dev libpolly-18-dev libzstd-dev lld-18         # Debian and Ubuntu
 sudo apt-get install zlib1g-dev pkg-config                                   # for the FFI gate's package
 export LLVM_SYS_180_PREFIX=/opt/homebrew/opt/llvm@18   # macOS; .cargo/config.toml sets this by default
 export LLVM_SYS_180_PREFIX=/usr/lib/llvm-18            # Debian and Ubuntu

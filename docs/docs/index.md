@@ -39,12 +39,12 @@ curl -fsSL https://jadelang.org/install.sh | sh
 
 The script works out which prebuilt archive you need, downloads it from the [latest release](https://github.com/joericks1998/jade/releases/latest), verifies its checksum, and installs it to `/usr/local/bin/jade`. Two builds ship: macOS on Apple Silicon, and Linux on x86_64. On an Intel Mac, either run the Apple Silicon build under Rosetta 2 or [build from source](#build-from-source).
 
-The archive holds the one binary. Before Jade 2.0 it also carried runtime archives and inference providers in a `lib/jade` directory; a 2.0 program links the C library alone, through the linker built into `jade`, so there is nothing else to install.
+The archive holds `jade` and the linker it runs, LLD, which the script installs in `lib/jade` beside the `bin` directory, so it is never on your `PATH`. A program links the C library alone, so there is nothing else to install.
 
 To install somewhere else, set `JADE_INSTALL_DIR` before running the script:
 
 ```bash
-JADE_INSTALL_DIR=~/.local/bin curl -fsSL https://jadelang.org/install.sh | sh
+curl -fsSL https://jadelang.org/install.sh | JADE_INSTALL_DIR=~/.local/bin sh
 ```
 
 ### Windows
@@ -59,13 +59,13 @@ You need two things installed.
 
 *Rust 1.85 or later.* Install it from [rustup.rs](https://rustup.rs). The crate uses edition 2024, so an older toolchain will not build it.
 
-*LLVM 18.* `jade build` compiles and links in-process rather than shelling out to a separate compiler, so LLVM and its linker, LLD, are build dependencies of the toolchain itself. A released `jade` binary needs nothing installed; only building from source does.
+*LLVM 18.* `jade build` compiles in-process with LLVM and links with LLVM's linker, LLD, so both are build dependencies of the toolchain itself. A built `jade` finds `ld.lld` in the LLVM install it was built with. A released `jade` needs nothing installed; only building from source does.
 
 Install LLVM, then point `LLVM_SYS_181_PREFIX` at it. That variable is how the build finds your installation.
 
 ```bash
 brew install llvm@18                                              # macOS
-sudo apt-get install llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev   # Debian and Ubuntu
+sudo apt-get install llvm-18-dev libpolly-18-dev libzstd-dev lld-18   # Debian and Ubuntu
 
 git clone https://github.com/joericks1998/jade
 cd jade
