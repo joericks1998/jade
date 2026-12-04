@@ -185,7 +185,7 @@ pub(crate) fn parse_size(
 /// Inputs:
 /// - `t`: the target.
 ///
-/// Outputs: the phrase, such as `apple target, 17.8 GiB, buffers up to 13.3 GiB`.
+/// Outputs: the phrase, such as `Apple GPU, 17.8 GiB of unified memory, buffers up to 13.3 GiB`.
 pub(crate) fn target_text(
     t: &dovata::target::Target,
 ) -> String
@@ -193,13 +193,13 @@ pub(crate) fn target_text(
     use dovata::target::Target;
     match t {
         Target::Apple { unified_bytes, max_buffer_bytes, .. } => {
-            format!("apple target, {}, buffers up to {}", size(*unified_bytes), size(*max_buffer_bytes))
+            format!("Apple GPU, {} of unified memory, buffers up to {}", size(*unified_bytes), size(*max_buffer_bytes))
         }
-        Target::Cuda { vram_bytes, ram_bytes: 0 } => format!("cuda target, {} of VRAM on GPU 0", size(*vram_bytes)),
+        Target::Cuda { vram_bytes, ram_bytes: 0 } => format!("NVIDIA GPU 0, {} of VRAM", size(*vram_bytes)),
         Target::Cuda { vram_bytes, ram_bytes } => {
-            format!("cuda target, {} of VRAM on GPU 0, {} of RAM for weights that do not fit", size(*vram_bytes), size(*ram_bytes))
+            format!("NVIDIA GPU 0, {} of VRAM, and {} of RAM for weights that do not fit", size(*vram_bytes), size(*ram_bytes))
         }
-        Target::Cpu { ram_bytes, .. } => format!("cpu target, {}", size(*ram_bytes)),
+        Target::Cpu { ram_bytes, .. } => format!("CPU, {} of RAM", size(*ram_bytes)),
     }
 }
 

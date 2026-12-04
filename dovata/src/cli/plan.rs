@@ -393,7 +393,7 @@ pub(crate) fn tokenizer_file(
         return Ok(t.clone());
     }
     let path = tokenize::find(&got.parts[0], model.meta(), got.origin.as_ref(), &FetchOptions::default()).map_err(|e| Fail::Run(e.to_string()))?;
-    eprintln!("dovata: the tokenizer is {}", path.display());
+    eprintln!("dovata: using the tokenizer at {}", path.display());
     Ok(path)
 }
 
@@ -610,34 +610,31 @@ fn summary(
 {
     let meta = model.meta();
     let ftype = meta.file_type().and_then(Ftype::from_file_type).map(|f| format!(", {f}")).unwrap_or_default();
-    let mut s = format!("{}, {}{ftype}\n", meta.name().unwrap_or("unnamed model"), model.architecture());
+    let mut s = format!("{} ({}{ftype})\n", meta.name().unwrap_or("unnamed model"), model.architecture());
     s += &format!("  machine    {}\n", target_text(&plan.target));
     if let Some(step) = &plan.step {
         let o = &step.options;
-        s += &format!(
-            "  step       {} tokens, {} with logits, a KV cache of {} tokens in {} for K and {} for V\n",
-            o.n_tokens,
-            o.n_outputs,
-            o.n_ctx,
-            o.kv_k.name(),
-            o.kv_v.name()
-        );
-        s += &format!("  graph      {} ops over {} layers, {} tensors\n", step.ops.len(), step.n_layer, plan.entries.len());
+        let kv = if o.kv_k.name() == o.kv_v.name() {
+            o.kv_k.name().to_owned()
+        } else {
+            format!("{} for keys and {} for values", o.kv_k.name(), o.kv_v.name())
+        };
+        s += &format!("  context    {} tokens, its KV cache in {kv}\n", o.n_ctx);
+        s += &format!("  step       reads up to {} prompt tokens at once, and runs up to {} replies together\n", o.n_tokens, o.n_outputs);
     }
     if let Some(t) = &plan.tokenizer {
         s += &format!("  tokenizer  {}\n", tokenizer_text(t));
     }
-    s += "  regions\n";
+    s += "  memory\n";
     for r in &plan.regions {
-        s += &format!("    {:<3} {:<8} {:>10}  {}\n", r.id, super::host::kind(r.kind), size(r.bytes), holds(plan, r));
+        s += &format!("    {:>10}  {}, {}\n", size(r.bytes), super::host::place(r.kind), holds(plan, r));
     }
     let allocated: u64 = plan.totals.allocated.values().sum();
-    s += &format!("  total      {} mapped from the model file, {} allocated\n", size(plan.totals.mapped), size(allocated));
+    s += &format!("  total      {}\n", size(plan.totals.mapped + allocated));
     for note in &plan.notes {
         s += &format!("  note       {note}\n");
     }
-    s += &format!("  table hash {}\n", plan.table_hash);
-    s += "Add --json for every tensor's region and offset.\n";
+    s += "Add --json for every tensor's place in memory.\n";
     s
 }
 
