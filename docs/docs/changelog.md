@@ -6,6 +6,9 @@ sidebar_label: Changelog
 
 ## v2.0.27
 
+- *Building a program that runs a model takes seconds less.* The NVIDIA kernels, the same for every program, are an object the linker adds, kept in the library cache (`~/.jade/lib/<version>/kernels/`) by the SHA-256 of their IR, so a build whose kernels are unchanged links the one an earlier build left; the code that moves and slides the KV cache loops over the model's layers when it runs instead of being written out for each. A two-line prompt program builds in 1.8 s rather than 11.3; the first build after an upgrade still compiles the kernels, about 10 s.
+- *Replies running at once are faster.* On an RTX 3090, eight replies on Qwen3 14B now run about 275 tokens a second together, against 150 in 2.0.26, and one reply runs about 62 rather than 55. A step's matmuls round their inputs to bytes, 32 values to a scale as llama.cpp's `q8_1` does, and multiply them in integers; attention no longer spends a block on every few cells of a short reply.
+- *A reply is the same whether it ran alone or beside others,* bit for bit: a reply's tokens go through the same arithmetic in a step of one token as in a batch. Replies differ slightly from 2.0.26's, since its matmuls multiplied in floats.
 - *A program runs the model dovata added first* when dovata holds several and `jade.toml` names none, rather than refusing to build. A note on stderr says which it chose; `[model] name` still picks another.
 
 ## v2.0.26
