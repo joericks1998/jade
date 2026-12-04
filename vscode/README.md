@@ -22,7 +22,7 @@ What each file does:
 - `assets/Vector.svg` is the file icon for `.jde` files.
 - `docs/jade-syntax-spec.md` lists every construct in Jade 2.0.2 and the scope the grammar gives it, taken from the compiler's lexer and parser.
 - `examples/demo.jde` uses each construct once, to see every rule at a glance. It is real Jade: `jade check vscode/examples/demo.jde` passes.
-- `test/` checks the grammar with vscode-textmate, the engine VS Code uses. `cases.js` holds one case per construct, and `grammar.js` runs them and then tokenizes every `.jde` file in the repo, failing on valid code marked as an error or a keyword left uncolored. It has its own `package.json`, so the extension itself has no dependencies.
+- `test/` checks the grammar with vscode-textmate, the engine VS Code uses. `cases.js` holds one case per construct, and `grammar.js` runs them and then tokenizes every `.jde` file in `examples/`, `compiler/src/` and `vscode/examples/`, failing on valid code marked as an error or a keyword left uncolored. It has its own `package.json`, so the extension itself has no dependencies.
 - `.vscodeignore` lists what the `.vsix` leaves out: the files above that are for working on the extension, not for running it.
 - `.vscode/launch.json` runs the extension in a new VS Code window. Open this directory, `vscode/`, as the workspace folder and press F5.
 
@@ -31,7 +31,7 @@ To try a change, open `vscode/` in VS Code, press F5, and open `examples/demo.jd
 ```sh
 cd vscode/test
 npm ci
-npm test                        # every case, then every .jde file in the repo
+npm test                        # every case, then the .jde files in examples/, compiler/src/ and vscode/examples/
 node grammar.js show file.jde   # each token in a file and its scopes
 ```
 
