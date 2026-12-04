@@ -1,15 +1,27 @@
-# `examples/env/`: `std::env`
+# `examples/env/`
 
-## What this subtree is
+## Purpose
 
-The fixture for `std::env`: environment variables, the program's arguments and its working directory. Since 2.0.8 the package is written in Jade, `compiler/src/lib/env.jde`, one hook a function.
+The fixture for `std::env`: environment variables, the program's arguments and its working directory, and which of them are trusted. A variable's value is tainted, so `sh.exec` refuses it, while the arguments and the working directory are the program's own. The `.expected` was recorded from the Rust version before 2.0.8 moved the package into Jade.
 
-- *`vars/`* reads a variable that is not set, sets one, sees that a command started afterwards inherits it, reads the arguments and the working directory, and shows which are trusted: a variable's value is tainted, so `sh.exec` refuses it, while the arguments and the working directory are the program's own. A value that is not UTF-8 reads as nil, as Rust's `env::var` gave. To choose its own arguments and environment, the fixture runs itself as a child through the shell.
+## Dependencies
 
-## Why it was built
+- `jade`: checks, builds and runs the fixture.
+- `compiler/src/lib/env.jde`: the `std::env` source under test.
+- A POSIX shell: the fixture runs itself as a child through the shell to choose its own arguments and environment.
 
-Until 2.0.8 no fixture covered `std::env` beyond reading the first argument, and the trust rule is the part a program depends on: an environment variable is set by whoever started the program. Its `.expected` was recorded from the backend version before the package moved into Jade.
+## Files
+
+- `vars/vars.jde`, `vars.expected`: reads an unset variable, sets one and sees a command started afterwards inherit it, reads the arguments and the working directory, reads a value that is not UTF-8 as nil, and checks the trust rules.
+
+## Build and test
+
+```sh
+./target/debug/jade run examples/env/vars/vars.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` builds it and compares its output with `vars.expected`. `examples/functions/exit_call_error.jde` uses `env.args()` too.
+- `compiler/src/scripts/golden.sh`: holds the fixture to `vars.expected`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.

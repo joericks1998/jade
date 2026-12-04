@@ -1,14 +1,27 @@
-# `examples/time/`: `std::time`
+# `examples/time/`
 
-## What this subtree is
+## Purpose
 
-The fixtures for `std::time`: the wall and monotonic clocks, sleeping, and conversion between a timestamp and UTC calendar fields. Since 2.0.8 the package is written in Jade, `compiler/src/lib/time.jde`, with the clocks, sleeping and the time zone behind hooks; both fixtures print what the backend version before it printed.
+The fixtures for `std::time`: the wall and monotonic clocks, sleeping, and conversion between a timestamp and UTC calendar fields, asked only questions with fixed answers so nothing printed depends on when it runs. Since 2.0.8 the package is written in Jade, with the clocks, sleeping and the time zone behind hooks, and both fixtures print what the Rust version printed.
 
-## What each file does
+## Dependencies
 
-- *`calendar/`* is the v1.3.24 fixture: the clocks, asked questions with fixed answers so nothing printed depends on when it runs, then `utc`, `parts` and `stamp` on fixed timestamps, with month and day carries and the leap days of 2000, 2024 and 2100.
-- *`calendar_edges/`* covers the arithmetic's edges: leap years across four centuries and before year 0, timestamps before 1970, which floor rather than truncate, the largest and smallest timestamps, fields far out of range in both directions, and sums past the int range, which saturate.
+- `jade`: checks, builds and runs the fixtures.
+- `compiler/src/lib/time.jde`: the `std::time` source under test.
+
+## Files
+
+- `calendar/calendar.jde`, `calendar.expected`: the clocks, then `utc`, `parts` and `stamp` on fixed timestamps, with month and day carries and the leap days of 2000, 2024 and 2100.
+- `calendar_edges/calendar_edges.jde`, `calendar_edges.expected`: leap years across four centuries and before year 0, timestamps before 1970, which floor, the largest and smallest timestamps, fields far out of range, and sums past the int range, which saturate.
+
+## Build and test
+
+```sh
+./target/debug/jade run examples/time/calendar/calendar.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` builds both and compares their output with each `.expected` file. `examples/async/` uses `time.sleep`, `time.monotonic` and `time.after` too.
+- `compiler/src/scripts/golden.sh`: holds each fixture to its `.expected`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.

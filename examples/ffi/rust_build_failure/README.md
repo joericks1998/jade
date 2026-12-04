@@ -1,18 +1,28 @@
-# `examples/ffi/rust_build_failure/`: a package that does not compile
+# `examples/ffi/rust_build_failure/`
 
-## What this subtree is
+## Purpose
 
-A project whose Rust package, [`badpkg/`](badpkg/README.md), exports a function returning a `HashMap`, which has no Jade form. Checking `rust_build_error.jde` builds the package, which fails, and the check reports rustc's message: `HashMap<String, i64>` cannot be returned to Jade, with a note listing the types that do cross.
+A project whose Rust package, [`badpkg/`](badpkg/README.md), exports a function returning a `HashMap`, which has no Jade form, so the package does not compile. Checking `rust_build_error.jde` builds it, and the check must report rustc's message, which `#[diagnostic::on_unimplemented]` on `jade-rs`'s traits turns into one naming the types that cross, without cargo's progress lines around it.
 
-## Why it exists
+## Dependencies
 
-A Rust package's mistakes are found by rustc, from the trait bounds the code `#[jade::export]` writes, and `#[diagnostic::on_unimplemented]` on those traits turns them into a message naming the fix. This pins that the message reaches the person running `jade check`, without cargo's progress lines around it.
+- `jade`, cargo and a Rust toolchain: check the program and build its package.
+- [`badpkg/`](badpkg/README.md): the package that fails.
 
-## What each file does
+## Files
 
-- *`jade.toml`* names `badpkg/` as a Rust dependency.
-- *`rust_build_error.jde`* uses it, and must fail the check.
+- `jade.toml`: names `badpkg/` as a dependency with `abi = "rust"`.
+- `rust_build_error.jde`, `rust_build_error.stderr`: uses the package, and must fail with the recorded message.
+- [`badpkg/`](badpkg/README.md): the crate that does not compile.
+
+## Build and test
+
+```sh
+./target/debug/jade check examples/ffi/rust_build_failure/rust_build_error.jde   # must fail
+./compiler/src/scripts/errors.sh   # each rejected program keeps its recorded error
+```
 
 ## Who uses it
 
-The examples check, which expects the `_error` fixture to fail.
+- `compiler/src/scripts/errors.sh`: holds `rust_build_error.jde` to its `.stderr`.
+- CI and `cargo test`: check every fixture, as [`examples/README.md`](../../README.md) lists.

@@ -1,25 +1,37 @@
-# `examples/collections/`: arrays and dicts together
+# `examples/collections/`
 
-## What this subtree is
+## Purpose
 
-Fixtures for what arrays and dicts share: how each behaves when a function writes to it, edge cases printed rather than merely computed, the methods and their package spellings, and a structure that points back at itself. Each runnable program is built and run by `compiler/src/scripts/golden.sh`, which compares what the binary prints with the `.expected` file beside it. Each `*_error.jde` must fail `jade check`.
+The fixtures for what arrays and dicts share: how each behaves when a function writes to it, how each prints at its edges, the collection methods and their package spellings, and structures that point back at themselves. Most pin a bug the two engines of v1 disagreed on, named in each fixture's opening comment, and the same code paths still exist in the static backend.
 
-## Why it was built
+## Dependencies
 
-Most of these pin a bug the two engines of v1 disagreed on, and each fixture's opening comment names it. They stay because the same code paths still exist in the static backend.
+- `jade`: checks, builds and runs the fixtures.
+- `compiler/src/codegen/support/format.rs` and `collections.rs`: the printing and the methods under test.
 
-## What each fixture does
+## Files
 
-- *`container_semantics/`* shows that a dict is a value while an array and a class are references, so a function's write reaches the caller for two of the three.
-- *`edge_cases/`* prints arrays and dicts at their edges: empty, nested, and holding strings.
-- *`join_and_lines/`* covers `join` and `lines`, the two methods that build a collection from text or text from a collection.
-- *`method_receivers/`* checks that a method checks its receiver, and *`method_type_guard/`* that a method on the wrong kind of value is refused, with `method_type_guard_error.jde` beside it.
-- *`two_spellings/`* calls every collection function both ways, `a.map(f)` and `array.map(a, f)`.
-- *`self_reference/`* builds a cycle through a class field, and prints ordinary nesting, written out with `toString` since 2.0.7 replaced `json.stringify`. `self_reference_error.jde` pins the refusal of an array pushed into itself.
-- *`dict_contains_error.jde`* and *`int_len_error.jde`* pin two refusals whose messages name the fix.
+- `container_semantics/container_semantics.jde`, `container_semantics.expected`: a dict is a value while an array and a class are references, so a function's write reaches the caller for two of the three.
+- `edge_cases/edge_cases.jde`, `edge_cases.expected`: arrays and dicts printed empty, nested and holding strings, which print quoted.
+- `join_and_lines/join_and_lines.jde`, `join_and_lines.expected`: `join` and `lines`.
+- `method_receivers/method_receivers.jde`, `method_receivers.expected`: a method checks its receiver.
+- `method_type_guard/method_type_guard.jde`, `method_type_guard.expected`: methods called through a parameter on each kind of value.
+- `method_type_guard_error.jde`, `method_type_guard_error.stderr`: refuses `keys` on a string that arrives through a parameter.
+- `two_spellings/two_spellings.jde`, `two_spellings.expected`: every collection function called both ways, `a.map(f)` and `array.map(a, f)`.
+- `self_reference/self_reference.jde`, `self_reference.expected`: a cycle through a class field, and nesting written out with `toString`.
+- `self_reference_error.jde`, `self_reference_error.stderr`: refuses an array that contains itself.
+- `dict_contains_error.jde`, `dict_contains_error.stderr`: refuses `contains` on a dict, naming `has`.
+- `int_len_error.jde`, `int_len_error.stderr`: refuses `len` on a number.
 
-Since 2.0.7 a string inside an array or a dict prints quoted, as JSON writes it, so `edge_cases`, `join_and_lines`, `method_type_guard` and `two_spellings` record `["a", "b"]` where they recorded `[a, b]`.
+## Build and test
+
+```sh
+./target/debug/jade run examples/collections/two_spellings/two_spellings.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+./compiler/src/scripts/errors.sh   # each rejected program keeps its recorded error
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` runs every program here, and `compiler/src/cli/check.rs` asserts each one checks and each `*_error.jde` does not. The printing they pin is in `compiler/src/codegen/support/format.rs`, and the methods in `compiler/src/codegen/support/collections.rs`. See [`examples/README.md`](../README.md) for the rules a fixture has to follow.
+- `compiler/src/scripts/golden.sh` and `errors.sh`: hold each fixture to its `.expected` or `.stderr`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.
