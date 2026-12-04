@@ -783,10 +783,19 @@ pub fn objects(
     // An instrumented build compiles every instance into the program's module,
     // so the std library is checked too and the cache never holds such an object.
     let lib_cache = if sanitize::address()? { None } else { lib_cache };
-    match lib_cache {
-        Some(root) => libcache::objects(prog, out, root),
-        None => whole(prog, out),
+    let mut objects = match lib_cache {
+        Some(root) => libcache::objects(prog, out, root)?,
+        None => whole(prog, out)?,
+    };
+    // A program that runs a model on an NVIDIA GPU links its kernels' object,
+    // which the library cache keeps by the kernels' IR: a build without a cache
+    // keeps it in the default one, since it holds no code to check.
+    if prog.infer.as_ref().is_some_and(|p| p.gpu == crate::infer::plan::Gpu::Nvidia) {
+        let root = lib_cache.map(Path::to_path_buf).unwrap_or_else(default_lib_cache);
+        let dir = root.join(env!("CARGO_PKG_VERSION")).join("kernels");
+        objects.files.push(infer::nvidia_kernels_object(&dir)?);
     }
+    Ok(objects)
 }
 
 /// Purpose: This function compiles a program into one object, as every

@@ -67,6 +67,12 @@ pub(super) fn kernels_text(gpu: Gpu) -> Result<String, String> {
     }
 }
 
+/// Purpose: This function gives the object that carries the NVIDIA kernels'
+/// PTX to the linker, kept in `dir` (see `nvidia::kernels::object`).
+pub(crate) fn nvidia_kernels_object(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    nvidia::kernels::object(dir)
+}
+
 /// How many tokens a reply runs to unless `set_max_tokens` says otherwise.
 const DEFAULT_MAX_TOKENS: i64 = 256;
 

@@ -722,3 +722,14 @@ fn a_plan_of_several_outputs_marks_the_rows_its_logits_come_from() {
     let e = read_test(&p).unwrap_err();
     assert!(e.contains("fewer outputs"), "{e}");
 }
+
+#[test]
+fn a_program_naming_no_model_runs_the_one_dovata_added_first() {
+    let model = |name: &str, added_unix| HeldModel { name: name.into(), added_unix, ..held() };
+    let models = vec![model("qwen3-14b", 20), model("qwen3-0.6b", 10), model("llama", 30)];
+    assert_eq!(super::first_added(models).unwrap().name, "qwen3-0.6b");
+    // Added the same second: the first by name.
+    let models = vec![model("b", 10), model("a", 10)];
+    assert_eq!(super::first_added(models).unwrap().name, "a");
+    assert!(super::first_added(Vec::new()).is_none());
+}

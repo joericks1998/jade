@@ -418,10 +418,11 @@ const START: &str = "a program that dereferences a prompt runs a model the dovat
 ///
 /// Inputs:
 /// - `name`: the model to use, from `jade.toml`'s `[model]`, or `None` for the
-///   one model the process holds.
+///   model the process added first, which a note on stderr names when it holds
+///   several.
 ///
-/// Outputs: the plan, or a message: dovata is not running, holds no model or
-/// several, or holds a model these kernels cannot run.
+/// Outputs: the plan, or a message: dovata is not running, holds no model, or
+/// holds a model these kernels cannot run.
 pub fn from_dovata(name: Option<&str>) -> Result<InferPlan, String> {
     let dovata = dovata::host::connect().map_err(|e| match e {
         HostError::NotRunning => format!("dovata is not running; {START}"),
@@ -430,24 +431,35 @@ pub fn from_dovata(name: Option<&str>) -> Result<InferPlan, String> {
     let held = match name {
         Some(n) => dovata.model(n).map_err(|e| format!("dovata: {e}"))?,
         None => {
-            let mut models = dovata.models().map_err(|e| format!("dovata: {e}"))?;
-            match models.len() {
-                1 => models.remove(0),
-                0 => return Err(format!("dovata holds no model; {START}")),
-                n => {
-                    let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
-                    return Err(format!(
-                        "dovata holds {n} models, {}; name the one this program runs in \
-                         jade.toml:\n    [model]\n    name = \"{}\"",
-                        names.join(", "),
-                        names[0]
-                    ));
-                }
+            let models = dovata.models().map_err(|e| format!("dovata: {e}"))?;
+            let n = models.len();
+            let Some(first) = first_added(models) else {
+                return Err(format!("dovata holds no model; {START}"));
+            };
+            if n > 1 {
+                eprintln!(
+                    "note: dovata holds {n} models; this program runs {}, the one added first. \
+                     To run another, name it in jade.toml:\n    [model]\n    name = \"...\"",
+                    first.name
+                );
             }
+            first
         }
     };
     let plan = dovata.plan(&held.name).map_err(|e| format!("dovata: {e}"))?;
     read(&held, &plan, &dovata.clients_dir(&held.name))
+}
+
+/// Purpose: This function picks the model a program runs when `jade.toml` names
+/// none: the one dovata added first, and of models added the same second, the
+/// first by name.
+///
+/// Inputs:
+/// - `models`: the models dovata holds.
+///
+/// Outputs: that model, or `None` when it holds none.
+fn first_added(models: Vec<HeldModel>) -> Option<HeldModel> {
+    models.into_iter().min_by(|a, b| (a.added_unix, &a.name).cmp(&(b.added_unix, &b.name)))
 }
 
 /// Purpose: This function gives an op parameter as a float.
