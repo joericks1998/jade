@@ -398,7 +398,7 @@ fn info_text(
         s += &format!("  pages       {}\n", dovata::host::huge::state().text());
     }
     let target = m.target(false);
-    s += &format!("  planner     {}\n", target_text(&target));
+    s += &format!("  plans for   {}\n", target_text(&target));
     s
 }
 
@@ -415,20 +415,20 @@ fn target_block(
     use dovata::target::Target;
     match t {
         Target::Apple { unified_bytes, max_buffer_bytes, page_bytes } => format!(
-            "apple target\n  memory          {} the plan may use\n  largest buffer  {}\n  page size       {}\n",
+            "Apple GPU\n  memory          {} the plan may use\n  largest buffer  {}\n  page size       {}\n",
             size(*unified_bytes),
             size(*max_buffer_bytes),
             size(*page_bytes)
         ),
         Target::Cuda { vram_bytes, ram_bytes } => {
-            let mut s = format!("cuda target, GPU 0\n  memory          {} of VRAM the plan may use\n", size(*vram_bytes));
+            let mut s = format!("NVIDIA GPU 0\n  memory          {} of VRAM the plan may use\n", size(*vram_bytes));
             if *ram_bytes > 0 {
-                s += &format!("  host memory     {} for the weights that do not fit in VRAM\n", size(*ram_bytes));
+                s += &format!("  RAM             {} for the weights that do not fit in VRAM\n", size(*ram_bytes));
             }
             s
         }
         Target::Cpu { ram_bytes, page_bytes } => format!(
-            "cpu target\n  memory          {} the plan may use\n  page size       {}\n",
+            "CPU\n  memory          {} the plan may use\n  page size       {}\n",
             size(*ram_bytes),
             size(*page_bytes)
         ),
@@ -609,12 +609,12 @@ mod tests {
         let apple = dovata::target::Target::Apple { unified_bytes: 19_069_665_280, max_buffer_bytes: 14_302_248_960, page_bytes: 16384 };
         assert_eq!(
             target_block(&apple),
-            "apple target\n  memory          17.8 GiB the plan may use\n  largest buffer  13.3 GiB\n  page size       16 KiB\n"
+            "Apple GPU\n  memory          17.8 GiB the plan may use\n  largest buffer  13.3 GiB\n  page size       16 KiB\n"
         );
         let cuda = dovata::target::Target::Cuda { vram_bytes: 80 << 30, ram_bytes: 0 };
-        assert!(target_block(&cuda).contains("80.0 GiB of VRAM") && !target_block(&cuda).contains("host memory"));
+        assert!(target_block(&cuda).contains("80.0 GiB of VRAM") && !target_block(&cuda).contains("do not fit"));
         let spill = dovata::target::Target::Cuda { vram_bytes: 24 << 30, ram_bytes: 47 << 30 };
-        assert!(target_block(&spill).contains("host memory     47.0 GiB"), "{}", target_block(&spill));
+        assert!(target_block(&spill).contains("RAM             47.0 GiB"), "{}", target_block(&spill));
     }
 
     #[test]

@@ -36,23 +36,20 @@ Its log is /Users/joericks/.dovata/run/dovata.log.
 
 $ dovata add https://huggingface.co/unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M
 dovata: adding .../Qwen3-0.6B-Q4_K_M.gguf as qwen3-0.6b
-qwen3-0.6b, added 0 s ago
-  model      Qwen3-0.6B, qwen3, Q4_K_M
-  machine    apple target, 17.8 GiB, buffers up to 13.3 GiB
-  state      ready
-  file       .../snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf
-             378.3 MiB resident of 378.3 MiB
-  regions
-    0   mmap      378.3 MiB   378.3 MiB resident  weights
-    1   unified   448.0 MiB   448.0 MiB resident  KV cache
-    2   unified    24.0 MiB    24.0 MiB resident  step inputs, scratch and outputs
-  memory     850.3 MiB resident of 850.3 MiB, the file once and every allocation
-  mapped by  no program yet
-  table hash e3ff8851474af81d8e9e24a39889a70de3efc2b726e085a8053c3e0e5a518f22
+qwen3-0.6b, ready, added 0 s ago
+  model      Qwen3-0.6B (qwen3, Q4_K_M)
+  weights    378.3 MiB in RAM, mapped from the file
+  KV cache   448.0 MiB in unified memory
+  scratch    24.0 MiB in unified memory
+  file       ~/.cache/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf
+  programs   none running
 ```
 
-The table hash is the one `dovata plan` prints for the same model and options, which is
-what a program compiled against that plan asks for when it maps the model.
+Weights mapped from the file can be paged out by the system when memory runs short;
+the weights line then says how much, such as `, 120.0 MiB paged out to the file`.
+`programs` lists the programs running the model now. `--json` has the rest: each
+region's id and resident bytes, the tokenizer, and the plan's table hash, the one a
+program compiled against that plan asks for when it maps the model.
 
 The model's name comes from the model unless `--name` gives one, and the process holds
 each name once. `--cpu` plans for the CPU even on a machine with a GPU. The model and
@@ -62,11 +59,12 @@ refused, and `dovata remove` makes room. `dovata add` with no process running st
 before downloading anything and says to run `dovata start`.
 
 On a machine with an NVIDIA GPU, a model goes in VRAM unless `--cpu` is given, and its
-regions show as `vram`. Its memory line counts the regions alone, since the file was
-read once to copy the weights in.
+weights, KV cache and scratch show as `in VRAM`; the file was read once to copy the
+weights in.
 
-`dovata status` shows the process and every model in it, each with its regions' resident
-bytes read again; with a name, that model alone. `--json` prints the same as JSON, the
+`dovata status` shows the process and every model in it; with a name, that model alone.
+A program's lease on a model is removed when dovata finds the program has exited, so a
+program that crashed is not listed and leaves nothing behind. `--json` prints the same as JSON, the
 form a program reads. `dovata remove` takes one model out; programs that mapped it keep
 their mappings, and a model in VRAM keeps its memory until they let go. `dovata kill`
 stops the process with every model in it, and refuses while a running program holds
@@ -79,10 +77,10 @@ weights. On a Mac, where the weights are the mapped file, a debug build prints:
 
 ```text
 $ dovata check qwen3-0.6b
-qwen3-0.6b: every weight matches its file, 310 tensors and 372.7 MiB, read back from mmap in 7.7 s
+qwen3-0.6b: every weight matches its file, 310 tensors and 372.7 MiB, read back from RAM, mapped from the file in 7.7 s
 ```
 
-On an NVIDIA machine the line says `read back from vram`.
+On an NVIDIA machine the line says `read back from VRAM`.
 
 `dovata start --foreground` runs the process in the terminal instead, with its log on
 standard error, until Ctrl-C or `dovata kill` stops it. `dovata host` is the process
@@ -106,7 +104,7 @@ $ dovata machine info
 Apple M4, macOS 26.5.2
   memory      24.0 GiB, 16 KiB pages
   Metal GPU   17.8 GiB working set, 13.3 GiB largest buffer, unified memory
-  planner     apple target, 17.8 GiB, buffers up to 13.3 GiB
+  plans for   Apple GPU, 17.8 GiB of unified memory, buffers up to 13.3 GiB
 
 $ dovata machine usage --process zsh
   memory     18.8 GiB used of 24.0 GiB, 5.2 GiB available
@@ -138,9 +136,9 @@ is piped into `head`.
 `usage` and `watch` also show the dovata process when it runs, and one line per model:
 
 ```text
-  dovata     pid 88464, 2 models, 1.0 GiB resident of 1.0 GiB
-  model      qwen3-0.6b, 850.3 MiB resident of 850.3 MiB
-  model      smol, 204.7 MiB resident of 204.7 MiB
+  dovata     pid 88464, 2 models in 1.0 GiB
+  model      qwen3-0.6b, 850.3 MiB
+  model      smol, 204.7 MiB
 ```
 
 `--process NAME` matches running programs whose command, or the last part of its path,
@@ -155,7 +153,7 @@ Metal's working set, not all of memory:
 
 ```text
 $ dovata machine target
-apple target
+Apple GPU
   memory          17.8 GiB the plan may use
   largest buffer  13.3 GiB
   page size       16 KiB
@@ -175,7 +173,7 @@ dovata plan <model> [--quant TYPE] [--allow-requantize] [--layout FILE] [--token
 
 The model is a GGUF file, or a Hugging Face link to a repo or to one file in it. The
 machine is this one, as `dovata machine target` shows it, unless `--target` and
-`--memory` describe another. The step defaults to 512 tokens per step, logits for one
+`--memory` describe another. The step defaults to 512 tokens per step, up to 32 replies
 of them, and an f16 KV cache as long as the model was trained for, its
 `<arch>.context_length`, or as long as fits when that does not: on CUDA, the VRAM the
 weights leave. `--ctx N` caps it below that, and a note says when the cache is shorter
@@ -183,19 +181,18 @@ than asked for.
 
 ```text
 $ dovata plan https://huggingface.co/unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M
-dovata: the tokenizer is .../models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json
-Qwen3-0.6B, qwen3, Q4_K_M
-  machine    apple target, 17.8 GiB, buffers up to 13.3 GiB
-  step       512 tokens, 1 with logits, a KV cache of 4096 tokens in f16 for K and f16 for V
-  graph      986 ops over 28 layers, 1358 tensors
+dovata: using the tokenizer at .../models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json
+Qwen3-0.6B (qwen3, Q4_K_M)
+  machine    Apple GPU, 17.8 GiB of unified memory, buffers up to 13.3 GiB
+  context    4096 tokens, its KV cache in f16
+  step       reads up to 512 prompt tokens at once, and runs up to 32 replies together
   tokenizer  gpt2, 151669 tokens, stops on 151645
-  regions
-    0   mmap      378.3 MiB  weights, part 1 from byte 0
-    1   unified   448.0 MiB  KV cache
-    2   unified    24.0 MiB  step inputs, scratch and outputs
-  total      378.3 MiB mapped from the model file, 472.0 MiB allocated
-  table hash 11c1988030d33c42e844c0716741123bdaea1fe0a52194af017535422dde973e
-Add --json for every tensor's region and offset.
+  memory
+     378.3 MiB  in RAM, mapped from the file, weights, part 1 from byte 0
+     448.0 MiB  in unified memory, KV cache
+      24.0 MiB  in unified memory, step inputs, scratch and outputs
+  total      850.3 MiB
+Add --json for every tensor's place in memory.
 ```
 
 The plan carries the model's tokenizer, so dovata finds its `tokenizer.json`: beside the

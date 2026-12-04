@@ -124,12 +124,14 @@ impl LeaseFile {
 
 /// Purpose: This function reads the leases in a clients directory. A Jade program writes
 /// one named by its process id alone; a mapping this library makes adds a number after a
-/// dot.
+/// dot. A lease whose program has exited holds nothing, so its file is removed here and
+/// left out: a Jade program never removes its own, and one that crashes cannot, so
+/// without this the directory, and `dovata status`, grew by one for every program run.
 ///
 /// Inputs:
 /// - `clients`: the directory.
 ///
-/// Outputs: every lease in it.
+/// Outputs: every lease in it whose program still runs.
 pub(crate) fn leases(
     clients: &Path,
 ) -> Vec<LeaseFile>
@@ -142,6 +144,10 @@ pub(crate) fn leases(
             let pid = name.to_str()?.split('.').next()?.parse::<u32>().ok()?;
             let written = e.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let started = std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok());
+            if !memory::holder_alive(pid, started) {
+                let _ = std::fs::remove_file(e.path());
+                return None;
+            }
             Some(LeaseFile { path: e.path(), pid, started, written })
         })
         .collect()

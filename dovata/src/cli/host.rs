@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use dovata::host::{self, AddOptions, HostError, Holds, ModelStatus, StartLine, StartOptions, State, Status};
 use dovata::target::RegionKind;
 
-use super::{json, out, plan, size, target_text, Fail};
+use super::{json, out, plan, size, Fail};
 
 /// The help text for `dovata start`.
 pub(crate) const START_HELP: &str = "\
@@ -349,7 +349,7 @@ pub(crate) fn check(
     let start = Instant::now();
     let mem = p.map(name, &held.table_hash).map_err(fail)?;
     let (mut tensors, mut bytes) = (0usize, 0u64);
-    let mut kinds: Vec<&'static str> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
     let mut want = vec![0u8; CHECK_CHUNK];
     // Weights piece by piece, each where the plan put it.
     let pieces = plan.weight_pieces();
@@ -358,7 +358,7 @@ pub(crate) fn check(
         let (part, file_offset) = (e.part, e.file_offset);
         let region = mem.region(e.region).ok_or_else(|| Fail::Run(format!("{} is in region {}, which the model has not", e.tensor, e.region)))?;
         let file = files.get(usize::from(part)).ok_or_else(|| Fail::Run(format!("{} is in part {}, which the model has not", e.tensor, part + 1)))?;
-        let k = kind(region.kind());
+        let k = place(region.kind()).replacen("in ", "from ", 1);
         if !kinds.contains(&k) {
             kinds.push(k);
         }
@@ -413,7 +413,7 @@ pub(crate) fn check(
         bytes += e.bytes;
     }
     out(&format!(
-        "{name}: every weight matches its file, {tensors} tensors and {}, read back from {} in {:.1} s\n",
+        "{name}: every weight matches its file, {tensors} tensors and {}, read back {} in {:.1} s\n",
         size(bytes),
         kinds.join(" and "),
         start.elapsed().as_secs_f64()
@@ -577,14 +577,79 @@ fn process_line(
 ) -> String
 {
     format!(
-        "dovata {}, pid {}, up {}, {}, {} resident of {}",
+        "dovata {}, running for {} (pid {}), {} in {}{}",
         s.version,
-        s.pid,
         duration(now.saturating_sub(s.started_unix)),
+        s.pid,
         count(s.models.len()),
-        size(s.resident_bytes()),
-        size(s.bytes())
+        size(s.bytes()),
+        paged_out(s.models.iter().map(file_paged_out).sum())
     )
+}
+
+/// Purpose: This function counts the bytes of a model's weights that are mapped from its
+/// file and not in physical memory right now. Only those can be paged out; a KV cache or
+/// scratch that is not resident yet has simply not been written.
+///
+/// Inputs:
+/// - `m`: the model's status.
+///
+/// Outputs: the bytes.
+fn file_paged_out(
+    m: &ModelStatus,
+) -> u64
+{
+    m.regions.iter().filter(|r| r.kind == RegionKind::Mmap).map(|r| r.bytes.saturating_sub(r.resident_bytes)).sum()
+}
+
+/// Purpose: This function notes weights the system has paged out of physical memory.
+///
+/// Inputs:
+/// - `out`: the bytes paged out.
+///
+/// Outputs: text such as `, 3.1 GiB paged out to the file`, or nothing when none is.
+fn paged_out(
+    out: u64,
+) -> String
+{
+    if out == 0 { String::new() } else { format!(", {} paged out to the file", size(out)) }
+}
+
+/// Purpose: This function says where a region's memory is, for a person.
+///
+/// Inputs:
+/// - `k`: the region's kind.
+///
+/// Outputs: a phrase such as `in VRAM`.
+pub(crate) fn place(
+    k: RegionKind,
+) -> &'static str
+{
+    match k {
+        RegionKind::Vram => "in VRAM",
+        RegionKind::Host => "in RAM",
+        RegionKind::Mmap => "in RAM, mapped from the file",
+        RegionKind::Unified => "in unified memory",
+    }
+}
+
+/// Purpose: This function writes a path with the home directory as `~`.
+///
+/// Inputs:
+/// - `p`: the path.
+///
+/// Outputs: the path as text.
+fn home_path(
+    p: &std::path::Path,
+) -> String
+{
+    match std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        Some(home) if !home.as_os_str().is_empty() => match p.strip_prefix(&home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => p.display().to_string(),
+        },
+        _ => p.display().to_string(),
+    }
 }
 
 /// Purpose: This function formats one model's status for a person.
@@ -599,34 +664,25 @@ pub(crate) fn model_text(
     now: u64,
 ) -> String
 {
-    let ftype = m.model.file_type.as_deref().map(|f| format!(", {f}")).unwrap_or_default();
-    let mut t = format!("{}, added {} ago\n", m.name, duration(now.saturating_sub(m.added_unix)));
-    t += &format!("  model      {}, {}{ftype}\n", m.model.name.as_deref().unwrap_or("unnamed model"), m.model.architecture);
-    t += &format!("  machine    {}\n", target_text(&m.target));
-    t += &match m.state {
-        State::Ready => "  state      ready\n".to_owned(),
-        State::Loading { loaded_bytes, total_bytes } => format!("  state      loading, {} of {}\n", size(loaded_bytes), size(total_bytes)),
+    let state = match m.state {
+        State::Ready => "ready".to_owned(),
+        State::Loading { loaded_bytes, total_bytes } => format!("loading, {} of {}", size(loaded_bytes), size(total_bytes)),
     };
-    for f in &m.files {
-        t += &format!("  file       {}\n             {} resident of {}\n", f.path.display(), size(f.resident_bytes), size(f.bytes));
-    }
-    t += "  regions\n";
+    let mut t = format!("{}, {state}, added {} ago\n", m.name, duration(now.saturating_sub(m.added_unix)));
+    let ftype = m.model.file_type.as_deref().map(|f| format!(", {f}")).unwrap_or_default();
+    t += &format!("  model      {} ({}{ftype})\n", m.model.name.as_deref().unwrap_or("unnamed model"), m.model.architecture);
     for r in &m.regions {
-        t += &format!("    {:<3} {:<8} {:>10}  {:>10} resident  {}\n", r.id, kind(r.kind), size(r.bytes), size(r.resident_bytes), holds_text(&r.holds));
+        let out = if r.kind == RegionKind::Mmap { r.bytes.saturating_sub(r.resident_bytes) } else { 0 };
+        t += &format!("  {:<10} {} {}{}\n", holds_text(&r.holds), size(r.bytes), place(r.kind), paged_out(out));
     }
-    let counted = if m.mapped_files().next().is_some() { "the file once and every allocation" } else { "every allocation; the file was copied in" };
-    t += &format!("  memory     {} resident of {}, {counted}\n", size(m.resident_bytes()), size(m.bytes()));
-    if let Some(k) = &m.tokenizer {
-        let ids: Vec<String> = k.stop.iter().map(u32::to_string).collect();
-        t += &format!("  tokenizer  {}, {} tokens, stops on {}\n", k.kind, k.tokens, ids.join(", "));
+    for f in &m.files {
+        t += &format!("  file       {}\n", home_path(&f.path));
     }
-    if m.clients.is_empty() {
-        t += "  mapped by  no program yet\n";
-    }
-    for c in &m.clients {
-        t += &format!("  mapped by  pid {}, {}\n", c.pid, if c.alive { "running" } else { "exited" });
-    }
-    t += &format!("  table hash {}\n", m.table_hash);
+    let running: Vec<String> = m.clients.iter().filter(|c| c.alive).map(|c| format!("pid {}", c.pid)).collect();
+    t += &match running.len() {
+        0 => "  programs   none running\n".to_owned(),
+        n => format!("  programs   {n} running: {}\n", running.join(", ")),
+    };
     t
 }
 
@@ -641,32 +697,14 @@ pub(crate) fn usage_lines(
     s: &Status,
 ) -> String
 {
-    let mut t = format!("  dovata     pid {}, {}, {} resident of {}\n", s.pid, count(s.models.len()), size(s.resident_bytes()), size(s.bytes()));
+    let mut t = format!("  dovata     pid {}, {} in {}{}\n", s.pid, count(s.models.len()), size(s.bytes()), paged_out(s.models.iter().map(file_paged_out).sum()));
     for m in &s.models {
         t += &match m.state {
-            State::Ready => format!("  model      {}, {} resident of {}\n", m.name, size(m.resident_bytes()), size(m.bytes())),
+            State::Ready => format!("  model      {}, {}{}\n", m.name, size(m.bytes()), paged_out(file_paged_out(m))),
             State::Loading { loaded_bytes, total_bytes } => format!("  model      {}, loading, {} of {}\n", m.name, size(loaded_bytes), size(total_bytes)),
         };
     }
     t
-}
-
-/// Purpose: This function names the kind of memory a region is.
-///
-/// Inputs:
-/// - `k`: the kind.
-///
-/// Outputs: a name such as `mmap` or `unified`.
-pub(crate) fn kind(
-    k: RegionKind,
-) -> &'static str
-{
-    match k {
-        RegionKind::Mmap => "mmap",
-        RegionKind::Host => "host",
-        RegionKind::Vram => "vram",
-        RegionKind::Unified => "unified",
-    }
 }
 
 /// Purpose: This function says what a region holds.
@@ -684,8 +722,8 @@ fn holds_text(
         .map(|h| match h {
             Holds::Weights => "weights",
             Holds::KvCache => "KV cache",
-            Holds::State => "recurrent state",
-            Holds::Step => "step inputs, scratch and outputs",
+            Holds::State => "state",
+            Holds::Step => "scratch",
         })
         .collect();
     words.join(", ")
@@ -786,17 +824,21 @@ mod tests {
     {
         let m = model("qwen3-8b");
         let t = model_text(&m, 1000 + 3 * 3600 + 5 * 60);
-        assert!(t.starts_with("qwen3-8b, added 3 h 5 min ago\n"), "{t}");
-        assert!(t.contains("model      Qwen3-8B, qwen3, Q4_K_M"), "{t}");
-        assert!(t.contains("state      ready"), "{t}");
-        assert!(t.contains("4.0 GiB resident of 5.0 GiB"), "{t}");
-        assert!(t.contains("1   unified   576.0 MiB   576.0 MiB resident  KV cache"), "{t}");
-        assert!(t.contains("memory     4.9 GiB resident of 5.9 GiB"), "{t}");
-        assert!(t.contains("mapped by  pid 5120, running") && t.contains("pid 5121, exited"), "{t}");
-        assert!(t.contains("tokenizer  gpt2, 151669 tokens, stops on 151645, 151643"), "{t}");
+        assert!(t.starts_with("qwen3-8b, ready, added 3 h 5 min ago\n"), "{t}");
+        assert!(t.contains("  model      Qwen3-8B (qwen3, Q4_K_M)\n"), "{t}");
+        assert!(t.contains("  weights    5.0 GiB in RAM, mapped from the file, 1.0 GiB paged out to the file\n"), "{t}");
+        assert!(t.contains("  KV cache   576.0 MiB in unified memory\n"), "{t}");
+        assert!(t.contains("  scratch    300.0 MiB in unified memory\n"), "{t}");
+        assert!(t.contains("  file       /m/Qwen3-8B-Q4_K_M.gguf\n"), "{t}");
+        // Only running programs are listed; none of the jargon is.
+        assert!(t.contains("  programs   1 running: pid 5120\n") && !t.contains("5121"), "{t}");
+        for word in ["resident", "region", "hash", "tokenizer", "mapped by", "151645"] {
+            assert!(!t.contains(word), "{word} in {t}");
+        }
         let loading = ModelStatus { state: State::Loading { loaded_bytes: 1 << 30, total_bytes: 6 << 30 }, clients: vec![], ..m };
-        assert!(model_text(&loading, 1000).contains("state      loading, 1.0 GiB of 6.0 GiB"));
-        assert!(model_text(&loading, 1000).contains("mapped by  no program yet"));
+        let t = model_text(&loading, 1000);
+        assert!(t.starts_with("qwen3-8b, loading, 1.0 GiB of 6.0 GiB, added 0 s ago\n"), "{t}");
+        assert!(t.contains("  programs   none running\n"), "{t}");
     }
 
     #[test]
@@ -804,11 +846,11 @@ mod tests {
     {
         let s = Status { pid: 4121, version: "3.1.0".into(), started_unix: 900, models: vec![model("a"), model("b")] };
         let t = status_text(&s, 1000 + 60);
-        assert!(t.starts_with("dovata 3.1.0, pid 4121, up 2 min, 2 models, 9.7 GiB resident of 11.7 GiB\n"), "{t}");
-        assert!(t.contains("\na, added 1 min ago\n") && t.contains("\nb, added 1 min ago\n"), "{t}");
+        assert!(t.starts_with("dovata 3.1.0, running for 2 min (pid 4121), 2 models in 11.7 GiB, 2.0 GiB paged out to the file\n"), "{t}");
+        assert!(t.contains("\na, ready, added 1 min ago\n") && t.contains("\nb, ready, added 1 min ago\n"), "{t}");
         let u = usage_lines(&s);
-        assert_eq!(u.lines().next(), Some("  dovata     pid 4121, 2 models, 9.7 GiB resident of 11.7 GiB"));
-        assert!(u.contains("  model      a, 4.9 GiB resident of 5.9 GiB\n"), "{u}");
+        assert_eq!(u.lines().next(), Some("  dovata     pid 4121, 2 models in 11.7 GiB, 2.0 GiB paged out to the file"));
+        assert!(u.contains("  model      a, 5.9 GiB, 1.0 GiB paged out to the file\n"), "{u}");
         let empty = Status { models: vec![], ..s };
         assert!(status_text(&empty, 1000).contains("No models. Add one with `dovata add <model>`."));
         assert!(usage_lines(&empty).contains("no models"));

@@ -91,12 +91,11 @@ fn a_program_starts_dovata_adds_a_model_maps_it_and_kills_dovata()
     let (ok, text, err) = dovata(&dir.path, &["start"]);
     assert!(ok && text.starts_with(&format!("dovata is already running, pid {}, with 1 model.", s.pid)), "{text}{err}");
     let (ok, text, err) = dovata(&dir.path, &[&["add", model.to_str().unwrap(), "--name", "second", "--ctx", "64", "--tokens", "8"][..], cpu].concat());
-    assert!(ok && text.starts_with("second, added ") && text.contains("state      ready"), "{text}{err}");
-    assert!(text.contains("tokenizer  gpt2, 32 tokens"), "{text}");
+    assert!(ok && text.starts_with("second, ready, added "), "{text}{err}");
     let (ok, text, err) = dovata(&dir.path, &["status"]);
     assert!(ok, "{err}");
-    assert!(text.starts_with(&format!("dovata {}, pid {}", env!("CARGO_PKG_VERSION"), s.pid)) && text.contains(", 2 models, "), "{text}");
-    assert!(text.contains(&format!("mapped by  pid {}, running", std::process::id())), "{text}");
+    assert!(text.starts_with(&format!("dovata {}, running for ", env!("CARGO_PKG_VERSION"))) && text.contains(&format!("(pid {}), 2 models in ", s.pid)), "{text}");
+    assert!(text.contains(&format!("programs   1 running: pid {}", std::process::id())), "{text}");
     let (ok, text, err) = dovata(&dir.path, &["check", "host-fixture"]);
     assert!(ok && text.starts_with("host-fixture: every weight matches its file, "), "{text}{err}");
     let (ok, text, err) = dovata(&dir.path, &["status", "host-fixture", "--json"]);
@@ -131,7 +130,7 @@ fn a_program_starts_dovata_adds_a_model_maps_it_and_kills_dovata()
     let (ok, text, err) = dovata(&dir.path, &["start"]);
     assert!(ok && text.starts_with("dovata is running, pid ") && text.contains("dovata add <model>"), "{text}{err}");
     let (ok, text, err) = dovata(&dir.path, &[&["add", model.to_str().unwrap(), "--ctx", "64", "--tokens", "8"][..], cpu].concat());
-    assert!(ok && text.starts_with("host-fixture, added "), "{text}{err}");
+    assert!(ok && text.starts_with("host-fixture, ready, added "), "{text}{err}");
     let (ok, text, err) = dovata(&dir.path, &["kill"]);
     assert!(ok && text == "dovata stopped\n", "{text}{err}");
     assert_eq!(host::connect(), Err(HostError::NotRunning));
@@ -189,7 +188,7 @@ fn vram(
     let (ok, text, err) = dovata(dir, &["start"]);
     assert!(ok, "{text}{err}");
     let (ok, text, err) = dovata(dir, &["add", model.to_str().unwrap(), "--ctx", "64", "--tokens", "8"]);
-    assert!(ok && text.starts_with("host-fixture, added "), "{text}{err}");
+    assert!(ok && text.starts_with("host-fixture, ready, added "), "{text}{err}");
     let p = host::connect().unwrap();
     let held = p.model("host-fixture").unwrap();
     assert!(matches!(held.target, Target::Cuda { .. }), "{:?}", held.target);
@@ -215,7 +214,7 @@ fn vram(
     }
     assert!(weights > 10, "{weights} weights");
     let (ok, text, err) = dovata(dir, &["check", "host-fixture"]);
-    assert!(ok && text.starts_with("host-fixture: every weight matches its file, ") && text.contains("from vram in"), "{text}{err}");
+    assert!(ok && text.starts_with("host-fixture: every weight matches its file, ") && text.contains("read back from VRAM in"), "{text}{err}");
 
     // The rest starts zeroed, and a write through one mapping shows in another.
     let kv = plan.entries.iter().find(|e| e.role == Role::Kv).unwrap();
@@ -229,7 +228,7 @@ fn vram(
 
     // While this program holds the VRAM, a stop request is refused and names it.
     let (ok, text, err) = dovata(dir, &["status"]);
-    assert!(ok && text.contains(&format!("mapped by  pid {}, running", std::process::id())), "{text}{err}");
+    assert!(ok && text.contains(&format!("programs   1 running: pid {}", std::process::id())), "{text}{err}");
     let (ok, _, err) = dovata(dir, &["kill"]);
     assert!(!ok && err.contains(&format!("host-fixture by pid {}", std::process::id())), "{err}");
 

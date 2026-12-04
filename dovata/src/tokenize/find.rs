@@ -46,14 +46,14 @@ pub fn find(
         if beside.is_file() {
             return Ok(beside);
         }
-        tried.push(beside.display().to_string());
+        tried.push(format!("beside the model, at {}", beside.display()));
     }
     let fetch = |o: &Origin, file: &str| hf_hub::fetch_file(o, file, opts).map_err(|e| TokenizeError::Fetch(format!("cannot fetch {file} from {}: {e}", o.repo)));
     if let Some(o) = origin {
         if let Some(p) = fetch(o, TOKENIZER_JSON)? {
             return Ok(p);
         }
-        tried.push(format!("the repo {}", o.repo));
+        tried.push(format!("in the repo {}", o.repo));
     }
     let mut base = gguf.string(KEY_BASE_URL).and_then(hf_hub::repo_from_url);
     if base.is_none() {
@@ -69,9 +69,9 @@ pub fn find(
         if let Some(p) = fetch(&b, TOKENIZER_JSON)? {
             return Ok(p);
         }
-        tried.push(format!("the base model's repo {}", b.repo));
+        tried.push(format!("in the base model's repo {}", b.repo));
     } else {
-        tried.push("a base model, which neither the GGUF nor the repo's card names".into());
+        tried.push("for a base model, but neither the GGUF nor a Hub repo's card names one".into());
     }
-    Err(TokenizeError::NotFound(format!("found no tokenizer.json for the model; looked in {}. Give one with --tokenizer FILE", tried.join(", "))))
+    Err(TokenizeError::NotFound(format!("found no tokenizer.json for the model; looked {}. Give one with --tokenizer FILE, or add the model by its Hugging Face link", tried.join("; "))))
 }
