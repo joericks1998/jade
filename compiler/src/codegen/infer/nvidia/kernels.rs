@@ -16,6 +16,12 @@
 //! and ints, all eight-byte words. The step packs them into one buffer and
 //! passes it with `CU_LAUNCH_PARAM_BUFFER_POINTER`, so a kernel's parameters
 //! are plain registers, never a struct in memory.
+//!
+//! The PTX reaches a program as an object the linker adds, [`object`], which
+//! exports it as [`PTX_SYMBOL`]. Building it takes LLVM seconds; building the
+//! kernels' IR takes milliseconds. So the object is kept in the library cache
+//! under the SHA-256 of that IR and of what turns it into PTX, and a build
+//! whose kernels are unchanged links the one an earlier build left.
 
 use std::sync::OnceLock;
 
@@ -25,7 +31,7 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
-    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetTriple,
+    CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use inkwell::values::{
@@ -102,18 +108,103 @@ const T_I64: i64 = 27;
 const T_BF16: i64 = 30;
 const T_I32: i64 = 26;
 
+/// The symbol the kernels' object exports the PTX as, NUL-terminated, for
+/// `cuModuleLoadData`.
+pub const PTX_SYMBOL: &str = "jade_kernels_ptx";
+
 /// Purpose: This function gives the kernels as PTX, built once per compiler
 /// process: every program carries the same text.
 ///
 /// Outputs: the PTX, or LLVM's complaint.
 pub fn ptx() -> Result<String, String> {
     static PTX: OnceLock<Result<String, String>> = OnceLock::new();
-    PTX.get_or_init(build).clone()
+    PTX.get_or_init(|| {
+        let ctx = Context::create();
+        let (m, tm) = module(&ctx)?;
+        to_ptx(&m, &tm)
+    })
+    .clone()
 }
 
-/// Purpose: This function writes every kernel into a module, optimizes it,
-/// and has LLVM's NVPTX backend write it as PTX.
-fn build() -> Result<String, String> {
+/// Purpose: This function gives the object that carries the kernels' PTX to
+/// the linker, from `dir` when an earlier build left it there, else built and
+/// left there for the next.
+///
+/// Inputs:
+/// - `dir`: the directory the objects are kept in, made if it is missing.
+///
+/// Outputs: the object's path, or why it could not be built or written.
+pub fn object(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    static OBJECT: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
+    OBJECT
+        .get_or_init(|| {
+            let ctx = Context::create();
+            let (m, tm) = module(&ctx)?;
+            let path = dir.join(format!("kernels-{}.o", key(&m)));
+            if path.is_file() {
+                return Ok(path);
+            }
+            let ptx = to_ptx(&m, &tm)?;
+            let bytes = ptx_object(&ptx)?;
+            std::fs::create_dir_all(dir)
+                .and_then(|()| {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                    crate::codegen::libcache::write_atomic(dir, name, &bytes)
+                })
+                .map_err(|e| format!("could not keep the GPU kernels in {}: {e}", dir.display()))
+        })
+        .clone()
+}
+
+/// Purpose: This function gives the kernels' cache key: 64 hex digits of the
+/// SHA-256 of LLVM's version, the NVPTX target, its features and pipeline, and
+/// the kernels' IR before optimization, each prefixed by its length.
+fn key(m: &Module<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let (a, b, c) = inkwell::support::get_llvm_version();
+    let llvm = format!("{a}.{b}.{c}");
+    let ir = m.print_to_string().to_string();
+    let mut h = Sha256::new();
+    for part in [llvm.as_str(), SM, PTX_FEATURES, PIPELINE, ir.as_str()] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Purpose: This function wraps the PTX in an object for this machine that
+/// exports it, NUL-terminated, as [`PTX_SYMBOL`].
+fn ptx_object(ptx: &str) -> Result<Vec<u8>, String> {
+    let ctx = Context::create();
+    let m = ctx.create_module("jade_kernels");
+    let text = ctx.const_string(ptx.as_bytes(), true);
+    let g = m.add_global(text.get_type(), None, PTX_SYMBOL);
+    g.set_initializer(&text);
+    g.set_constant(true);
+    g.set_linkage(Linkage::External);
+    let machine = crate::codegen::target_machine()?;
+    crate::codegen::set_target(&m, &machine);
+    machine
+        .write_to_memory_buffer(&m, FileType::Object)
+        .map(|b| b.as_slice().to_vec())
+        .map_err(|e| format!("writing the GPU kernels' object: {e}"))
+}
+
+/// Purpose: This function has LLVM optimize the kernels' module and its
+/// NVPTX backend write it as PTX.
+fn to_ptx(m: &Module<'_>, tm: &TargetMachine) -> Result<String, String> {
+    m.run_passes(PIPELINE, tm, PassBuilderOptions::create())
+        .map_err(|e| format!("optimizing the NVIDIA kernels: {e}"))?;
+    let buf = tm
+        .write_to_memory_buffer(m, FileType::Assembly)
+        .map_err(|e| format!("writing the NVIDIA kernels as PTX: {e}"))?;
+    Ok(String::from_utf8_lossy(buf.as_slice()).into_owned())
+}
+
+/// Purpose: This function writes every kernel into a module for the NVPTX
+/// target, unoptimized, and gives it with the target machine that turns it
+/// into PTX.
+fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
     Target::initialize_nvptx(&InitializationConfig::default());
     let triple = TargetTriple::create("nvptx64-nvidia-cuda");
     let target = Target::from_triple(&triple).map_err(|e| format!("NVPTX: {e}"))?;
@@ -127,53 +218,47 @@ fn build() -> Result<String, String> {
             CodeModel::Default,
         )
         .ok_or("LLVM could not make a target machine for NVPTX")?;
-    let ctx = Context::create();
     let m = ctx.create_module("jade_kernels");
     m.set_triple(&triple);
     m.set_data_layout(&tm.get_target_data().get_data_layout());
     for name in KERNELS {
         match *name {
-            "k_get_rows" => k_get_rows(&ctx, &m),
-            "k_rms_norm" => k_rms_norm(&ctx, &m),
-            "k_mul" => k_binary(&ctx, &m, name, Bin::Mul),
-            "k_add" => k_binary(&ctx, &m, name, Bin::Add),
-            "k_div" => k_binary(&ctx, &m, name, Bin::Div),
-            "k_mul_mat" => k_mul_mat(&ctx, &m),
-            "k_rope" => k_rope(&ctx, &m),
-            "k_cpy" => k_cpy(&ctx, &m),
-            "k_set_rows" => k_set_rows(&ctx, &m),
-            "k_swiglu" => k_swiglu(&ctx, &m),
-            "k_flash_attn" => k_flash_attn(&ctx, &m),
-            "k_mul_mm" => k_mul_mm(&ctx, &m),
-            "k_soft_max" => k_soft_max(&ctx, &m),
-            "k_argsort" => k_argsort(&ctx, &m),
-            "k_sum_rows" => k_sum_rows(&ctx, &m),
-            "k_clamp" => k_clamp(&ctx, &m),
-            "k_mul_mat_id" => k_mul_mat_id(&ctx, &m),
-            "k_mul_mm_id" => k_mul_mm_id(&ctx, &m),
+            "k_get_rows" => k_get_rows(ctx, &m),
+            "k_rms_norm" => k_rms_norm(ctx, &m),
+            "k_mul" => k_binary(ctx, &m, name, Bin::Mul),
+            "k_add" => k_binary(ctx, &m, name, Bin::Add),
+            "k_div" => k_binary(ctx, &m, name, Bin::Div),
+            "k_mul_mat" => k_mul_mat(ctx, &m),
+            "k_rope" => k_rope(ctx, &m),
+            "k_cpy" => k_cpy(ctx, &m),
+            "k_set_rows" => k_set_rows(ctx, &m),
+            "k_swiglu" => k_swiglu(ctx, &m),
+            "k_flash_attn" => k_flash_attn(ctx, &m),
+            "k_mul_mm" => k_mul_mm(ctx, &m),
+            "k_soft_max" => k_soft_max(ctx, &m),
+            "k_argsort" => k_argsort(ctx, &m),
+            "k_sum_rows" => k_sum_rows(ctx, &m),
+            "k_clamp" => k_clamp(ctx, &m),
+            "k_mul_mat_id" => k_mul_mat_id(ctx, &m),
+            "k_mul_mm_id" => k_mul_mm_id(ctx, &m),
             other => return Err(format!("internal compiler error: no NVIDIA kernel {other}")),
         }
     }
     // NVIDIA's alone, so not in KERNELS, which Metal's library answers too.
-    k_flash_attn_tile(&ctx, &m);
-    k_mul_mm_tc(&ctx, &m);
-    k_flash_attn_tc(&ctx, &m);
-    k_attn_part(&ctx, &m);
+    k_flash_attn_tile(ctx, &m);
+    k_mul_mm_tc(ctx, &m);
+    k_flash_attn_tc(ctx, &m);
+    k_attn_part(ctx, &m);
     for (name, rows, slices) in MV_KERNELS {
-        k_mul_mv(&ctx, &m, name, rows, slices);
+        k_mul_mv(ctx, &m, name, rows, slices);
     }
     for (name, cols) in MVC_KERNELS {
-        k_mul_mv_cols(&ctx, &m, name, cols);
+        k_mul_mv_cols(ctx, &m, name, cols);
     }
-    k_mul_mv_q8(&ctx, &m);
-    k_attn_merge(&ctx, &m);
+    k_mul_mv_q8(ctx, &m);
+    k_attn_merge(ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
-    m.run_passes(PIPELINE, &tm, PassBuilderOptions::create())
-        .map_err(|e| format!("optimizing the NVIDIA kernels: {e}"))?;
-    let buf = tm
-        .write_to_memory_buffer(&m, FileType::Assembly)
-        .map_err(|e| format!("writing the NVIDIA kernels as PTX: {e}"))?;
-    Ok(String::from_utf8_lossy(buf.as_slice()).into_owned())
+    Ok((m, tm))
 }
 
 // ── the builder ─────────────────────────────────────────────────────────────

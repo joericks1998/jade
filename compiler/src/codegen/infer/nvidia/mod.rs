@@ -37,6 +37,9 @@ use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, threa
 use crate::mir::Ty;
 use kernels::abi;
 
+/// The words of a row of [`Cx::cu_cache_table`].
+const CACHE_COLS: usize = 6;
+
 /// The driver functions a program calls, each looked up once with `dlsym`.
 const DRIVER: &[&str] = &[
     "cuInit",
@@ -664,18 +667,17 @@ impl<'ctx> Cx<'ctx> {
                 "the model's memory was not opened before setup",
             );
             cx.cu_current(f);
-            let ptx = match kernels::ptx() {
-                Ok(t) => t,
-                Err(e) => {
-                    f.fail(&format!("internal compiler error: {e}"));
-                    return;
-                }
-            };
+            // The PTX, from the kernels' object the linker adds.
+            let ptx = cx.module.get_global(kernels::PTX_SYMBOL).unwrap_or_else(|| {
+                let g = cx.module.add_global(cx.ctx.i8_type(), None, kernels::PTX_SYMBOL);
+                g.set_linkage(Linkage::External);
+                g
+            });
             let module = f.var(f.null());
             cx.cu_check(
                 f,
                 "cuModuleLoadData",
-                &[module.into(), cx.cstr(&ptx).into()],
+                &[module.into(), ptx.as_pointer_value().into()],
                 "NVIDIA's driver could not load the GPU kernels: ",
             );
             let m = f.load_ptr(module);
@@ -871,6 +873,20 @@ impl<'ctx> Cx<'ctx> {
         f.load_i64(done)
     }
 
+    /// Purpose: This function reads word `col` of row `i` of a table of
+    /// `width` words a row.
+    fn cu_cell(
+        &self,
+        f: &F<'_, 'ctx>,
+        table: PointerValue<'ctx>,
+        width: usize,
+        i: IntValue<'ctx>,
+        col: usize,
+    ) -> IntValue<'ctx> {
+        let at = f.add(f.mul(i, f.i64(width as i64)), f.i64(col as i64));
+        f.load_i64(f.elem(self.i64t(), table, at))
+    }
+
     /// Purpose: This function returns `jade.cu.rope(cell, n, delta)`, for
     /// `kv.slide` on pages (codegen/infer/slide.rs): the keys of cells `cell`
     /// to `cell + n` of every layer turn by `delta` positions with `k_rope`,
@@ -906,12 +922,12 @@ impl<'ctx> Cx<'ctx> {
                            base: IntValue<'ctx>,
                            over: IntValue<'ctx>,
                            c: IntValue<'ctx>,
-                           row: i64| {
+                           row: IntValue<'ctx>| {
                 let past = f.and(f.sgt(split, f.i64(0)), f.sge(c, split));
                 f.select_int(
                     past,
-                    f.add(over, f.mul(f.sub(c, split), f.i64(row))),
-                    f.add(base, f.mul(c, f.i64(row))),
+                    f.add(over, f.mul(f.sub(c, split), row)),
+                    f.add(base, f.mul(c, row)),
                 )
             };
             let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
@@ -932,9 +948,23 @@ impl<'ctx> Cx<'ctx> {
                 f.store(f.at_c(buf, (i * 8) as i64), v)
             };
             let (d, h) = (shift.head_dim, shift.n_head_kv);
-            for l in &shift.layers {
-                let k = cx.cu_dev(f, l.k);
-                let ko = l.k_spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+            // Each layer's K: where it is, its spill (-1 for none), its row's
+            // bytes, its type and an element's bytes.
+            let rows: Vec<Vec<i64>> = shift
+                .layers
+                .iter()
+                .map(|l| {
+                    let (sr, so) = l.k_spill.map_or((-1, 0), |a| (a.region, a.offset));
+                    let elt = if l.k_type == 0 { 4 } else { 2 };
+                    vec![l.k.region, l.k.offset, sr, so, l.k_row, l.k_type, elt]
+                })
+                .collect();
+            let table = cx.cu_table("jade.cu.rope_table", 7, &rows);
+            f.for_range(f.i64(0), f.i64(rows.len() as i64), |f, li, _| {
+                let col = |f: &F<'_, 'ctx>, c: usize| cx.cu_cell(f, table, 7, li, c);
+                let k = cx.cu_dev_of(f, col(f, 0), col(f, 1));
+                let ko = cx.cu_dev_of(f, col(f, 2), col(f, 3));
+                let (k_row, k_type, elt) = (col(f, 4), col(f, 5), col(f, 6));
                 // K's cells, as k_rope reads a step's keys: [D, Hkv, cells],
                 // in VRAM up to the split and in host memory after it.
                 let end = f.add(keep, moved);
@@ -949,11 +979,10 @@ impl<'ctx> Cx<'ctx> {
                 );
                 for (from, to) in [(keep, mid), (mid, end)] {
                     let moved = f.sub(to, from);
-                    let at = cell_at(f, k, ko, from, l.k_row);
-                    let elt = if l.k_type == 0 { 4 } else { 2 };
-                    for i in 0..abi::WORDS {
-                        word(f, i, f.i64(0));
-                    }
+                    let at = cell_at(f, k, ko, from, k_row);
+                    f.for_range(f.i64(0), f.i64(abi::WORDS as i64), |f, i, _| {
+                        f.store(f.elem(i64t, buf, i), f.i64(0));
+                    });
                     word(f, 0, at);
                     word(f, 1, delta_at);
                     word(f, 4, at);
@@ -963,11 +992,11 @@ impl<'ctx> Cx<'ctx> {
                         {
                             word(f, t + j, ne);
                         }
-                        word(f, t + 4, f.i64(elt));
-                        word(f, t + 5, f.i64(d * elt));
-                        word(f, t + 6, f.i64(l.k_row));
-                        word(f, t + 7, f.mul(moved, f.i64(l.k_row)));
-                        word(f, t + 8, f.i64(l.k_type));
+                        word(f, t + 4, elt);
+                        word(f, t + 5, f.mul(f.i64(d), elt));
+                        word(f, t + 6, k_row);
+                        word(f, t + 7, f.mul(moved, k_row));
+                        word(f, t + 8, k_type);
                     }
                     let t = abi::tensor(1);
                     for j in 0..4 {
@@ -1005,7 +1034,7 @@ impl<'ctx> Cx<'ctx> {
                         );
                     });
                 }
-            }
+            });
             fail(f, "cuStreamSynchronize", &[stream.into()]);
             f.ret_void();
         })
@@ -1121,20 +1150,21 @@ impl<'ctx> Cx<'ctx> {
                 let ok = cx.kv_swap_io(f, false, stage, f.i64(total), slot_at(f, src));
                 f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
             });
-            let mut prefix = 0i64;
-            for t in &plan.cache {
-                let row = t.row;
-                let base = cx.cu_dev(f, t.at);
-                let over = t.spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+            let table = cx.cu_cache_table();
+            f.for_range(f.i64(0), f.i64(plan.cache.len() as i64), |f, ti, _| {
+                let col = |f: &F<'_, 'ctx>, c: usize| cx.cu_cell(f, table, CACHE_COLS, ti, c);
+                let row = col(f, 4);
+                let base = cx.cu_dev_of(f, col(f, 0), col(f, 1));
+                let over = cx.cu_dev_of(f, col(f, 2), col(f, 3));
                 let dev = |f: &F<'_, 'ctx>, c: IntValue<'ctx>| {
                     let past = f.and(f.sgt(f.i64(split), f.i64(0)), f.sge(c, f.i64(split)));
                     f.select_int(
                         past,
-                        f.add(over, f.mul(f.sub(c, f.i64(split)), f.i64(row))),
-                        f.add(base, f.mul(c, f.i64(row))),
+                        f.add(over, f.mul(f.sub(c, f.i64(split)), row)),
+                        f.add(base, f.mul(c, row)),
                     )
                 };
-                let host = f.at(stage, f.i64(prefix));
+                let host = f.at(stage, col(f, 5));
                 // The page's cells in pieces, none across the split on either side.
                 let done = f.var(f.i64(0));
                 f.while_(
@@ -1153,10 +1183,10 @@ impl<'ctx> Cx<'ctx> {
                             }
                         }
                         let n = f.load_i64(n);
-                        let bytes = f.mul(n, f.i64(row));
+                        let bytes = f.mul(n, row);
                         let s_dev = dev(f, f.add(f.mul(src, f.i64(page)), o));
                         let d_dev = dev(f, f.add(f.mul(dst, f.i64(page)), o));
-                        let h = f.at(host, f.mul(o, f.i64(row)));
+                        let h = f.at(host, f.mul(o, row));
                         f.if_else(
                             to_disk,
                             |f| {
@@ -1194,8 +1224,7 @@ impl<'ctx> Cx<'ctx> {
                         f.store(done, f.add(o, n));
                     },
                 );
-                prefix += row * page;
-            }
+            });
             fail(f, "cuStreamSynchronize", &[stream.into()]);
             f.if_(to_disk, |f| {
                 let ok = cx.kv_swap_io(f, true, stage, f.i64(total), slot_at(f, dst));
@@ -1226,16 +1255,18 @@ impl<'ctx> Cx<'ctx> {
                     f.fail("the KV cache could not get host memory to slide")
                 });
             }
-            for t in &plan.cache {
-                let row = t.row;
-                let base = cx.cu_dev(f, t.at);
-                let over = t.spill.map_or(f.i64(0), |a| cx.cu_dev(f, a));
+            let table = cx.cu_cache_table();
+            f.for_range(f.i64(0), f.i64(plan.cache.len() as i64), |f, ti, _| {
+                let col = |f: &F<'_, 'ctx>, c: usize| cx.cu_cell(f, table, CACHE_COLS, ti, c);
+                let row = col(f, 4);
+                let base = cx.cu_dev_of(f, col(f, 0), col(f, 1));
+                let over = cx.cu_dev_of(f, col(f, 2), col(f, 3));
                 let dev = |f: &F<'_, 'ctx>, c: IntValue<'ctx>| {
                     let past = f.and(f.sgt(f.i64(split), f.i64(0)), f.sge(c, f.i64(split)));
                     f.select_int(
                         past,
-                        f.add(over, f.mul(f.sub(c, f.i64(split)), f.i64(row))),
-                        f.add(base, f.mul(c, f.i64(row))),
+                        f.add(over, f.mul(f.sub(c, f.i64(split)), row)),
+                        f.add(base, f.mul(c, row)),
                     )
                 };
                 let done = f.var(f.i64(0));
@@ -1260,7 +1291,7 @@ impl<'ctx> Cx<'ctx> {
                             &[
                                 dev(f, f.add(dst, o)).into(),
                                 dev(f, f.add(src, o)).into(),
-                                f.mul(n, f.i64(row)).into(),
+                                f.mul(n, row).into(),
                                 stream.into(),
                             ],
                             "the GPU could not slide the KV cache: ",
@@ -1268,7 +1299,7 @@ impl<'ctx> Cx<'ctx> {
                         f.store(done, f.add(o, n));
                     },
                 );
-            }
+            });
             cx.cu_check(
                 f,
                 "cuStreamSynchronize",
@@ -1285,6 +1316,67 @@ impl<'ctx> Cx<'ctx> {
         let base = f.load_ptr(f.elem(self.ptrt(), self.infer_regions("base"), f.i64(a.region)));
         let b = f.b.build_ptr_to_int(base, self.i64t(), "").expect("positioned");
         f.add(b, f.i64(a.offset))
+    }
+
+    /// Purpose: This function gives the device address a table row holds as
+    /// a region and an offset, read when the program runs, or 0 for a region
+    /// of -1, none.
+    fn cu_dev_of(
+        &self,
+        f: &F<'_, 'ctx>,
+        region: IntValue<'ctx>,
+        offset: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let none = f.slt(region, f.i64(0));
+        let r = f.select_int(none, f.i64(0), region);
+        let base = f.load_ptr(f.elem(self.ptrt(), self.infer_regions("base"), r));
+        let b = f.b.build_ptr_to_int(base, self.i64t(), "").expect("positioned");
+        f.select_int(none, f.i64(0), f.add(b, offset))
+    }
+
+    /// Purpose: This function adds a constant table of `width` words a row to
+    /// the module, once, for code that loops over the model's layers or cache
+    /// tensors when it runs: written out for each in the compiler, a 40-layer
+    /// model's loop was some fifteen thousand lines of IR that LLVM optimized
+    /// on every build.
+    fn cu_table(&self, name: &str, width: usize, rows: &[Vec<i64>]) -> PointerValue<'ctx> {
+        let name = self.scoped(name);
+        if let Some(g) = self.module.get_global(&name) {
+            return g.as_pointer_value();
+        }
+        let vals: Vec<_> = rows
+            .iter()
+            .flat_map(|r| {
+                assert_eq!(r.len(), width, "a table row of {width} words");
+                r.iter()
+            })
+            .map(|w| self.i64t().const_int(*w as u64, true))
+            .collect();
+        let arr = self.i64t().const_array(&vals);
+        let g = self.module.add_global(arr.get_type(), None, &name);
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        g.set_linkage(Linkage::Private);
+        g.as_pointer_value()
+    }
+
+    /// Purpose: This function gives the table of every cache tensor, a row
+    /// each: where it is, its spill's region and offset (-1 for none), its
+    /// row's bytes, and the bytes of a page of the tensors before it.
+    fn cu_cache_table(&self) -> PointerValue<'ctx> {
+        let plan = self.plan();
+        let mut prefix = 0i64;
+        let rows: Vec<Vec<i64>> = plan
+            .cache
+            .iter()
+            .map(|t| {
+                let (sr, so) = t.spill.map_or((-1, 0), |a| (a.region, a.offset));
+                let row = vec![t.at.region, t.at.offset, sr, so, t.row, prefix];
+                prefix += t.row * plan.page;
+                row
+            })
+            .collect();
+        self.cu_table("jade.cu.cache_table", CACHE_COLS, &rows)
     }
 
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` on an
