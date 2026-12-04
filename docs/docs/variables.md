@@ -32,17 +32,17 @@ if (true) {
 print(inner)     // error: undefined variable 'inner'
 ```
 
-Reusing an outer name is a different case. A `let` inside the block overwrites the outer variable rather than shadowing it, so the new value survives after the block ends.
+A `let` inside a block that reuses an outer name binds a new variable for that block alone, which may have another type. The outer variable is left as it was:
 
 ```jade
 let x = 1
 if (true) {
     let x = 99
 }
-print(x)         // 99, not 1
+print(x)         // 1
 ```
 
-Pick a fresh name inside a block when you want the outer one left alone.
+To change the outer variable from inside a block, assign to it without `let`.
 
 ## Statements end at the line break
 
@@ -67,12 +67,11 @@ count = count + 1
 print(count)        // 2
 ```
 
-A second `let` on the same name also works, and simply rebinds it. In both cases the new value does not have to match the old type. Jade infers a variable's type from what it currently holds, rather than fixing the type at declaration:
+A second `let` on the same name in the same scope also works, and simply rebinds it. In both cases the new value must have the variable's type. Jade infers that type from the first value, and it never changes:
 
 ```jade
 let value = "text"
-value = 7
-print(value)        // 7
+value = 7           // refused by the build: type mismatch in assigning to 'value': str and int do not mix
 ```
 
 ## Decorators

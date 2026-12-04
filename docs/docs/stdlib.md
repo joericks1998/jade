@@ -17,7 +17,7 @@ let n = random.int(1, 100)
 ```
 
 :::warning
-Every import names a module, using `::` notation or a bare name. There are no quoted file paths and no `as` alias. Jade rejects both `use "std/path"` and `use "lib.jde" as lib` at compile time, with a `QuotedImport` or `ImportAlias` error. See [Imports](imports).
+Every import names a module, using `::` notation or a bare name. There are no quoted file paths and no `as` alias. Jade rejects both `use "std/path"` and `use "lib.jde" as lib` at compile time, with a message naming the `::` form. See [Imports](imports).
 :::
 
 | Import | Global name | Description |
@@ -129,7 +129,7 @@ use std::math
 | `math.pi()` `math.e()` `math.tau()` | `float` | The constants |
 | `math.inf()` `math.nan()` | `float` | The only way to reach these values, because the lexer caps a numeric literal |
 
-Write the constants as calls, with the parentheses. Jade only reads a package namespace as a field that a call consumes right away, so `math.pi` on its own has no meaning yet.
+Write the constants as calls, with the parentheses. `math.pi` on its own is the function, not the number.
 
 ```jade
 use std::math
@@ -187,7 +187,7 @@ print(s.encode().len())                 // 12 bytes, not characters
 print(s.upper())                        // HELLO, JADE!
 print(s.lower())                        // hello, jade!
 print(s.trim())                         // Hello, Jade!  (no change here)
-print(s.split(", "))                    // ["Hello" "Jade!"]
+print(s.split(", "))                    // ["Hello", "Jade!"]
 print(s.contains("Jade"))              // true
 print(s.replace("Jade", "World"))      // Hello, World!
 print(s.starts_with("Hello"))          // true
@@ -226,11 +226,14 @@ The `std/array` package adds two higher-order functions, `map` and `filter`, whi
 ```jade
 use std::array
 
+fn double(x) { return x * 2 }
+fn is_even(x) { return x % 2 == 0 }
+
 let nums = [3, 1, 4, 1, 5, 9]
 
 // Higher-order functions
-let doubled  = array.map(nums, |x| x * 2)
-let evens    = array.filter(nums, |x| x % 2 == 0)
+let doubled  = array.map(nums, double)
+let evens    = array.filter(nums, is_even)
 let sorted   = array.sort(nums)     // new copy, nums unchanged
 let rev      = array.reverse(nums)  // new copy
 
@@ -304,8 +307,8 @@ use std::fs
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `fs.read(path)` | `str` | Read entire file as a string |
-| `fs.read_bytes(path)` | `bytes` | The file as raw octets. Unlike `read`, works on binary. Tainted. |
+| `fs.read(path, trust = false)` | `str` | Read entire file as a string. Tainted, and a tainted path is refused, unless `trust` is true |
+| `fs.read_bytes(path, trust = false)` | `bytes` | The file as raw octets. Unlike `read`, works on binary. Tainted unless `trust` is true. |
 | `fs.write_bytes(path, b)` | `nil` | Write raw octets, truncating |
 | `fs.append_bytes(path, b)` | `nil` | Append raw octets |
 | `fs.read_stdin_bytes()` | `bytes` | All of stdin as raw octets. Tainted. |
@@ -322,7 +325,7 @@ use std::fs
 | `fs.rename(src, dst)` | `nil` | Rename or move |
 | `fs.rmdir(path)` | `nil` | Remove an *empty* directory. Deliberately not recursive |
 
-`is_file` and `is_dir` answer questions, so a path that does not exist gives `false` rather than an error. That matches `fs.exists`. Everything else in this package raises a catchable error when it fails, on both engines.
+`is_file` and `is_dir` answer questions, so a path that does not exist gives `false` rather than an error. That matches `fs.exists`. Everything else in this package raises a catchable `RuntimeError` when it fails.
 
 ```jade
 use std::fs
@@ -349,7 +352,7 @@ fs.delete("hello.txt")
 ```
 
 :::note
-`fs.read` raises an `IoError` if the file does not exist. Call `fs.exists` first when the file might be missing.
+`fs.read` raises a `RuntimeError` if the file does not exist. Call `fs.exists` first when the file might be missing.
 :::
 
 :::note
@@ -370,9 +373,10 @@ use std::time
 | `time.now_ms()` | `int` | Current Unix timestamp in milliseconds |
 | `time.monotonic()` | `float` | Seconds from a fixed point in this process. Never jumps; only the difference between two readings means anything. |
 | `time.sleep(secs)` | `nil` | Block execution for `secs` seconds (int or float) |
+| `time.after(secs)` | future | A future that finishes with `nil` after `secs` seconds, to wait on beside others |
 | `time.local(tz)` | `str` | Formatted local time string. Pass a timezone name (e.g. `"America/Denver"`) or `nil` for the system timezone. |
 | `time.utc(ts)` | `str` | A timestamp as ISO 8601 UTC, e.g. `2026-08-16T14:03:22Z` |
-| `time.parts(ts)` | `dict` | A timestamp broken into UTC calendar fields |
+| `time.parts(ts)` | fields | A timestamp broken into UTC calendar fields |
 | `time.stamp(y, mo, d[, h[, mi[, s]]])` | `int` | UTC calendar fields back to a timestamp |
 
 ### Measuring how long something took
@@ -391,7 +395,7 @@ A monotonic reading has no meaning on its own, and two processes cannot compare 
 
 ### Calendar fields
 
-`time.parts(ts)` splits a timestamp into a dict with eight keys, all `int`:
+`time.parts(ts)` splits a timestamp into eight fields, all `int`, read as `p.year` or `p["year"]`:
 
 | Key | Range | |
 |-----|-------|--|
@@ -443,9 +447,9 @@ print(time.utc(time.stamp(2026, 8, 16 + 45)))   // 2026-09-30T00:00:00Z
 use std::http
 ```
 
-All HTTP functions return a `dict` with two keys:
+All HTTP functions return a value with two fields, read as `resp.status` or `resp["status"]`:
 
-| Key | Type | Description |
+| Field | Type | Description |
 |-----|------|-------------|
 | `status` | `int` | HTTP status code (e.g. `200`) |
 | `body` | `str` | Response body as a string |
@@ -455,7 +459,7 @@ You can pass an optional `headers` dict as the last argument to any function. It
 :::caution A `str` body is not safe for binary
 A `str` is UTF-8 and NUL-terminated, so reading a response body as text loses two things. An invalid UTF-8 sequence becomes `�`, and *everything from the first NUL byte onward is dropped*. An image, an audio frame, and a gzip stream all hit both problems.
 
-Use `get_bytes` or `post_bytes` for those. `.body` is then a `bytes` value, which holds any octet. Both spellings exist on `std::http` and `std::uhttp`, and both have worked under `jade run` and `jade build` since v1.2.5.
+Use `get_bytes` or `post_bytes` for those. `.body` is then a `bytes` value, which holds any octet. Both spellings exist on `std::http` and `std::uhttp`.
 :::
 
 | Function | Description |
@@ -487,7 +491,7 @@ let result = toDict(resp2["body"])
 ```
 
 :::note
-An HTTP error status, meaning anything outside the 200s, does *not* raise. Check `resp["status"]` yourself. Only a transport failure raises an `IoError`, which covers a DNS failure, a refused connection, a failed TLS handshake, and a timeout.
+An HTTP error status, meaning anything outside the 200s, does *not* raise. Check `resp["status"]` yourself. Only a transport failure raises a `RuntimeError`, which covers a DNS failure, a refused connection, a failed TLS handshake, and a timeout.
 
 `std/http` runs requests through the `curl` binary, which has to be on your `PATH`. A missing `curl` is reported as a transport failure. Two things follow. There is no overall request timeout beyond curl's own defaults, and *redirects are not followed*, so a 301 comes back as `status` 301 with the redirect page as its body.
 :::
@@ -500,7 +504,7 @@ An HTTP error status, meaning anything outside the 200s, does *not* raise. Check
 use std::uhttp
 ```
 
-This package speaks HTTP/1.1 over a *Unix domain socket* rather than a TCP host. Use it to talk to a local daemon, such as the Docker Engine API at `/var/run/docker.sock`, or another socket-backed operating system service. The API mirrors `std/http`. Every function returns the same `{status, body}` dict, and you can pass an optional `headers` dict as the last argument.
+This package speaks HTTP/1.1 over a *Unix domain socket* rather than a TCP host. Use it to talk to a local daemon, such as the Docker Engine API at `/var/run/docker.sock`, or another socket-backed operating system service. The API mirrors `std/http`. Every function returns the same `status` and `body` fields, and you can pass an optional `headers` dict as the last argument.
 
 The target is a single pseudo-URL string of the form:
 
@@ -533,7 +537,7 @@ print(info["Containers"])
 
 ### Streaming endpoints
 
-`uhttp.stream` reads a response that stays open indefinitely, one line at a time. Docker's `/events`, its `/logs?follow=1`, and its image-pull progress are all this shape. It calls `handler(line)` for each newline-delimited line of the body, with the newline stripped, and returns the HTTP status code once the stream ends. It decodes the framing as it goes, so a `Transfer-Encoding: chunked` response works.
+`uhttp.stream` reads a response that stays open indefinitely, one line at a time. Docker's `/events`, its `/logs?follow=1`, and its image-pull progress are all this shape. It calls `handler(line)` for each newline-delimited line of the body, with the newline stripped, until the stream ends. It decodes the framing as it goes, so a `Transfer-Encoding: chunked` response works.
 
 A handler that returns `false` *stops* the stream early and closes the socket. Any other return value continues it.
 
@@ -551,7 +555,7 @@ uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", on_event)
 ```
 
 :::note
-A one-shot request, such as `get` or `post`, times out after 30 seconds and sends `Connection: close`. `stream` keeps the connection open with no read timeout, because events can be sparse. Response framing honors `Content-Length` and `Transfer-Encoding: chunked`, which it de-chunks, and it reads to end of file when the connection closes. An HTTP error status does *not* raise, so check `resp["status"]` yourself. A missing socket, a malformed pseudo-URL, or a connection failure raises an `IoError`.
+`std/uhttp` runs requests through `curl --unix-socket`, so `curl` has to be on your `PATH`, as for `std/http`. A request has no timeout beyond curl's own, and `stream` has no read timeout, because events can be sparse. An HTTP error status does *not* raise, so check `resp["status"]` yourself. A missing socket, a malformed pseudo-URL, or a connection failure raises a `RuntimeError`.
 :::
 
 ---
@@ -568,7 +572,7 @@ Every function runs its command through `sh -c`, so shell features such as pipes
 |----------|---------|-------------|
 | `sh.exec(cmd)` | `str` | Run command, return stdout (trailing newline stripped). Raises if exit code is non-zero. |
 | `sh.run(cmd)` | `int` | Run command with inherited stdio. Returns exit code. Never raises. |
-| `sh.output(cmd)` | `dict` | Capture all output. Returns `{stdout: str, stderr: str, code: int}`. Never raises. |
+| `sh.output(cmd)` | fields | Capture all output, as `stdout`, `stderr` and `code`, read as `r.code` or `r["code"]`. Never raises. |
 | `sh.spawn(cmd)` | handle | Start a command and give a handle to its standard output, a line at a time, as it writes it. See below |
 | `sh.signals(names)` | handle | Route the named signals to a handle instead of their default action. See below |
 
@@ -592,7 +596,7 @@ print(result["stderr"])  // ls: cannot access...
 ```
 
 :::warning
-`sh.exec` raises an `IoError` if the command exits with a non-zero code. Use `sh.run` or `sh.output` when you expect a failure, or when you need to read the exit code.
+`sh.exec` raises a `RuntimeError` if the command exits with a non-zero code. Use `sh.run` or `sh.output` when you expect a failure, or when you need to read the exit code.
 :::
 
 ### Processes: `sh.spawn`
@@ -716,11 +720,9 @@ print(env.cwd())   // /home/user/myproject
 :::note What `args[0]` is
 `env.args()` gives the *process's* argument list, so what you see depends on how the program was started.
 
-A compiled binary run as `./app one two` gives `["./app", "one", "two"]`, which is the shape you would expect.
+A compiled binary run as `./app one two` gives `["./app", "one", "two"]`.
 
-Under the interpreter, the process is `jade`, so the list starts with the jade binary and includes the subcommand. `jade run app.jde` gives `["…/jade", "run", "app.jde"]`. `jade run` also takes no arguments of its own beyond the file, so there is no way to pass any through it. The old shorthand does accept them, and `jade app.jde one two` gives `["…/jade", "app.jde", "one", "two"]`, but the positions still differ from a built program's.
-
-Build the program when argument positions have to be stable.
+`jade run` builds the program into a scratch directory and runs it there, so `jade run app.jde -- one two` gives `["/tmp/jade-run-1234/app", "one", "two"]`, with the scratch path first. The arguments after `args[0]` are the same either way.
 :::
 
 ---
@@ -890,15 +892,7 @@ async fn render(n) {
 }
 ```
 
-"Allocated itself" means one of the three functions above. A blob from `str.encode()` or from `b.slice()` is just as fresh, but the checker cannot tell those apart from a method of the same name on some other type, so it refuses rather than guess. Inside a task, join the blob to an empty one first, which gives you a buffer the checker knows is yours:
-
-```jade
-async fn patch(text) {
-    let buf = bytes.concat(text.encode(), bytes.zeros(0))
-    buf[0] = 65
-    return buf
-}
-```
+"Allocated itself" means one of the three functions above, `str.encode()`, or `b.slice()`, each of which gives a new buffer.
 
 None of this applies outside a task. An ordinary function may write into any blob it can reach.
 
@@ -906,7 +900,7 @@ None of this applies outside a task. An ordinary function may write into any blo
 
 ## LLM inference
 
-There is no `llm` package. Running inference is language *syntax* rather than a package: you declare a prompt and dereference it, written `?p` or `toInt(?p)`. The provider package now owns everything a program used to reach for through `use llm`, including the model, the token budget and accounting, anchor handling, retries, health, model profiles, and tool-call parsing. See [LLM Integration](llm).
+There is no `llm` package. Running inference is language *syntax* rather than a package: you declare a prompt and dereference it, written `?p` or `toInt(?p)`. The model is one the dovata process holds, and `dovata::kv`, `dovata::experts` and `dovata::promptkit` reach its KV cache, its experts and its chat format. See [LLM Integration](llm) and [dovata](dovata).
 
 ```jade
 prompt p = "Write a one-sentence summary of Jade."

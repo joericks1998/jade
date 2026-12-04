@@ -9,13 +9,13 @@ Jade is an AI-native programming language. A `prompt` is a type, dereferencing i
 
 Around that idea, Jade is an ordinary general-purpose language.
 
-*Values.* `int`, `float`, `bool`, `str`, `char`, `bytes`, arrays, dicts, and user-defined `struct`s, bound with `let`.
+*Values.* `int`, `float`, `bool`, `str`, `char`, `bytes`, arrays, dicts, and user-defined classes, bound with `let`.
 
 *Control flow.* `if`, `elif`, `else`, `while` and `for` loops, and `try`, `catch`, `raise` for exceptions.
 
-*Functions.* `fn` definitions with `return`, closures written `|x| x * 2`, recursion, and decorators. `extend` blocks add methods to a type, and a struct can inherit fields and methods from parents it names.
+*Functions.* `fn` definitions with `return`, functions passed by name as values, recursion, and decorators. A class holds its methods, and can inherit fields and methods from parents it names.
 
-*Concurrency.* `async fn` and `await`, plus `yield` for streams.
+*Concurrency.* `async fn` and `await`, plus `pipe fn` and `yield` for streams.
 
 *Everything else.* Multi-file `use` imports, f-string interpolation, and the pipe operator `|>`.
 
@@ -23,7 +23,7 @@ The standard library covers math, strings, arrays, dicts, file I/O, time, HTTP, 
 
 One compiler runs the language. `jade build` compiles a native binary through LLVM, and `jade run` builds the file and runs that binary. A binary links the C library and nothing else.
 
-Prompts do not compile in Jade 2.0 yet. A program that dereferences one stops with `jade cannot compile prompts yet`. Inference returns with the Metal kernel milestone, which is next.
+A program that dereferences a prompt runs the model on the machine itself, on an NVIDIA GPU under x86-64 Linux or on an Apple Silicon Mac, over memory the [dovata](dovata) process holds. Install dovata with `curl -fsSL https://jadelang.org/dovata/install.sh | sh`, start it with `dovata start`, and add a model with `dovata add <model>`.
 
 ## Installation
 
@@ -61,7 +61,7 @@ You need two things installed.
 
 *LLVM 18.* `jade build` compiles and links in-process rather than shelling out to a separate compiler, so LLVM and its linker, LLD, are build dependencies of the toolchain itself. A released `jade` binary needs nothing installed; only building from source does.
 
-Install LLVM, then point `LLVM_SYS_180_PREFIX` at it. That variable is how the build finds your installation.
+Install LLVM, then point `LLVM_SYS_181_PREFIX` at it. That variable is how the build finds your installation.
 
 ```bash
 brew install llvm@18                                              # macOS
@@ -69,7 +69,7 @@ sudo apt-get install llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev   # D
 
 git clone https://github.com/joericks1998/jade
 cd jade
-export LLVM_SYS_180_PREFIX=/opt/homebrew/opt/llvm@18   # or /usr/lib/llvm-18
+export LLVM_SYS_181_PREFIX=/opt/homebrew/opt/llvm@18   # or /usr/lib/llvm-18
 cargo build --release
 ```
 

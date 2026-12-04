@@ -95,7 +95,7 @@ print(greet("Joe"))         // Hello, Joe
 print(greet("Joe", "Hi"))   // Hi, Joe
 ```
 
-Parameters without a default stay required. Leaving one out is still an `ArityMismatch`.
+Parameters without a default stay required. Leaving one out is refused by the build: `'greet' needs an argument for 'name'`.
 
 ### Chaining calls
 
@@ -174,9 +174,10 @@ let fib10 = fib(10)
 
 | Error | Trigger | Example |
 |-------|---------|---------|
-| `NotCallable` | Calling a non-function value | `let x = 5` then `let y = x(1)` |
+| Type error, `int is not callable` | Calling a non-function value | `let x = 5` then `let y = x(1)` |
+| Type error, `'add' needs an argument for 'b'` or `'add' takes 2 arguments, got 3` | Wrong number of arguments, called directly or through a function value | `fn add(a, b) { return a + b }` then `add(1)` |
 | `UndefinedVariable` | Referencing a name not in scope | `fn f() { return z }` where `z` is not defined |
-| `NestedFunction` | Defining a `fn` or `async fn` inside another function, or inside a closure body | `fn outer() { fn inner() { return 1 } return 2 }` |
+| `NestedFunction` | Defining a `fn` or `async fn` inside another function | `fn outer() { fn inner() { return 1 } return 2 }` |
 | `ReturnOutsideFunction` | Using `return` at the top level | `return 1` |
 | `YieldOutsideFunction` | Using `yield` at the top level | `yield 1` |
 | `YieldAndReturn` | A function that yields also returns a value | `pipe fn g() { yield 1  return 2 }` |
@@ -189,8 +190,7 @@ These happen while the program runs, so a `try` and `catch` can handle them.
 
 | Error | Trigger | Example |
 |-------|---------|---------|
-| `ArityMismatch` | Wrong number of arguments | `fn add(a, b) { return a + b }` then `add(1)` |
-| `UndefinedVariable` | A closure reads a name that was not a top-level variable | A closure written inside a function, reading that function's parameter. See the closure warning below |
+| `RuntimeError` | A call chain more than 10000 calls deep. The message is `recursion limit exceeded` | `fn depth(n) { return 1 + depth(n - 1) }` with no base case |
 
 :::note
 Neither `fn` nor `async fn` may nest. Declare both at the top level. Until v1.3.3 the rule covered only `fn`, so a nested `async fn` parsed and ran. It then failed at run time when it tried to read the enclosing function's parameters, which it cannot see.
@@ -229,91 +229,21 @@ let line = input()
 
 ## Closures
 
-A closure is an anonymous function written inline as `|params| body`. It captures a snapshot of the variables visible where you wrote it, so it can still read them when it is called later from somewhere else.
-
-### Syntax
+Closures were removed in 2.0.1. `|x| x * 2` is refused, and the message says what to write instead. Write a named function and pass it by name, since a function is a value like any other:
 
 ```jade
-|<param>, <param>, ...| <expr>      // single-expression body
-|<param>, <param>, ...| { <stmts> } // block body
-|| <expr>                            // zero-parameter closure
-```
-
-### Basic examples
-
-```jade
-// Single-expression body, which returns the expression
-let double = |x| x * 2
-print(double(5))   // 10
-
-// Multiple parameters
-let add = |x, y| x + y
-print(add(3, 4))   // 7
-
-// Zero parameters
-let greet = || "hello"
-print(greet())   // hello
-```
-
-### Capturing outer variables
-
-A closure captures a snapshot of the *top-level* variables that exist when you create it. It carries its own copy, so it can still read them after the surrounding code has moved on.
-
-```jade
-let multiplier = 3
-let triple = |x| x * multiplier
-print(triple(5))   // 15
-```
-
-:::warning
-*A closure captures top-level variables only.* It cannot see the locals or the parameters of a function it was written inside. Reading one is an error at the moment the closure runs:
-
-```jade
-fn make_adder(n) {
-    return |x| x + n     // 'n' is a parameter of make_adder
+fn square(x) {
+    return x * x
 }
-let add5 = make_adder(5)
-print(add5(10))          // runtime error: undefined variable 'n'
-```
 
-So the closure-factory pattern does not work in Jade today. Pass the value in as an argument instead:
-
-```jade
-fn add(n, x) {
-    return n + x
-}
-print(add(5, 10))   // 15
-```
-:::
-
-### Block body
-
-```jade
-let abs_val = |x| {
-    if (x < 0) {
-        return -x
-    }
-    return x
-}
-print(abs_val(-7))   // 7
-print(abs_val(4))    // 4
-```
-
-### Closures as arguments
-
-Closures are first-class values, so you can pass one to a higher-order function:
-
-```jade
 fn apply(f, x) {
     return f(x)
 }
 
-let result = apply(|x| x * x, 6)   // 36
+print(apply(square, 6))   // 36
 ```
 
-:::note
-Jade reads `|` as the start of a closure only when it appears at the start of an expression. Everywhere else it stays the bitwise OR operator. The no-parameter form uses `||`, which never collides with logical OR, because logical OR only appears between two operands and never at the start of an expression.
-:::
+A value a closure would have captured becomes another parameter.
 
 ## Streams: functions that yield
 
@@ -385,17 +315,12 @@ not a single value (a bare 'return' to stop early is fine)
 ```
 :::
 
-### Mixed types
+### One type per stream
 
-Yields of different types widen into a mixed stream rather than failing, the same rule a mixed array literal follows.
+Every value a function yields has one type, the same rule an array literal follows. Yielding values of two types is refused by the build:
 
-```jade
-pipe fn mixed() {
-    yield 1
-    yield "two"
-}
-
-print(mixed())   // [1, two]
+```
+type mismatch in this function's yielded values: int and str do not mix
 ```
 
 :::note
@@ -550,7 +475,7 @@ Keyword arguments configure the stage and are never sources, so `both(label = ">
 
 ## Decorators
 
-A decorator is a `decorator fn` applied to a declaration. Write it on the line above, with a leading `@`. Decorators work on `fn`, `async fn`, `let`, and `prompt`.
+A decorator is a `decorator fn` applied to a declaration. Write it on the line above, with a leading `@`. Decorators work on `let` and `prompt`. The parser also accepts one on a `fn` or `async fn`, but the build stops there; see [On a function](#on-a-function).
 
 On a `let`, `@f let x = v` means exactly `let x = f(v)`. The point is not to save characters. The wrapping sits above the declaration instead of around it, which keeps the value itself easy to read.
 
@@ -597,28 +522,7 @@ print(x)   // v-a-b
 
 ### On a function
 
-`@f fn g() { … }` defines `g`, then rebinds the name to `f(g)`. The decorator receives the function itself.
-
-```jade
-let registry = []
-
-decorator fn register(f) {
-    registry.push(f)
-    return f
-}
-
-@register
-fn inc(n) {
-    return n + 1
-}
-
-print(len(registry))   // 1
-print(inc(41))         // 42
-```
-
-:::note
-A `fn` decorator that *wraps* the function, meaning it returns a closure that calls the original, does not work today. A closure cannot capture the decorator's own parameter. See the closure warning above. Decorators that register, tag, or inspect a function and hand it back unchanged work fine.
-:::
+`@f fn g() { … }` is meant to define `g`, then rebind the name to `f(g)`. The compiler does not build it yet: `jade check` and `jade build` stop with `jade cannot compile decorators yet`. Until then, call the function on the other where you need it, as in `register(inc)`.
 
 ### One trap
 

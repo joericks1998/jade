@@ -19,7 +19,7 @@ Two ints divide to an int, truncated toward zero, so `10 / 4` is `2` and `-7 / 2
 
 `%` takes its sign from the left operand, the same as C. So `-7 % 2` is `-1` and `7 % -2` is `1`.
 
-Integer arithmetic is checked. A result outside the 63-bit `int` range raises `integer overflow` rather than wrapping around.
+Integer arithmetic is checked. A result outside the 64-bit `int` range raises `integer overflow` rather than wrapping around.
 
 ## Bitwise
 
@@ -68,7 +68,7 @@ Comparisons do not chain. `1 < 2 < 3` groups as `(1 < 2) < 3`, which compares a 
 | `in` | Contains | `2 in [1, 2]` | `true` |
 | `not in` | Does not contain | `3 not in [1, 2]` | `true` |
 
-`in` works on three kinds of value. On an array it asks whether any element equals the value. On a string it asks whether the text is a substring. On a dict it asks whether the text is a key, never a value. It always produces a `bool` and never raises on a type mismatch, because an element of another type simply answers `false`.
+`in` works on three kinds of value. On an array it asks whether any element equals the value. On a string it asks whether the text is a substring. On a dict it asks whether the text is a key, never a value. It always produces a `bool`. The value must have the elements' type, or the keys' type for a dict: `"x" in [1, 2]` is a type error.
 
 ```jade
 print(2 in [1, 2, 3])            // true
@@ -117,7 +117,7 @@ A pipe's value is a stream of what its last stage yielded, so `5 |> double` is `
 | Stage | A `pipe fn` with one parameter without a default, the stream | After `\|>` |
 | Sink | A stage that never yields, and `print` | Last. Nothing can follow it |
 
-A stage may yield any number of values per piece, none included, and its locals keep their values from piece to piece. A source can't follow `|>`, and an `async pipe fn` is always a source.
+A stage may yield any number of values per piece, none included, and its locals keep their values from piece to piece. A source can't follow `|>`, and an `async pipe fn` is a source, except as the first stage of a pipe with [several sources](#several-sources).
 
 ### What a piece is
 
@@ -164,7 +164,7 @@ That is why a stage reads its stream in one `for` loop at the top level of its b
 | a handle from an `async pipe fn`, `sh.spawn` or `sh.signals` | attaches to the running output |
 | a stream already held | gives its values |
 
-A pipe with no stages is fine: `let r = ?p` waits for the whole reply. A pipe written as a statement, `numbers() |> print`, runs with or without `?`.
+A pipe with no stages is fine: `let r = ?p` waits for the whole reply. A `for` loop reads a handle too, `for x in h`, taking each value as the producer sends it; `break` lets go early, and what the producer raised is raised when the loop ends. A pipe written as a statement, `numbers() |> print`, runs with or without `?`.
 
 *A `let` defers a pipe.* `let s = numbers() |> double` runs nothing. `?s` runs it, fused with whatever follows, and each `?s` runs it again. Read any other way, printed, passed or returned, it runs to the end at that point and is its stream.
 
@@ -246,6 +246,33 @@ print(?count(3))                // [1, 2, 3]: with no stages, `?` waits for ever
 
 [`sh.spawn`](stdlib.md#stdsh) and `sh.signals` give handles the same way.
 
+### Several sources
+
+Several sources can head one pipe: `?a, ?b |> f`. Each source is a prompt or a handle. The first stage must be an `async pipe fn` with one positional parameter per source, and each arrives as a handle, which it reads with ordinary `for` loops in whatever order it likes. Each source runs on a thread of its own, so two prompts' replies stream at once, even on the same model. Keyword arguments configure the stage and are never sources.
+
+```jade
+async pipe fn count(to) {
+    let i = 1
+    while (i <= to) {
+        yield i
+        i = i + 1
+    }
+}
+
+async pipe fn pair(a, b, sep = "-") {
+    for x in a {
+        yield f"a{x}{sep}"
+    }
+    for y in b {
+        yield f"b{y}{sep}"
+    }
+}
+
+let low = count(2)
+let high = count(3)
+?low, ?high |> pair(sep = " ") |> print   // a1 a2 b1 b2 b3
+```
+
 ### What a stage can't be
 
 Anything after `|>` other than a `pipe fn` stage, `print` or a tap is refused when the program is checked, and the error names the fix. A plain `fn` is refused with `declare it pipe fn double(src)`, and `5 |> 3` names what it found.
@@ -301,13 +328,7 @@ Operator failures divide into two groups by when Jade finds them. The split matt
 - Division by zero: `x / 0`
 - Remainder by zero: `x % 0`
 - Invalid shift amount, negative or ≥ 64: `1 << 64`
-- Integer overflow: a result outside the 63-bit `int` range
+- Integer overflow: a result outside the 64-bit `int` range
 - Index out of bounds: `[1, 2][5]`
 - A missing dict key: `d["nope"]`
 
-An operator on a value whose type the checker could not work out also lands in the second group. An element of a mixed array and a value from an imported package are both examples. The check is delayed until the program runs, not skipped:
-
-```jade
-let mixed = [1, "two"]
-print(mixed[0] + mixed[1])   // passes `jade check`, then raises
-```

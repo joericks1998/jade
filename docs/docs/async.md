@@ -10,10 +10,10 @@ Jade runs LLM calls concurrently through `async fn` definitions and `await` expr
 
 By default, a `?p` dereference waits until the model responds. Waiting on each of many independent prompts, one after another, wastes time. `async fn` lets you say that a function's body can be put off until later. The call returns a *future* right away, and the body runs alongside the rest of the program. You only ask for the result when you `await` it.
 
-Under `jade run` and in a compiled binary, async functions go to a real task runtime. Several async calls run at once, so network round-trips to the LLM overlap instead of stacking up end to end.
+Async functions go to a real task runtime. Several async calls run at once, so waits on the model or the network overlap instead of stacking up end to end.
 
 :::note
-`?p` already waits for the model on its own. In a plain `fn` it blocks the thread, and in an `async fn` it suspends only that task. Either way, `?p` produces the reply, not a future. Do not write `await ?p`, which is a compile error reading `type mismatch: expected future, got str`. `await` is for the value an `async fn` call returns. See [LLM Integration](llm) for the full rule.
+`?p` already waits for the model on its own. In a plain `fn` it blocks the thread, and in an `async fn` it suspends only that task. Either way, `?p` produces the reply, not a future. Do not write `await ?p`, which is a compile error reading `'await' needs a future, got str`. `await` is for the value an `async fn` call returns. See [LLM Integration](llm) for the full rule.
 :::
 
 ## Defining an `async fn`
@@ -27,7 +27,7 @@ async fn <name>(<params>) {
 }
 ```
 
-Calling an `async fn` does *not* run its body right away. It returns a *future*, which stands for a computation still in progress. Under `jade run`, the body starts running in the background at once.
+Calling an `async fn` does *not* run its body right away. It returns a *future*, which stands for a computation still in progress. The body starts running in the background at once.
 
 ```jade
 async fn fetch(q) {
@@ -56,7 +56,7 @@ Declare `async fn` at the top level. Nesting one is a compile error reading `fun
 let result = await <expr>
 ```
 
-`<expr>` must produce a future, which means the return value of an `async fn` call. When the compiler can already see the type, `await 5` fails at compile time with `type mismatch: expected future, got int`. When it cannot see the type, such as with an untyped parameter, the same mistake shows up at run time as `NotAFuture`. Awaiting the same future twice raises `DoubleAwait`, because the first await consumes it.
+`<expr>` must produce a future, which means the return value of an `async fn` call. `await 5` fails at compile time with `'await' needs a future, got int`, and so does `await x` on a parameter that a call passes something other than a future. Awaiting a future that has finished gives its value again, as often as you ask.
 
 ### Prompts inside an async function
 
@@ -117,8 +117,6 @@ Raising the limit is worth it when your tasks mostly wait. Sixteen requests agai
 
 A task that is waiting inside `await` does not count against the limit, so a task that awaits another cannot deadlock against it even at `set_max_tasks(1)`.
 
-Both engines obey the same number. `jade run` and a binary from `jade build` run the same fan-out the same number of tasks at a time.
-
 ## No shared mutation
 
 Tasks in Jade run on a *shared heap*, so two tasks can see the same array or the same struct. That makes passing data around cheap, and it also makes a data race possible. The compiler refuses the race outright.
@@ -128,7 +126,7 @@ Tasks in Jade run on a *shared heap*, so two tasks can see the same array or the
 | What a task does | Verdict |
 |------------------|---------|
 | Assigns to a top-level variable | Rejected |
-| Assigns to a field of a struct passed in | Rejected |
+| Assigns to a field of a class instance passed in | Rejected |
 | Assigns into an array or dict passed in | Rejected |
 | Calls a mutating method (`push`, `pop`, `insert`, `remove`, `clear`, `sort`, `reverse`, `extend`, `set`, `update`) on a collection passed in | Rejected |
 | Reads anything | Fine |
@@ -181,10 +179,6 @@ async fn build(n) {
 print(await build(3))   // [3, 6]
 ```
 
-:::warning
-*REPL limitation.* `async` and `await` do not carry across `jade repl` entries. An `async fn` defined at one prompt cannot be awaited at the next, and the await fails with `'await' applied to a non-Future value`. Use `jade run` or `jade build` instead.
-:::
-
 ## Common Patterns
 
 ### Fan out: send several prompts, then collect every result
@@ -221,12 +215,14 @@ print(squares[1])   // 9
 print(squares[2])   // 16
 ```
 
-`join` takes any number of futures. Like `await`, it consumes each one, so a future passed to `join` cannot be awaited again.
+`join` takes any number of futures. A future passed to `join` can still be awaited afterwards, and gives the same value.
 
 If one task raises, `join` passes that exception on to the call site. The other tasks are *not* cancelled, and they run to completion.
 
 ```jade
-struct TaskError { message }
+class TaskError {
+    @public message
+}
 
 async fn safe(n) { return n }
 async fn fail()  { raise TaskError { message: "task failed" } }
@@ -235,6 +231,44 @@ try {
     let results = join(safe(1), fail(), safe(3))
 } catch TaskError e {
     print(e.message)   // task failed
+}
+```
+
+`join(..., settle = true)` raises nothing and gives one result per task instead, with fields `ok`, `value` and `error`, so the tasks that worked are not lost with the one that failed:
+
+```jade
+let results = join(safe(1), fail(), safe(3), settle = true)
+for r in results {
+    if (r["ok"]) {
+        print(r["value"])          // 1, then 3
+    } else {
+        let err = r["error"]
+        if (err != nil) {
+            print(err.message)     // task failed
+        }
+    }
+}
+```
+
+### Waiting without blocking
+
+`f.ready()` says whether a future has finished, without waiting for it. `wait([a, b])` blocks until one of the futures it is given has finished and returns the lowest index of a finished one. `time.after(secs)` is a future that finishes after `secs` seconds, so a deadline is one more member of the list. `f.cancel()` stops the waiting, not the work: a later `await f` raises `awaiting a cancelled task`. A task that should stop early checks `cancelled()` itself.
+
+```jade
+use std::time
+
+async fn slow(secs, label) {
+    time.sleep(secs)
+    return label
+}
+
+let job = slow(5.0, "never")
+print(wait([job, time.after(0.1)]))   // 1: the deadline came first
+job.cancel()
+try {
+    await job
+} catch e {
+    print(e.message)                  // awaiting a cancelled task
 }
 ```
 
@@ -288,20 +322,18 @@ Printing a future is allowed. It shows as `<future>`, because it has no meaningf
 
 | Error | When | Cause |
 |-------|------|-------|
-| `type mismatch: expected future, got …` | Compile time | `await` applied to a value the compiler already knows is not a future, including `await ?p` |
+| `'await' needs a future, got …` | Compile time | `await` applied to a value that is not a future, including `await ?p` |
 | `SharedMutation` | Compile time | An `async fn` mutates state it did not create. See [No shared mutation](#no-shared-mutation). |
-| `NotAFuture` | Runtime | `await` applied to a non-future whose type the compiler could not see ahead of time |
-| `DoubleAwait` | Runtime | The same future was awaited or joined more than once. The first await consumes it |
-| `AsyncPanic` | Runtime | A spawned async task panicked internally; the panic message and source span are captured and reported |
-| `ArityMismatch` | Runtime | `max_tasks()` was given an argument, or `set_max_tasks` was given none or more than one |
-| `RuntimeError` from `time.after` | Runtime | The OS refused the timer thread, so no deadline could fire. Lower `set_max_tasks()` or raise the process thread limit |
-| `PromptOverflow` | Runtime | Inside an async task, a typed dereference produced a reply that would not coerce to the target type. The same rule applies in synchronous code |
-| `InferenceError` | Runtime | The inference provider failed inside an async task. The error passes to the awaiting call site |
+| `max_tasks() takes 0 arguments, got …`, `set_max_tasks() takes 1 argument, got …` | Compile time | `max_tasks()` was given an argument, or `set_max_tasks` was given none or more than one |
+| `awaiting a cancelled task` | Runtime | `await` on a future after its `cancel()` |
+| `the model's reply holds no number: …` | Runtime | Inside an async task, `toInt(?p)` or `toFloat(?p)` got a reply with no number in it. The same rule applies in synchronous code. See [LLM Integration](llm.md#typed-dereference) |
 
 An exception raised inside an async function travels out through `await`, and ordinary `try` and `catch` handle it:
 
 ```jade
-struct TaskError { message }
+class TaskError {
+    @public message
+}
 
 async fn risky(n) {
     if (n < 0) {

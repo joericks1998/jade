@@ -4,7 +4,7 @@ title: LLM Integration
 sidebar_label: LLM Integration
 ---
 
-Jade treats LLM access as part of the language. A `prompt` declaration names a prompt string. The `?` operator sends that string to the model and returns the response. A converter around the dereference, such as `toInt(?p)`, says what shape the response must take, either a Jade type or a grammar you write yourself, and Jade constrains the model to produce it. A pipe after it, `?p |> f`, sends each piece of the reply through the `pipe fn` `f` as the model writes it. [`dovata::promptkit`](#promptkit-the-models-chat-format) wraps prompts in the model's own chat format.
+Jade treats LLM access as part of the language. A `prompt` declaration names a prompt string. The `?` operator sends that string to the model and returns the response. A converter around the dereference, such as `toInt(?p)`, says what type the response must give, and Jade reads that value out of the reply. A pipe after it, `?p |> f`, sends each piece of the reply through the `pipe fn` `f` as the model writes it. [`dovata::promptkit`](#promptkit-the-models-chat-format) wraps prompts in the model's own chat format.
 
 ## Declaring a Prompt
 
@@ -80,11 +80,11 @@ prompt extract = "List every date you find."
 
 Decorators take keyword arguments and stack the same way they do on a `let`, and the first one you write is applied first. See [Variables](variables.md#decorators) for the full rules, and [promptkit](#promptkit-the-models-chat-format) for the decorators that wrap a prompt in the model's chat format.
 
-One thing to know while debugging: a prompt prints as `<prompt>` and never shows its text, so `print(p)` will not reveal what a decorator produced. If you need to see exactly what was sent, have the wrapper print or log what it built.
+To see exactly what a decorator produced, print the prompt: `print(p)` shows its text.
 
 ## Untyped dereference, written `?p`
 
-Putting `?` in front of a prompt variable sends the prompt to your provider and returns the raw response as a `str`.
+Putting `?` in front of a prompt variable sends the prompt to its model and returns the raw response as a `str`.
 
 ```jade
 prompt p = "Say exactly: Hello from Jade!"
@@ -140,27 +140,24 @@ print(len(raw))
 See [Operators](operators.md#pipe) for how pipes, taps and `print` as a sink work on any value.
 
 :::note
-Under `jade run`, sending the *same* prompt text with the same target type reuses the first reply instead of calling the model again. That cache lives in one process, so it never carries between runs. A compiled binary has no such cache, so under `jade build` every dereference is a real call. To get a fresh answer from a prompt you have already sent, change the text.
+The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply is at most `max_tokens()` tokens, 256 unless the program calls `set_max_tokens(n)`.
 :::
 
 ## Typed dereference
 
-Call a converter such as `toInt` around a prompt dereference to turn the model's response into a Jade value. A converter around a whole dereference does two things. It builds a grammar that constrains how the model *generates*, and it converts the reply afterwards. These are the supported targets:
+Call a converter such as `toInt` around a prompt dereference to turn the model's response into a Jade value. The model writes its reply freely, and the converter reads the value out of the whole reply. These are the supported targets:
 
-| Call | Accepted reply | Result |
-|------|----------------|--------|
-| `toInt(?p)` | `42`, `-7` | `int` value |
-| `toFloat(?p)` | `3.14`, `-0.5` | `float` value |
-| `toBool(?p)` | `true`, `True`, `false` | `bool` value |
-| `toChar(?p)` | exactly one character | `char` value |
-| `toString(?p)` | anything | `str` value (always succeeds) |
-| `array(?p)` | a JSON array | `array` of int, float, bool, or str |
-| `dict(?p)` | a JSON object | `dict` |
-| a class name, `City(?p)` | a JSON object | an instance of that class |
+| Call | Reads from the reply | Result |
+|------|----------------------|--------|
+| `toInt(?p)` | the first number, such as `42` in `The answer is 42.`, cut at its decimal point | `int` value |
+| `toFloat(?p)` | the first number, such as `3.14` or `-0.5` | `float` value |
+| `toBool(?p)` | the first word starting with `yes` or `true`, or `no` or `false`, in any case | `bool` value |
+| `toChar(?p)` | the first character that is not space | `char` value |
+| `toString(?p)` | everything | `str` value (always succeeds) |
 
 A type function such as `int` is not a converter. It only checks a value's type, so `int(?p)` is refused, because a reply is a `str`. See [Types](types#type-functions-and-converters).
 
-`toString` is the one target with no grammar, because any text is already valid. `toInt`, `toFloat`, `toBool`, and `toChar` get a full grammar, since the output is short and constraining every token costs little. `array`, `dict`, and classes get a *prefix* grammar instead. A prefix grammar pins the opening bracket and then lets the model generate freely, which keeps the cost of grammar checking to the first few tokens.
+Nothing constrains what the model generates, so say in the prompt what shape the answer should take, as the examples below do.
 
 ```jade
 prompt p = "What is 3 + 4? Respond with only the number."
@@ -181,6 +178,10 @@ A converter goes *around* the dereference, never after it in a pipe. `?p |> toIn
 ### Coercing to a class
 
 Naming a class asks the model for JSON and builds an instance from the result. The rule matches a class literal. A field the reply leaves out takes its declared default. A required field the reply leaves out is a coercion failure, not a `nil`.
+
+:::note
+The compiled backend does not decode a reply into a class yet, so this program stops at build time with `jade cannot compile a prompt decoded into City yet`.
+:::
 
 ```jade
 class City {
@@ -211,7 +212,7 @@ prompt p = "What is 21 + 21? Respond with only the number."
 toInt(?p) |> double |> print   // 84
 ```
 
-Order matters here, in a useful way. `toInt(?p) |> double` constrains the reply to an integer and hands `double` a real int. `?p |> f` gives Jade no type to build a grammar from, so the model generates freely and `f` runs on each piece of the reply's text.
+Order matters here, in a useful way. `toInt(?p) |> double` reads an integer from the whole reply and hands `double` a real int. `?p |> f` runs `f` on each piece of the reply's text as the model writes it.
 
 ## promptkit: the model's chat format
 
@@ -296,7 +297,7 @@ A literal system prompt decorated with `promptkit.system_prompt` is pinned in th
 
 ## Constraining with a Grammar
 
-When the shape you want is not a Jade type, build a `Grammar` and call it around the dereference, as you would a converter. Its GBNF goes out with the request, and the reply arrives whole.
+When the shape you want is not a Jade type, build a `Grammar` and call it around the dereference, as you would a converter. Its GBNF constrains what the model writes, and the reply arrives whole.
 
 ```jade
 let g = Grammar.new("\"yes\" | \"no\"")
@@ -315,8 +316,8 @@ The compiled backend does not run grammars yet, so a program that uses one stops
 The prefix `?` is for bare prompts. A prompt held in a struct field uses one of two postfix forms instead, which put the operator next to the field it actually applies to:
 
 ```jade
-struct Agent {
-    prompt system = "You are a helpful assistant"
+class Agent {
+    @public prompt system = "You are a helpful assistant"
 }
 
 let a = Agent {}
@@ -337,7 +338,7 @@ Plain `.` still works as before. `a.system` reads the field and gives you the pr
 
 ## Coercion Failure
 
-A typed dereference gets one attempt, because grammar-constrained sampling already forces the model's reply into a shape the target type accepts. If the reply still will not coerce, Jade raises a `PromptOverflow` runtime error at the dereference. The language never re-asks. Any retry policy belongs to the provider.
+A typed dereference gets one attempt. If the reply holds no value of the target type, Jade raises a `RuntimeError` at the dereference. The language never re-asks; a program that wants to retry catches the error and asks again.
 
 ```jade
 prompt p = "Pick a lucky number."
@@ -348,12 +349,10 @@ print(n)
 If the model answers "seven, I think", that program stops with:
 
 ```
-runtime error: [2:9] prompt '<prompt>' failed to produce a valid typed value after 1 attempt(s)
+jade: the model's reply holds no number: seven, I think
 ```
 
-The error carries the line and column of the dereference rather than the name of the prompt binding. A prompt is often an expression rather than a variable, so there is not always a name to report.
-
-`PromptOverflow` is an ordinary catchable error, so a program that would rather fall back than stop can wrap the dereference:
+`toBool(?p)` raises `the model's reply is not yes or no: …`, and `toChar(?p)` raises `the model's reply is empty`. Each is an ordinary catchable error, so a program that would rather fall back than stop can wrap the dereference:
 
 ```jade
 prompt p = "Pick a lucky number."
@@ -367,32 +366,27 @@ try {
 
 ## Configuration
 
-The language holds no LLM configuration at all. There is no model section in `jade.toml` and no provider key in your source. A *provider package* owns all of it: which vendor, which model, the API key, the token budget, and any retry policy.
-
-Install one and set your key with `jade register`:
+A program runs its model on the machine itself, on an NVIDIA GPU under x86-64 Linux or on an Apple Silicon Mac. There is no provider, API key or model server. The dovata process holds the model's weights in memory, and the program maps that memory and runs the model's kernels itself:
 
 ```sh
-jade register                    # pick from what is installed, then enter a key
-jade register anthropic sk-...   # or name the provider and key outright
-jade register --list             # what is installed, and which one is active
-jade register --remove anthropic # forget a stored key
-jade use openai                  # switch without re-entering a key
-jade env                         # what is active, and what is installed
+dovata start              # start the process that holds models
+dovata add <model>        # a GGUF file or a Hugging Face link
+dovata status             # what it holds
 ```
 
-Providers ship with Jade, so there is usually nothing to download. The installer puts them under `lib/jade/providers/`, and `jade register` copies the one you pick into the active slot.
+The build reads the model's plan from dovata, so dovata must be running and holding the model when you run `jade build`, `jade run` or `jade test` on a program that dereferences a prompt; otherwise the build stops and says how to install and start it. `[model]` in `jade.toml` picks which model the program runs:
 
-A provider is an ordinary compiled Jade package that makes its own HTTP calls to the vendor. Jade loads whichever provider sits in the active slot, hands it the prompt, and reads back the reply. Jade itself never learns a vendor name. Until you register a provider, a `?` dereference fails with "no inference backend available".
+```toml
+[model]
+name = "qwen3-0.6b"   # the model's name, as `dovata status` lists it
+evict = "lru"         # or "none"; see the dovata library
+```
 
-| Variable | Purpose |
-|----------|---------|
-| `JADE_PROVIDER_ACTIVE` | Directory holding the active provider (default `$HOME/.jade/provider/active`) |
+With no `name`, it runs the model dovata added first; when dovata holds several, a note on standard error says which. See [The dovata library](dovata) for the KV cache, `evict`, and what `dovata add` takes.
 
 ## No `llm` package
 
-There is no `use llm` package in the language. Everything it used to expose now belongs to the provider package: model selection and introspection, the token budget and token accounting, anchor handling, retry policy, backend health, model profiles, and tool-call parsing.
-
-The language keeps only the inference *syntax*: declaring a prompt, dereferencing it with `?p`, shaping the reply with `toInt(?p)` or a grammar, `g(?p)`, and listening to it with `?p |> f`. Jade builds a request, calls the provider, and reads the reply. That is all it does.
+There is no `use llm` package in the language. The language keeps the inference *syntax*: declaring a prompt, dereferencing it with `?p`, converting the reply with `toInt(?p)`, and listening to it with `?p |> f`. What a program can reach of the model itself, its KV cache, its experts and its chat format, is in the [dovata library](dovata), `use dovata::kv`, `use dovata::experts` and `use dovata::promptkit`.
 
 ## Async Inference
 
@@ -410,12 +404,14 @@ print(await a)
 print(await b)
 ```
 
-Both prompts are in flight before the program reaches the first `await`.
+Both prompts are in flight before the program reaches the first `await`. Replies running at once on one model share its steps: each step generates a token of every reply, reading the model's weights once for all of them. See [The dovata library](dovata.md#what-a-prompt-reads-again-and-what-stays).
+
+Several prompts can also head one pipe, `?a, ?b |> f`, where `f` is an `async pipe fn` with one parameter per source and each reply streams to it on a thread of its own. See [Operators](operators.md#several-sources).
 
 :::warning
 Do not put a `?` inside another `?`'s prompt, as in `??p` or `?(?a + " and " + ?b)`. Each `?` heads its own pipe over a reply as the model writes it, and one inside another's operand would wait for whole replies and send them back as a new prompt; it is a parse error. To combine replies, write a pipe fn that takes them. To build a prompt from a reply, name the reply first: `let r = ?p`, then `?(prompt "Summarize: " + r)`.
 
-Do not write `await ?p`. A dereference already waits for the model on its own. In a plain `fn` it blocks the thread, and in an `async fn` it suspends only that task. Either way `?p` produces the reply, not a future. `await ?p` is a compile error reading `type mismatch: expected future, got str`. `await` is for the value an `async fn` call returns.
+Do not write `await ?p`. A dereference already waits for the model on its own. In a plain `fn` it blocks the thread, and in an `async fn` it suspends only that task. Either way `?p` produces the reply, not a future. `await ?p` is a compile error reading `'await' needs a future, got str`. `await` is for the value an `async fn` call returns.
 :::
 
 `join` waits for several futures at once and gives back their results as an array, in the order you passed them:
@@ -432,16 +428,15 @@ See [Async / Await](async) for the full reference.
 
 | Error | Cause |
 |-------|-------|
-| `NoInferenceBackend` | `?p` ran with no provider installed. Run `jade register` |
-| `PromptOverflow` | A typed dereference produced a reply that would not coerce to the target type. There is one attempt, and the provider owns any retry policy |
-| `InferenceError` | The provider reported a failure, such as a bad API key, a rate limit, or a grammar it cannot enforce |
+| `dovata is not running` | A build of a program that dereferences a prompt, with no dovata process. Start it with `dovata start` and add a model |
+| `the model's reply holds no number` | A typed dereference whose reply holds no value of the target type, raised as a `RuntimeError`. See [Coercion Failure](#coercion-failure) |
+| `ContextFull` | A prompt and its reply do not fit in the model's KV cache. See [dovata](dovata.md#with-no-handler-contextfull) |
+| `jade cannot compile ... yet` | A dereference into a class, `City(?p)`, or through a grammar, `g(?p)`, which the compiled backend does not run yet |
 | `InvalidPipeStage` | The right side of `\|>` is not a `pipe fn`, `print` or a tap. A plain `fn` is refused with the fix, `pipe fn` |
 | `WholeReplyStage` | A converter, type function, class or grammar piped straight after `?p`, as in `?p \|> toInt`, which would run on each piece of the reply. Call it around the dereference instead: `toInt(?p)` |
 | `PipeBusy` | A second `?h` on a handle while another consumer is attached |
 | promptkit errors | A model name that is not a literal, joining prompts for two models, or a model the build can't use. See [promptkit](#promptkit-the-models-chat-format) |
 | Prompt used after it moved | A prompt used after it was bound to another name, passed to a function, returned or stored. See [A prompt has one owner](#a-prompt-has-one-owner) |
-| `NotAPrompt` | `?x` where `x` is not a prompt. Usually caught earlier as a type error, where `jade check` reports `expected prompt, got int` |
-| `PrefixDerefOnField` | `?obj.field`, which the parser rejects in favor of `obj.(?field)` or `obj~>field` |
-| `NotAFuture` | `await` applied to a non-Future value |
-| `DoubleAwait` | The same Future was awaited more than once |
-| `AsyncPanic` | A spawned async task panicked. The message and source position are captured from the task |
+| `'?' dereferences a prompt, got …` | `?x` where `x` is not a prompt, a compile error |
+| `prefix '?' cannot be applied to a field` | `?obj.field`, which the parser rejects in favor of `obj.(?field)` or `obj~>field` |
+| `'await' needs a future, got …` | `await` applied to a value that is not a future, a compile error |

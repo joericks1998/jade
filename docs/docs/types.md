@@ -16,13 +16,13 @@ These are Jade's value types.
 | `char` | A single Unicode scalar; what indexing or iterating a string yields |
 | `str` | UTF-8 string with indexing, iteration, and concatenation |
 | `bytes` | A counted sequence of raw octets; binary data that is not text |
-| `array` | Mutable array with index access; may hold values of different types |
+| `array` | Mutable array with index access; every element has one type |
 | `dict` | String-keyed mutable hash map |
-| `stream` | A buffered sequence produced by a `yield`ing function, or by a pipe over one |
-| `struct` | User-defined record type with named fields |
+| `stream` | A buffered sequence produced by a `pipe fn`, or by a pipe over one |
+| class | User-defined type with named fields and methods; see [Classes](structs) |
 | `fn` | First-class function value |
 | `prompt` | Text to send to a model; `?p` dereferences one |
-| `grammar` | A sampling constraint built by `Grammar.new(pattern)` |
+| `grammar` | A sampling constraint built by `Grammar.new(pattern)`; not compiled yet, see [Constraining with a Grammar](llm#constraining-with-a-grammar) |
 | `nil` | Absence of value |
 
 An `async fn` and the `future` its call produces are covered in [Async](async).
@@ -162,13 +162,13 @@ for c in s { print(c) }  // four lines: "é" is one character, not two
 
 ## Char
 
-A `char` is a single Unicode scalar, not a byte. It is an *immediate* value, meaning it fits inside the tagged value word alongside `int`, `bool`, and `nil`. Scanning a string therefore allocates nothing. The old one-character-string behavior allocated once per character.
+A `char` is a single Unicode scalar, not a byte. It is held as a 32-bit number, so scanning a string allocates nothing. The old one-character-string behavior allocated once per character.
 
-There is no char literal. A char comes from indexing a string, iterating one, `toChar("x")`, `toChar(<number>)`, or `toChar(?p)`.
+There is no char literal: `'x'` is a string, as `"x"` is. A char comes from indexing a string, iterating one, `toChar("x")`, `toChar(<number>)`, or `toChar(?p)`.
 
 `toInt(c)` gives a character's Unicode scalar. `toChar(n)` builds a character from a number, and refuses anything that is not a valid scalar rather than substituting a replacement character.
 
-The pair exists for reading fixed-size C fields across the FFI. A `char[32]` arrives as thirty-two characters with its NUL padding intact. Nothing trims the padding, because trimming would mean guessing where the text stops. Instead, a program finds the end itself by testing `toInt(c) == 0`.
+The pair is how a program reads text padded with NULs, such as a fixed-size field. Nothing trims the padding, because trimming would mean guessing where the text stops. Instead, a program finds the end itself by testing `toInt(c) == 0`.
 
 ```jade
 let c = toChar("x")
@@ -219,7 +219,7 @@ buf[0] = 255
 print(buf)                  // b"\xff\x00\x00"
 ```
 
-`bytes` is deliberately not a second string type, so there is no way to compare two blobs directly. Using `==` on them is an error. Decode both first, or compare a slice.
+`bytes` is deliberately not a second string type. Two blobs compare with `==` by their octets, but a blob and a string are different types, so `raw == "hi"` is refused by the build. Decode the blob first.
 
 `print(b)` shows an escaped `b"…"` form rather than dumping raw octets to your terminal, because a blob can contain control characters or an escape sequence. Use `decode()` when the bytes really are text.
 
@@ -251,11 +251,11 @@ A prompt's reply arrives in pieces too. `?p` waits for the whole reply and gives
 
 A bare `return` stops a generator early. Writing `return x` is a compile error, because a function that yields already produces a stream. Returning a value as well would ask it to be two things at once.
 
-Yields of different types widen into a mixed stream rather than failing. A mixed array literal follows the same rule.
+Every value a function yields has one type, as every element of an array does. Yielding an int and a str from one function is refused by the build.
 
 ## Prompt
 
-A `prompt` holds text meant for a model. It is a value like any other, so you can pass it to a function, store it in a struct field, or hand it to another file. Nothing is sent until you dereference it with `?`.
+A `prompt` holds text meant for a model. It is a value like any other, so you can pass it to a function, store it in a class field, or hand it to another file. Nothing is sent until you dereference it with `?`.
 
 ```jade
 prompt p = "Name one prime number under 10."
@@ -270,7 +270,7 @@ print(?p)
 
 ### Three spellings
 
-`nil`, `None`, and `null` are three spellings of the *same* value. They all evaluate to the one `nil` and compare equal to each other. You can use any of them anywhere a literal is expected, including default parameter values and type annotations.
+`nil`, `None`, and `null` are three spellings of the *same* value. They all evaluate to the one `nil` and compare equal to each other. You can use any of them anywhere a literal is expected, including default parameter values.
 
 ```jade
 let a = nil
@@ -324,8 +324,8 @@ d["tier"] = "stable"   // add new key
 
 ```jade
 print(len(d))          // number of key-value pairs
-print(d.keys())        // ["name", "lang", "tier"]
-print(d.values())      // ["jade", "fr", "stable"]
+print(d.keys())        // ["lang", "name", "tier"], sorted
+print(d.values())      // ["fr", "jade", "stable"], in key order
 print(d.has("name"))   // true
 print(d.get("name"))   // jade
 print(d.get("nope"))   // nil. A missing key is not an error here.
@@ -334,10 +334,10 @@ print("name" in d)     // true
 
 `in` and `not in` test keys, never values.
 
-A dict cannot be iterated directly. Loop over `d.keys()` instead:
+A `for` loop over a dict walks its keys, in the same sorted order as `d.keys()`:
 
 ```jade
-for k in d.keys() {
+for k in d {
     print(k)
 }
 ```
@@ -405,17 +405,17 @@ print(d["name"])   // jade   (unchanged)
 print(d2["name"])  // copy
 ```
 
-Arrays behave the opposite way. Assigning an array shares the same storage, so writing through the second name is visible through the first. Structs behave like arrays. The three containers genuinely differ here, so do not carry a habit from one to another.
+Arrays behave the opposite way. Assigning an array shares the same storage, so writing through the second name is visible through the first. Classes behave like arrays. The three containers genuinely differ here, so do not carry a habit from one to another.
 
 | | assigning it | passing it to a function that writes to it |
 |---|---|---|
 | `dict` | copies | the caller does *not* see the write |
 | `array` | shares | the caller sees the write |
-| `struct` | shares | the caller sees the write |
+| class | shares | the caller sees the write |
 
 ### Passing a dict to a function
 
-This is the same rule again, and it is the one that costs people an afternoon. A parameter is an assignment, so a function receives its own copy of a dict. A write to that copy is invisible to the caller. The identical code on an array or a struct does reach the caller:
+This is the same rule again, and it is the one that costs people an afternoon. A parameter is an assignment, so a function receives its own copy of a dict. A write to that copy is invisible to the caller. The identical code on an array or a class does reach the caller:
 
 ```jade
 fn set_it(d) { d["x"] = 99 }
@@ -432,10 +432,10 @@ print(a.len())   // 2. Changed.
 
 Nothing warns you, and the call reports success. So the search for the bug usually starts wherever the stale value is read, rather than at the write that never landed.
 
-*Use a struct when a function needs to change something the caller can see.* That is the shape the language is built for. Declare the fields, and the change travels back.
+*Use a class when a function needs to change something the caller can see.* That is the shape the language is built for. Declare the fields, and the change travels back.
 
 ```jade
-struct Cursor { x, y }
+class Cursor { @public x, @public y }
 
 fn advance(c, dy) { c.y = c.y + dy }
 

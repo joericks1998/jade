@@ -13,7 +13,7 @@ let a = 0
 let b = 1000000
 ```
 
-An `int` is a signed 63-bit integer, so the digits of a literal cannot exceed `4611686018427387903`. Anything larger is refused when the file is read, with a "numeric literal overflows its type" error. There is no hex, octal, binary, or underscore-separated form.
+An `int` is a signed 64-bit integer, so the digits of a literal cannot exceed `9223372036854775807`. Anything larger is refused when the file is read, with a "numeric literal overflows its type" error. A hex literal starts with `0x`, such as `0x1f`. There is no octal, binary, or underscore-separated form.
 
 ## Float Literals
 
@@ -166,32 +166,25 @@ print(f"a \{literal\} brace")   // a {literal} brace
 
 ## Array Literals
 
-An array is a comma-separated list inside square brackets. An array may be empty, and it may hold values of any type.
+An array is a comma-separated list inside square brackets. An array may be empty, and its elements all have one type.
 
 ```jade
 let a     = [1, 2, 3]
 let empty = []
-let mixed = [1, 2.0, true, "hello"]
+let words = ["hello", "world"]
 ```
 
 Read an element with `arr[i]`, counting from zero, and write one with `arr[i] = expr`. Arrays have reference semantics, so assigning an array creates a second name for the same storage.
 
-When every element has the same type, the compiler knows that type and can check what you do with `arr[i]`. When the elements differ, the compiler knows nothing more specific, so it checks operations on elements while the program runs instead. A mixed array costs you compile-time errors, not correctness:
+Because every element has the same type, the compiler checks what you do with `arr[i]`. An array literal whose elements differ, such as `[1, "two"]`, is a type error; use a class for named fields of different kinds.
+
+`arr.contains(x)` asks whether any element equals `x`, and `x` must have the elements' type:
 
 ```jade
-let mixed = [1, "two"]
-print(mixed[0] + mixed[1])   // runs, then fails: '+' requires numeric operands
+let words = ["one", "two"]
+print(words.contains("two"))   // true
+print(words.contains("nine"))  // false
 ```
-
-`arr.contains(x)` is the one place where a type mismatch is not an error. Membership asks whether any element *is* `x`, and an element of another type simply answers `false`:
-
-```jade
-let mixed = [1, "two", true]
-print(mixed.contains("two"))   // true
-print(mixed.contains(9))       // false, not an error
-```
-
-That is deliberately different from `==`, which rejects a comparison across types rather than quietly answering it. Note that both treat `1` and `1.0` as different values.
 
 `in` and `not in` ask the same question as an infix operator. They also work on a string and on a dict's keys:
 
@@ -204,23 +197,29 @@ print("k" in {"k": 1})         // true
 
 ## Dict Literals
 
-A dict is written with curly braces and string keys. See [Types](types#dict) for the full reference.
+A dict is written with curly braces and string keys, and its values all have one type. See [Types](types#dict) for the full reference.
 
 ```jade
-let d = {"name": "jade", "version": 1}
+let d = {"name": "jade", "kind": "language"}
 print(d["name"])
 ```
 
-## Closures
+## Functions as values
 
-`|params| body` builds an anonymous function value. A body without braces is an implicit return.
+Closures, `|x| x * 2`, were removed in 2.0.1. A named function is a value: write it by name, without calling it, to store it or pass it on.
 
 ```jade
-let double = |x| x * 2
-let add    = |a, b| { return a + b }
-let seven  = || 7
+fn double(x) {
+    return x * 2
+}
 
-print(double(4))   // 8
+fn apply(f, x) {
+    return f(x)
+}
+
+let g = double
+print(g(4))               // 8
+print(apply(double, 5))   // 10
 ```
 
 See [Functions](functions) for the full reference.

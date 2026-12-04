@@ -94,17 +94,16 @@ Rules:
 
 - A `use` path is a *library reference* when its first segment names a registered library. Otherwise it resolves as a relative module, meaning a sibling file or a subdirectory. Either way it binds the last segment, and there is no alias.
 - With a `files` list in place, importing a module you did not list is a hard error in both `jade run` and `jade build`. Without the list, a missing file gives an ordinary not-found error.
-- Library resolution works the same way in the VM and in a compiled binary.
 
 ## What Gets Imported
 
-The imported module's top-level functions, variables, and struct definitions are all reachable through the bound name, written `<name>.<member>`. The imported file runs all the way through before the importing file continues past the `use` statement.
+The imported module's top-level functions, variables, and classes are all reachable through the bound name, written `<name>.<member>`. The imported file runs all the way through before the importing file continues past the `use` statement.
 
 | Exported from `mathlib.jde` (`use mathlib`) | Available after `use` |
 |----------------------------------------------|-----------------------|
 | `fn add(a, b) { … }` | `mathlib.add(2, 3)` works |
 | `let PI = 3.14159` | `mathlib.PI` is in scope |
-| `struct Point { x, y }` | `mathlib.Point { x: 1, y: 2 }` works |
+| `class Point { … }`, with public fields `x` and `y` | `mathlib.Point { x: 1, y: 2 }` works |
 
 ## Multiple Imports
 
@@ -152,7 +151,7 @@ let roll = random.int(1, 6)
 Importing a package binds it as a global variable named after the package, such as `math`, `fs`, or `path`. The table below lists every available package.
 
 :::warning
-Jade rejects quoted-string imports of every kind at compile time, with a `QuotedImport` error. That covers both `use "std/math"` and `use "lib.jde" as lib`. The `as` alias is rejected too, with `ImportAlias`. Always name a module with `::` notation, such as `use std::math` or `use utils`.
+Jade rejects quoted-string imports of every kind at compile time, saying quoted file imports were removed. That covers both `use "std/math"` and `use "lib.jde" as lib`. The `as` alias is rejected too. Always name a module with `::` notation, such as `use std::math` or `use utils`.
 :::
 
 | Import | Global | Summary |
@@ -161,11 +160,12 @@ Jade rejects quoted-string imports of every kind at compile time, with a `Quoted
 | `use std::string` | `string` | `split`, `upper`, `lower`, `trim`, `contains`, `replace`, `starts_with`, `ends_with` |
 | `use std::array` | `array` | `map`, `filter`, `sort`, `reverse`. All take a function and none mutate |
 | `use std::dict` | `dict` | `keys`, `values`, `has`, `get`, `merge` |
-| `use std::fs` | `fs` | `read`, `write`, `append`, `exists`, `delete`, `list_dir`, `mkdir`, plus the `_bytes` forms |
+| `use std::io` | `io` | `File`, `stdout`, `stderr`: where `print` writes |
+| `use std::fs` | `fs` | `read`, `open`, `exists`, `delete`, `list_dir`, `mkdir`, plus the `_bytes` forms |
 | `use std::time` | `time` | `now`, `now_ms`, `sleep`, `local` |
 | `use std::http` | `http` | `get`, `post`, `put`, `delete`, `head`, `get_bytes`, `post_bytes` |
 | `use std::uhttp` | `uhttp` | The same API over a Unix domain socket, plus `stream` |
-| `use std::sh` | `sh` | `exec`, `run`, `output` |
+| `use std::sh` | `sh` | `exec`, `run`, `output`, `spawn`, `signals` |
 | `use std::env` | `env` | `get`, `set`, `args`, `cwd` |
 | `use std::path` | `path` | `join`, `basename`, `dirname`, `ext`, `stem`, `abs`, `is_abs` |
 | `use std::random` | `random` | `int`, `float`, `choice`, `shuffle`, `seed` |
