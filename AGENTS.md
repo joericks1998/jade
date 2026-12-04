@@ -44,7 +44,6 @@ The repository has four main parts:
 - *Implementation do's and don'ts.*
   - *Do:*
     - Keep classes and objects as simple as possible.
-    - Structure process code, which most features here need, in three parts: handlers, helper functions and `main`.
     - In every handler you write, save `errno` before any other call can overwrite it.
     - Give everything that has a name a clear name, including functions, classes, files and variables. Use the same names in your commit messages, so that the history reads clearly.
     - *Write many tests. Tests are essential to a good implementation.* If you are not sure what to test, ask the repository administrators and owners what test coverage the feature requires.
