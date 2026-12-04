@@ -899,14 +899,14 @@ fn layout_mistakes_name_the_place()
 }
 
 #[test]
-fn the_readme_documents_every_symbol_and_op()
+fn the_docs_document_every_symbol_and_op()
 {
-    let readme = include_str!("README.md");
+    let docs = include_str!("../../docs/layout-format.md");
     for (name, _) in SYMBOLS {
-        assert!(readme.contains(&format!("`{name}`")), "README does not mention symbol {name}");
+        assert!(docs.contains(&format!("`{name}`")), "docs/layout-format.md does not mention symbol {name}");
     }
     for name in ops::names() {
-        assert!(readme.contains(&format!("`{name}`")), "README does not mention op {name}");
+        assert!(docs.contains(&format!("`{name}`")), "docs/layout-format.md does not mention op {name}");
     }
 }
 

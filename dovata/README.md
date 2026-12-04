@@ -23,6 +23,7 @@ dovata is Jade's model memory layer: a Rust library that reads a model's GGUF fi
 - `Cargo.toml`: the `dovata` package, its version, the `gguf-inspect` and `dovata` programs, the `host-process` test, and the features `moe`, `quantize`, `hf-hub`, `machine`, `host`, `tokenize` and `template`.
 - `install.sh`: installs the newest released `dovata` and `gguf-inspect` for Apple Silicon macOS or x86_64 Linux, checked against the release's `checksums.txt`, then runs `dovata setup`, and on Linux `sudo dovata setup huge-pages`; `DOVATA_INSTALL_DIR` picks the directory, `/usr/local/bin` by default.
 - `.gitignore`: build output, model files and local state.
+- `docs/layout-format.md`: the layout file format, every symbol and op a layout may use, and how to add an architecture.
 - `docs/moe-expert-offload.md`: the design of the 2.x MoE expert pager.
 - `src/lib.rs`: declares the capability modules.
 - [`src/gguf/`](src/gguf/README.md): the GGUF header reader and writer, and the `gguf-inspect` program.
