@@ -55,6 +55,47 @@ The repository has four main parts:
     - Never use closures in Rust. They are hard to review and can behave in unexpected ways.
     - Avoid memory-unsafe code at all costs, in the compiler and in dovata. Use `unsafe` only for LLVM GEP instructions and for mapping memory with `mmap`.
 
+## Build and test
+
+The root `Cargo.toml` is the workspace and nothing else. A bare `cargo build` or `cargo test` means the compiler, so name every other package with `-p`. The compiler needs Rust 1.85 or later and LLVM 18, and `compiler/README.md` says how to install them. dovata needs no LLVM.
+
+Run these before you open a pull request:
+
+```sh
+# The compiler and jade-rs
+cargo build
+cargo test
+cargo test -p jade-rs -p jade-rs-macros
+cargo clippy --all-targets
+cargo clippy -p jade-rs -p jade-rs-macros --all-targets
+cargo fmt -p jade -p jade-rs -p jade-rs-macros --check
+./compiler/src/scripts/errors.sh     # each rejected program keeps its recorded error
+./compiler/src/scripts/golden.sh     # each example's output matches its .expected file
+./compiler/src/scripts/ffi-gate.sh   # a real Rust package builds and runs
+
+# dovata, if you changed it
+cargo test -p dovata -p dovata-chat-template -p refback
+cargo clippy -p dovata -p dovata-chat-template -p refback --all-targets
+
+# The VS Code extension, if you changed it
+cd vscode/test && npm ci && npm test
+```
+
+- *Clippy.* Clippy runs without `-D warnings`, so existing warnings do not fail the build. Do not add new ones.
+- *Formatting.* dovata is not formatted with rustfmt, so do not run `cargo fmt` on it.
+- *GPU code.* There is no GPU CI. `golden.sh` runs prompt examples on a scripted test model, so check every GPU path by hand on a real GPU before you open the pull request.
+- *Versions.* A version bump ships a release. Bump a version only when you mean to publish it, and read `.github/workflows/README.md` first.
+
+### Fuzz testing
+
+*Fuzz every new feature.* A feature is not done until it has been fuzzed. Any input may be rejected, but none may panic, overflow the stack, run out of memory or hang.
+
+- *Seed it.* Add `.jde` examples that use the feature to `examples/`. Both fuzzers start from the examples, so this puts the feature's syntax into every run.
+- *Run the quick fuzzer.* `cargo test` runs `compiler/src/cli/check_fuzz.rs`, which mutates every example in a few seconds.
+- *Run the real fuzzer.* Run cargo-fuzz on the `check` target, as `compiler/fuzz/README.md` describes. It needs a nightly toolchain.
+- *Fix what it finds.* Make each crash small, fix the compiler so the input gets an ordinary error, and add the small input to `compiler/fuzz/regressions/`. Wrapping a stage in `catch_unwind` is not a fix.
+- *Cover new ground.* The fuzzers reach only what `jade check` runs: the lexer through MIR lowering. When a feature lives past that, in codegen, linking or dovata, add a fuzz target for it in `compiler/fuzz/fuzz_targets/`.
+
 ## Repository map
 
 Each folder's `README.md` gives its purpose, its dependencies, its files, how to build and test it, and what uses it. Folders named `tests/` are not shown.
