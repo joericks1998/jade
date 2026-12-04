@@ -52,7 +52,7 @@ The repository has four main parts:
   - *Don't:*
     - Do not write more helper functions than you need. They are hard to review and are often unnecessary, so make sure each function does real work in the implementation.
     - Do not write complex Boolean expressions on a single line. Conditions should be easy to read, so prefer `if`, `else` and `match` statements to inline Boolean logic.
-    - Never use closures in Rust. They are hard to review and can behave in unexpected ways.
+    - Never use closures in Rust. They are hard to review and can behave in unexpected ways. The one exception is starting a thread, which stable Rust allows only through a closure: keep that closure to a single call of a named function, such as `thread::spawn(move || serve(state))`.
     - Avoid memory-unsafe code at all costs, in the compiler and in dovata. Use `unsafe` only for LLVM GEP instructions and for mapping memory with `mmap`.
 
 ## Build and test
