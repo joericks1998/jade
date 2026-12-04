@@ -23,7 +23,7 @@
 
 use inkwell::values::{FunctionValue, IntValue};
 
-use super::pages::{ENDED, LAST, LIVE, NPAGES, RESIDENT, SEQS, STATE};
+use super::pages::{BATCH, ENDED, IN_BATCH, LAST, LIVE, NPAGES, RESIDENT, SEQS, STATE};
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
 use crate::infer::plan::{Evict, Gpu};
@@ -133,6 +133,9 @@ impl<'ctx> Cx<'ctx> {
         f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
             let state = f.load_i64(self.kv_word(f, s, STATE));
             let resident = f.ne(f.load_i64(self.kv_word(f, s, RESIDENT)), f.i64(0));
+            // A member of the batch being run keeps its pages as `me` does.
+            let resident =
+                f.or(resident, f.eq(f.load_i64(self.kv_word(f, s, BATCH)), f.i64(IN_BATCH)));
             let ok = match pick {
                 Pick::Ended => f.eq(state, f.i64(ENDED)),
                 Pick::Move => f.and(f.and(f.eq(state, f.i64(LIVE)), f.not(resident)), f.ne(s, pin)),

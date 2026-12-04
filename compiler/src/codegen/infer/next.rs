@@ -12,7 +12,7 @@ use crate::codegen::memory::layout::{ARR_DATA, LEN};
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns `jade.infer.argmax() -> int`: the token
     /// the last step's logits favor.
-    fn infer_argmax_fn(&self) -> FunctionValue<'ctx> {
+    pub(super) fn infer_argmax_fn(&self) -> FunctionValue<'ctx> {
         self.support("jade.infer.argmax", Some(self.i64t().into()), &[], |f| {
             let cx = f.cx;
             let p = cx.plan().clone();

@@ -331,6 +331,7 @@ impl<'ctx> Cx<'ctx> {
             | "pthread_cond_broadcast"
             | "pthread_detach" => i32t.fn_type(&[ptr.into()], false),
             "nanosleep" => i32t.fn_type(&[ptr.into(), ptr.into()], false),
+            "pthread_cond_timedwait" => i32t.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
             "clock_gettime" => i32t.fn_type(&[i32t.into(), ptr.into()], false),
             "tan" | "asin" | "acos" | "atan" => f64t.fn_type(&[f64t.into()], false),
             "atan2" | "hypot" => f64t.fn_type(&[f64t.into(), f64t.into()], false),

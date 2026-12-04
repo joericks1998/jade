@@ -70,6 +70,14 @@ fn tokens_read(model = "") {
     return __infer.kv(15, 0, 0, 0, model)
 }
 
+// Purpose: This function gives how many tokens the model has generated in
+// steps it shared among more than one reply. Replies running at once, such as
+// prompts dereferenced in several async functions, take a step together, so
+// the model reads its weights once for all of them.
+fn batched(model = "") {
+    return __infer.kv(21, 0, 0, 0, model)
+}
+
 // Purpose: This function gives the most tokens one conversation can hold,
 // or, given a tier, the tokens that tier holds across every conversation:
 // `kv.VRAM`, `kv.RAM` or `kv.DISK`, 0 for a tier the model's cache has not.

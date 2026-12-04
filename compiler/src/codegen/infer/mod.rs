@@ -34,6 +34,7 @@
 //! `build::model_plan` refuses a program that runs a model anywhere else
 //! before this directory is reached.
 
+mod batch;
 mod instance;
 mod map;
 mod metal;
@@ -219,6 +220,14 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Next => {
                 let (ptr, i64t) = (self.ptrt().into(), self.i64t().into());
                 let fun = self.infer_locked_fn("next", Some(i64t), &[ptr, i64t, i64t], |f, ps| {
+                    // A decode joins a batch with other tasks' (batch.rs); a
+                    // prompt to read, or a decode its batch could not take,
+                    // runs its own step.
+                    if f.cx.batch_max() > 1 {
+                        let r = f.call_int(f.cx.batch_join_fn(), ps);
+                        f.if_(f.err_pending(), |f| f.ret(f.i64(0)));
+                        f.if_(f.ne(r, f.i64(batch::ALONE)), |f| f.ret(r));
+                    }
                     // A turn on the model's instance, which other programs may share.
                     f.cx.infer_turn_begin(f);
                     let r = f.call_int(f.cx.infer_next_fn(), ps);
@@ -302,6 +311,8 @@ impl<'ctx> Cx<'ctx> {
                         f.if_(f.eq(op, f.i64(15)), |f| {
                             f.ret(f.load_i64(cx.infer_global("jade.infer.kv.read", Slot::Word(0))));
                         });
+                        // 21: the tokens run in batch steps of more than one reply.
+                        f.if_(f.eq(op, f.i64(21)), |f| f.ret(f.load_i64(cx.batch_tokens())));
                         // 20: the tokens tier `a` holds, 0 VRAM, 1 RAM, 2 the swap
                         // file, across every sequence; 0 for a tier the cache has not.
                         f.if_(f.eq(op, f.i64(20)), |f| {
@@ -360,6 +371,8 @@ impl<'ctx> Cx<'ctx> {
                         // cached for another to take until the pool needs them.
                         // A sequence a string owns lives until the string does.
                         f.if_(f.eq(op, f.i64(14)), |f| {
+                            // Its reply is over: no batch waits for it.
+                            f.store(cx.kv_word(f, slot, pages::BATCH), f.i64(0));
                             f.if_(f.not(cx.owned(f, h)), |f| cx.kv_end(f, h));
                             f.ret(f.i64(0));
                         });
@@ -655,6 +668,9 @@ impl<'ctx> Cx<'ctx> {
     pub fn infer_init_fn(&self) -> FunctionValue<'ctx> {
         self.support("jade.infer.init", None, &[], |f| {
             f.call(f.cx.libc("pthread_mutex_init"), &[f.cx.infer_mutex().into(), f.null().into()]);
+            if f.cx.batch_max() > 1 {
+                f.call(f.cx.libc("pthread_cond_init"), &[f.cx.batch_cv().into(), f.null().into()]);
+            }
             f.ret_void();
         })
     }
