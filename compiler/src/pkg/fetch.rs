@@ -29,6 +29,25 @@ impl Default for HttpFetcher {
     }
 }
 
+/// Download `url` with a blocking client, on the calling thread.
+fn download(url: &str, user_agent: String) -> Result<Vec<u8>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(user_agent)
+        .build()
+        .map_err(|e| format!("could not build http client: {e}"))?;
+
+    let resp = client.get(url).send().map_err(|e| format!("could not fetch {url}: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("could not fetch {url}: HTTP {status}"));
+    }
+
+    resp.bytes()
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("could not read response body from {url}: {e}"))
+}
+
 impl Fetcher for HttpFetcher {
     /// Download `url`, following redirects.
     ///
@@ -43,28 +62,9 @@ impl Fetcher for HttpFetcher {
         let owned = url.to_string();
         let user_agent = self.user_agent.clone();
 
-        let started = std::thread::Builder::new().name("jade-fetch".to_string()).spawn(
-            move || -> Result<Vec<u8>, String> {
-                let client = reqwest::blocking::Client::builder()
-                    .user_agent(user_agent)
-                    .build()
-                    .map_err(|e| format!("could not build http client: {e}"))?;
-
-                let resp = client
-                    .get(&owned)
-                    .send()
-                    .map_err(|e| format!("could not fetch {owned}: {e}"))?;
-
-                let status = resp.status();
-                if !status.is_success() {
-                    return Err(format!("could not fetch {owned}: HTTP {status}"));
-                }
-
-                resp.bytes()
-                    .map(|b| b.to_vec())
-                    .map_err(|e| format!("could not read response body from {owned}: {e}"))
-            },
-        );
+        let started = std::thread::Builder::new()
+            .name("jade-fetch".to_string())
+            .spawn(move || download(&owned, user_agent));
         // `Builder` rather than `thread::spawn`, which unwraps: on a machine out
         // of threads an install would abort with a Rust panic instead of saying
         // which download failed and why.

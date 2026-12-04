@@ -337,25 +337,23 @@ fn expert_ops_the_kernels_cannot_run_are_refused() {
         json!({"tensor": name, "role": {"kind": "scratch"}, "ggml_type": ty, "dims": dims,
                "region": 1, "offset": offset})
     };
-    let base = || {
-        vec![
-            t("exps", 0, json!([4, 2, 3]), 0),
-            t("probs", 0, json!([3, 8]), 256),
-            t("ids", 26, json!([2, 8]), 768),
-            t("ids64", 27, json!([2, 8]), 768),
-            t("moe_in", 0, json!([4, 1, 8]), 1024),
-            t("up", 0, json!([2, 2, 8]), 2048),
-        ]
-    };
+    let base = vec![
+        t("exps", 0, json!([4, 2, 3]), 0),
+        t("probs", 0, json!([3, 8]), 256),
+        t("ids", 26, json!([2, 8]), 768),
+        t("ids64", 27, json!([2, 8]), 768),
+        t("moe_in", 0, json!([4, 1, 8]), 1024),
+        t("up", 0, json!([2, 2, 8]), 2048),
+    ];
     let e = read_test(&plan(
         json!([{"op": "soft_max", "inputs": ["probs", "attn_inp_kq_mask"], "outputs": ["probs"], "params": {}}]),
-        base(),
+        base.clone(),
     ))
     .unwrap_err();
     assert!(e.contains("soft_max probs") && e.contains("mask"), "{e}");
     let e = read_test(&plan(
         json!([{"op": "mul_mat_id", "inputs": ["exps", "moe_in", "ids64"], "outputs": ["up"], "params": {}}]),
-        base(),
+        base,
     ))
     .unwrap_err();
     assert!(e.contains("mul_mat_id up") && e.contains("i32"), "{e}");
@@ -430,19 +428,27 @@ fn a_view_of_the_cache_has_no_token_axis_when_the_cache_is_a_step_long() {
 /// plan finds each layer's K and V, and K's rope, with its attention factor
 /// taken out. Another architecture, or a quantized cache, reads the rest
 /// again instead.
+/// Purpose: This function builds the entries of a one-layer KV cache and the
+/// key a rope turns, for the sliding tests.
+///
+/// Inputs:
+/// - `ty`: the ggml type of the K cache.
+///
+/// Outputs: the entries.
+fn slide_cache(ty: i64) -> Vec<serde_json::Value> {
+    vec![
+        json!({"tensor": "cache_k_l0", "role": {"kind": "kv"}, "ggml_type": ty, "dims": [8, 16], "region": 1, "offset": 0}),
+        json!({"tensor": "cache_v_l0", "role": {"kind": "kv"}, "ggml_type": 1, "dims": [8, 16], "region": 1, "offset": 256}),
+        json!({"tensor": "k_cur", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 512}),
+        json!({"tensor": "k_roped", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 768}),
+    ]
+}
+
 #[test]
 fn a_plain_cache_can_slide_in_place() {
     let rope = json!({"op": "rope", "inputs": ["k_cur", "inp_pos"], "outputs": ["k_roped"],
         "params": {"freq_base": 1000000.0, "freq_scale": 1.0, "attn_factor": 2.0, "ext_factor": 0.0, "n_dims": 4, "mode": 2}});
-    let cache = |ty: i64| {
-        vec![
-            json!({"tensor": "cache_k_l0", "role": {"kind": "kv"}, "ggml_type": ty, "dims": [8, 16], "region": 1, "offset": 0}),
-            json!({"tensor": "cache_v_l0", "role": {"kind": "kv"}, "ggml_type": 1, "dims": [8, 16], "region": 1, "offset": 256}),
-            json!({"tensor": "k_cur", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 512}),
-            json!({"tensor": "k_roped", "role": {"kind": "scratch"}, "ggml_type": 0, "dims": [4, 2, 8], "region": 1, "offset": 768}),
-        ]
-    };
-    let r = read_test(&plan(json!([rope.clone()]), cache(1))).unwrap();
+    let r = read_test(&plan(json!([rope.clone()]), slide_cache(1))).unwrap();
     let s = r.shift.expect("a llama cache can slide");
     assert_eq!((s.head_dim, s.n_head_kv, s.n_dims, s.mode), (4, 2, 4, 2));
     assert_eq!(s.layers.len(), 1);
@@ -454,9 +460,9 @@ fn a_plain_cache_can_slide_in_place() {
         "the attention factor is not applied again"
     );
 
-    let mut other = plan(json!([rope]), cache(8));
+    let mut other = plan(json!([rope]), slide_cache(8));
     assert!(read_test(&other).unwrap().shift.is_none(), "a q8_0 cache does not slide in place");
-    other = plan(json!([]), cache(1));
+    other = plan(json!([]), slide_cache(1));
     other.step.as_mut().unwrap().arch = "deepseek2".into();
     assert!(read_test(&other).unwrap().shift.is_none(), "nor does a compressed one");
 }
@@ -618,6 +624,19 @@ fn on_nvidia_each_layers_first_expert_matmul_counts_its_picks() {
     assert_eq!(read_test(&p).unwrap().expert_picks, (0, 0), "Apple's kernels count nothing");
 }
 
+/// Purpose: This function marks an expert weight entry offloaded: three experts
+/// of 64 bytes, most picked first 2, 0, 1, one kept in VRAM.
+///
+/// Inputs:
+/// - `w`: the weight's entry.
+///
+/// Outputs: the entry, with its bytes and experts.
+fn offloaded(mut w: serde_json::Value) -> serde_json::Value {
+    w["bytes"] = json!(192);
+    w["experts"] = json!({"order": [2, 0, 1], "resident": 1, "stride": 64});
+    w
+}
+
 #[test]
 fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
     let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
@@ -626,12 +645,8 @@ fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
     };
     // Three experts of 64 bytes, whole in host memory, most picked first 2, 0, 1, one
     // kept in VRAM; the gate and up projections share the layer's picks.
-    let split = |name: &str, offset: i64| {
-        let mut w = e(name, "weight", 0, json!([4, 4, 3]), 0, offset);
-        w["bytes"] = json!(192);
-        w["experts"] = json!({"order": [2, 0, 1], "resident": 1, "stride": 64});
-        w
-    };
+    let split =
+        |name: &str, offset: i64| offloaded(e(name, "weight", 0, json!([4, 4, 3]), 0, offset));
     let extra = vec![
         split("gate.weight", 0),
         split("up.weight", 192),

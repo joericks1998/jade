@@ -162,17 +162,15 @@ impl Seen {
         // too, as `sh.signals` returns the handle it set up: until no more are
         // found, since one may return another's call.
         loop {
-            let more: Vec<String> = stmts
-                .iter()
-                .filter_map(|s| match s {
-                    Stmt::FnDef { name, kind: FnKind::Plain, body, .. }
-                        if !seen.pipe_fns.contains(name) && seen.returns_pipe(body) =>
-                    {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
+            let mut more: Vec<String> = Vec::new();
+            for s in stmts {
+                if let Stmt::FnDef { name, kind: FnKind::Plain, body, .. } = s
+                    && !seen.pipe_fns.contains(name)
+                    && seen.returns_pipe(body)
+                {
+                    more.push(name.clone());
+                }
+            }
             if more.is_empty() {
                 break;
             }
@@ -195,22 +193,28 @@ impl Seen {
     /// inside it returns for itself, so its body is not looked into.
     fn returns_pipe(&self, body: &[Stmt]) -> bool {
         fn walk(seen: &Seen, stmts: &[Stmt], any: &mut bool) -> bool {
-            stmts.iter().all(|s| match s {
-                Stmt::Return { value: Some(v), .. } => {
-                    *any = true;
-                    seen.is_pipe_value(v)
+            for s in stmts {
+                let returns = match s {
+                    Stmt::Return { value: Some(v), .. } => {
+                        *any = true;
+                        seen.is_pipe_value(v)
+                    }
+                    Stmt::Return { value: None, .. } => false,
+                    Stmt::If { then_body, else_body, .. } => {
+                        walk(seen, then_body, any)
+                            && else_body.as_ref().is_none_or(|e| walk(seen, e, any))
+                    }
+                    Stmt::While { body, .. } | Stmt::For { body, .. } => walk(seen, body, any),
+                    Stmt::TryCatch { body, arms, .. } => {
+                        walk(seen, body, any) && arms.iter().all(|a| walk(seen, &a.body, any))
+                    }
+                    _ => true,
+                };
+                if !returns {
+                    return false;
                 }
-                Stmt::Return { value: None, .. } => false,
-                Stmt::If { then_body, else_body, .. } => {
-                    walk(seen, then_body, any)
-                        && else_body.as_ref().is_none_or(|e| walk(seen, e, any))
-                }
-                Stmt::While { body, .. } | Stmt::For { body, .. } => walk(seen, body, any),
-                Stmt::TryCatch { body, arms, .. } => {
-                    walk(seen, body, any) && arms.iter().all(|a| walk(seen, &a.body, any))
-                }
-                _ => true,
-            })
+            }
+            true
         }
         let mut any = false;
         walk(self, body, &mut any) && any

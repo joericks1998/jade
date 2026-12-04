@@ -1,3 +1,19 @@
+/// The project `jade env` reports: its manifest's path, its name, version and
+/// entry file, or `None` when the manifest names no project or will not parse,
+/// which is said on stderr.
+fn project_info(root: std::path::PathBuf) -> Option<(String, String, String, String)> {
+    let manifest =
+        crate::project::load_project(&root).inspect_err(|e| eprintln!("error: {e}")).ok()?;
+    let entry = manifest.entry_file().to_string();
+    let p = manifest.project?;
+    Some((
+        root.join("jade.toml").display().to_string(),
+        p.name,
+        p.version.unwrap_or_else(|| "?".to_string()),
+        entry,
+    ))
+}
+
 /// `jade env [--json]`
 pub fn run_env(json: bool) {
     let version = env!("CARGO_PKG_VERSION");
@@ -26,18 +42,7 @@ pub fn run_env(json: bool) {
     // as "no project", but it does not stop the command: `jade env` is what
     // someone runs to find out where they are, and the rest of the report is
     // still true. The error goes to stderr so `--json` stays parseable.
-    let project_info = crate::project::find_project_root().and_then(|root| {
-        let manifest =
-            crate::project::load_project(&root).inspect_err(|e| eprintln!("error: {e}")).ok()?;
-        let entry = manifest.entry_file().to_string();
-        let p = manifest.project?;
-        Some((
-            root.join("jade.toml").display().to_string(),
-            p.name,
-            p.version.unwrap_or_else(|| "?".to_string()),
-            entry,
-        ))
-    });
+    let project_info = crate::project::find_project_root().and_then(project_info);
 
     if json {
         let project_value = match &project_info {

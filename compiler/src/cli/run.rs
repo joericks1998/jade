@@ -4,10 +4,11 @@ use std::{fs, path::Path, process};
 
 /// `jade run` with no argument: find project root and run its entry file.
 pub fn run_entry(args: &[String]) {
-    let root = crate::project::find_project_root().unwrap_or_else(|| {
+    let root = match crate::project::find_project_root() {
+        Some(root) => root,
         // Fall back to running main.jde in CWD.
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-    });
+        None => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    };
 
     // A jade.toml that is simply not there is the fallback above doing its job:
     // `jade run` outside a project runs `main.jde` in the current directory. One
@@ -35,9 +36,10 @@ pub fn run_entry(args: &[String]) {
 
 /// `jade run <script>`: run a named script from [scripts] in jade.toml.
 pub fn run_script(name: &str) {
-    let root = crate::project::find_project_root().unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-    });
+    let root = match crate::project::find_project_root() {
+        Some(root) => root,
+        None => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    };
 
     let manifest = match crate::project::load_project(&root) {
         Ok(m) => m,
@@ -48,7 +50,7 @@ pub fn run_script(name: &str) {
     };
 
     let scripts = manifest.scripts.unwrap_or_default();
-    let cmd = scripts.get(name).cloned().unwrap_or_else(|| {
+    let Some(cmd) = scripts.get(name).cloned() else {
         eprintln!("error: no script named '{}' in jade.toml", name);
         // Sorted: the scripts are a hash map, so their own order changed from
         // one run to the next. An empty list says why there is none.
@@ -60,7 +62,7 @@ pub fn run_script(name: &str) {
             eprintln!("       available scripts: {}", names.join(", "));
         }
         process::exit(1);
-    });
+    };
 
     // Execute via shell.
     let status = std::process::Command::new("sh").arg("-c").arg(&cmd).status();

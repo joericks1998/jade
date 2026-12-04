@@ -3,8 +3,10 @@ use std::{path::PathBuf, process};
 /// `jade test [pattern] [-v]`
 pub fn run_test(pattern: Option<&str>, verbose: bool) {
     // Find test files relative to project root (or CWD).
-    let root = crate::project::find_project_root()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let root = match crate::project::find_project_root() {
+        Some(root) => root,
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
 
     let files = crate::project::find_test_files(&root, pattern);
 
@@ -63,21 +65,25 @@ fn run_test_file(path: &std::path::Path, _verbose: bool) -> Result<(), String> {
     std::fs::create_dir_all(&scratch)
         .map_err(|e| format!("could not create '{}': {e}", scratch.display()))?;
     let bin = scratch.join("test");
-    let result = (|| {
-        super::build::try_compile_file(&path.to_string_lossy(), &bin, crate::build::Emit::Binary)?;
-        let out = process::Command::new(&bin)
-            .output()
-            .map_err(|e| format!("could not run '{}': {e}", bin.display()))?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let detail = if stderr.trim().is_empty() { stdout } else { stderr };
-        Err(format!("{}: {}", out.status, detail.trim()))
-    })();
+    let result = build_and_run_test(path, &bin);
     let _ = std::fs::remove_dir_all(&scratch);
     result
+}
+
+/// Build a test file into `bin` and run it, with the result
+/// [`run_test_file`] returns.
+fn build_and_run_test(path: &std::path::Path, bin: &std::path::Path) -> Result<(), String> {
+    super::build::try_compile_file(&path.to_string_lossy(), bin, crate::build::Emit::Binary)?;
+    let out = process::Command::new(bin)
+        .output()
+        .map_err(|e| format!("could not run '{}': {e}", bin.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+    Err(format!("{}: {}", out.status, detail.trim()))
 }
 
 /// A short name for `path`, so two test files never share a scratch directory.

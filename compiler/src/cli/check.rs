@@ -37,21 +37,17 @@ fn post_checks(program: &crate::frontend::ast::Program, path: &str) -> Result<()
 fn check_imports(program: &crate::frontend::ast::Program, path: &str) -> Result<(), String> {
     use crate::frontend::ast::Stmt;
 
-    let paths: Vec<_> = program
-        .stmts
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } => {
-                Some((path.clone(), *span))
-            }
-            _ => None,
-        })
-        .collect();
+    let mut paths = Vec::new();
+    for s in &program.stmts {
+        if let Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } = s {
+            paths.push((path.clone(), *span));
+        }
+    }
 
     let source_dir = Path::new(path)
         .canonicalize()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
 
     let project_root = crate::project::find_project_root_from(&source_dir);
@@ -120,15 +116,19 @@ pub fn check_source(source: &str, path: &Path) -> Result<(), String> {
 /// the self-import it looks like.
 pub fn check_detached(source: &str) -> Result<(), String> {
     static SCRATCH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let path = SCRATCH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("jade-check-detached-{}", process::id()));
-        let file = dir.join("main.jde");
-        // A directory that cannot be made shows up as an import error later,
-        // which the callers tolerate like any other rejection.
-        let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(&file, ""));
-        file
-    });
+    let path = SCRATCH.get_or_init(detached_main_file);
     check_source(source, path)
+}
+
+/// Make the empty `main.jde` [`check_detached`] stands its input for, in a
+/// scratch directory of this process's own.
+fn detached_main_file() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("jade-check-detached-{}", process::id()));
+    let file = dir.join("main.jde");
+    // A directory that cannot be made shows up as an import error later,
+    // which the callers tolerate like any other rejection.
+    let _ = fs::create_dir_all(&dir).and_then(|()| fs::write(&file, ""));
+    file
 }
 
 /// Run `jade check <path>`: type-check a source file without executing it.

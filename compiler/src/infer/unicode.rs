@@ -854,6 +854,21 @@ pub const SPACES: &[(u32, u32)] = &[
     (0x3000, 0x3000),
 ];
 
+/// Purpose: This function says whether a code point is in a table of ranges.
+///
+/// Inputs:
+/// - `t`: the ranges, sorted and apart.
+/// - `c`: the code point.
+///
+/// Outputs: true when one of the ranges holds it.
+fn in_ranges(t: &[(u32, u32)], c: u32) -> bool {
+    let i = t.partition_point(|&(_, b)| b < c);
+    match t.get(i) {
+        Some(&(a, _)) => a <= c,
+        None => false,
+    }
+}
+
 /// Purpose: This function gives a char's class, as the backend's table search
 /// answers it, for tests.
 ///
@@ -863,23 +878,11 @@ pub const SPACES: &[(u32, u32)] = &[
 /// Outputs: 1 for a letter, 2 a number, 3 white space, else 0.
 pub fn class_of(c: char) -> i64 {
     let c = c as u32;
-    let within = |t: &[(u32, u32)]| {
-        t.binary_search_by(|&(a, b)| {
-            if c < a {
-                std::cmp::Ordering::Greater
-            } else if c > b {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
-    };
-    if within(LETTERS) {
+    if in_ranges(LETTERS, c) {
         1
-    } else if within(NUMBERS) {
+    } else if in_ranges(NUMBERS, c) {
         2
-    } else if within(SPACES) {
+    } else if in_ranges(SPACES, c) {
         3
     } else {
         0

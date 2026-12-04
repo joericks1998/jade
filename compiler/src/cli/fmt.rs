@@ -111,6 +111,13 @@ pub(crate) fn tokens_agree(before: &str, after: &str) -> bool {
     }
 }
 
+/// The char index a token starts at, from its 1-based line and column, or
+/// `None` when that is past the source's `n_chars` chars.
+fn char_index(t: &Token, line_starts: &[usize], n_chars: usize) -> Option<usize> {
+    let line = line_starts.get(t.span.line.checked_sub(1)?)?;
+    Some(line + t.span.col.checked_sub(1)?).filter(|&i| i < n_chars)
+}
+
 /// Put each bare `if`, `elif` and `while` condition in parentheses, which
 /// 2.0.10 requires: `if x > 0 {` becomes `if (x > 0) {`, and `if (a) and (b) {`,
 /// whose first group closes before the condition does, becomes
@@ -130,10 +137,7 @@ pub(crate) fn add_condition_parens(src: &str) -> String {
     // The char index each line starts at, since a span counts chars from 1.
     let mut line_starts = vec![0];
     line_starts.extend(chars.iter().enumerate().filter(|(_, c)| c.1 == '\n').map(|(i, _)| i + 1));
-    let char_at = |t: &Token| {
-        let line = line_starts.get(t.span.line.checked_sub(1)?)?;
-        Some(line + t.span.col.checked_sub(1)?).filter(|&i| i < chars.len())
-    };
+    let char_at = |t: &Token| char_index(t, &line_starts, chars.len());
 
     // (byte offset, text) to insert, and the token indices they go before.
     let mut inserts: Vec<(usize, &str)> = Vec::new();

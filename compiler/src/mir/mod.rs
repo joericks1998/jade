@@ -139,27 +139,30 @@ impl Program {
     }
 
     pub fn runs_a_model(&self) -> bool {
-        self.funcs.iter().any(|f| {
-            f.blocks.iter().any(|b| {
-                b.stmts.iter().any(|s| {
+        for f in &self.funcs {
+            for b in &f.blocks {
+                for s in &b.stmts {
                     let op = match s {
                         Stmt::Assign(_, Rvalue::Op(Op::Infer(m, _), _))
                         | Stmt::Eval(Rvalue::Op(Op::Infer(m, _), _)) => Some(*m),
                         _ => None,
                     };
                     // Setting the reply's length runs nothing.
-                    op.is_some_and(|m| {
-                        !matches!(
+                    if let Some(m) = op
+                        && !matches!(
                             m,
                             InferFn::MaxTokens
                                 | InferFn::SetMaxTokens
                                 | InferFn::Adopt
                                 | InferFn::Own
                         )
-                    })
-                })
-            })
-        })
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

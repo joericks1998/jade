@@ -301,8 +301,10 @@ pub fn run_remove(name: &str) {
     let root = root_or_exit();
 
     // Capture the install directory before the lock loses the entry.
-    let install_dir =
-        lock::read(&root).ok().flatten().and_then(|l| l.get(name).map(|p| p.install_dir()));
+    let install_dir = lock::read(&root)
+        .ok()
+        .flatten()
+        .and_then(|l| l.get(name).map(lock::LockedPackage::install_dir));
 
     let removed = manifest::remove_dependency(&root, name).unwrap_or_else(|e| fail(e));
     if !removed {
@@ -332,6 +334,25 @@ pub fn run_remove(name: &str) {
 
 /// `jade pkg install [--locked]`
 ///
+/// Say what `jade pkg install` did: `n` source packages installed, and `rust`
+/// Rust packages left for cargo to build with the program.
+fn print_install_note(n: usize, rust: usize) {
+    let plural =
+        |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    match (n, rust) {
+        (_, 0) => println!("installed {}", plural(n, "dependency", "dependencies")),
+        (0, _) => println!(
+            "nothing to install: {} with the program, by cargo",
+            plural(rust, "Rust package builds", "Rust packages build")
+        ),
+        _ => println!(
+            "installed {}; {} with the program, by cargo",
+            plural(n, "source package", "source packages"),
+            plural(rust, "Rust package builds", "Rust packages build")
+        ),
+    }
+}
+
 /// Without `--locked`, resolves anything the lock is missing and writes it.
 /// With `--locked`, refuses to change the lock — the CI mode, where a manifest
 /// edit that was never locked should fail rather than silently resolve. Rust
@@ -346,22 +367,6 @@ pub fn run_install(locked: bool) {
         return;
     }
     let rust = crate::rustpkg::dependencies(&manifest).len();
-    let rust_note = |n: usize| {
-        let plural =
-            |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
-        match (n, rust) {
-            (_, 0) => println!("installed {}", plural(n, "dependency", "dependencies")),
-            (0, _) => println!(
-                "nothing to install: {} with the program, by cargo",
-                plural(rust, "Rust package builds", "Rust packages build")
-            ),
-            _ => println!(
-                "installed {}; {} with the program, by cargo",
-                plural(n, "source package", "source packages"),
-                plural(rust, "Rust package builds", "Rust packages build")
-            ),
-        }
-    };
 
     let existing = lock::read(&root).unwrap_or_else(|e| fail(e));
 
@@ -372,7 +377,7 @@ pub fn run_install(locked: bool) {
         // stale lock has to be an error rather than a fixup.
         pkg::verify_local_unchanged(&root, &lock).unwrap_or_else(|e| fail(e));
         pkg::materialize(&root, &lock, &HttpFetcher::new()).unwrap_or_else(|e| fail(e));
-        rust_note(lock.packages.len());
+        print_install_note(lock.packages.len(), rust);
         return;
     }
 
@@ -390,13 +395,13 @@ pub fn run_install(locked: bool) {
             println!("re-pinned {} (local source changed)", changed.join(", "));
         }
         pkg::materialize(&root, &lock, &HttpFetcher::new()).unwrap_or_else(|e| fail(e));
-        rust_note(lock.packages.len());
+        print_install_note(lock.packages.len(), rust);
         return;
     }
 
     relock_and_install(&root, &manifest);
     let n = lock::read(&root).ok().flatten().map_or(0, |l| l.packages.len());
-    rust_note(n);
+    print_install_note(n, rust);
 }
 
 // ── update ────────────────────────────────────────────────────────────────────
@@ -454,13 +459,15 @@ pub fn run_list() {
         println!("{} {}  [{}]  {status}", p.name, p.version, p.abi);
     }
     for (name, d) in &rust {
-        let from = d
-            .path
-            .as_deref()
-            .map(|p| format!("path {p}"))
-            .or_else(|| d.git.as_deref().map(|g| format!("git {g}")))
-            .or_else(|| d.version.as_deref().map(|v| format!("crates.io {v}")))
-            .unwrap_or_default();
+        let from = if let Some(p) = d.path.as_deref() {
+            format!("path {p}")
+        } else if let Some(g) = d.git.as_deref() {
+            format!("git {g}")
+        } else if let Some(v) = d.version.as_deref() {
+            format!("crates.io {v}")
+        } else {
+            String::new()
+        };
         println!("{name}  [rust]  built by cargo with the program, from {from}");
     }
 }

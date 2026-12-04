@@ -294,15 +294,7 @@ fn step(
     sites: &mut Vec<(String, Span)>,
 ) -> bool {
     let mut site = |e: &mut Effects, global: bool, param: bool, what: String| {
-        if global {
-            e.writes_global = true;
-        }
-        if param {
-            e.mutates_param = true;
-        }
-        if global || param {
-            sites.push((what, span));
-        }
+        record_site(e, sites, span, global, param, what)
     };
     match s {
         Stmt::Assign(place, rv) => {
@@ -352,6 +344,45 @@ fn step(
     false
 }
 
+/// Purpose: This function records one effect a statement has, and where.
+///
+/// Inputs:
+/// - `e`, `sites`: the effects and their sites, added to.
+/// - `span`: where the statement is.
+/// - `global`, `param`: whether it writes a global, or mutates a parameter.
+/// - `what`: what it does, for the message.
+///
+/// Outputs: nothing.
+fn record_site(
+    e: &mut Effects,
+    sites: &mut Vec<(String, Span)>,
+    span: Span,
+    global: bool,
+    param: bool,
+    what: String,
+) {
+    if global {
+        e.writes_global = true;
+    }
+    if param {
+        e.mutates_param = true;
+    }
+    if global || param {
+        sites.push((what, span));
+    }
+}
+
+/// Purpose: This function gives the marks of several operands together.
+///
+/// Inputs:
+/// - `t`: the marks.
+/// - `ops`: the operands.
+///
+/// Outputs: every mark any of them has.
+fn all_marks(t: &mut Taint<'_>, ops: &[Operand]) -> Marks {
+    ops.iter().fold(Marks::default(), |m, o| m.or(t.of(o)))
+}
+
 /// Purpose: This function gives an rvalue's marks, recording what it does.
 ///
 /// Inputs:
@@ -369,14 +400,11 @@ fn rvalue(
     e: &mut Effects,
     site: &mut impl FnMut(&mut Effects, bool, bool, String),
 ) -> Marks {
-    let all = |t: &mut Taint<'_>, ops: &[Operand]| {
-        ops.iter().fold(Marks::default(), |m, o| m.or(t.of(o)))
-    };
     match rv {
         Rvalue::Use(op) | Rvalue::Wrap(_, op) | Rvalue::Unwrap(op) => t.of(op),
         Rvalue::Field { object, .. } => t.of(object),
         // Something new, carrying whatever it was built from.
-        Rvalue::Array(_, items) | Rvalue::Struct(_, items) => all(t, items),
+        Rvalue::Array(_, items) | Rvalue::Struct(_, items) => all_marks(t, items),
         Rvalue::Dict(_, pairs) => {
             pairs.iter().fold(Marks::default(), |m, (k, v)| m.or(t.of(k)).or(t.of(v)))
         }
@@ -403,10 +431,10 @@ fn rvalue(
         Rvalue::CallIndirect(callee, args) => match t.func(callee) {
             Some(fid) => call(t, fid, args, an, e, site),
             // Nothing is known of the callee, so its result may be any argument.
-            None => all(t, args),
+            None => all_marks(t, args),
         },
         Rvalue::Spawn(_, args) | Rvalue::Produce(_, args) => {
-            all(t, args);
+            all_marks(t, args);
             Marks::default()
         }
         Rvalue::Bin(_, a, b) => {
@@ -476,6 +504,59 @@ fn call(
     m
 }
 
+/// Purpose: This function makes the error for a task that races its spawner.
+///
+/// Inputs:
+/// - `p`: the program.
+/// - `task`: the task's function.
+/// - `what`: what races, for the message.
+/// - `span`: where.
+///
+/// Outputs: the error.
+fn shared_mutation(p: &Program, task: FuncId, what: String, span: Span) -> JadeError {
+    JadeError::SharedMutation { task: fn_name(&p.funcs[task.0 as usize]), what, span }
+}
+
+/// Purpose: This function gives the place an operand reads, if any.
+///
+/// Inputs:
+/// - `op`: the operand.
+///
+/// Outputs: the place, or `None` for a constant.
+fn place_of(op: &Operand) -> Option<Place> {
+    match op {
+        Operand::Copy(pl) => Some(*pl),
+        Operand::Move(l) => Some(Place::Local(*l)),
+        Operand::Const(_) => None,
+    }
+}
+
+/// Purpose: This function marks the tasks an await or join finishes, and
+/// forgets what was handed out once none is running.
+///
+/// Inputs:
+/// - `live`: the running tasks, cut down.
+/// - `futures`: which place holds each task's future.
+/// - `handed`: what running tasks were handed, cleared when none runs.
+/// - `ops`: the futures awaited or joined.
+///
+/// Outputs: nothing.
+fn finish_tasks(
+    live: &mut Vec<FuncId>,
+    futures: &HashMap<Place, FuncId>,
+    handed: &mut HashSet<Place>,
+    ops: &[Operand],
+) {
+    for op in ops {
+        if let Some(task) = place_of(op).and_then(|pl| futures.get(&pl)) {
+            live.retain(|x| x != task);
+        }
+    }
+    if live.is_empty() {
+        handed.clear();
+    }
+}
+
 /// Purpose: This function checks what one function does while tasks it
 /// started are still running, and what it hands the tasks it starts.
 ///
@@ -486,11 +567,7 @@ fn call(
 ///
 /// Outputs: `Ok(())`, or the first race found.
 fn spawner(p: &Program, f: &Func, an: &[Analysis]) -> Result<(), JadeError> {
-    let violation = |task: FuncId, what: String, span: Span| JadeError::SharedMutation {
-        task: fn_name(&p.funcs[task.0 as usize]),
-        what,
-        span,
-    };
+    let violation = |task: FuncId, what: String, span: Span| shared_mutation(p, task, what, span);
     // Tasks started and not yet finished, and which place holds each future.
     let mut live: Vec<FuncId> = Vec::new();
     let mut futures: HashMap<Place, FuncId> = HashMap::new();
@@ -498,25 +575,6 @@ fn spawner(p: &Program, f: &Func, an: &[Analysis]) -> Result<(), JadeError> {
     let mut handed: HashSet<Place> = HashSet::new();
     let mut handed_to: Option<FuncId> = None;
     let mut fns: HashMap<u32, FuncId> = HashMap::new();
-
-    let place_of = |op: &Operand| match op {
-        Operand::Copy(pl) => Some(*pl),
-        Operand::Move(l) => Some(Place::Local(*l)),
-        Operand::Const(_) => None,
-    };
-    let finish = |live: &mut Vec<FuncId>,
-                  futures: &HashMap<Place, FuncId>,
-                  handed: &mut HashSet<Place>,
-                  ops: &[Operand]| {
-        for op in ops {
-            if let Some(task) = place_of(op).and_then(|pl| futures.get(&pl)) {
-                live.retain(|x| x != task);
-            }
-        }
-        if live.is_empty() {
-            handed.clear();
-        }
-    };
 
     for b in &f.blocks {
         for (i, s) in b.stmts.iter().enumerate() {
@@ -542,9 +600,10 @@ fn spawner(p: &Program, f: &Func, an: &[Analysis]) -> Result<(), JadeError> {
                     Stmt::SetField { object, .. } => place_of(object).map(|pl| (pl, None)),
                     Stmt::DictSet { dict, .. } => Some((*dict, None)),
                     Stmt::Assign(_, Rvalue::Op(op, args)) | Stmt::Eval(Rvalue::Op(op, args)) => {
-                        mutation(op)
-                            .and_then(|m| Some((place_of(args.first()?)?, Some(m))))
-                            .map(|(pl, m)| (pl, m.filter(|m| *m != "[]")))
+                        match (mutation(op), args.first().and_then(place_of)) {
+                            (Some(m), Some(pl)) => Some((pl, Some(m).filter(|m| *m != "[]"))),
+                            _ => None,
+                        }
                     }
                     _ => None,
                 };
@@ -603,7 +662,7 @@ fn spawner(p: &Program, f: &Func, an: &[Analysis]) -> Result<(), JadeError> {
                         Rvalue::Op(Op::Await(_), ops)
                         | Rvalue::Op(Op::Join(_), ops)
                         | Rvalue::Op(Op::JoinSettled(_, _), ops) => {
-                            finish(&mut live, &futures, &mut handed, ops);
+                            finish_tasks(&mut live, &futures, &mut handed, ops);
                         }
                         Rvalue::FnAddr(fid) => {
                             if let Place::Local(l) = dest {
@@ -643,7 +702,7 @@ fn spawner(p: &Program, f: &Func, an: &[Analysis]) -> Result<(), JadeError> {
                 Stmt::Eval(Rvalue::Op(Op::Await(_), ops))
                 | Stmt::Eval(Rvalue::Op(Op::Join(_), ops))
                 | Stmt::Eval(Rvalue::Op(Op::JoinSettled(_, _), ops)) => {
-                    finish(&mut live, &futures, &mut handed, ops);
+                    finish_tasks(&mut live, &futures, &mut handed, ops);
                 }
                 _ => {}
             }

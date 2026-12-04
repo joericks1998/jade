@@ -205,6 +205,18 @@ struct MachoSymbols {
     defined: Vec<String>,
 }
 
+/// Purpose: This function reads a little-endian `u32` from bytes.
+///
+/// Inputs:
+/// - `b`: the bytes.
+/// - `o`: the offset to read at.
+///
+/// Outputs: the value, or `None` when the bytes end first.
+fn u32_le_at(b: &[u8], o: usize) -> Option<u32> {
+    let x = b.get(o..o + 4)?;
+    Some(u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+}
+
 /// Purpose: This function lists the external symbols a 64-bit Mach-O object
 /// leaves undefined and the ones it defines.
 ///
@@ -214,9 +226,7 @@ struct MachoSymbols {
 /// Outputs: both lists, sorted, or a message when the file is not one.
 fn macho_symbols(b: &[u8]) -> Result<MachoSymbols, String> {
     let bad = || "the object file is not a 64-bit Mach-O file".to_string();
-    let u32_at = |o: usize| -> Option<u32> {
-        b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
-    };
+    let u32_at = |o: usize| u32_le_at(b, o);
     if u32_at(0) != Some(0xfeed_facf) {
         return Err(bad());
     }
@@ -277,13 +287,17 @@ fn macos_sdk() -> Result<String, String> {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && Path::new(s).is_dir());
+    if let Some(s) = asked {
+        return Ok(s);
+    }
     let fallback = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
-    asked.or_else(|| Path::new(fallback).is_dir().then(|| fallback.to_string())).ok_or_else(|| {
-        "linking a program that uses a Rust package needs Apple's SDK, which cargo's own builds \
+    if Path::new(fallback).is_dir() {
+        return Ok(fallback.to_string());
+    }
+    Err("linking a program that uses a Rust package needs Apple's SDK, which cargo's own builds \
          need too, and none was found; install the Command Line Tools with \
          `xcode-select --install`"
-            .to_string()
-    })
+        .to_string())
 }
 
 /// Purpose: This function returns the running macOS version as
@@ -381,22 +395,7 @@ fn rust_system_libs(libs: &[String], root: &Path, libc: &CLibrary) -> Result<Vec
     let mut out = Vec::new();
     for name in libs.iter().filter_map(|a| a.strip_prefix("-l")) {
         let plain = format!("lib{name}.so");
-        let found = dirs.iter().find_map(|d| {
-            if d.join(&plain).is_file() {
-                return Some(d.join(&plain));
-            }
-            let mut versioned: Vec<_> = std::fs::read_dir(d)
-                .ok()?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(&format!("{plain}.")))
-                })
-                .collect();
-            versioned.sort();
-            versioned.into_iter().next()
-        });
+        let found = dirs.iter().find_map(|d| shared_object_in(d, &plain));
         match found {
             Some(p) => out.push(p.display().to_string()),
             None if IN_LIBC.contains(&name) => {}
@@ -410,6 +409,31 @@ fn rust_system_libs(libs: &[String], root: &Path, libc: &CLibrary) -> Result<Vec
         }
     }
     Ok(out)
+}
+
+/// Purpose: This function finds a shared object in one directory, plain or
+/// versioned.
+///
+/// Inputs:
+/// - `d`: the directory.
+/// - `plain`: the plain file name, such as `libgcc_s.so`.
+///
+/// Outputs: the plain file when it is there, else the first versioned one,
+/// such as `libgcc_s.so.1`, in sorted order, or `None`.
+fn shared_object_in(d: &Path, plain: &str) -> Option<PathBuf> {
+    if d.join(plain).is_file() {
+        return Some(d.join(plain));
+    }
+    let prefix = format!("{plain}.");
+    let mut versioned = Vec::new();
+    for entry in std::fs::read_dir(d).ok()?.filter_map(Result::ok) {
+        let p = entry.path();
+        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix)) {
+            versioned.push(p);
+        }
+    }
+    versioned.sort();
+    versioned.into_iter().next()
 }
 
 /// Purpose: This function finds compiler-rt's AddressSanitizer runtime for
@@ -436,13 +460,13 @@ fn asan_runtime() -> Result<Vec<String>, String> {
         }
     }
     candidates.push(Path::new("/usr/lib/llvm-18/lib/clang/18/lib/linux").join(&name));
-    let runtime = candidates.iter().find(|p| p.is_file()).ok_or_else(|| {
-        format!(
+    let Some(runtime) = candidates.iter().find(|p| p.is_file()) else {
+        return Err(format!(
             "JADE_SANITIZE=address needs compiler-rt's ASan runtime, {name}, which is in none \
              of {}; install libclang-rt-18-dev or set JADE_ASAN_RUNTIME to the archive",
             candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-        )
-    })?;
+        ));
+    };
     let mut args = vec![
         "--whole-archive".to_string(),
         runtime.display().to_string(),

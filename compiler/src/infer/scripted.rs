@@ -50,17 +50,31 @@ pub fn enabled() -> bool {
 /// the prelude's `byte_alphabet` does.
 fn byte_alphabet() -> Vec<char> {
     let mut extra = 256u32;
-    (0..256u32)
-        .map(|b| {
-            let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174;
-            if printable {
-                char::from_u32(b).expect("a byte")
-            } else {
-                extra += 1;
-                char::from_u32(extra - 1).expect("below 512")
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(256);
+    for b in 0..256u32 {
+        let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174;
+        if printable {
+            out.push(char::from_u32(b).expect("a byte"));
+        } else {
+            extra += 1;
+            out.push(char::from_u32(extra - 1).expect("below 512"));
+        }
+    }
+    out
+}
+
+/// Purpose: This function takes the next 16-byte-aligned piece of the host
+/// region.
+///
+/// Inputs:
+/// - `at`: the region's first free byte, moved past the piece.
+/// - `bytes`: the piece's size.
+///
+/// Outputs: the piece's address.
+fn take_bytes(at: &mut i64, bytes: i64) -> Addr {
+    let a = Addr { region: 0, offset: *at };
+    *at += (bytes + 15) / 16 * 16;
+    a
 }
 
 /// Purpose: This function reads the escapes `\n`, `\t` and `\\`.
@@ -212,11 +226,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
     let n_vocab = pieces.len() as i64;
     // One region of host memory holds the step's inputs and the logits.
     let mut at = 0;
-    let mut take = |bytes: i64| {
-        let a = Addr { region: 0, offset: at };
-        at += (bytes + 15) / 16 * 16;
-        a
-    };
+    let mut take = |bytes: i64| take_bytes(&mut at, bytes);
     let tokens = take(N_TOKENS * 4);
     let positions = take(N_TOKENS * 4);
     let k_cells = take(N_TOKENS * 8);
