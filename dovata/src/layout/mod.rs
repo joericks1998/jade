@@ -61,7 +61,8 @@ pub fn builtin(
     arch: &str,
 ) -> Option<Layout>
 {
-    builtin_source(arch).map(|src| Layout::from_toml(src).unwrap_or_else(|e| panic!("built-in layout {arch} is invalid: {e}")))
+    let src = builtin_source(arch)?;
+    Some(Layout::from_toml(src).unwrap_or_else(|e| panic!("built-in layout {arch} is invalid: {e}")))
 }
 
 /// Purpose: This function chooses the layout to plan a model with.

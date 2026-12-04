@@ -49,19 +49,29 @@ fn base_repo_comes_from_the_header_url()
 #[test]
 fn base_model_comes_from_the_model_card_otherwise()
 {
-    let card = |base: serde_json::Value| -> Option<String> {
-        let info: RepoInfo =
-            serde_json::from_value(json!({ "siblings": [], "cardData": { "base_model": base } })).unwrap();
-        info.card_base_model()
-    };
     // Qwen's own GGUF repos write a string, Unsloth's a list.
-    assert_eq!(card(json!("Qwen/Qwen3-0.6B")).as_deref(), Some("Qwen/Qwen3-0.6B"));
-    assert_eq!(card(json!(["Qwen/Qwen3-Coder-30B-A3B-Instruct", "x/y"])).as_deref(), Some("Qwen/Qwen3-Coder-30B-A3B-Instruct"));
-    assert_eq!(card(json!(null)), None);
-    assert_eq!(card(json!({ "name": "odd" })), None);
-    assert_eq!(card(json!("not-a-repo-id")), None);
+    assert_eq!(base_model_from_card(json!("Qwen/Qwen3-0.6B")).as_deref(), Some("Qwen/Qwen3-0.6B"));
+    assert_eq!(base_model_from_card(json!(["Qwen/Qwen3-Coder-30B-A3B-Instruct", "x/y"])).as_deref(), Some("Qwen/Qwen3-Coder-30B-A3B-Instruct"));
+    assert_eq!(base_model_from_card(json!(null)), None);
+    assert_eq!(base_model_from_card(json!({ "name": "odd" })), None);
+    assert_eq!(base_model_from_card(json!("not-a-repo-id")), None);
     let no_card: RepoInfo = serde_json::from_value(json!({ "siblings": [{ "rfilename": "a.gguf" }] })).unwrap();
     assert_eq!(no_card.card_base_model(), None);
+}
+
+/// Purpose: This function reads the base model from a model card that sets `base_model`.
+///
+/// Inputs:
+/// - `base`: the card's `base_model` value.
+///
+/// Outputs: the base model's repo id, if the card names one.
+fn base_model_from_card(
+    base: serde_json::Value,
+) -> Option<String>
+{
+    let info: RepoInfo =
+        serde_json::from_value(json!({ "siblings": [], "cardData": { "base_model": base } })).unwrap();
+    info.card_base_model()
 }
 
 /// Range-fetches the header of `Qwen/Qwen3-0.6B-GGUF`, which has no tokenizer.json and

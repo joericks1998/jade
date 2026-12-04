@@ -308,16 +308,7 @@ pub(crate) fn serve_in(
                 // own, and the process goes on taking requests meanwhile.
                 Op::Add => {
                     let server = Arc::clone(&server);
-                    std::thread::spawn(move || {
-                        // A panic still answers, so the program that asked is not left
-                        // waiting.
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match serde_json::from_slice::<Spec>(&req.body) {
-                            Ok(spec) => add(&server, spec).map_err(|e| e.to_string()),
-                            Err(e) => Err(format!("the request is not a model dovata can add: {e}")),
-                        }))
-                        .unwrap_or_else(|_| Err("dovata failed while adding the model; its log says why".into()));
-                        state::answer(&server.dir, &req.id, r);
-                    });
+                    std::thread::spawn(move || answer_add(server, req));
                 }
             }
         }
@@ -329,6 +320,45 @@ pub(crate) fn serve_in(
     drop(claim);
     eprintln!("dovata: stopped");
     Ok(())
+}
+
+/// Purpose: This function carries out an add request on a thread of its own, and answers
+/// it.
+///
+/// Inputs:
+/// - `server`: the process's state.
+/// - `req`: the add request.
+///
+/// Outputs: none.
+fn answer_add(
+    server: Arc<Server>,
+    req: state::Request,
+)
+{
+    // A panic still answers, so the program that asked is not left
+    // waiting.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| add_from_request(&server, &req.body)))
+        .unwrap_or_else(|_| Err("dovata failed while adding the model; its log says why".into()));
+    state::answer(&server.dir, &req.id, r);
+}
+
+/// Purpose: This function reads the model an add request names and adds it.
+///
+/// Inputs:
+/// - `server`: the process's state.
+/// - `body`: the request's body, a [`Spec`] in JSON.
+///
+/// Outputs: `Ok(())` once the model is loading, or the message saying why it cannot be
+/// added.
+fn add_from_request(
+    server: &Arc<Server>,
+    body: &[u8],
+) -> Result<(), String>
+{
+    match serde_json::from_slice::<Spec>(body) {
+        Ok(spec) => add(server, spec).map_err(|e| e.to_string()),
+        Err(e) => Err(format!("the request is not a model dovata can add: {e}")),
+    }
 }
 
 /// Purpose: This function locks the model table, even after a thread panicked while
@@ -464,35 +494,67 @@ fn add(
     }
     eprintln!("dovata: adding {}, {} bytes, from {}", model.name, total, spec.parts[0].display());
     let server = Arc::clone(server);
-    std::thread::spawn(move || {
-        let mut last = Instant::now();
-        let loaded = model.held.load(&model.plan, &model.cancelled, |n| {
-            model.loaded.fetch_add(n, Ordering::Relaxed);
-            if last.elapsed() >= PROGRESS_EVERY {
-                last = Instant::now();
-                rewrite_record(&server, &model);
-            }
-        });
-        match loaded {
-            Ok(()) => {
-                model.ready.store(true, Ordering::Release);
-                rewrite_record(&server, &model);
-                eprintln!("dovata: {} is ready", model.name);
-            }
-            Err(_) if model.cancelled.load(Ordering::Acquire) => {
-                eprintln!("dovata: stopped loading {}, which was removed", model.name);
-            }
-            // No program can have mapped a model still loading, so it goes at once.
-            Err(e) => {
-                eprintln!("dovata: {} cannot be loaded, so it is removed: {e}", model.name);
-                let mut t = table(&server);
-                if t.models.get(&model.name).is_some_and(|m| Arc::ptr_eq(m, &model)) {
-                    take_out(&server.dir, &mut t, &model.name);
-                }
+    std::thread::spawn(move || load_model(server, model));
+    Ok(())
+}
+
+/// Purpose: This function loads an added model, on a thread of its own, and removes it
+/// if it cannot be loaded.
+///
+/// Inputs:
+/// - `server`: the process's state.
+/// - `model`: the model.
+///
+/// Outputs: none.
+fn load_model(
+    server: Arc<Server>,
+    model: Arc<Hosted>,
+)
+{
+    let mut last = Instant::now();
+    let loaded = model.held.load(&model.plan, &model.cancelled, |n| note_progress(&server, &model, &mut last, n));
+    match loaded {
+        Ok(()) => {
+            model.ready.store(true, Ordering::Release);
+            rewrite_record(&server, &model);
+            eprintln!("dovata: {} is ready", model.name);
+        }
+        Err(_) if model.cancelled.load(Ordering::Acquire) => {
+            eprintln!("dovata: stopped loading {}, which was removed", model.name);
+        }
+        // No program can have mapped a model still loading, so it goes at once.
+        Err(e) => {
+            eprintln!("dovata: {} cannot be loaded, so it is removed: {e}", model.name);
+            let mut t = table(&server);
+            if t.models.get(&model.name).is_some_and(|m| Arc::ptr_eq(m, &model)) {
+                take_out(&server.dir, &mut t, &model.name);
             }
         }
-    });
-    Ok(())
+    }
+}
+
+/// Purpose: This function counts bytes loaded, and rewrites the model's record now and
+/// then so programs see the progress.
+///
+/// Inputs:
+/// - `server`: the process's state.
+/// - `model`: the model.
+/// - `last`: when the record was last rewritten.
+/// - `n`: the bytes just loaded.
+///
+/// Outputs: none.
+fn note_progress(
+    server: &Server,
+    model: &Arc<Hosted>,
+    last: &mut Instant,
+    n: u64,
+)
+{
+    model.loaded.fetch_add(n, Ordering::Relaxed);
+    if last.elapsed() >= PROGRESS_EVERY {
+        *last = Instant::now();
+        rewrite_record(server, model);
+    }
 }
 
 /// Purpose: This function removes a model: its record goes, and the names of its shared
@@ -568,19 +630,33 @@ fn reap(
     let mut t = table(server);
     let Table { models, retired, .. } = &mut *t;
     let mut freed = Vec::new();
-    retired.retain(|r| {
-        let held = r.leases.iter().any(LeaseFile::holds);
-        if !held {
-            eprintln!("dovata: no program holds the VRAM of {} any more, so it is freed", r.model.name);
-            freed.push(r.model.name.clone());
-        }
-        held
-    });
+    retired.retain(|r| still_leased(r, &mut freed));
     for name in freed {
         if !models.contains_key(&name) && !retired.iter().any(|r| r.model.name == name) {
             let _ = std::fs::remove_dir_all(state::model_dir(&server.dir, &name));
         }
     }
+}
+
+/// Purpose: This function tells whether a program still holds a retired model's VRAM,
+/// and notes the model when none does.
+///
+/// Inputs:
+/// - `r`: the retired model.
+/// - `freed`: the names of the models freed; this one is added when no lease holds it.
+///
+/// Outputs: `true` while a lease holds it.
+fn still_leased(
+    r: &Retired,
+    freed: &mut Vec<String>,
+) -> bool
+{
+    let held = r.leases.iter().any(LeaseFile::holds);
+    if !held {
+        eprintln!("dovata: no program holds the VRAM of {} any more, so it is freed", r.model.name);
+        freed.push(r.model.name.clone());
+    }
+    held
 }
 
 /// Purpose: This function lists the running programs that hold VRAM of the process's
@@ -612,15 +688,7 @@ fn holders_in(
 ) -> String
 {
     let mut out = Vec::new();
-    let mut list = |name: &str, leases: &[LeaseFile]| {
-        let mut pids: Vec<u32> = leases.iter().filter(|l| l.holds()).map(|l| l.pid).collect();
-        pids.sort_unstable();
-        pids.dedup();
-        if !pids.is_empty() {
-            let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-            out.push(format!("{name} by pid {}", pids.join(", ")));
-        }
-    };
+    let mut list = |name: &str, leases: &[LeaseFile]| out.extend(holders_of(name, leases));
     for m in t.models.values().filter(|m| m.held.has_vram()) {
         list(&m.name, &client::leases(&state::clients_dir(dir, &m.name)));
     }
@@ -628,6 +696,28 @@ fn holders_in(
         list(&format!("{}, removed", r.model.name), &r.leases);
     }
     out.join("; ")
+}
+
+/// Purpose: This function lists the running programs that hold one model's VRAM.
+///
+/// Inputs:
+/// - `name`: the model, as the list names it.
+/// - `leases`: its leases.
+///
+/// Outputs: text such as `qwen3-8b by pid 4211`, or `None` when no program holds it.
+fn holders_of(
+    name: &str,
+    leases: &[LeaseFile],
+) -> Option<String>
+{
+    let mut pids: Vec<u32> = leases.iter().filter(|l| l.holds()).map(|l| l.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return None;
+    }
+    let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+    Some(format!("{name} by pid {}", pids.join(", ")))
 }
 
 /// Purpose: This function decides a stop request: it is refused while a running program
@@ -743,24 +833,7 @@ fn record(
     } else {
         State::Loading { loaded_bytes: m.loaded.load(Ordering::Relaxed), total_bytes: m.total }
     };
-    let regions = m
-        .plan
-        .regions
-        .iter()
-        .map(|r| {
-            let (open, offset, writable) = match (r.backing, m.held.allocs.get(usize::from(r.id))) {
-                (Backing::File { part, file_start }, _) => (Open::File { part: usize::from(part) }, file_start, false),
-                (Backing::Alloc, Some(Some(Alloc::Vram { device, handle, .. }))) => (Open::Vram { device: device.clone(), handle: handle.clone() }, 0, true),
-                // Weights in host memory, which only an NVIDIA GPU's plans have, are
-                // read-only to programs like weights in a file.
-                (Backing::Alloc, _) => {
-                    let name = state::shared_name(dir, &m.name, &m.plan.table_hash, r.id);
-                    (Open::Shared { name }, 0, !holds(&m.plan, r.id).contains(&Holds::Weights))
-                }
-            };
-            HeldRegion { id: r.id, kind: r.kind, holds: holds(&m.plan, r.id), open, offset, bytes: r.bytes, align: r.align, writable }
-        })
-        .collect();
+    let regions = m.plan.regions.iter().map(|r| held_region(dir, m, r)).collect();
     HeldModel {
         format: FORMAT,
         name: m.name.clone(),
@@ -773,6 +846,33 @@ fn record(
         regions,
         tokenizer: m.plan.tokenizer.as_ref().map(|t| TokenizerUse { kind: t.kind.clone(), tokens: t.tokens, stop: t.stop.clone(), sha256: t.sha256.clone() }),
     }
+}
+
+/// Purpose: This function builds the record of one region of a model's memory.
+///
+/// Inputs:
+/// - `dir`: the run directory.
+/// - `m`: the model.
+/// - `r`: the region, as the plan lays it out.
+///
+/// Outputs: the [`HeldRegion`].
+fn held_region(
+    dir: &Path,
+    m: &Hosted,
+    r: &crate::memplan::Region,
+) -> HeldRegion
+{
+    let (open, offset, writable) = match (r.backing, m.held.allocs.get(usize::from(r.id))) {
+        (Backing::File { part, file_start }, _) => (Open::File { part: usize::from(part) }, file_start, false),
+        (Backing::Alloc, Some(Some(Alloc::Vram { device, handle, .. }))) => (Open::Vram { device: device.clone(), handle: handle.clone() }, 0, true),
+        // Weights in host memory, which only an NVIDIA GPU's plans have, are
+        // read-only to programs like weights in a file.
+        (Backing::Alloc, _) => {
+            let name = state::shared_name(dir, &m.name, &m.plan.table_hash, r.id);
+            (Open::Shared { name }, 0, !holds(&m.plan, r.id).contains(&Holds::Weights))
+        }
+    };
+    HeldRegion { id: r.id, kind: r.kind, holds: holds(&m.plan, r.id), open, offset, bytes: r.bytes, align: r.align, writable }
 }
 
 /// Purpose: This function plans a model for this machine.
@@ -1085,11 +1185,7 @@ impl Held {
         // Each region's pieces of weight, by offset: a weight is one piece, and an expert
         // tensor split between VRAM and host memory one per expert.
         let pieces = plan.weight_pieces();
-        let weights_in = |id: usize| {
-            let mut w: Vec<Piece<'_>> = pieces.iter().filter(|p| usize::from(p.region) == id).copied().collect();
-            w.sort_by_key(|p| p.offset);
-            w
-        };
+        let weights_in = |id: usize| region_pieces(&pieces, id);
         for (id, a) in self.allocs.iter().enumerate() {
             if let Some(Alloc::Shared { map, grows, .. }) = a {
                 if *grows {
@@ -1220,7 +1316,7 @@ impl Held {
                 })?;
                 continue;
             }
-            let read = |to: &mut [u8], at: u64| p.file.read_exact_at(to, at).map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor));
+            let read = |to: &mut [u8], at: u64| read_weight(p, e, to, at);
             let bytes = usize::try_from(e.bytes).map_err(|_| format!("{} is too large for this machine", e.tensor))?;
             if bytes > STAGE_BYTES {
                 flush(mem, &mut stage, start, &mut used, &mut copied, progress)?;
@@ -1250,6 +1346,42 @@ impl Held {
         flush(mem, &mut stage, start, &mut used, &mut copied, progress)?;
         Ok(copied)
     }
+}
+
+/// Purpose: This function lists the pieces of weight in one region, by offset.
+///
+/// Inputs:
+/// - `pieces`: every piece of weight in the plan.
+/// - `id`: the region.
+///
+/// Outputs: the region's pieces, sorted by offset.
+fn region_pieces<'a>(
+    pieces: &[Piece<'a>],
+    id: usize,
+) -> Vec<Piece<'a>>
+{
+    let mut w: Vec<Piece<'a>> = pieces.iter().filter(|p| usize::from(p.region) == id).copied().collect();
+    w.sort_by_key(|p| p.offset);
+    w
+}
+
+/// Purpose: This function reads bytes of a weight from its part file.
+///
+/// Inputs:
+/// - `p`: the part file.
+/// - `e`: the piece of weight, for errors.
+/// - `to`: where the bytes go; its length is how many to read.
+/// - `at`: where they start in the file.
+///
+/// Outputs: `Ok(())`, or a message naming the file and the weight.
+fn read_weight(
+    p: &Part,
+    e: &Piece<'_>,
+    to: &mut [u8],
+    at: u64,
+) -> Result<(), String>
+{
+    p.file.read_exact_at(to, at).map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor))
 }
 
 /// Purpose: This function opens the GPU for a plan with VRAM regions and checks they fit

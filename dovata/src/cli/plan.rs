@@ -197,14 +197,9 @@ pub(crate) fn parse(
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        let value = || args.get(i + 1).map(String::as_str).ok_or_else(|| format!("{flag} needs a value"));
-        let count = |v: &str| v.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{flag} takes a whole number above 0, not {v:?}"));
-        let kv = |v: &str| {
-            KvType::parse(v).ok_or_else(|| {
-                let names: Vec<&str> = KvType::ALL.iter().map(|k| k.name()).collect();
-                format!("{flag} takes one of {}, not {v:?}", names.join(", "))
-            })
-        };
+        let value = || flag_value(args, i);
+        let count = |v: &str| parse_count(v, flag);
+        let kv = |v: &str| parse_kv(v, flag);
         let mut takes_value = true;
         match flag {
             "--quant" => o.quant = Some(Ftype::parse(value()?).map_err(|e| e.to_string())?),
@@ -286,6 +281,55 @@ pub(crate) fn parse(
             .into());
     }
     Ok(o)
+}
+
+/// Purpose: This function reads the value that follows an option.
+///
+/// Inputs:
+/// - `args`: the arguments.
+/// - `i`: the option's index in `args`.
+///
+/// Outputs: the value, or a message if the option is last.
+fn flag_value(
+    args: &[String],
+    i: usize,
+) -> Result<&str, String>
+{
+    args.get(i + 1).map(String::as_str).ok_or_else(|| format!("{} needs a value", args[i]))
+}
+
+/// Purpose: This function reads a whole number above 0.
+///
+/// Inputs:
+/// - `v`: the option's value.
+/// - `flag`: the option it came from, for the message.
+///
+/// Outputs: the number, or a message.
+fn parse_count(
+    v: &str,
+    flag: &str,
+) -> Result<u32, String>
+{
+    v.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{flag} takes a whole number above 0, not {v:?}"))
+}
+
+/// Purpose: This function reads a KV cache type.
+///
+/// Inputs:
+/// - `v`: the option's value.
+/// - `flag`: the option it came from, for the message.
+///
+/// Outputs: the type, or a message naming the types there are.
+fn parse_kv(
+    v: &str,
+    flag: &str,
+) -> Result<KvType, String>
+{
+    let Some(t) = KvType::parse(v) else {
+        let names: Vec<&str> = KvType::ALL.iter().copied().map(KvType::name).collect();
+        return Err(format!("{flag} takes one of {}, not {v:?}", names.join(", ")));
+    };
+    Ok(t)
 }
 
 /// Purpose: This function checks that a page size is a power of two.
@@ -669,7 +713,7 @@ fn holds(
         return format!("weights, part {} from byte {file_start}", part + 1);
     }
     let mut what: Vec<&str> = Vec::new();
-    for e in plan.entries.iter().filter(|e| e.region == r.id || e.spill.is_some_and(|s| s.region == r.id)) {
+    for e in plan.entries.iter().filter(|e| e.region == r.id || matches!(e.spill, Some(s) if s.region == r.id)) {
         let w = match e.role {
             Role::Weight => "weights",
             Role::Kv => "KV cache",

@@ -281,24 +281,36 @@ pub fn parse_swapusage(
     text: &str,
 ) -> Result<(u64, u64), MachineError>
 {
-    let field = |name: &str| -> Option<u64> {
-        let rest = text.split(&format!("{name} = ")).nth(1)?;
-        let value = rest.split_whitespace().next()?;
-        let (number, unit) = value.split_at(value.find(|c: char| c.is_ascii_alphabetic())?);
-        let scale = match unit {
-            "K" => 1u64 << 10,
-            "M" => 1 << 20,
-            "G" => 1 << 30,
-            "T" => 1 << 40,
-            _ => return None,
-        };
-        let number: f64 = number.parse().ok()?;
-        Some((number * scale as f64).round() as u64)
-    };
-    match (field("total"), field("used")) {
+    match (swapusage_field(text, "total"), swapusage_field(text, "used")) {
         (Some(total), Some(used)) => Ok((total, used)),
         _ => Err(MachineError::Parse { what: "vm.swapusage".into(), detail: format!("unexpected text {:?}", text.trim()) }),
     }
+}
+
+/// Purpose: This function reads one field of macOS `sysctl vm.swapusage` output.
+///
+/// Inputs:
+/// - `text`: the output.
+/// - `name`: the field, such as `total`.
+///
+/// Outputs: the field in bytes, or `None` when it is missing or unreadable.
+fn swapusage_field(
+    text: &str,
+    name: &str,
+) -> Option<u64>
+{
+    let rest = text.split(&format!("{name} = ")).nth(1)?;
+    let value = rest.split_whitespace().next()?;
+    let (number, unit) = value.split_at(value.find(|c: char| c.is_ascii_alphabetic())?);
+    let scale = match unit {
+        "K" => 1u64 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        _ => return None,
+    };
+    let number: f64 = number.parse().ok()?;
+    Some((number * scale as f64).round() as u64)
 }
 
 /// Purpose: This function reads macOS `memory_pressure -Q` output.
@@ -326,14 +338,8 @@ pub fn parse_meminfo(
     text: &str,
 ) -> Result<MemoryUse, MachineError>
 {
-    let kib = |key: &str| -> Option<u64> {
-        let line = text.lines().find(|l| l.split(':').next() == Some(key))?;
-        let value: u64 = line.split(':').nth(1)?.split_whitespace().next()?.parse().ok()?;
-        Some(value * 1024)
-    };
-    let need = |key: &str| {
-        kib(key).ok_or_else(|| MachineError::Parse { what: "/proc/meminfo".into(), detail: format!("no {key} line") })
-    };
+    let kib = |key: &str| meminfo_bytes(text, key);
+    let need = |key: &str| required_meminfo_bytes(text, key);
     let total = need("MemTotal")?;
     let available = need("MemAvailable")?.min(total);
     let swap_total = need("SwapTotal")?;
@@ -349,6 +355,38 @@ pub fn parse_meminfo(
         swap_used_bytes: swap_total - swap_free,
         pressure: None,
     })
+}
+
+/// Purpose: This function reads one line of Linux `/proc/meminfo`.
+///
+/// Inputs:
+/// - `text`: the file's contents.
+/// - `key`: the line's name, such as `MemTotal`.
+///
+/// Outputs: its value in bytes, or `None` when the line is missing or unreadable.
+fn meminfo_bytes(
+    text: &str,
+    key: &str,
+) -> Option<u64>
+{
+    let line = text.lines().find(|l| l.split(':').next() == Some(key))?;
+    let value: u64 = line.split(':').nth(1)?.split_whitespace().next()?.parse().ok()?;
+    Some(value * 1024)
+}
+
+/// Purpose: This function reads one line of Linux `/proc/meminfo` that must be there.
+///
+/// Inputs:
+/// - `text`: the file's contents.
+/// - `key`: the line's name, such as `MemTotal`.
+///
+/// Outputs: its value in bytes, or a [`MachineError::Parse`] when it is missing.
+fn required_meminfo_bytes(
+    text: &str,
+    key: &str,
+) -> Result<u64, MachineError>
+{
+    meminfo_bytes(text, key).ok_or_else(|| MachineError::Parse { what: "/proc/meminfo".into(), detail: format!("no {key} line") })
 }
 
 /// Purpose: This function reads Linux `/proc/pressure/memory`.
@@ -392,8 +430,8 @@ pub fn parse_nvidia_smi(
         }
         // nvidia-smi prints `[N/A]` or `[Not Supported]` for a value it cannot read.
         let number = |i: usize| cols[i].parse::<u64>().ok();
-        let mib = |i: usize| number(i).map(|v| v * 1024 * 1024);
-        let small = |i: usize| number(i).and_then(|v| u32::try_from(v).ok());
+        let mib = |i: usize| Some(number(i)? * 1024 * 1024);
+        let small = |i: usize| u32::try_from(number(i)?).ok();
         gpus.push(Gpu {
             index: small(0).ok_or_else(|| MachineError::Parse { what: "nvidia-smi output".into(), detail: format!("bad index in {line:?}") })?,
             name: cols[1].to_owned(),
@@ -422,19 +460,32 @@ pub fn parse_ps(
     name: &str,
 ) -> Vec<ProcessUse>
 {
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.trim_start().splitn(2, char::is_whitespace);
-            let pid = words.next()?.parse().ok()?;
-            let rest = words.next()?.trim_start();
-            let (rss, command) = rest.split_once(char::is_whitespace)?;
-            let command = command.trim();
-            let base = command.rsplit('/').next().unwrap_or(command);
-            (base == name || command == name)
-                .then(|| Some(ProcessUse { pid, command: command.to_owned(), rss_bytes: rss.parse::<u64>().ok()? * 1024 }))
-                .flatten()
-        })
-        .collect()
+    text.lines().filter_map(|line| ps_process(line, name)).collect()
+}
+
+/// Purpose: This function reads one line of `ps` output, when it is the program asked
+/// for.
+///
+/// Inputs:
+/// - `line`: one process, `pid rss comm`.
+/// - `name`: the program name to match against the command's last path part, or the
+///   whole command.
+///
+/// Outputs: the process, or `None` when it is another program or the line is unreadable.
+fn ps_process(
+    line: &str,
+    name: &str,
+) -> Option<ProcessUse>
+{
+    let mut words = line.trim_start().splitn(2, char::is_whitespace);
+    let pid = words.next()?.parse().ok()?;
+    let rest = words.next()?.trim_start();
+    let (rss, command) = rest.split_once(char::is_whitespace)?;
+    let command = command.trim();
+    let base = command.rsplit('/').next().unwrap_or(command);
+    (base == name || command == name)
+        .then(|| Some(ProcessUse { pid, command: command.to_owned(), rss_bytes: rss.parse::<u64>().ok()? * 1024 }))
+        .flatten()
 }
 
 /// Purpose: This function reads one Linux process from its files in `/proc`, when it is
@@ -457,20 +508,34 @@ pub fn parse_proc_process(
     name: &str,
 ) -> Option<ProcessUse>
 {
-    let field = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(str::trim));
     let program = String::from_utf8_lossy(cmdline.split(|&b| b == 0).next().unwrap_or_default()).into_owned();
     let base = program.rsplit('/').next().unwrap_or(&program);
-    let short = field("Name").unwrap_or_default();
+    let short = status_field(status, "Name").unwrap_or_default();
     if !(base == name || program == name || short == name) {
         return None;
     }
     // A kernel thread has no VmRSS line, and holds no memory of its own.
-    let rss_kib = match field("VmRSS") {
+    let rss_kib = match status_field(status, "VmRSS") {
         Some(v) => v.strip_suffix("kB")?.trim().parse::<u64>().ok()?,
         None => 0,
     };
     let command = if program.is_empty() { short.to_owned() } else { program };
     Some(ProcessUse { pid, command, rss_bytes: rss_kib * 1024 })
+}
+
+/// Purpose: This function reads one line of a Linux `/proc/<pid>/status` file.
+///
+/// Inputs:
+/// - `status`: the file's contents.
+/// - `key`: the line's name, such as `VmRSS`.
+///
+/// Outputs: the line's value, trimmed, or `None` when the line is missing.
+fn status_field<'a>(
+    status: &'a str,
+    key: &str,
+) -> Option<&'a str>
+{
+    status.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':').map(str::trim))
 }
 
 #[cfg(test)]
@@ -479,15 +544,28 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// Purpose: This function reads one count from macOS `vm_stat` output.
+    ///
+    /// Inputs:
+    /// - `text`: the output.
+    /// - `label`: the line's label, such as `Pages wired down`.
+    ///
+    /// Outputs: the count; panics when the line is missing.
+    fn vm_stat_field(
+        text: &str,
+        label: &str,
+    ) -> u64
+    {
+        text.lines().find_map(|l| l.strip_prefix(label)?.strip_prefix(':')).unwrap().trim().trim_end_matches('.').parse().unwrap()
+    }
+
     #[test]
     fn vm_stat_gives_used_immovable_and_compressed()
     {
         let text = include_str!("testdata/macos-vm_stat.txt");
         let m = parse_vm_stat(text, 24 * GIB).unwrap();
         let page = 16384;
-        let field = |label: &str| -> u64 {
-            text.lines().find_map(|l| l.strip_prefix(label)?.strip_prefix(':')).unwrap().trim().trim_end_matches('.').parse().unwrap()
-        };
+        let field = |label: &str| vm_stat_field(text, label);
         let app = field("Anonymous pages") - field("Pages purgeable");
         let expect = (app + field("Pages wired down") + field("Pages occupied by compressor")) * page;
         assert_eq!(m.used_bytes, expect.min(24 * GIB));

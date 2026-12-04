@@ -136,14 +136,7 @@ pub(crate) fn start(
         return Ok(());
     }
     if foreground {
-        return host::serve(|r| {
-            out(&format!(
-                "dovata is running, pid {}. Add a model with `dovata add <model>` from another terminal; Ctrl-C or `dovata kill` stops it.\n",
-                r.pid
-            ));
-            true
-        })
-        .map_err(fail);
+        return host::serve(say_foreground_ready).map_err(fail);
     }
     let program = std::env::current_exe().map_err(|e| Fail::Run(format!("cannot find this program's path: {e}")))?;
     let p = host::start(&StartOptions { program: Some(program) }).map_err(fail)?;
@@ -152,6 +145,23 @@ pub(crate) fn start(
     out(&format!("dovata is running, pid {}. Add a model with `dovata add <model>`.\nIts log is {log}.\n", s.pid));
     out(&format!("{}\n", huge_pages_now()));
     Ok(())
+}
+
+/// Purpose: This function says that a foreground dovata process is running.
+///
+/// Inputs:
+/// - `r`: what the process reported when it became ready.
+///
+/// Outputs: `true`, so the process keeps running.
+fn say_foreground_ready(
+    r: &host::Ready,
+) -> bool
+{
+    out(&format!(
+        "dovata is running, pid {}. Add a model with `dovata add <model>` from another terminal; Ctrl-C or `dovata kill` stops it.\n",
+        r.pid
+    ));
+    true
 }
 
 /// Purpose: This function turns huge pages on for dovata's RAM where they are off and it
@@ -717,16 +727,26 @@ fn holds_text(
     holds: &[Holds],
 ) -> String
 {
-    let words: Vec<&str> = holds
-        .iter()
-        .map(|h| match h {
-            Holds::Weights => "weights",
-            Holds::KvCache => "KV cache",
-            Holds::State => "state",
-            Holds::Step => "scratch",
-        })
-        .collect();
+    let words: Vec<&str> = holds.iter().map(holds_word).collect();
     words.join(", ")
+}
+
+/// Purpose: This function names one thing a region holds.
+///
+/// Inputs:
+/// - `h`: what it holds.
+///
+/// Outputs: a word such as `weights` or `KV cache`.
+fn holds_word(
+    h: &Holds,
+) -> &'static str
+{
+    match h {
+        Holds::Weights => "weights",
+        Holds::KvCache => "KV cache",
+        Holds::State => "state",
+        Holds::Step => "scratch",
+    }
 }
 
 /// Purpose: This function formats a span of time the way a person says it.

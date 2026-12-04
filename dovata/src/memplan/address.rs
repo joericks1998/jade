@@ -554,11 +554,12 @@ pub fn place_with(
             let part16 = u16::try_from(part).map_err(|_| PlanError::Invariant("more than 65535 parts".into()))?;
             let mine: Vec<_> = weights.iter().filter(|(t, _)| usize::from(t.part) == part).collect();
             let spans: Vec<window::Span> = mine.iter().map(|(t, b)| window::Span { file_offset: t.file_offset, bytes: *b }).collect();
-            let (wins, which) = window::windows(&spans, limit, page_bytes).map_err(|e| match e {
-                window::Error::TensorTooLarge { index, bytes, limit } => {
-                    PlanError::TooLargeForBuffer { tensor: mine[index].0.info.name.clone(), bytes, limit }
+            let (wins, which) = match window::windows(&spans, limit, page_bytes) {
+                Ok(found) => found,
+                Err(window::Error::TensorTooLarge { index, bytes, limit }) => {
+                    return Err(PlanError::TooLargeForBuffer { tensor: mine[index].0.info.name.clone(), bytes, limit });
                 }
-            })?;
+            };
             let first_id = regions.len();
             for w in &wins {
                 regions.push(Region {
@@ -590,31 +591,17 @@ pub fn place_with(
         // keeps the file's layout, which the view's strides describe.
         let viewed: std::collections::HashSet<&str> =
             others.iter().filter_map(|t| if let Role::View { of, .. } = &t.role { Some(of.as_str()) } else { None }).collect();
-        let repacks = |t: &crate::load::TensorRef<'_>| -> Option<u32> {
-            let layout = crate::repack::repacked(t.info.kind)?;
-            (!viewed.contains(t.info.name.as_str()) && t.info.dims.first().is_some_and(|k| k % 256 == 0)).then_some(layout)
-        };
-        let weights: Vec<(crate::load::TensorRef<'_>, u64)> = weights
-            .iter()
-            .map(|(t, b)| match repacks(t).and_then(|l| crate::repack::rows_of(l, t.info.dims[0])) {
-                Some((_, row)) => (*t, t.info.dims.iter().skip(1).product::<u64>() * row),
-                None => (*t, *b),
-            })
-            .collect();
+        let repacks = |t: &crate::load::TensorRef<'_>| repacked_layout(t, &viewed);
+        let weights: Vec<(crate::load::TensorRef<'_>, u64)> =
+            weights.iter().map(|(t, b)| (*t, copied_weight_bytes(t, *b, &viewed))).collect();
         // A MoE expert tensor with experts offloaded is whole in host memory: the copy each
         // expert is read from, or brought into VRAM from. The program keeps `resident` of
         // its experts in VRAM slots of its own, which it fills and refills as their use
         // changes; the plan keeps VRAM free for them.
-        let split = |t: &crate::load::TensorRef<'_>, b: u64| -> Option<(Vec<u16>, u32, u64)> {
-            let x = experts.filter(|x| x.offload > 0.0 && ram_bytes > 0)?;
-            let order = x.order_of(&t.info.name, &t.info.dims)?;
-            let n = order.len() as u64;
-            b.is_multiple_of(n).then(|| (order, x.resident(n as u32), b / n))
-        };
         let mut splits: Vec<(&crate::load::TensorRef<'_>, u64, Vec<u16>, u32, u64)> = Vec::new();
         let mut ordered: Vec<&(crate::load::TensorRef<'_>, u64)> = Vec::new();
         for w in &weights {
-            match split(&w.0, w.1) {
+            match expert_split(&w.0, w.1, experts, ram_bytes) {
                 Some((order, resident, stride)) => splits.push((&w.0, w.1, order, resident, stride)),
                 None => ordered.push(w),
             }
@@ -629,12 +616,11 @@ pub fn place_with(
         // Each instance's program keeps slots and staging buffers of its own.
         reserved = instances * (splits.iter().map(|s| align_up(u64::from(s.3) * s.4, align)).sum::<u64>() + 2 * stage.values().copied().max().unwrap_or(0));
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
-        let packed = |list: &[&(crate::load::TensorRef<'_>, u64)]| list.iter().fold(0u64, |at, (_, b)| align_up(at, align) + b);
         // With host memory, weights keep VRAM first and the KV cache takes what they
         // leave; without, the cache must fit in VRAM beside them.
         let rest = instances * cuda_state_bytes(others, align, ram_bytes == 0) + reserved;
         let mut host = Vec::new();
-        if ram_bytes > 0 && packed(&ordered) + rest > vram_bytes {
+        if ram_bytes > 0 && packed_weight_bytes(&ordered, align) + rest > vram_bytes {
             // The token embedding goes first when the output has its own weight: a step
             // reads only its tokens' rows of it. The rest keep file order, and VRAM takes
             // them until the next does not fit.
@@ -643,7 +629,7 @@ pub fn place_with(
             keep.extend(embd);
             let room = vram_bytes.saturating_sub(rest);
             let mut fit = 0;
-            while fit < keep.len() && packed(&keep[..=fit]) <= room {
+            while fit < keep.len() && packed_weight_bytes(&keep[..=fit], align) <= room {
                 fit += 1;
             }
             host = keep.split_off(fit);
@@ -862,11 +848,16 @@ pub fn place_with(
         notes.push("more than one instance of a model is for an NVIDIA GPU; here every program shares one".into());
     }
     if instances > 1 && matches!(target, Target::Cuda { .. }) {
-        let local: Vec<Region> = regions
-            .iter()
-            .filter(|r| r.backing == Backing::Alloc && !entries.iter().any(|e| e.role == Role::Weight && e.region == r.id))
-            .cloned()
-            .collect();
+        let mut local: Vec<Region> = Vec::new();
+        for r in &regions {
+            if r.backing != Backing::Alloc {
+                continue;
+            }
+            if entries.iter().any(|e| e.role == Role::Weight && e.region == r.id) {
+                continue;
+            }
+            local.push(r.clone());
+        }
         for _ in 1..instances {
             let mut pairs = Vec::new();
             for r in &local {
@@ -943,10 +934,7 @@ pub fn place_with(
             .paths
             .iter()
             .zip(model.identity())
-            .map(|(p, id)| PartFile {
-                file_name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                identity: id.clone(),
-            })
+            .map(|(p, id)| part_file(p, id))
             .collect(),
     };
     let mut plan = Plan {
@@ -966,6 +954,100 @@ pub fn place_with(
     };
     plan.seal(model)?;
     Ok(plan)
+}
+
+/// Purpose: This function gives the layout a weight is copied into VRAM in, when it is
+/// repacked as it is copied.
+///
+/// Inputs:
+/// - `t`: the weight.
+/// - `viewed`: the names of the weights a view reads, which keep the file's layout.
+///
+/// Outputs: the repacked layout, or `None` when the weight keeps the file's.
+fn repacked_layout(
+    t: &crate::load::TensorRef<'_>,
+    viewed: &std::collections::HashSet<&str>,
+) -> Option<u32>
+{
+    let layout = crate::repack::repacked(t.info.kind)?;
+    (!viewed.contains(t.info.name.as_str()) && t.info.dims.first().is_some_and(|k| k % 256 == 0)).then_some(layout)
+}
+
+/// Purpose: This function gives the bytes a weight takes in VRAM once it is copied in.
+///
+/// Inputs:
+/// - `t`: the weight.
+/// - `b`: its bytes in the file.
+/// - `viewed`: the names of the weights a view reads, which keep the file's layout.
+///
+/// Outputs: the bytes, which differ from `b` when the weight is repacked.
+fn copied_weight_bytes(
+    t: &crate::load::TensorRef<'_>,
+    b: u64,
+    viewed: &std::collections::HashSet<&str>,
+) -> u64
+{
+    match repacked_layout(t, viewed).and_then(|l| crate::repack::rows_of(l, t.info.dims[0])) {
+        Some((_, row)) => t.info.dims.iter().skip(1).product::<u64>() * row,
+        None => b,
+    }
+}
+
+/// Purpose: This function tells how a MoE expert tensor is split when experts are
+/// offloaded to host memory.
+///
+/// Inputs:
+/// - `t`: the weight.
+/// - `b`: its bytes.
+/// - `experts`: how experts are offloaded, if they are.
+/// - `ram_bytes`: the host memory the GPU may read.
+///
+/// Outputs: the experts' order, how many stay in VRAM and each expert's bytes, or `None`
+/// when the tensor is not split.
+fn expert_split(
+    t: &crate::load::TensorRef<'_>,
+    b: u64,
+    experts: Option<&Experts>,
+    ram_bytes: u64,
+) -> Option<(Vec<u16>, u32, u64)>
+{
+    let x = experts.filter(|x| x.offload > 0.0 && ram_bytes > 0)?;
+    let order = x.order_of(&t.info.name, &t.info.dims)?;
+    let n = order.len() as u64;
+    b.is_multiple_of(n).then(|| (order, x.resident(n as u32), b / n))
+}
+
+/// Purpose: This function gives the bytes weights take packed one after another.
+///
+/// Inputs:
+/// - `list`: the weights and their bytes.
+/// - `align`: the alignment of each weight's offset.
+///
+/// Outputs: the bytes.
+fn packed_weight_bytes(
+    list: &[&(crate::load::TensorRef<'_>, u64)],
+    align: u64,
+) -> u64
+{
+    list.iter().fold(0u64, |at, (_, b)| align_up(at, align) + b)
+}
+
+/// Purpose: This function names one part file of the model a plan is made for.
+///
+/// Inputs:
+/// - `p`: the part's path.
+/// - `id`: what the program checks before trusting the offsets.
+///
+/// Outputs: the part file.
+fn part_file(
+    p: &std::path::Path,
+    id: &PartIdentity,
+) -> PartFile
+{
+    PartFile {
+        file_name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        identity: id.clone(),
+    }
 }
 
 /// Purpose: This function gives the VRAM a CUDA plan's tensors other than weights take:
@@ -995,6 +1077,25 @@ fn cuda_state_bytes(
         .collect();
     let scratch = if requests.is_empty() { 0 } else { arena::assign(&requests).size };
     persistent + scratch
+}
+
+/// Purpose: This function gives the bytes KV cache tensors take packed one after another.
+///
+/// Inputs:
+/// - `kv`: the KV cache tensors.
+/// - `align`: the alignment of each tensor's offset.
+/// - `cells`: the cells each tensor has in full.
+/// - `n`: the cells each tensor keeps.
+///
+/// Outputs: the bytes.
+fn packed_kv_bytes(
+    kv: &[&PlanTensor],
+    align: u64,
+    cells: u64,
+    n: u64,
+) -> u64
+{
+    kv.iter().fold(0u64, |at, t| align_up(at, align) + n * (t.bytes / cells))
 }
 
 /// Purpose: This function works out how many cells of each KV cache tensor VRAM holds
@@ -1039,7 +1140,7 @@ fn kv_split(
     // share of what the weights and the others' state leave.
     let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, false)) / instances.max(1);
     let room = tiers.vram.map_or(room, |cap| room.min(cap));
-    let packed = |n: u64| kv.iter().fold(0u64, |at, t| align_up(at, align) + n * (t.bytes / cells));
+    let packed = |n: u64| packed_kv_bytes(&kv, align, cells, n);
     if packed(cells) <= room {
         return None;
     }
@@ -1762,7 +1863,9 @@ mod tests {
             }
         }
         let kv = three.entries.iter().find(|e| e.role == Role::Kv).unwrap().region;
-        assert!(three.instances.iter().all(|i| i.regions.iter().any(|(of, _)| *of == kv)), "every instance has a cache");
+        for i in &three.instances {
+            assert!(i.regions.iter().any(|(of, _)| *of == kv), "every instance has a cache");
+        }
         let vram = |p: &Plan| p.totals.allocated.get("vram").copied().unwrap_or(0);
         assert!(vram(&three) > vram(&one), "the copies are counted");
         let apple = place_with(&m, &others(), &Target::apple(1 << 30, 1 << 30), &Placement { experts: None, instances: 3, ..Placement::default() }).unwrap();

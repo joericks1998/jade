@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::de::Error as _;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -57,9 +56,22 @@ impl<'de> Deserialize<'de> for BindOptions {
             kv_v: String,
         }
         let n = Named::deserialize(d)?;
-        let kv = |s: &str| KvType::parse(s).ok_or_else(|| D::Error::custom(format!("unknown KV cache type {s:?}")));
+        let kv = |s: &str| kv_type_named::<D::Error>(s);
         Ok(BindOptions { n_ctx: n.n_ctx, n_tokens: n.n_tokens, n_outputs: n.n_outputs, kv_k: kv(&n.kv_k)?, kv_v: kv(&n.kv_v)? })
     }
+}
+
+/// Purpose: This function reads a KV cache type by its name, for deserializing.
+///
+/// Inputs:
+/// - `s`: the name, such as `q8_0`.
+///
+/// Outputs: the type, or the deserializer's error for an unknown name.
+fn kv_type_named<E: serde::de::Error>(
+    s: &str,
+) -> Result<KvType, E>
+{
+    KvType::parse(s).ok_or_else(|| E::custom(format!("unknown KV cache type {s:?}")))
 }
 
 impl Serialize for BindOptions {
@@ -759,16 +771,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(), LayoutError>
     {
         for spec in specs {
-            let site = |var: Option<(&str, i64)>| {
-                let mut s = spec.site();
-                if let Some(l) = layer {
-                    s.push_str(&format!(", layer {l}"));
-                }
-                if let Some((v, val)) = var {
-                    s.push_str(&format!(", {v} = {val}"));
-                }
-                s
-            };
+            let site = |var: Option<(&str, i64)>| op_site(spec, layer, var);
             let iterations: Vec<Option<(&'a str, i64)>> = match &spec.repeat {
                 None => vec![None],
                 Some(r) => {
@@ -974,6 +977,30 @@ impl<'a> Binder<'a> {
             .collect();
         if missing.is_empty() { Ok(()) } else { Err(LayoutError::UnreferencedTensors { names: missing }) }
     }
+}
+
+/// Purpose: This function names where an op is, for errors.
+///
+/// Inputs:
+/// - `spec`: the op.
+/// - `layer`: the layer index, or `None` outside the block.
+/// - `var`: the loop variable and its value, if the op repeats.
+///
+/// Outputs: text such as `block op 3 (mul_mat), layer 2, e = 1`.
+fn op_site(
+    spec: &OpSpec,
+    layer: Option<u32>,
+    var: Option<(&str, i64)>,
+) -> String
+{
+    let mut s = spec.site();
+    if let Some(l) = layer {
+        s.push_str(&format!(", layer {l}"));
+    }
+    if let Some((v, val)) = var {
+        s.push_str(&format!(", {v} = {val}"));
+    }
+    s
 }
 
 #[cfg(test)]

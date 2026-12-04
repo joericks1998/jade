@@ -98,6 +98,29 @@ fn check_invariants(
     }
 }
 
+/// Purpose: This function reads one enum's values from the copy of ggml.h's enums.
+///
+/// Inputs:
+/// - `list`: the text of ggml-ops.txt.
+/// - `name`: the enum, such as `ggml_op`.
+///
+/// Outputs: the enum's values.
+fn ggml_enum_values(
+    list: &str,
+    name: &str,
+) -> BTreeSet<String>
+{
+    let header = format!("[{name}]");
+    list.lines()
+        .map(str::trim)
+        .skip_while(|l| *l != header)
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn every_op_name_exists_in_ggml()
 {
@@ -106,20 +129,9 @@ fn every_op_name_exists_in_ggml()
     // sub-op. See the docs in ops.rs for why function names would not do. The names
     // come from ggml-ops.txt, a copy of the three enums in ggml.h.
     let list = include_str!("ggml-ops.txt");
-    let enum_values = |name: &str| -> BTreeSet<String> {
-        let header = format!("[{name}]");
-        list.lines()
-            .map(str::trim)
-            .skip_while(|l| *l != header)
-            .skip(1)
-            .take_while(|l| !l.starts_with('['))
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(str::to_owned)
-            .collect()
-    };
-    let op = enum_values("ggml_op");
-    let unary = enum_values("ggml_unary_op");
-    let glu = enum_values("ggml_glu_op");
+    let op = ggml_enum_values(list, "ggml_op");
+    let unary = ggml_enum_values(list, "ggml_unary_op");
+    let glu = ggml_enum_values(list, "ggml_glu_op");
     assert!(op.contains("MUL_MAT") && op.contains("UNARY") && op.contains("GLU"), "the parse found the enum");
     assert!(unary.contains("SILU") && glu.contains("SWIGLU"));
 
@@ -181,7 +193,7 @@ fn builtin_qwen3moe_binds()
     assert_eq!(g.tensor(topk).ggml_type, 26, "expert ids are i32");
     assert_eq!(ops_named(&g, "mul_mat_id").count(), 3 * 2);
     // One view per expert and an add chain of n_expert_used - 1 adds, per layer.
-    let layer0 = |op: &str| g.layer_ops(0).filter(|o| o.op == op).count();
+    let layer0 = |op: &str| layer_count(&g, 0, op);
     assert_eq!(layer0("mul_mat_id"), 3);
     assert!(g.find("cur_experts.1-0").is_some());
     assert!(g.find("cur_experts.2-0").is_none(), "only n_expert_used views");
@@ -287,7 +299,7 @@ fn builtin_llama4_binds_scout_like()
     check_invariants(&g);
     // Layers 0 to 2 rope and attend in chunks; layer 3 has no rope, scales Q by the
     // temperature, and attends over the whole context.
-    let ropes: Vec<usize> = (0..4).map(|l| g.layer_ops(l).filter(|o| o.op == "rope").count()).collect();
+    let ropes: Vec<usize> = (0..4).map(|l| layer_count(&g, l, "rope")).collect();
     assert_eq!(ropes, vec![2, 2, 2, 0]);
     assert_eq!(layers_reading(&g, "inp_attn_scale"), vec![3]);
     assert_eq!(layers_reading(&g, "attn_inp_kq_mask_swa"), vec![0, 1, 2]);
@@ -299,7 +311,7 @@ fn builtin_llama4_binds_scout_like()
     assert_eq!(rope.params["mode"], Param::Int(0), "llama4 ropes NORM");
     assert_eq!(rope.params["freq_base"], Param::Float(1_000_000.0), "no freq_base_swa, so the file's freq_base");
     // The L2 norm is a weightless rms_norm on Q and K of each rope layer.
-    let norms: Vec<usize> = (0..4).map(|l| g.layer_ops(l).filter(|o| o.op == "rms_norm").count()).collect();
+    let norms: Vec<usize> = (0..4).map(|l| layer_count(&g, l, "rms_norm")).collect();
     assert_eq!(norms, vec![4, 4, 4, 2]);
     // Sigmoid routing that chooses on the raw logits.
     assert_eq!(ops_named(&g, "mul_mat_id").count(), 3 * 4);
@@ -322,7 +334,7 @@ fn llama4_interleaves_dense_and_expert_layers()
     let s = Shape { n_expert: 128, ..llama4_shape() };
     let g = bind("llama4", &testutil::llama4(&s, F16, 2, false), KvType::F16);
     check_invariants(&g);
-    let experts: Vec<usize> = (0..4).map(|l| g.layer_ops(l).filter(|o| o.op == "mul_mat_id").count()).collect();
+    let experts: Vec<usize> = (0..4).map(|l| layer_count(&g, l, "mul_mat_id")).collect();
     assert_eq!(experts, vec![0, 3, 0, 3]);
     assert_eq!(layers_reading(&g, "blk.0.ffn_gate.weight"), vec![0]);
     assert!(g.find("blk.1.ffn_gate.weight").is_none());
@@ -344,7 +356,7 @@ fn llama4_without_chunked_attention_has_one_cache()
     check_invariants(&g);
     assert!(g.find("attn_inp_kq_mask_swa").is_none() && g.find("inp_k_idxs_swa").is_none());
     assert_eq!(layers_reading(&g, "attn_inp_kq_mask"), (0..6).collect::<Vec<_>>());
-    let ropes: Vec<usize> = (0..6).map(|l| g.layer_ops(l).filter(|o| o.op == "rope").count()).collect();
+    let ropes: Vec<usize> = (0..6).map(|l| layer_count(&g, l, "rope")).collect();
     assert_eq!(ropes, vec![2, 2, 2, 2, 2, 0]);
     // With the default pattern, the same six layers would be chunked except 3.
     let g = bind("llama4", &testutil::llama4(&s, F16, 1, false), KvType::F16);
@@ -379,7 +391,7 @@ fn llama4_rotates_each_cache_with_its_own_matrices()
     assert_eq!(layers_reading(&g, "attn_inp_v_rot_swa"), vec![0, 1, 2]);
     assert_eq!(layers_reading(&g, "attn_inp_k_rot"), vec![3]);
     assert_eq!(layers_reading(&g, "attn_inp_v_rot"), vec![3]);
-    let conts: Vec<usize> = (0..4).map(|l| g.layer_ops(l).filter(|o| o.op == "cont").count()).collect();
+    let conts: Vec<usize> = (0..4).map(|l| layer_count(&g, l, "cont")).collect();
     assert_eq!(conts, vec![1, 1, 1, 2]);
     let hadamard = g.ops.iter().filter(|o| o.params.get("hint") == Some(&Param::Int(1))).count();
     assert_eq!(hadamard, 4 * 4, "Q, K, V and the attention output, in every layer");
@@ -487,7 +499,7 @@ fn builtin_deci_binds_every_kind_of_layer()
     let fa: Vec<Option<u32>> = ops_named(&g, "flash_attn_ext").map(|o| o.layer).collect();
     assert_eq!(fa, [Some(0), Some(4)]);
     // Linear attention: the norm and the output projection, the residual, then the FFN.
-    let ops = |l: u32| g.layer_ops(l).map(|o| o.op).collect::<Vec<_>>();
+    let ops = |l: u32| layer_op_names(&g, l);
     assert_eq!(ops(1), ["rms_norm", "mul", "mul_mat", "add", "rms_norm", "mul", "mul_mat", "mul_mat", "swiglu", "mul_mat", "add"]);
     // Attention-free: straight to the FFN norm, which reads the layer's input.
     assert_eq!(ops(2), ["rms_norm", "mul", "mul_mat", "mul_mat", "swiglu", "mul_mat", "add"]);
@@ -845,8 +857,7 @@ fn kv_writes_and_reads_are_views_of_the_cache()
     let k_perm = g.tensor(g.find("k-1#1").unwrap());
     assert!(matches!(k_perm.kind, TensorKind::View { of, .. } if of == cache));
     assert_eq!(k_perm.dims, vec![64, 256], "[head width, cells], with one KV head dropped as a trailing 1");
-    let pos = |id| g.ops.iter().position(|o| o.outputs.contains(&id)).unwrap();
-    assert!(pos(write.outputs[0]) < pos(g.find("k-1").unwrap()));
+    assert!(producer_position(&g, write.outputs[0]) < producer_position(&g, g.find("k-1").unwrap()));
 }
 
 #[test]
@@ -943,13 +954,7 @@ fn a_real_header_binds_its_builtin_layout()
     // counts, such as deci's, is priced layer by layer instead. An MLA model keeps no V
     // cache (llama_kv_cache's has_v is !is_mla), which ModelDims does not know, so its V
     // half is left out of the price.
-    let expected = per_layer_kv_bytes(&model, &opts).unwrap_or_else(|| {
-        let mut dims = crate::load::ModelDims::from_gguf(model.meta()).unwrap();
-        if g.find("cache_v_l0").is_none() {
-            dims.value_length = Some(0);
-        }
-        dims.kv_bytes_per_token(opts.kv_k, opts.kv_v) * u64::from(opts.n_ctx)
-    });
+    let expected = per_layer_kv_bytes(&model, &opts).unwrap_or_else(|| model_dims_kv_bytes(&model, &g, &opts));
     assert_eq!(kv, expected);
     if model.architecture() == "qwen3moe" && g.n_layer == 48 {
         // Qwen3-Coder-30B-A3B: 579 tensors, and llama.cpp's own KV buffer is 864 MiB at
@@ -967,11 +972,32 @@ fn a_real_header_binds_its_builtin_layout()
     if model.architecture() == "llama4" && model.meta().u64("llama4.attention.sliding_window").is_none() {
         // Llama 4 Scout and Maverick: three of every four layers attend in chunks, and
         // every interleave_moe_layer_step-th layer (Scout 1, Maverick 2) has experts.
-        let reads = |name: &str| g.find(name).map_or(0, |id| g.ops.iter().filter(|o| o.inputs.contains(&id)).count());
-        assert_eq!(reads("attn_inp_kq_mask_swa"), g.n_layer as usize / 4 * 3);
+        assert_eq!(ops_reading(&g, "attn_inp_kq_mask_swa"), g.n_layer as usize / 4 * 3);
         let step = model.meta().u64("llama4.interleave_moe_layer_step").unwrap();
         assert_eq!(ops_named(&g, "sigmoid").count() as u64, u64::from(g.n_layer) / step);
     }
+}
+
+/// Purpose: This function prices a KV cache the way `ModelDims` does, leaving out the V
+/// half when the graph keeps no V cache.
+///
+/// Inputs:
+/// - `model`: the opened GGUF model.
+/// - `g`: the graph bound to it.
+/// - `opts`: the bind options, for the cache length and types.
+///
+/// Outputs: the KV bytes.
+fn model_dims_kv_bytes(
+    model: &crate::load::Model,
+    g: &BoundGraph,
+    opts: &BindOptions,
+) -> u64
+{
+    let mut dims = crate::load::ModelDims::from_gguf(model.meta()).unwrap();
+    if g.find("cache_v_l0").is_none() {
+        dims.value_length = Some(0);
+    }
+    dims.kv_bytes_per_token(opts.kv_k, opts.kv_v) * u64::from(opts.n_ctx)
 }
 
 /// Purpose: This function prices a KV cache layer by layer from a header whose head
@@ -1017,6 +1043,74 @@ fn per_layer_kv_bytes(
 // ---- deepseek2 ----
 
 use super::testutil::{Deepseek2, DEEPSEEK_V3, DS2_EMBD, DS2_HEAD, DS2_KV_LORA, DS2_NOPE, DS2_ROT, DS2_V};
+
+/// Purpose: This function lists one layer's op names in order.
+///
+/// Inputs:
+/// - `g`: the bound graph.
+/// - `layer`: the layer index.
+///
+/// Outputs: the op names.
+fn layer_op_names(
+    g: &BoundGraph,
+    layer: u32,
+) -> Vec<&'static str>
+{
+    g.layer_ops(layer).map(|o| o.op).collect()
+}
+
+/// Purpose: This function finds where the op that produces a tensor is in the graph.
+///
+/// Inputs:
+/// - `g`: the bound graph.
+/// - `id`: the tensor.
+///
+/// Outputs: the op's index. It panics when no op produces the tensor.
+fn producer_position(
+    g: &BoundGraph,
+    id: TensorId,
+) -> usize
+{
+    g.ops.iter().position(|o| o.outputs.contains(&id)).unwrap()
+}
+
+/// Purpose: This function counts the ops that read a tensor.
+///
+/// Inputs:
+/// - `g`: the bound graph.
+/// - `name`: the tensor's bound name.
+///
+/// Outputs: the count; 0 when the graph has no such tensor.
+fn ops_reading(
+    g: &BoundGraph,
+    name: &str,
+) -> usize
+{
+    let Some(id) = g.find(name) else { return 0 };
+    g.ops.iter().filter(|o| o.inputs.contains(&id)).count()
+}
+
+/// Purpose: This function lists the Q weights layer 0's ops read, in order.
+///
+/// Inputs:
+/// - `g`: the bound graph.
+///
+/// Outputs: the names of the tensors read whose names contain `.attn_q`.
+fn layer0_q_inputs(
+    g: &BoundGraph,
+) -> Vec<String>
+{
+    let mut names = Vec::new();
+    for o in g.layer_ops(0) {
+        for i in &o.inputs {
+            let name = g.tensor(*i).name.clone();
+            if name.contains(".attn_q") {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
 
 /// Purpose: This function counts one layer's ops of one kind.
 ///
@@ -1122,11 +1216,8 @@ fn deepseek2_low_rank_q_is_optional()
 {
     let pair = bind_deepseek2(&DEEPSEEK_V3, F16, KvType::F16);
     let lite = bind_deepseek2(&Deepseek2 { n_layer: 26, q_lora_rank: 0, ..DEEPSEEK_V3 }, F16, KvType::F16);
-    let reads_q = |g: &BoundGraph| -> Vec<String> {
-        g.layer_ops(0).flat_map(|o| o.inputs.iter().map(|i| g.tensor(*i).name.clone())).filter(|n| n.contains(".attn_q")).collect()
-    };
-    assert_eq!(reads_q(&pair), ["blk.0.attn_q_a.weight", "blk.0.attn_q_a_norm.weight", "blk.0.attn_q_b.weight"]);
-    assert_eq!(reads_q(&lite), ["blk.0.attn_q.weight"]);
+    assert_eq!(layer0_q_inputs(&pair), ["blk.0.attn_q_a.weight", "blk.0.attn_q_a_norm.weight", "blk.0.attn_q_b.weight"]);
+    assert_eq!(layer0_q_inputs(&lite), ["blk.0.attn_q.weight"]);
     // Either way Q splits into the same non-rope and rope parts per head.
     for g in [&pair, &lite] {
         assert_eq!(g.tensor(g.find("q_pe-0").unwrap()).dims, vec![DS2_ROT, DS2_HEAD, 8]);

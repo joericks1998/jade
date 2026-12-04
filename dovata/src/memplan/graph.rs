@@ -160,17 +160,10 @@ pub fn plan_to_fit_with(
     let at = |n: u32| plan_with(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer, placement);
     // Weights in host memory: a longer cache may not push more of them there. Its own
     // cells past the VRAM it is given go to host memory instead.
-    let host = |p: &Plan| -> u64 {
-        p.entries
-            .iter()
-            .filter(|e| e.role == super::address::Role::Weight && p.regions[usize::from(e.region)].kind == crate::target::RegionKind::Host)
-            .map(|e| e.bytes)
-            .sum()
-    };
     let floor = opts.n_tokens.max(1).min(cap);
     let shortest = at(floor)?;
-    let spilled = host(&shortest);
-    let fits = |p: &Plan| !matches!(target, Target::Cuda { .. }) || host(p) <= spilled;
+    let spilled = host_weight_bytes(&shortest);
+    let fits = |p: &Plan| !matches!(target, Target::Cuda { .. }) || host_weight_bytes(p) <= spilled;
     if let Ok(p) = at(cap) {
         if fits(&p) {
             return Ok(p);
@@ -196,6 +189,23 @@ pub fn plan_to_fit_with(
     ));
     best.seal(model)?;
     Ok(best)
+}
+
+/// Purpose: This function gives the bytes of weights a plan keeps in host memory.
+///
+/// Inputs:
+/// - `p`: the plan.
+///
+/// Outputs: the bytes.
+fn host_weight_bytes(
+    p: &Plan,
+) -> u64
+{
+    p.entries
+        .iter()
+        .filter(|e| e.role == super::address::Role::Weight && p.regions[usize::from(e.region)].kind == crate::target::RegionKind::Host)
+        .map(|e| e.bytes)
+        .sum()
 }
 
 /// Purpose: This function plans an already bound layout on one target.

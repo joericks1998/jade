@@ -250,7 +250,10 @@ impl Layout {
             let at = format!("weights[{i}] ({})", w.name);
             let layered = check_template(&w.name, &[], &at)?;
             let ctx = Ctx { layer: layered, var: None, src: false };
-            let dims = w.dims.map(|d| d.iter().map(|v| dim_expr(v, &ctx, &at)).collect::<Result<Vec<_>, _>>()).transpose()?;
+            let dims = match w.dims {
+                Some(d) => Some(d.iter().map(|v| dim_expr(v, &ctx, &at)).collect::<Result<Vec<_>, _>>()?),
+                None => None,
+            };
             let when = w.when.map(|s| cond_expr(&s, &ctx, &at)).transpose()?;
             if let Some(f) = &w.fallback {
                 check_template(f, &[], &at)?;
@@ -567,14 +570,14 @@ fn param(
 ) -> Result<RawParam, LayoutError>
 {
     let bad = |detail: String| LayoutError::Invalid { at: at.to_owned(), detail };
-    let pd = def.params.iter().find(|p| p.name == name).ok_or_else(|| {
+    let Some(pd) = def.params.iter().find(|p| p.name == name) else {
         let known: Vec<&str> = def.params.iter().map(|p| p.name).collect();
-        bad(format!(
+        return Err(bad(format!(
             "`{}` takes no param `{name}`; its params are: {}",
             def.name,
             if known.is_empty() { "none".to_string() } else { known.join(", ") }
-        ))
-    })?;
+        )));
+    };
     match pd.kind {
         Kind::Int | Kind::Float => Ok(RawParam::Expr(value_expr(v, ctx, at)?)),
         Kind::Ints => match v {
@@ -587,11 +590,41 @@ fn param(
         },
         Kind::Enum(choices) => {
             let s = v.as_str().unwrap_or_default();
-            choices.iter().find(|(n, _)| *n == s).map(|(_, val)| RawParam::Const(*val)).ok_or_else(|| {
-                bad(format!("`{name}` must be one of: {}", choices.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")))
-            })
+            match choices.iter().find(|(n, _)| *n == s) {
+                Some((_, val)) => Ok(RawParam::Const(*val)),
+                None => Err(bad(format!("`{name}` must be one of: {}", choices.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")))),
+            }
         }
     }
+}
+
+/// Purpose: This function reads one entry of an op's `in` list.
+///
+/// Inputs:
+/// - `v`: the entry, a tensor name with `?` after it when the input is optional.
+/// - `placeholders`: the op's loop variable, if it has one.
+/// - `layer`: whether the op is in the block, where names may use `{L}`.
+/// - `at`: where the op is, for errors.
+///
+/// Outputs: the input, or an error naming the mistake.
+fn input_ref(
+    v: &toml::Value,
+    placeholders: &[&str],
+    layer: bool,
+    at: &str,
+) -> Result<InputRef, LayoutError>
+{
+    let bad = |detail: String| LayoutError::Invalid { at: at.to_owned(), detail };
+    let s = v.as_str().ok_or_else(|| bad("`in` lists tensor names".into()))?;
+    let (name, optional) = match s.strip_suffix('?') {
+        Some(n) => (n, true),
+        None => (s, false),
+    };
+    let layered = check_template(name, placeholders, at)?;
+    if layered && !layer {
+        return Err(bad(format!("`{name}` uses {{L}} outside the block")));
+    }
+    Ok(InputRef { name: name.to_owned(), optional })
 }
 
 /// Purpose: This function reads one op's TOML table and checks it against the op's
@@ -632,21 +665,7 @@ fn op_spec(
 
     let inputs = match table.get("in") {
         None => Vec::new(),
-        Some(toml::Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                let s = v.as_str().ok_or_else(|| bad(&at, "`in` lists tensor names".into()))?;
-                let (name, optional) = match s.strip_suffix('?') {
-                    Some(n) => (n, true),
-                    None => (s, false),
-                };
-                let layered = check_template(name, &placeholders, &at)?;
-                if layered && !layer {
-                    return Err(bad(&at, format!("`{name}` uses {{L}} outside the block")));
-                }
-                Ok(InputRef { name: name.to_owned(), optional })
-            })
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(toml::Value::Array(items)) => items.iter().map(|v| input_ref(v, &placeholders, layer, &at)).collect::<Result<Vec<_>, _>>()?,
         Some(_) => return Err(bad(&at, "`in` is a list of tensor names".into())),
     };
     let required = inputs.iter().filter(|i| !i.optional).count();

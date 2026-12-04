@@ -585,9 +585,10 @@ impl Hparams<'_> {
     /// Outputs: the vocabulary size, or 0 when the file states neither.
     fn deepseek2_n_vocab(&self) -> i64
     {
-        self.int_key("vocab_size", None)
-            .or_else(|| self.meta.get("tokenizer.ggml.tokens").and_then(GValue::len).and_then(|n| i64::try_from(n).ok()))
-            .unwrap_or(0)
+        if let Some(n) = self.int_key("vocab_size", None) {
+            return n;
+        }
+        self.meta.get("tokenizer.ggml.tokens").and_then(GValue::len).and_then(|n| i64::try_from(n).ok()).unwrap_or(0)
     }
 
     /// Purpose: This function tells whether a deepseek2 model is one of the variants
