@@ -1853,8 +1853,9 @@ impl<'ctx> K<'_, 'ctx> {
     /// so a column adds a few registers to the decoded values.
     ///
     /// Inputs: as [`K::dot32_rows`], with `x(k, c, i)` values `4i` to `4i +
-    /// 3` of column `c`'s 32 and `live` whether each column is one the op
-    /// has; a column it lacks adds nothing and reads nothing.
+    /// 3` of column `c`'s 32, `x_sum(k, c)` the sum of the 32, and `live`
+    /// whether each column is one the op has; a column it lacks adds nothing
+    /// and reads nothing.
     ///
     /// Outputs: `out[c][r]`, column `c`'s dot product with row `r` over the
     /// 32 values.
@@ -1865,6 +1866,7 @@ impl<'ctx> K<'_, 'ctx> {
         wt: IntValue<'ctx>,
         wnb: IntValue<'ctx>,
         x: &dyn Fn(&K<'_, 'ctx>, usize, i64) -> [FloatValue<'ctx>; 4],
+        x_sum: &dyn Fn(&K<'_, 'ctx>, usize) -> FloatValue<'ctx>,
         live: &[IntValue<'ctx>],
         k0: IntValue<'ctx>,
         len: IntValue<'ctx>,
@@ -1899,16 +1901,13 @@ impl<'ctx> K<'_, 'ctx> {
                 let lows = t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R;
                 for (c, (ok, out)) in live.iter().zip(&outs).enumerate() {
                     k.if_(*ok, |k| {
-                        let mut sum = k.cf(0.0);
+                        let sum = if lows { x_sum(k, c) } else { k.cf(0.0) };
                         let mut first: Vec<FloatValue> = rows.iter().map(|_| k.cf(0.0)).collect();
                         let mut second = first.clone();
                         for i in 0..8i64 {
                             let x4 = x(k, c, i);
                             for (m, xl) in x4.iter().enumerate() {
                                 let l = (i * 4) as usize + m;
-                                if lows {
-                                    sum = k.fadd(sum, *xl);
-                                }
                                 for (r, (q, _, _)) in rows.iter().enumerate() {
                                     if l < 16 {
                                         first[r] = k.fma(q[l], *xl, first[r]);
@@ -2212,6 +2211,8 @@ pub const MVC_WARPS: i64 = 8;
 /// The `k_mul_mv_cols` blocks a multiprocessor should hold at once, so that
 /// some warps load the next weights while others multiply.
 const MVC_BLOCKS_PER_SM: i64 = 2;
+// A block sums each 32 values of each column with a thread apiece.
+const _: () = assert!(MVC_WARPS * 32 >= 8 * 32, "a k_mul_mv_cols block sums 8 columns' values");
 
 /// The most tokens a batch step's `mul_mat` runs on `k_mul_mv_cols`; more
 /// run on the tensor cores.
@@ -2325,6 +2326,7 @@ fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i
     device_fns(ctx, m);
     const PAD: i64 = 36;
     let xs = shared_array(m, ctx.f32_type(), cols * 32 * PAD, &format!("{name}_x"));
+    let x_sums = shared_array(m, ctx.f32_type(), cols * 32, &format!("{name}_xsum"));
     let k = K::kernel(ctx, m, name);
     max_threads(ctx, m, k.func, 32 * MVC_WARPS);
     min_blocks(ctx, m, k.func, MVC_BLOCKS_PER_SM);
@@ -2355,6 +2357,9 @@ fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i
         let at = k.mul(k.add(k.mul(k.c(c as i64 * 32), k.c(PAD)), k.mul(lane, k.c(PAD))), four);
         k.f4(xs, k.add(at, k.c(i * 16)))
     };
+    let mine_sum = |k: &K<'_, 'ctx>, c: usize| -> FloatValue<'ctx> {
+        k.f(x_sums, k.mul(k.add(k.c(c as i64 * 32), lane), four))
+    };
     k.for_(k.c(0), k_n, k.c(32 * 32), |k, base| {
         // The block's columns' next 1024 values, four at a time; past K, or
         // past the batch, zeros.
@@ -2375,10 +2380,23 @@ fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i
             st.set_alignment(16).unwrap();
         });
         k.barrier();
+        // Each 32 values' sum, which q4_K and q5_K rows take once for all
+        // their rows.
+        k.if_(k.lt(tid, k.mul(n_live, k.c(32))), |k| {
+            let row = k.mul(k.mul(tid, k.c(PAD)), four);
+            let mut total = k.cf(0.0);
+            for i in 0..8 {
+                for v in k.f4(xs, k.add(row, k.c(i * 16))) {
+                    total = k.fadd(total, v);
+                }
+            }
+            k.st_f(x_sums, k.mul(tid, four), total);
+        });
+        k.barrier();
         let k0 = k.add(base, k.mul(lane, k.c(32)));
         k.if_(k.lt(k0, k_n), |k| {
             let len = k.min(k.sub(k_n, k0), k.c(32));
-            let d = k.dot32_rows_cols(&ws, wt, wnb, &mine, &live, k0, len);
+            let d = k.dot32_rows_cols(&ws, wt, wnb, &mine, &mine_sum, &live, k0, len);
             for (col, dc) in sums.iter().zip(d) {
                 for (s, d) in col.iter().zip(dc) {
                     k.set(*s, k.fadd(k.get_f(*s), d));
