@@ -427,13 +427,15 @@ impl<'ctx> Cx<'ctx> {
                 let rec = f.elem(i64t, table, f.mul(op, f.i64(OP_WORDS as i64)));
                 let word = |f: &F<'_, 'ctx>, i: i64| f.load_i64(f.elem(i64t, rec, f.i64(i)));
                 // Each tensor's shape, with the real token count where the plan
-                // has the step's.
+                // has the step's, and one row of logits where it has its outputs:
+                // Apple runs no batch steps (design/dovata-batching.md).
                 for slot in 0..5i64 {
                     let b = 1 + slot * 12;
                     let axis = word(f, b + 11);
                     for d in 0..4i64 {
                         let ne = word(f, b + 2 + d);
                         let ne = f.select_int(f.eq(axis, f.i64(d)), n, ne);
+                        let ne = f.select_int(f.eq(axis, f.i64(d + 4)), f.i64(1), ne);
                         f.store(f.at_c(args, slot * 96 + d * 8), ne);
                         f.store(f.at_c(args, slot * 96 + 32 + d * 8), word(f, b + 6 + d));
                     }

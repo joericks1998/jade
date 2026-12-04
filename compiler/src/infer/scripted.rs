@@ -248,6 +248,9 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         regions: Vec::new(),
         clients: String::new(),
         n_tokens: N_TOKENS,
+        // Batches of up to 8, which the scripted step runs a member at a time,
+        // so tests reach the queue and the gather.
+        n_outputs: 8,
         n_ctx,
         // Small pages, so a test's few prompts hold several each.
         page,

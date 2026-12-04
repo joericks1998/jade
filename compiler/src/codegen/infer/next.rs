@@ -10,14 +10,17 @@ use crate::codegen::libcache::shared::Slot;
 use crate::codegen::memory::layout::{ARR_DATA, LEN};
 
 impl<'ctx> Cx<'ctx> {
-    /// Purpose: This function returns `jade.infer.argmax() -> int`: the token
-    /// the last step's logits favor.
-    fn infer_argmax_fn(&self) -> FunctionValue<'ctx> {
-        self.support("jade.infer.argmax", Some(self.i64t().into()), &[], |f| {
+    /// Purpose: This function returns `jade.infer.argmax(row) -> int`: the
+    /// token row `row` of the last step's logits favors, row 0 after a
+    /// prompt step and member `row`'s after a batch step.
+    pub(super) fn infer_argmax_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.infer.argmax", Some(i64t.into()), &[i64t.into()], |f| {
             let cx = f.cx;
             let p = cx.plan().clone();
             let f32t = cx.ctx.f32_type();
-            let logits = cx.gpu_logits(f);
+            let row = f.param_int(0);
+            let logits = f.elem(f32t, cx.gpu_logits(f), f.mul(row, f.i64(p.n_vocab)));
             let best = f.var(f32t.const_float(f64::NEG_INFINITY));
             let at = f.var(f.i64(0));
             f.for_range(f.i64(0), f.i64(p.n_vocab), |f, i, _| {
@@ -112,7 +115,7 @@ impl<'ctx> Cx<'ctx> {
                 cx.kv_set(f, slot, SeqWord::Pure, n);
             });
             cx.kv_set(f, slot, SeqWord::Len, n);
-            let next = f.call_int(cx.infer_argmax_fn(), &[]);
+            let next = f.call_int(cx.infer_argmax_fn(), &[f.i64(0).into()]);
             let mut stop = f.bool(false);
             for s in &p.stops {
                 stop = f.or(stop, f.eq(next, f.i64(*s)));

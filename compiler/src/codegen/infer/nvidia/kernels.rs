@@ -162,6 +162,9 @@ fn build() -> Result<String, String> {
     for (name, rows, slices) in MV_KERNELS {
         k_mul_mv(&ctx, &m, name, rows, slices);
     }
+    for (name, cols) in MVC_KERNELS {
+        k_mul_mv_cols(&ctx, &m, name, cols);
+    }
     k_attn_merge(&ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
     m.run_passes(PIPELINE, &tm, PassBuilderOptions::create())
@@ -886,23 +889,46 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         self.b.build_select(past, over, at, "").unwrap().into_pointer_value()
     }
     /// Purpose: This function turns a sequence's cell into the cache's: an
-    /// attention op whose int 3 is a page table, the step's sequence's pages
-    /// in order as i32s, and whose int 4 is the log2 of a page's cells, finds
-    /// cell `cell` at `table[cell >> shift] << shift | cell & (page - 1)`.
-    /// With no table, int 3 0, the cell is the cache's own. See
-    /// design/dovata-paged-kv.md.
-    fn paged(&self, cell: IntValue<'ctx>) -> IntValue<'ctx> {
+    /// attention op whose int 3 is a page table and whose int 4 is the log2
+    /// of a page's cells finds query token `t`'s cell `cell` at `row[cell >>
+    /// shift] << shift | cell & (page - 1)`, where `row` is word `table[t]`
+    /// of the table, all i32s. The table starts with two words a token, where
+    /// its sequence's pages start and how many cells it holds (see
+    /// [`K::own_cells`]), so each token of a batch step reads its own
+    /// sequence. With no table, int 3 0, the cell is the cache's own. See
+    /// design/dovata-paged-kv.md and design/dovata-batching.md.
+    fn paged(&self, cell: IntValue<'ctx>, t: IntValue<'ctx>) -> IntValue<'ctx> {
         let (table, shift) = (self.iparam(3), self.iparam(4));
         let out = self.var(cell.into());
         self.if_(self.ne_i(table, self.c(0)), |k| {
-            let t =
+            let tp =
                 k.b.build_int_to_ptr(table, k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "")
                     .unwrap();
-            let at = k.mul(k.lshr(cell, shift), k.c(4));
-            let pg = k.load(k.i32t(), k.at(t, at), 4).into_int_value();
-            let pg = k.b.build_int_z_extend(pg, k.i64t(), "").unwrap();
+            let word = |k: &K<'_, 'ctx>, i: IntValue<'ctx>| {
+                let v = k.load(k.i32t(), k.at(tp, k.mul(i, k.c(4))), 4).into_int_value();
+                k.b.build_int_z_extend(v, k.i64t(), "").unwrap()
+            };
+            let row = word(k, t);
+            let pg = word(k, k.add(row, k.lshr(cell, shift)));
             let low = k.and(cell, k.sub(k.shl(k.c(1), shift), k.c(1)));
             k.set(out, k.or(k.shl(pg, shift), low));
+        });
+        self.get_i(out)
+    }
+    /// Purpose: This function gives the cells query token `t`'s sequence
+    /// holds, at most `cells`: word `n + t` of the page table, where `n` is
+    /// the step's tokens; `cells` itself with no table.
+    fn own_cells(&self, t: IntValue<'ctx>, cells: IntValue<'ctx>) -> IntValue<'ctx> {
+        let table = self.iparam(3);
+        let out = self.var(cells.into());
+        self.if_(self.ne_i(table, self.c(0)), |k| {
+            let tp =
+                k.b.build_int_to_ptr(table, k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "")
+                    .unwrap();
+            let at = k.mul(k.add(k.ne(0, 1), t), k.c(4));
+            let v = k.load(k.i32t(), k.at(tp, at), 4).into_int_value();
+            let v = k.b.build_int_z_extend(v, k.i64t(), "").unwrap();
+            k.set(out, k.min(cells, v));
         });
         self.get_i(out)
     }
@@ -1820,6 +1846,88 @@ impl<'ctx> K<'_, 'ctx> {
         }
         outs.iter().map(|o| self.get_f(*o)).collect()
     }
+
+    /// Purpose: This function gives [`K::dot32_rows`] for several columns at
+    /// once: each row's 32 values of K are decoded once, then multiplied by
+    /// every column's, one column at a time and four of its values at a time,
+    /// so a column adds a few registers to the decoded values.
+    ///
+    /// Inputs: as [`K::dot32_rows`], with `x(k, c, i)` values `4i` to `4i +
+    /// 3` of column `c`'s 32, `x_sum(k, c)` the sum of the 32, and `live`
+    /// whether each column is one the op has; a column it lacks adds nothing
+    /// and reads nothing.
+    ///
+    /// Outputs: `out[c][r]`, column `c`'s dot product with row `r` over the
+    /// 32 values.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn dot32_rows_cols(
+        &self,
+        ws: &[PointerValue<'ctx>],
+        wt: IntValue<'ctx>,
+        wnb: IntValue<'ctx>,
+        x: &dyn Fn(&K<'_, 'ctx>, usize, i64) -> [FloatValue<'ctx>; 4],
+        x_sum: &dyn Fn(&K<'_, 'ctx>, usize) -> FloatValue<'ctx>,
+        live: &[IntValue<'ctx>],
+        k0: IntValue<'ctx>,
+        len: IntValue<'ctx>,
+    ) -> Vec<Vec<FloatValue<'ctx>>> {
+        let outs: Vec<Vec<PointerValue>> =
+            live.iter().map(|_| ws.iter().map(|_| self.var_f(0.0)).collect()).collect();
+        let float_ty = self.lor(
+            self.eq(wt, self.c(T_F32)),
+            self.lor(self.eq(wt, self.c(T_F16)), self.eq(wt, self.c(T_BF16))),
+        );
+        self.if_(float_ty, |k| {
+            for (c, (ok, out)) in live.iter().zip(&outs).enumerate() {
+                k.if_(*ok, |k| {
+                    for i in 0..8i64 {
+                        let x4 = x(k, c, i);
+                        for (w, o) in ws.iter().zip(out) {
+                            for (m, xl) in x4.iter().enumerate() {
+                                let l = i * 4 + m as i64;
+                                k.if_(k.lt(k.c(l), len), |k| {
+                                    let wv = k.float_at(*w, wnb, wt, k.add(k0, k.c(l)));
+                                    k.set(*o, k.fma(wv, *xl, k.get_f(*o)));
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        for t in QUANTS {
+            self.if_(self.eq(wt, self.c(t)), |k| {
+                let rows: Vec<_> = ws.iter().map(|w| k.quants32(*w, t, k0)).collect();
+                let lows = t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R;
+                for (c, (ok, out)) in live.iter().zip(&outs).enumerate() {
+                    k.if_(*ok, |k| {
+                        let sum = if lows { x_sum(k, c) } else { k.cf(0.0) };
+                        let mut first: Vec<FloatValue> = rows.iter().map(|_| k.cf(0.0)).collect();
+                        let mut second = first.clone();
+                        for i in 0..8i64 {
+                            let x4 = x(k, c, i);
+                            for (m, xl) in x4.iter().enumerate() {
+                                let l = (i * 4) as usize + m;
+                                for (r, (q, _, _)) in rows.iter().enumerate() {
+                                    if l < 16 {
+                                        first[r] = k.fma(q[l], *xl, first[r]);
+                                    } else {
+                                        second[r] = k.fma(q[l], *xl, second[r]);
+                                    }
+                                }
+                            }
+                        }
+                        for (r, ((_, scale, low), o)) in rows.iter().zip(out).enumerate() {
+                            let v = k.fadd(k.fmul(scale[0], first[r]), k.fmul(scale[1], second[r]));
+                            let v = if lows { k.fsub(v, k.fmul(*low, sum)) } else { v };
+                            k.set(*o, v);
+                        }
+                    });
+                }
+            });
+        }
+        outs.iter().map(|out| out.iter().map(|o| self.get_f(*o)).collect()).collect()
+    }
 }
 
 // ── the kernels ─────────────────────────────────────────────────────────────
@@ -2090,6 +2198,26 @@ pub const MV_KERNELS: [(&str, i64, i64); 9] = [
 /// each worked by `slices` warps.
 pub const MV_WARPS: i64 = 4;
 
+/// The `k_mul_mv_cols` kernels, `mul_mat` for a batch step, by the columns
+/// each block multiplies at once: a batch of B tokens runs the one of the
+/// fewest columns that holds B, or several passes of the widest.
+pub const MVC_KERNELS: [(&str, i64); 3] =
+    [("k_mul_mv_c2", 2), ("k_mul_mv_c4", 4), ("k_mul_mv_c8", 8)];
+
+/// The rows each warp of a `k_mul_mv_cols` block works, and its warps: a
+/// block works `MVC_ROWS * MVC_WARPS` rows, and M must be a multiple of that.
+pub const MVC_ROWS: i64 = 2;
+pub const MVC_WARPS: i64 = 8;
+/// The `k_mul_mv_cols` blocks a multiprocessor should hold at once, so that
+/// some warps load the next weights while others multiply.
+const MVC_BLOCKS_PER_SM: i64 = 2;
+// A block sums each 32 values of each column with a thread apiece.
+const _: () = assert!(MVC_WARPS * 32 >= 8 * 32, "a k_mul_mv_cols block sums 8 columns' values");
+
+/// The most tokens a batch step's `mul_mat` runs on `k_mul_mv_cols`; more
+/// run on the tensor cores.
+pub const MVC_MAX_TOKENS: i64 = 16;
+
 impl<'a, 'ctx> K<'a, 'ctx> {
     /// Purpose: This function finds output `out` of a `mul_mat`: its index in
     /// the destination, its row of src0, src0's batch dimensions broadcast over
@@ -2177,6 +2305,114 @@ fn k_mul_mv<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, rows: i64, s
         let (i, _, _) = k.mv_place(k.add(block_first, t));
         k.store_t(i, total);
     });
+    k.finish();
+}
+
+/// Purpose: This function defines a `k_mul_mv_cols` kernel, `mul_mat` for a
+/// batch step of a few tokens: [`k_mul_mv`]'s warp of [`MVC_ROWS`] rows, for
+/// `cols` columns at once. Each 32 values of each row's weights are decoded
+/// once for all of them ([`K::dot32_rows_cols`]), so a batch of up to `cols`
+/// tokens reads the weights once. A block of [`MVC_WARPS`] warps works
+/// `MVC_ROWS * MVC_WARPS` rows next to each other; block `b` works rows `b %
+/// row_blocks` and columns `cols * (b / row_blocks)` on. The block copies each
+/// 1024 values of K of its columns into shared memory once, coalesced, and
+/// every warp reads them there: read by each warp from global memory, the
+/// columns cost several times the weights' traffic. Each thread's 32 values
+/// sit 36 floats apart, so a quarter warp's 16-byte reads touch every bank
+/// once. Int 7, the count, is the blocks. The destination is `[M, N]`, M a
+/// multiple of the block's rows, every row reads whole, and the columns are
+/// f32, K a multiple of 4 and each column on 16 bytes.
+fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i64) {
+    device_fns(ctx, m);
+    const PAD: i64 = 36;
+    let xs = shared_array(m, ctx.f32_type(), cols * 32 * PAD, &format!("{name}_x"));
+    let x_sums = shared_array(m, ctx.f32_type(), cols * 32, &format!("{name}_xsum"));
+    let k = K::kernel(ctx, m, name);
+    max_threads(ctx, m, k.func, 32 * MVC_WARPS);
+    min_blocks(ctx, m, k.func, MVC_BLOCKS_PER_SM);
+    k.if_(k.ge(k.block_id(), k.count()), |k| k.ret());
+    let per_block = MVC_ROWS * MVC_WARPS;
+    let m_rows = k.ne(4, 0);
+    let n_cols = k.ne(4, 1);
+    let row_blocks = k.udiv(m_rows, k.c(per_block));
+    let rb = k.urem(k.block_id(), row_blocks);
+    let c0 = k.mul(k.udiv(k.block_id(), row_blocks), k.c(cols));
+    let tid = k.tid();
+    let warp = k.lshr(tid, k.c(5));
+    let r0 = k.add(k.mul(rb, k.c(per_block)), k.mul(warp, k.c(MVC_ROWS)));
+    let ws: Vec<PointerValue> =
+        (0..MVC_ROWS).map(|j| k.at(k.tp(0), k.mul(k.add(r0, k.c(j)), k.nb(0, 1)))).collect();
+    let live: Vec<IntValue> = (0..cols).map(|c| k.lt(k.add(c0, k.c(c)), n_cols)).collect();
+    let n_live = k.min(k.c(cols), k.sub(n_cols, c0));
+    let lane = k.lane();
+    let k_n = k.ne(0, 0);
+    let (wt, wnb) = (k.ty(0), k.nb(0, 0));
+    let x_nb1 = k.nb(1, 1);
+    let sums: Vec<Vec<PointerValue>> =
+        (0..cols).map(|_| (0..MVC_ROWS).map(|_| k.var_f(0.0)).collect()).collect();
+    let four = k.c(4);
+    // Values 4i to 4i + 3 of thread `lane`'s 32 of column `c`, from shared
+    // memory.
+    let mine = |k: &K<'_, 'ctx>, c: usize, i: i64| -> [FloatValue<'ctx>; 4] {
+        let at = k.mul(k.add(k.mul(k.c(c as i64 * 32), k.c(PAD)), k.mul(lane, k.c(PAD))), four);
+        k.f4(xs, k.add(at, k.c(i * 16)))
+    };
+    let mine_sum = |k: &K<'_, 'ctx>, c: usize| -> FloatValue<'ctx> {
+        k.f(x_sums, k.mul(k.add(k.c(c as i64 * 32), lane), four))
+    };
+    k.for_(k.c(0), k_n, k.c(32 * 32), |k, base| {
+        // The block's columns' next 1024 values, four at a time; past K, or
+        // past the batch, zeros.
+        k.barrier();
+        let quads = k.mul(n_live, k.c(256));
+        k.for_(tid, quads, k.c(32 * MVC_WARPS), |k, q| {
+            let (c, e) = (k.udiv(q, k.c(256)), k.mul(k.urem(q, k.c(256)), four));
+            let at = k.add(base, e);
+            let v = k.var(k.f32t().vec_type(4).const_zero().into());
+            k.if_(k.lt(at, k_n), |k| {
+                let src = k.at(k.tp(1), k.add(k.mul(k.add(c0, c), x_nb1), k.mul(at, four)));
+                let x4 = k.load(k.f32t().vec_type(4), src, 16);
+                k.b.build_store(v, x4).unwrap();
+            });
+            let (t, l) = (k.udiv(e, k.c(32)), k.urem(e, k.c(32)));
+            let dst = k.mul(k.add(k.mul(k.add(k.mul(c, k.c(32)), t), k.c(PAD)), l), four);
+            let st = k.b.build_store(k.at(xs, dst), k.load(k.f32t().vec_type(4), v, 16)).unwrap();
+            st.set_alignment(16).unwrap();
+        });
+        k.barrier();
+        // Each 32 values' sum, which q4_K and q5_K rows take once for all
+        // their rows.
+        k.if_(k.lt(tid, k.mul(n_live, k.c(32))), |k| {
+            let row = k.mul(k.mul(tid, k.c(PAD)), four);
+            let mut total = k.cf(0.0);
+            for i in 0..8 {
+                for v in k.f4(xs, k.add(row, k.c(i * 16))) {
+                    total = k.fadd(total, v);
+                }
+            }
+            k.st_f(x_sums, k.mul(tid, four), total);
+        });
+        k.barrier();
+        let k0 = k.add(base, k.mul(lane, k.c(32)));
+        k.if_(k.lt(k0, k_n), |k| {
+            let len = k.min(k.sub(k_n, k0), k.c(32));
+            let d = k.dot32_rows_cols(&ws, wt, wnb, &mine, &mine_sum, &live, k0, len);
+            for (col, dc) in sums.iter().zip(d) {
+                for (s, d) in col.iter().zip(dc) {
+                    k.set(*s, k.fadd(k.get_f(*s), d));
+                }
+            }
+        });
+    });
+    for (c, col) in sums.iter().enumerate() {
+        let totals: Vec<FloatValue> = col.iter().map(|s| k.warp_sum(k.get_f(*s))).collect();
+        k.if_(k.land(live[c], k.eq(lane, k.c(0))), |k| {
+            for (j, v) in totals.iter().enumerate() {
+                let i = [k.add(r0, k.c(j as i64)), k.add(c0, k.c(c as i64)), k.c(0), k.c(0)];
+                k.store_t(i, *v);
+            }
+        });
+    }
     k.finish();
 }
 
@@ -2404,6 +2640,18 @@ fn max_threads<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, f: FunctionValue<'ctx
     let node = ctx.metadata_node(&[
         f.as_global_value().as_pointer_value().into(),
         ctx.metadata_string("maxntidx").into(),
+        ctx.i32_type().const_int(n as u64, false).into(),
+    ]);
+    m.add_global_metadata("nvvm.annotations", &node).expect("named metadata");
+}
+
+/// Purpose: This function tells NVIDIA's compiler how many blocks of kernel
+/// `f` should fit on a multiprocessor at once (`minctasm`), so it keeps the
+/// kernel's registers few enough for that many.
+fn min_blocks<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, f: FunctionValue<'ctx>, n: i64) {
+    let node = ctx.metadata_node(&[
+        f.as_global_value().as_pointer_value().into(),
+        ctx.metadata_string("minctasm").into(),
         ctx.i32_type().const_int(n as u64, false).into(),
     ]);
     m.add_global_metadata("nvvm.annotations", &node).expect("named metadata");
@@ -2850,7 +3098,8 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             let kv = k.var(half8.const_zero().into());
             let vv = k.var(half8.const_zero().into());
             k.if_(ok, |k| {
-                let pc = k.paged(cell);
+                // A step of many tokens is one sequence's: any token's table.
+                let pc = k.paged(cell, k.c(0));
                 let kp = k.at(k.cell_at(k_head, k_spill, split, pc, k_nb1), k.mul(e8, k.c(16)));
                 let vp = k.at(k.cell_at(v_head, v_spill, split, pc, v_nb1), k.mul(e8, k.c(16)));
                 k.b.build_store(kv, k.load(half8, kp, 16)).unwrap();
@@ -3329,7 +3578,8 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let cells_at =
         k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
     let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
-    let n_kv = k.min(k.ne(1, 1), cells);
+    // A token of a batch step reads its own sequence's cells.
+    let n_kv = k.own_cells(t, k.min(k.ne(1, 1), cells));
     let hkv = k.udiv(h, k.udiv(k.ne(0, 2), k.ne(1, 2)));
     let scale = k.fparam(0);
     let elem = |m: i64| k.add(lane, k.c(m * 32));
@@ -3366,7 +3616,7 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     ) -> FloatValue<'ctx>| {
         let mk = k.float_at(m_row, m_nb0, mt, j);
         k.if_(k.fcmp(FloatPredicate::OGT, mk, k.cf(f64::NEG_INFINITY)), |k| {
-            let pj = k.paged(j);
+            let pj = k.paged(j, t);
             let k_cell = k.cell_at(k_head, k_spill, split, pj, k_nb1);
             let s = k.var_f(0.0);
             for (m, q) in qv.iter().enumerate() {
@@ -3509,7 +3759,8 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let cells_at =
         k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
     let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
-    let n_kv = k.min(k.ne(1, 1), cells);
+    // A token of a batch step reads its own sequence's cells.
+    let n_kv = k.own_cells(t, k.min(k.ne(1, 1), cells));
     // This piece's cells, [c0, c1).
     let per = k.udiv(k.add(n_kv, k.c(ATTN_PARTS - 1)), k.c(ATTN_PARTS));
     let c0 = k.min(k.mul(part, per), n_kv);
@@ -3571,7 +3822,7 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let j = k.sel_i(ok, j, c0);
         let mk = k.float_at(m_row, m_nb0, mt, j);
         let mk = k.sel_f(ok, mk, k.cf(f64::NEG_INFINITY));
-        let pj = k.paged(j);
+        let pj = k.paged(j, t);
         let kr = eight(k, k.cell_at(k_head, k_spill, split, pj, k_nb1));
         let vr = eight(k, k.cell_at(v_head, v_spill, split, pj, v_nb1));
         for g in 0..g_n {
@@ -3825,7 +4076,7 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     {
                         let vals = k.var(half8.const_zero().into());
                         k.if_(ok, |k| {
-                            let pc = k.paged(cell);
+                            let pc = k.paged(cell, k.c(0));
                             let p = k.at(k.cell_at(src, over, split, pc, nb1), k.mul(e8, k.c(16)));
                             k.b.build_store(vals, k.load(half8, p, 16)).unwrap();
                         });
@@ -3847,7 +4098,7 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     let cell = k.add(c0, j);
                     let (kv, vv) = (k.var_f(0.0), k.var_f(0.0));
                     k.if_(k.lt(cell, n_kv), |k| {
-                        let pc = k.paged(cell);
+                        let pc = k.paged(cell, k.c(0));
                         k.set(
                             kv,
                             k.elem_at(k.cell_at(k_head, k_spill, split, pc, k_nb1), k_nb0, kt, e),

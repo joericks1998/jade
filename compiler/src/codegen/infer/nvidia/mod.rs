@@ -131,13 +131,23 @@ struct Stage {
     logits: i64,
     /// A quantized cache's rotations, after the logits.
     rot: Vec<i64>,
-    /// The step's sequence's page table, an i32 per page, which attention
-    /// reads its cells through.
+    /// The step's page tables, which attention reads its cells through:
+    /// two i32s a token, then each sequence's pages (see
+    /// [`Cx::cu_table_words`]).
     pages: i64,
     bytes: i64,
 }
 
 impl<'ctx> Cx<'ctx> {
+    /// Purpose: This function gives the most i32 words of a step's page
+    /// tables: for each of the plan's most tokens, where its sequence's pages
+    /// start and how many cells it holds, then the pages of one sequence for
+    /// each member of the largest batch. See design/dovata-batching.md.
+    fn cu_table_words(&self) -> i64 {
+        let p = self.plan();
+        2 * p.n_tokens + self.batch_max() * (p.n_ctx / p.page)
+    }
+
     /// Purpose: This function lays out the staging buffer: room for a step of
     /// the plan's most tokens, then the logits.
     fn cu_stage_layout(&self) -> Stage {
@@ -150,16 +160,16 @@ impl<'ctx> Cx<'ctx> {
         let v_cells = up(k_cells + n * 8);
         let mask = up(v_cells + n * 8);
         let out_ids = up(mask + n * p.n_ctx * 2);
-        let cells = up(out_ids + 4);
+        let cells = up(out_ids + n * 4);
         let logits = up(cells + 8);
-        let mut at = up(logits + p.n_vocab * 4);
+        let mut at = up(logits + p.n_vocab * 4 * self.batch_max());
         let mut rot = Vec::new();
         for (_, n) in &p.rot {
             rot.push(at);
             at = up(at + n * n * 4);
         }
         let pages = at;
-        let at = up(pages + (p.n_ctx / p.page) * 4);
+        let at = up(pages + self.cu_table_words() * 4);
         Stage {
             tokens,
             positions,
@@ -703,8 +713,10 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_flash_attn_tc is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.fa_tc", Slot::Ptr), f.load_ptr(func));
-            // The mul_mat kernels for one token that read several rows at a time.
-            for (name, _, _) in kernels::MV_KERNELS {
+            // The mul_mat kernels for one token that read several rows at a
+            // time, and for a batch step of a few tokens.
+            let mvc = kernels::MVC_KERNELS.iter().map(|(name, _)| *name);
+            for name in kernels::MV_KERNELS.iter().map(|(name, _, _)| *name).chain(mvc) {
                 cx.cu_check(
                     f,
                     "cuModuleGetFunction",
@@ -726,7 +738,7 @@ impl<'ctx> Cx<'ctx> {
             }
             // Their partial softmaxes: ATTN_PARTS of them for every query head
             // of the widest attention, each its largest score, its sum and its
-            // weighted values.
+            // weighted values, for each token of the largest batch.
             let parts = cx
                 .plan()
                 .ops
@@ -739,7 +751,10 @@ impl<'ctx> Cx<'ctx> {
             cx.cu_check(
                 f,
                 "cuMemAlloc_v2",
-                &[scratch.into(), f.i64((parts * kernels::ATTN_PARTS * 4).max(256)).into()],
+                &[
+                    scratch.into(),
+                    f.i64((parts * kernels::ATTN_PARTS * 4 * cx.batch_max()).max(256)).into(),
+                ],
                 "VRAM for the step's attention could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.scratch", Slot::Word(0)), f.load_i64(scratch));
@@ -772,7 +787,7 @@ impl<'ctx> Cx<'ctx> {
             // The step's page table, on the GPU, at one address for every step,
             // so a recorded step reads the next one's.
             let table = f.var(f.i64(0));
-            let bytes = ((cx.plan().n_ctx / cx.plan().page) * 4).max(256);
+            let bytes = (cx.cu_table_words() * 4).max(256);
             cx.cu_check(
                 f,
                 "cuMemAlloc_v2",
@@ -1260,27 +1275,78 @@ impl<'ctx> Cx<'ctx> {
     /// launches. A step of more tokens, reading a prompt, launches each kernel
     /// itself.
     pub(super) fn cu_step_fn(&self) -> FunctionValue<'ctx> {
+        self.cu_step_of(false)
+    }
+
+    /// Purpose: This function returns `jade.cu.step.batch(_, n, _)`: one batch
+    /// step, a token for each of the `n` sequences `jade.infer.batch.*` name
+    /// (batch.rs), which leaves row `j` of the logits for member `j`. It runs
+    /// the one-token kernels over every token, attention split along each
+    /// token's own sequence, and replays a CUDA graph for each size of batch
+    /// once it has made one. See design/dovata-batching.md.
+    pub(super) fn cu_batch_step_fn(&self) -> FunctionValue<'ctx> {
+        self.cu_step_of(true)
+    }
+
+    /// Purpose: This function builds the step, a prompt step of one sequence
+    /// or, with `batched`, a batch step.
+    fn cu_step_of(&self, batched: bool) -> FunctionValue<'ctx> {
         let (ptr, i64t) = (self.ptrt(), self.i64t());
-        self.support("jade.infer.step", None, &[ptr.into(), i64t.into(), i64t.into()], |f| {
+        let name = if batched { "jade.cu.step.batch" } else { "jade.infer.step" };
+        self.support(name, None, &[ptr.into(), i64t.into(), i64t.into()], |f| {
             let cx = f.cx;
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
+            // The rows of logits the step returns: one for each member of a
+            // batch, one for a prompt.
+            let outs = if batched { n } else { f.i64(1) };
             cx.cu_current(f);
-            let hi = cx.infer_fill_inputs(f, tokens, n, pos);
+            let hi = if batched {
+                cx.infer_fill_batch(f, n)
+            } else {
+                cx.infer_fill_inputs(f, tokens, n, pos)
+            };
             let s = cx.cu_stage_layout();
             let stage = f.load_ptr(cx.infer_global("jade.cu.stage", Slot::Ptr));
-            // The cells the sequence holds once this step writes its own, which
-            // attention reads through its page table.
+            // The cells the longest sequence holds once this step writes its
+            // own, which attention reads through its page table.
             f.store(f.at_c(stage, s.cells), hi);
-            let slot = f.load_i64(cx.kv_slot());
+            // The page tables: for each token, where its sequence's pages start
+            // and the cells it holds, then each sequence's pages.
             let pages = cx.plan().n_ctx / cx.plan().page;
-            f.for_range(f.i64(0), f.i64(pages), |f, i, _| {
-                let pg = cx.kv_page(f, slot, i);
-                f.store(f.elem(cx.i32t(), f.at_c(stage, s.pages), i), f.trunc(pg, cx.i32t()));
+            let i32t = cx.i32t();
+            let table = f.at_c(stage, s.pages);
+            let rows = if batched { n } else { f.i64(1) };
+            let [_, b_slots, b_pos] = cx.batch_inputs();
+            f.for_range(f.i64(0), rows, |f, j, _| {
+                let (slot, cells) = if batched {
+                    let slot = f.load_i64(f.elem(i64t, b_slots, j));
+                    (slot, f.add(f.load_i64(f.elem(i64t, b_pos, j)), f.i64(1)))
+                } else {
+                    (f.load_i64(cx.kv_slot()), hi)
+                };
+                let start = f.add(f.mul(n, f.i64(2)), f.mul(j, f.i64(pages)));
+                f.for_range(f.i64(0), f.i64(pages), |f, i, _| {
+                    let pg = cx.kv_page(f, slot, i);
+                    f.store(f.elem(i32t, table, f.add(start, i)), f.trunc(pg, i32t));
+                });
+                let own = |f: &F<'_, 'ctx>, t: IntValue<'ctx>| {
+                    f.store(f.elem(i32t, table, t), f.trunc(start, i32t));
+                    f.store(f.elem(i32t, table, f.add(n, t)), f.trunc(cells, i32t));
+                };
+                if batched {
+                    own(f, j);
+                } else {
+                    f.for_range(f.i64(0), n, |f, t, _| own(f, t));
+                }
             });
+            let table_bytes = f.mul(f.add(f.mul(n, f.i64(2)), f.mul(rows, f.i64(pages))), f.i64(4));
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
-            let graph_at = cx.infer_global("jade.cu.graph", Slot::Ptr);
-            let one = f.eq(n, f.i64(1));
+            // A graph for each size of batch, the one-token prompt step's as a
+            // batch of one.
+            let graphs = cx.infer_global("jade.cu.graphs", Slot::Ptrs((cx.batch_max() + 1) as u32));
+            let one = if batched { f.bool(true) } else { f.eq(n, f.i64(1)) };
+            let graph_at = f.elem(ptr, graphs, if batched { n } else { f.i64(1) });
             let sync = |f: &F<'_, 'ctx>| {
                 cx.cu_check(
                     f,
@@ -1345,15 +1411,14 @@ impl<'ctx> Cx<'ctx> {
             input(f, p.k_cells, f.mul(n, f.i64(8)));
             input(f, p.v_cells, f.mul(n, f.i64(8)));
             input(f, p.mask, f.mul(n, f.i64(p.n_ctx * 2)));
-            input(f, p.out_ids, f.i64(4));
+            input(f, p.out_ids, f.mul(outs, f.i64(4)));
             for (a, n) in &p.rot {
                 input(f, *a, f.i64(n * n * 4));
             }
             let cells = f.load_i64(cx.infer_global("jade.cu.cells", Slot::Word(0)));
             up(f, cells, f.at_c(stage, s.cells), f.i64(8));
             let table_dev = f.load_i64(cx.infer_global("jade.cu.pages", Slot::Word(0)));
-            let table_bytes = (cx.plan().n_ctx / cx.plan().page) * 4;
-            up(f, table_dev, f.at_c(stage, s.pages), f.i64(table_bytes));
+            up(f, table_dev, f.at_c(stage, s.pages), table_bytes);
 
             // One launch per op, in order, each with its parameters packed
             // into one buffer.
@@ -1413,6 +1478,7 @@ impl<'ctx> Cx<'ctx> {
                     for d in 0..4usize {
                         let ne = word(f, b + 2 + d as i64);
                         let ne = f.select_int(f.eq(axis, f.i64(d as i64)), n, ne);
+                        let ne = f.select_int(f.eq(axis, f.i64(d as i64 + 4)), outs, ne);
                         f.store(f.at_c(params, word_at(t + d)), ne);
                         f.store(f.at_c(params, word_at(t + 4 + d)), word(f, b + 6 + d as i64));
                     }
@@ -1508,8 +1574,13 @@ impl<'ctx> Cx<'ctx> {
                 });
                 // Attention over more than one token runs tiled, one block per
                 // head and FA_TOKENS tokens, when its heads are narrow enough.
+                // A batch step's tokens are each another sequence's, so they
+                // share no cells: never tiled.
                 let fa_tile = f.and(
-                    f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.sgt(ne(f, 0, 1), f.i64(1))),
+                    f.and(
+                        f.eq(rule, f.i64(threads::ATTENTION)),
+                        f.and(f.sgt(ne(f, 0, 1), f.i64(1)), f.bool(!batched)),
+                    ),
                     f.and(
                         f.and(
                             f.sle(ne(f, 0, 0), f.i64(kernels::FA_MAX_HEAD)),
@@ -1554,8 +1625,12 @@ impl<'ctx> Cx<'ctx> {
                 // SPLIT_MAX_HEAD wide, runs split along the cache: k_attn_part,
                 // a block for every KV head, group of query heads and piece,
                 // then k_attn_merge, below, a block for every query head.
+                // And so is each token of a batch step, over its own sequence.
                 let split_attn = f.and(
-                    f.and(f.eq(rule, f.i64(threads::ATTENTION)), f.eq(ne(f, 0, 1), f.i64(1))),
+                    f.and(
+                        f.eq(rule, f.i64(threads::ATTENTION)),
+                        f.or(f.eq(ne(f, 0, 1), f.i64(1)), f.bool(batched)),
+                    ),
                     f.and(
                         packed,
                         f.and(
@@ -1570,7 +1645,8 @@ impl<'ctx> Cx<'ctx> {
                         f.add(group, f.i64(kernels::SPLIT_GROUP - 1)),
                         f.i64(kernels::SPLIT_GROUP),
                     );
-                    f.store(count, f.mul(f.mul(ne(f, 1, 2), subs), f.i64(kernels::ATTN_PARTS)));
+                    let per_token = f.mul(f.mul(ne(f, 1, 2), subs), f.i64(kernels::ATTN_PARTS));
+                    f.store(count, f.mul(per_token, ne(f, 0, 1)));
                     let scratch = f.load_i64(cx.infer_global("jade.cu.scratch", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), scratch);
                 });
@@ -1697,6 +1773,44 @@ impl<'ctx> Cx<'ctx> {
                 );
                 let width = f.select_int(mv, f.i64(kernels::MV_WARPS * 32), width);
                 let width = f.select_int(norm, word(f, 74), width);
+                // A batch step of a few tokens multiplies them all with one read
+                // of the weights, k_mul_mv_cols, when the rows read whole and come
+                // in whole blocks; the tensor cores' tiles would be mostly empty.
+                let mvc_rows = kernels::MVC_ROWS * kernels::MVC_WARPS;
+                let mvc = if batched {
+                    // Columns of f32 on 16 bytes, packed, K a multiple of 4.
+                    let x_addr = f.load_i64(f.at_c(params, word_at(1)));
+                    let x_ok = f.and(
+                        f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
+                        f.and(
+                            f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
+                            f.eq(f.srem(ne(f, 0, 0), f.i64(4)), f.i64(0)),
+                        ),
+                    );
+                    let shape = f.and(
+                        f.and(
+                            f.eq(f.srem(ne(f, 4, 0), f.i64(mvc_rows)), f.i64(0)),
+                            f.eq(f.mul(ne(f, 4, 2), ne(f, 4, 3)), f.i64(1)),
+                        ),
+                        x_ok,
+                    );
+                    f.and(
+                        f.and(tensor, aligned),
+                        f.and(shape, f.sle(n, f.i64(kernels::MVC_MAX_TOKENS))),
+                    )
+                } else {
+                    f.bool(false)
+                };
+                let cols = f.select_int(
+                    f.sle(n, f.i64(2)),
+                    f.i64(2),
+                    f.select_int(f.sle(n, f.i64(4)), f.i64(4), f.i64(8)),
+                );
+                let passes = f.sdiv(f.add(n, f.sub(cols, f.i64(1))), cols);
+                let mvc_blocks = f.mul(f.sdiv(ne(f, 4, 0), f.i64(mvc_rows)), passes);
+                let blocks = f.select_int(mvc, mvc_blocks, blocks);
+                let width = f.select_int(mvc, f.i64(kernels::MVC_WARPS * 32), width);
+                f.if_(mvc, |f| f.store(f.at_c(params, word_at(abi::INTS + 7)), mvc_blocks));
                 let func = f.load_ptr(f.elem(ptr, fns, kernel));
                 let mut func = func;
                 for (name, rows, n_slices) in kernels::MV_KERNELS {
@@ -1724,10 +1838,18 @@ impl<'ctx> Cx<'ctx> {
                         .expect("positioned")
                         .into_pointer_value();
                 let ap_fn = f.load_ptr(cx.infer_global("jade.cu.ap", Slot::Ptr));
-                let func =
+                let mut func =
                     f.b.build_select(split_attn, ap_fn, func, "")
                         .expect("positioned")
                         .into_pointer_value();
+                for (name, c) in kernels::MVC_KERNELS {
+                    let v = f.load_ptr(cx.infer_global(&format!("jade.cu.{name}"), Slot::Ptr));
+                    let pick = f.and(mvc, f.eq(cols, f.i64(c)));
+                    func =
+                        f.b.build_select(pick, v, func, "")
+                            .expect("positioned")
+                            .into_pointer_value();
+                }
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);
                     checked(
@@ -1785,9 +1907,9 @@ impl<'ctx> Cx<'ctx> {
                     });
                 }
                 // The split attention's second half: a block for every query
-                // head, the token's one.
+                // head of every token.
                 f.if_(split_attn, |f| {
-                    let heads = ne(f, 0, 2);
+                    let heads = f.mul(ne(f, 0, 2), ne(f, 0, 1));
                     f.store(f.at_c(params, word_at(abi::INTS + 7)), heads);
                     let one = f.i32(1);
                     checked(
@@ -1815,7 +1937,12 @@ impl<'ctx> Cx<'ctx> {
             checked(
                 f,
                 "cuMemcpyDtoHAsync_v2",
-                &[cx.cu_logits(f).into(), src.into(), f.i64(p.n_vocab * 4).into(), stream.into()],
+                &[
+                    cx.cu_logits(f).into(),
+                    src.into(),
+                    f.mul(outs, f.i64(p.n_vocab * 4)).into(),
+                    stream.into(),
+                ],
                 "the model's logits could not be copied from the GPU: ",
             );
             // A captured step becomes the graph every later one replays, and

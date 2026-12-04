@@ -755,6 +755,47 @@ fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
     });
 }
 
+/// Every `k_mul_mv_cols` kernel, a batch step's matmul of a few tokens,
+/// matches the CPU for every weight type and for batches that fill its
+/// columns, leave some empty, and take several passes.
+#[test]
+fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(67);
+        let per_block = super::kernels::MVC_ROWS * super::kernels::MVC_WARPS;
+        for &(ty, name, short) in TYPES {
+            let k = 3072 + short;
+            let rows = 64;
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            for n in [1i64, 2, 3, 5, 8, 11, 16] {
+                let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+                let dst = T::zeros(0, [rows, n, 1, 1]);
+                for (kernel, cols) in super::kernels::MVC_KERNELS {
+                    let blocks = rows / per_block * ((n + cols - 1) / cols);
+                    let width = 32 * super::kernels::MVC_WARPS;
+                    let srcs = [Some(&w), Some(&x), None, None];
+                    let out =
+                        run(gpu, kernel, srcs, &dst, [0.0; 8], [0; 6], blocks, -2000 - width, 0);
+                    for r in 0..rows {
+                        let wr = w.row(r, 0, 0);
+                        for c in 0..n {
+                            let xr = x.row(c, 0, 0);
+                            let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                            let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                            close(
+                                &format!("{kernel} {name} row {r} token {c} of {n}"),
+                                out.get([r, c, 0, 0]),
+                                want,
+                                mag * 1e-5 + 1e-6,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// The tensor-core matmul a step of many tokens runs matches the CPU for
 /// every weight type, with a last tile of rows and of tokens only partly
 /// full, within what rounding both sides to f16 allows.
@@ -1374,7 +1415,7 @@ fn attention_reads_cells_through_a_page_table() {
                 }
             }
         }
-        let tab = T::i32s([table.len() as i64, 1, 1, 1], &table);
+        let tab = page_table(&vec![(table.clone(), used); tokens as usize]);
         let dst = T::zeros(0, [d, heads, tokens, 1]);
         let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let parts = super::kernels::ATTN_PARTS;
@@ -1450,6 +1491,141 @@ fn attention_reads_cells_through_a_page_table() {
 /// Purpose: This function readies the next `run` of `k_attn_part`, and does
 /// nothing for any other kernel: its scratch, the partial softmaxes, as int
 /// 5, and `k_attn_merge` after it, one block per head and token.
+/// A batch step's attention: each query token is a sequence of its own,
+/// with its own pages in one shared cache and its own length, and reads only
+/// its own cells. `k_flash_attn` and the split attention, over five
+/// sequences at once, match each sequence run alone over its cells in order.
+#[test]
+fn batch_attention_reads_each_tokens_own_sequence() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(61);
+        let (d, heads, kv_heads, page, shift) = (128i64, 8i64, 2i64, 16i64, 4i64);
+        let lens = [7i64, 40, 100, 16, 63];
+        let b = lens.len() as i64;
+        // Each sequence's pages, from one shuffled pool of sixteen.
+        let pool: Vec<i32> = vec![9, 3, 14, 0, 7, 12, 5, 1, 15, 10, 2, 8, 13, 4, 11, 6];
+        let mut rows = Vec::new();
+        let mut next = 0;
+        for &l in &lens {
+            let n = ((l + page - 1) / page) as usize;
+            rows.push((pool[next..next + n].to_vec(), l));
+            next += n;
+        }
+        let cells = pool.len() as i64 * page;
+        let (kf, vf) = (rng.floats(d * cells * kv_heads), rng.floats(d * cells * kv_heads));
+        // A cache tensor of the given cells, packed along each cell.
+        let pack = |f: &[f32], which: &[i64]| {
+            let n = which.len() as i64;
+            let mut v = Vec::new();
+            for h in 0..kv_heads {
+                for &c in which {
+                    let at = ((h * cells + c) * d) as usize;
+                    v.extend_from_slice(&f[at..at + d as usize]);
+                }
+            }
+            let mut t = T::floats(1, [d, n, kv_heads, 1], &v);
+            let row = d * kv_heads * 2;
+            t.nb = [2, row, d * 2, row * n];
+            let mut bytes = vec![0u8; (row * n) as usize];
+            for h in 0..kv_heads {
+                for c in 0..n {
+                    for e in 0..d {
+                        let src = (((h * n + c) * d + e) * 2) as usize;
+                        let dst = (c * row + h * d * 2 + e * 2) as usize;
+                        bytes[dst..dst + 2].copy_from_slice(&t.bytes[src..src + 2]);
+                    }
+                }
+            }
+            t.bytes = bytes;
+            t
+        };
+        let all: Vec<i64> = (0..cells).collect();
+        let (pk, pv) = (pack(&kf, &all), pack(&vf, &all));
+        let qf = rng.floats(d * b * heads);
+        let q = T::f32s([d, b, heads, 1], &qf);
+        // Each token's mask row lets it see its own sequence's cells.
+        let mut m = T::zeros(1, [cells, b, 1, 1]);
+        for (t, &l) in lens.iter().enumerate() {
+            for j in l..cells {
+                let i = (t as i64 * cells + j) as usize;
+                m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
+            }
+        }
+        let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let parts = super::kernels::ATTN_PARTS;
+        let longest = *lens.iter().max().unwrap();
+        for (kernel, per_token, per) in
+            [("k_flash_attn", heads, -1), ("k_attn_part", kv_heads * parts, -5)]
+        {
+            EXTRA.with(|e| e.borrow_mut().push((3, page_table(&rows))));
+            split_then(kernel, heads, b, d);
+            let dst = T::zeros(0, [d, heads, b, 1]);
+            let batch = run(
+                gpu,
+                kernel,
+                [Some(&q), Some(&pk), Some(&pv), Some(&m)],
+                &dst,
+                fl,
+                [0, 0, 0, 0, shift, 0],
+                per_token * b,
+                per,
+                longest,
+            );
+            for (t, (pages, l)) in rows.iter().enumerate() {
+                let mine: Vec<i64> =
+                    (0..*l).map(|c| pages[(c / page) as usize] as i64 * page + c % page).collect();
+                let mut qt = Vec::new();
+                for h in 0..heads {
+                    let at = ((h * b + t as i64) * d) as usize;
+                    qt.extend_from_slice(&qf[at..at + d as usize]);
+                }
+                let q1 = T::f32s([d, 1, heads, 1], &qt);
+                let m1 = T::zeros(1, [*l, 1, 1, 1]);
+                split_then(kernel, heads, 1, d);
+                let dst1 = T::zeros(0, [d, heads, 1, 1]);
+                let alone = run(
+                    gpu,
+                    kernel,
+                    [Some(&q1), Some(&pack(&kf, &mine)), Some(&pack(&vf, &mine)), Some(&m1)],
+                    &dst1,
+                    fl,
+                    [0; 6],
+                    per_token,
+                    per,
+                    *l,
+                );
+                for i in 0..(d * heads) {
+                    let (e, h) = (i % d, i / d);
+                    close(
+                        &format!("{kernel} sequence {t} value {e} of head {h}"),
+                        batch.get([e, h, t as i64, 0]),
+                        alone.get([e, h, 0, 0]),
+                        1e-5,
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Purpose: This function builds an attention op's page table as the step
+/// writes it: for each query token, where its sequence's pages start and the
+/// cells it holds, then each token's pages (design/dovata-batching.md).
+fn page_table(rows: &[(Vec<i32>, i64)]) -> T {
+    let n = rows.len();
+    let mut words: Vec<i32> = Vec::new();
+    let mut at = 2 * n;
+    for (pages, _) in rows {
+        words.push(at as i32);
+        at += pages.len();
+    }
+    words.extend(rows.iter().map(|(_, cells)| *cells as i32));
+    for (pages, _) in rows {
+        words.extend(pages);
+    }
+    T::i32s([words.len() as i64, 1, 1, 1], &words)
+}
+
 fn split_then(kernel: &str, heads: i64, tokens: i64, dv: i64) {
     if kernel != "k_attn_part" {
         return;

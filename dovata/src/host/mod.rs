@@ -163,7 +163,7 @@ impl Default for AddOptions {
             fetch: FetchOptions::default(),
             layout: None,
             tokenizer: None,
-            step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
+            step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 32, kv_k: KvType::F16, kv_v: KvType::F16 },
             cpu: false,
             vram_only: false,
             vram: None,

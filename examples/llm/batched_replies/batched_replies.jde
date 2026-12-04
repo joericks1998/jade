@@ -1,0 +1,20 @@
+// Replies running at once on one model share its steps: each step runs one
+// token of every reply, reading the model's weights once for all of them
+// (design/dovata-batching.md). The text is what each reply alone would be.
+use dovata::kv
+
+set_max_tokens(1000)
+
+async fn ask(word) {
+    prompt p = "Repeat the word " + word + " many times."
+    return ?p
+}
+
+let replies = join(ask("word amber"), ask("word birch"), ask("word cedar"), ask("word dune"), ask("word ember"), ask("word fjord"))
+for r in replies {
+    let words = r.split(" ")
+    print(f"{words[0]} x {len(words)}")
+}
+
+// Tokens generated in steps shared by more than one reply.
+print(kv.batched() > 0)
