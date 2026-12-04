@@ -1,160 +1,41 @@
-# memplan/ — where every tensor lives in memory
+# `dovata/src/memplan/`
 
-The name is short for memory plan: the table that says where each tensor sits in memory
-on one machine. The table's type is `Plan`, and `dovata plan` is the command that prints
-it.
+## Purpose
 
-The planner takes a model, its layout, the size of one forward step, and a target
-machine, and gives back an address table: every tensor's region and byte offset. It
-leans on three neighbors: [`src/target/`](../target/README.md) describes the machine,
-[`src/window/`](../window/README.md) fits a mapped file into GPU buffers, and
-[`src/arena/`](../arena/README.md) packs short-lived tensors into shared memory. The
-Jade compiler bakes those offsets into the program as constants. At startup the program
-sets up each region once, then addresses every tensor as its region's base plus a
-constant.
+memplan, short for memory plan, takes a model, its bound layout, the size of one step and a target machine, and returns a `Plan`: every tensor's region and byte offset, the step's ops in order, the tokenizer and a `table_hash` over the whole plan. The compiler bakes each region and offset into the program as constants, so `Plan::check` refuses a misaligned, overlapping or out-of-region entry before a plan is returned. Weights stay in the mapped GGUF on Apple and the CPU and are copied into VRAM on CUDA, the KV cache and recurrent state get their own regions, and inputs, scratch and outputs share one arena by lifetime.
 
-```rust
-let model = dovata::load::Model::open(path)?;
-let layout = dovata::layout::for_model(&model, None)?;
-let step = BindOptions { n_ctx: 32768, n_tokens: 512, n_outputs: 1, kv_k: KvType::Q8_0, kv_v: KvType::Q8_0 };
-let plan = dovata::memplan::plan(&model, &layout, &step, &Target::apple(unified, max_buffer))?;
-```
+## Dependencies
 
-On CUDA with host memory, weights keep VRAM first and the KV cache takes what they leave:
-each cache tensor's first `cells` cells there, the same number for all, and its later ones
-in one host region, page-aligned per tensor, which `AddressEntry::spill` names. A view of
-such a tensor spans both parts, so `Plan::check` lets it run past its own region.
-
-`memplan::plan_to_fit` is what `dovata plan` and the dovata process call: the KV cache's
-capacity is the model's trained length, `<arch>.context_length`, or `n_ctx` when that is
-not 0, and when that does not fit, the longest multiple of 256 cells that does, found by
-planning again. On CUDA the cache may not push weights out of VRAM: it gets the VRAM the
-weights leave. The dovata process does not touch a region that holds only the KV cache
-when it loads a model, and does not count it against the machine, so a cache takes memory
-as a conversation fills it. `design/dovata-kv-cache.md` has the design.
-
-The plan also carries the step itself: every op in run order, its inputs and outputs
-named as in the address table, and its parameters. The compiler generates one kernel per
-op from that list and finds each tensor it names in the table.
-
-## Why region and offset
-
-An absolute address cannot be known at build time. The driver picks where `cuMemAlloc`
-lands, ASLR moves every mapping, `cuMemAddressReserve` may ignore the address it is
-asked for, and `MTLBuffer.gpuAddress` is read-only. So the table works the way a linker's
-relocations do. On Metal the program binds `(buffer, offset)` instead of adding.
-
-## What goes where
-
-| target | weights | KV cache and state | scratch |
-|---|---|---|---|
-| Apple | the mapped GGUF, in windows no larger than one Metal buffer | `unified` | `unified` |
-| CPU | the mapped GGUF, one window per part file | `host` | `host` |
-| CUDA | copied into `vram` | `vram` | `vram` |
-
-On Apple and CPU the weights are never copied. The program maps each part file once and
-reads every weight where it sits in the file. On Apple the mapping is bound to Metal as
-several windows, each no larger than one Metal buffer, and every tensor lies wholly
-inside one. On CPU there is one window per file starting at byte 0, so every offset is
-the file offset. How the windows are cut is in [`src/window/`](../window/README.md).
-
-On CUDA everything is copied into VRAM once, by the dovata process when the model is
-added, and programs open it by IPC handle; [`src/host/`](../host/README.md) says how.
-When the weights do not all fit beside the KV cache and scratch, and the target gives
-host memory (`ram_bytes`: all of RAM by default, `--ram` for another machine, 0 with
-`--vram-only`), VRAM takes
-the weights in file order until the next does not fit, and the rest go in one host region
-the GPU reads over PCIe, which is slower; the plan's notes say how much. The token
-embedding goes to host memory first when the model has a separate output weight, since a
-step reads only its tokens' rows. A model that fits is planned as before. The KV cache
-and scratch must be in VRAM, and a model whose state alone does not fit is refused.
-A MoE model added with `--offload-experts P` keeps each expert tensor whole in host
-memory (`ExpertSplit`), and the plan leaves VRAM free for the program to keep the share
-`1 - P` of each layer's experts in slots of its own, moving in the ones its tokens pick
-most as it runs; `--expert-order` says which it starts with. The design is
-`design/dovata-vram-cache.md`. One GPU only.
-
-On CUDA every q4_K and q6_K weight is repacked as it is copied in, to `crate::repack`'s
-q4_K_r and q6_K_r, which NVIDIA's kernels read as whole runs: its entry names the layout,
-1012 or 1014, and the repacked bytes, its source stays the file's q6_K bytes, and `Plan::weight_pieces` marks
-the piece so the load repacks it a batch of rows at a time. A weight a view reads keeps
-the file's layout, which the view's strides describe.
-
-Nothing moves while the model runs.
-
-## Memory reuse
-
-The KV cache and recurrent state live for the whole program and get their own regions,
-packed in layout order, which is layer order. Inputs, scratch and outputs live for one
-step and share one arena: a tensor can take bytes another tensor used earlier in the
-step, as long as the two are never alive at the same time. Lifetimes come from op
-order in the bound layout. Views own no memory; they sit inside the tensor they view.
-How the arena packs is in [`src/arena/`](../arena/README.md).
-
-Every entry in an allocated region starts at a multiple of the region's alignment, and
-the program must allocate the region's base at that alignment too. The alignment for
-each kind of memory is in [`src/target/`](../target/README.md).
-
-`plan` binds the layout, then works out each tensor's lifetime from op order: a tensor
-is alive from the first op that touches its memory to the last. Reading or writing a
-view counts as touching the tensor it views. Inputs are alive from the start of the
-step, since the program writes them before it runs, and outputs to the end of it, since
-the program reads them after. `place` then takes the non-weight tensors as a list, each
-with its range of ops. The weights come from the model itself, so every GGUF tensor
-gets a weight entry whether or not the layout names it.
-
-A view's entry carries its byte strides, ggml's `nb`, besides the tensor it views and
-its byte offset. Views such as a permuted K are not contiguous, and a kernel needs the
-strides to read one.
-
-## The tokenizer
-
-The plan also carries the model's tokenizer, in its `tokenizer` key, so the plan is the
-whole of what a program needs to run the model: memory, ops and tokens. `plan` takes it
-as its last argument, a `TokenizerPlan` that [`src/tokenize/`](../tokenize/README.md)
-builds from the GGUF and the model's `tokenizer.json`, and puts it in the plan unchanged.
-The table hash covers it, so a program compiled against one tokenizer cannot map a model
-the dovata process loaded with another. `Plan::check` refuses a tokenizer whose ids would
-run past the rows of `token_embd.weight`, or whose definition does not match its hash.
-
-`None` plans without one, as the planner's own tests and `refback` do. `dovata plan`
-and the dovata process always give one. Adding the tokenizer took the plan's JSON to
-schema version 2.
-
-## Trusting the table
-
-The offsets are compiled in, so a wrong one is a kernel reading the wrong bytes with no
-error. Three things guard against that.
-
-- The planner checks its own output with `Plan::check` before returning it: region ids
-  dense from 0, every offset a multiple of its entry's alignment, every entry inside its
-  region, mapped entries at their file offset minus their window's start, no shared
-  bytes except between scratch tensors that are never alive together or between a view
-  and the tensor it views, one weight entry per GGUF tensor, and a `table_hash` that
-  matches. A violation is reported as a dovata bug, and the plan is not returned.
-- The plan records each part file's name, the SHA-256 of its header, and its exact
-  size. The program checks these at startup and refuses a different file.
-- `table_hash` is a SHA-256 over the whole plan. The same model, layout and target give
-  the same hash, so a rebuild that changes the constants is visible.
+- `layout/`: binds the layout to the model, giving the tensors, views and ops in order.
+- `load/`: the `Model`, its tensors, dims and `PartIdentity`.
+- `target/`: the machine planned for, and the kinds of memory a region can be.
+- `window/`: splits each mapped part file into windows on Apple and CPU targets.
+- `arena/`: packs short-lived tensors into shared memory.
+- `repack/`: the repacked layouts and row sizes of q4_K and q6_K weights on CUDA.
+- `tokenize/`: `TokenizerPlan`, which the plan carries and hashes.
+- `serde`, `serde_json`: the plan's JSON, which the compiler reads.
+- `sha2`: `table_hash`.
 
 ## Files
 
-- `address.rs` — `place`, which builds the regions and entries for a target and checks
-  the result, and the `Plan` types that serialize to the JSON the compiler reads.
-- `graph.rs` — `plan` and `plan_graph`, which turn a bound layout into the list `place`
-  takes, with each tensor's lifetime, and put the step's ops and the tokenizer into the
-  plan.
-- `mod.rs` — re-exports.
+- `address.rs`: `place` and `place_with`, which build the regions and entries for a target and check them; the `Plan` types, including `Placement`, `Experts`, `KvTiers`, `InstanceRegions`, `Spill` and `Piece`; `Plan::check` and `Plan::weight_pieces`.
+- `graph.rs`: `plan`, `plan_with`, `plan_graph` and `plan_graph_with`, which turn a bound layout into tensors with lifetimes and put the step and tokenizer in the plan; `plan_to_fit` and `plan_to_fit_with`, which size the KV cache to the model's trained length or `n_ctx` and, when that does not fit, to the longest multiple of 256 cells that does; `Step`, `StepOp` and `trained_ctx`.
+- `mod.rs`: re-exports.
 
-`a_real_header_plans_on_every_target` in `graph.rs` plans a real model when
-`DOVATA_TEST_HEADER` names a GGUF file or its first tens of megabytes:
+## Build and test
 
 ```sh
+cargo test -p dovata -p dovata-chat-template -p refback
+cargo clippy -p dovata -p dovata-chat-template -p refback --all-targets
+
+# Plan a real model on every target, from a GGUF file or its first tens of megabytes
 DOVATA_TEST_HEADER=model.head.gguf cargo test -p dovata --lib a_real_header -- --nocapture
 ```
 
 ## Who uses it
 
-The `dovata plan` command, the dovata process and the Jade compiler call it. `refback`, the test-only
-reference backend in [`src/refback/`](../refback/README.md), sets up the regions for
-real and checks every entry against the GGUF bytes.
+- `cli/plan.rs`: `dovata plan` plans a model and prints the plan.
+- `host/`: plans each model the dovata process adds with `plan_to_fit_with` and keeps the plan in its run directory.
+- `moe/`: `placement` returns the `Experts` a plan places.
+- `compiler/src/infer/plan.rs`: reads the `Plan`'s entries, regions and step to generate the kernels and constants of a program.
+- `refback/`: sets up a plan's regions for real and checks every entry against the GGUF bytes.
