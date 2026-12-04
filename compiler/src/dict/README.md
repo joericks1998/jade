@@ -1,26 +1,20 @@
-# `src/dict/`: `std::dict` and the dict methods
+# `compiler/src/dict/`
 
-## What this subtree is
+## Purpose
 
-`use std::dict` binds `dict`, whose functions take a dict first: `keys`, `values`, `has`, `get` and `merge`. A dict value also has methods, such as `d.keys()` and `d.has(k)`, which need no import.
+dict holds the names of `std::dict` and of the methods a dict value has, and nothing that runs. `use std::dict` binds `dict`, whose functions take a dict first, while a dict's methods, such as `d.keys()`, need no import. The code each one runs is support code codegen writes into the program that calls it.
 
-This directory holds only names. Nothing here runs: the code each function runs is support code the backend writes into the program that calls it. Until v1.4.8 this directory also held the bytecode VM's half of the package, and until 2.0.6 a function that registered the package's name with the per-file pass, which now binds the name itself.
+## Dependencies
 
-## Why it was built
+- [`src/builtins/`](../builtins/README.md): `Package`, the shape of its entry.
 
-Each std package is a flat top-level module, so the registry in `src/builtins/` can list every package in one table, and the checker, MIR and the backend can each find a package's functions by name. A dict holds one kind of value, as the checker in `typechecker/infer/` enforces, so `d.values()` is an array of that kind.
+## Files
 
-## What each file does
-
-- *`mod.rs`* holds `DICT_PKG`, the `Package` entry that names the package's import path, the global it binds, and its functions, and `DICT_METHODS`, the names of the methods a `dict` value has.
+- `mod.rs`: `DICT_PKG`, the package entry, whose functions are `keys`, `values`, `has`, `get` and `merge`, and `DICT_METHODS`, the methods a dict has: `len`, `keys`, `values`, `has` and `get`.
 
 ## Who uses it
 
-*Depends on:* `builtins::Package`, the shape of its entry.
-
-*Used by:*
-
-- [`src/builtins/`](../builtins/README.md) lists `DICT_PKG` in the package table, which the per-file pass in `typechecker/resolve.rs` reads to bind the `dict` name where a `use` names the package and to refuse a function the package does not have.
-- `typechecker/infer/builtins.rs` gives each call its static type, and `mir/lower/packages.rs` and `mir/lower/ops.rs` lower it to a MIR operation.
-- `src/codegen/support/collections.rs` emits the code, into a program only when that program uses it.
-- `builtins::primitive_method_tables` lists `DICT_METHODS` under `dict`, and `builtins::primitive_method_arity` holds each method's argument count.
+- [`src/builtins/`](../builtins/README.md): lists `DICT_PKG` in `PACKAGES`, which the per-file pass in `typechecker/resolve.rs` reads to bind the `dict` name and refuse a function the package does not have, and lists `DICT_METHODS` in `primitive_method_tables`.
+- `src/typechecker/infer/builtins.rs`: reads `DICT_METHODS` to know which methods a dict has, and types each call.
+- `src/mir/lower/packages.rs` and `src/mir/lower/ops.rs`: lower each call to a MIR operation.
+- [`src/codegen/support/`](../codegen/support/README.md): emits the code, chiefly in `collections.rs`, into a program only when it uses it.

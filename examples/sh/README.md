@@ -1,15 +1,29 @@
-# `examples/sh/`: `std::sh`
+# `examples/sh/`
 
-## What this subtree is
+## Purpose
 
-The fixture for `std::sh`, which runs a command through `sh -c`. Since 2.0.8 the package is written in Jade, `compiler/src/lib/sh.jde`, with starting the shell, reading its output and the trust check as hooks in `compiler/src/codegen/sys/process.rs`.
+The fixtures for `std::sh`, which runs commands through `sh -c`, both to completion and as a child process read a line at a time. Every function is a code-execution sink, so the fixtures pin the exact refusal each gives a tainted command and that a command's output is tainted; `trust/sh_sinks/` pins that all three refuse. Since 2.0.8 the package is written in Jade, and `capture.expected` was recorded from the Rust version before the move.
 
-- *`capture/`* shows what `exec` trims, trailing newlines and only those, output that is not UTF-8 with each bad sequence replaced, the message of a command that fails, with its standard error trimmed of Unicode white space at both ends, and of one a signal stopped, whose code reads as -1; what `run` and `output` give back; that a command filling both pipes at once does not stall; and the exact text of the refusal each of the three gives a tainted command, and that what `output` returns is tainted.
+## Dependencies
 
-## Why it was built
+- `jade`: checks, builds and runs the fixtures.
+- `compiler/src/lib/sh.jde` and `compiler/src/codegen/sys/process.rs`: the `std::sh` source and the hooks that start the shell, read its output and check trust, under test.
+- A POSIX `sh`: runs every command.
 
-Every function here is a code-execution sink, so the refusal and the taint on a command's output are what keep a program from running a command it was handed. `examples/trust/sh_sinks/` pins that all three refuse; this fixture pins their messages and the rest of the package, recorded from the backend version before 2.0.8 moved it into Jade.
+## Files
+
+- `capture/capture.jde`, `capture.expected`: what `exec` trims, output that is not UTF-8, the messages of a failing command and of one a signal stopped, what `run` and `output` give back, a command filling both pipes at once, and each refusal of a tainted command.
+- `spawn/spawn.jde`, `spawn.expected`: `sh.spawn`, a child process as a handle whose `?` gives standard output a line at a time, `ProcessFailed` raised after the last line for a nonzero code, and `stop()`.
+
+## Build and test
+
+```sh
+./target/debug/jade run examples/sh/capture/capture.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` builds it and compares its output with `capture.expected`. `examples/trust/` and `examples/dicts/dot_access/` use `std::sh` too.
+- `compiler/src/scripts/golden.sh`: holds each fixture to its `.expected`.
+- `bench/compare.py`: times `jade build` on `spawn/spawn.jde`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.

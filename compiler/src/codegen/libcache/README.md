@@ -1,28 +1,35 @@
-# `src/codegen/libcache/`: the std library's object cache
+# `compiler/src/codegen/libcache/`
 
-## What this subtree is
+## Purpose
 
-This is the cache of compiled std library instances that `jade build` keeps under `~/.jade/lib/<version>/<triple>/`. An instance is one library function at one set of argument types. One whose types are all built in is compiled once per machine and its object kept; a later build of any program that needs the same instance links the same object. [`../README.md`](../README.md) describes the rules in full.
+libcache is the cache of compiled std library instances that `jade build` keeps under `~/.jade/lib/<version>/<triple>/`, where an instance is one library function at one set of argument types. An instance whose types are all built in, and which calls only instances like it, is compiled once per machine into an object stored under the SHA-256 of the compiler's version, the target, the pipeline and the instance's IR, and every later build that needs it links the same object; a small one is copied into each caller instead, and the rest compile with the program. The program's module defines, once, the mutable state and class-dependent functions those objects only declare, and any failure before linking falls back to building the program in one module.
 
-## Why it was built
+## Dependencies
 
-Part 4 of `design/v2-simplify.md` compiles each library instance once per machine, so a warm build compiles only the program's own code. What can go wrong is shared state: two builds at once, a cache directory nobody can write, an object that is damaged, or a library object whose code depended on one program's classes. The tests here build real programs and run them, so each of those is checked end to end.
+- `sha2`: each object's key, and the `jade.lib.` symbol taken from an instance's label.
+- `inkwell`: a module, context and target machine per instance, built on up to 8 threads.
+- [`../func/`](../func/README.md): `lower`, for each instance's functions.
+- [`src/mir/`](../../mir/README.md): the program's functions, and `Func::library`, which marks a library instance.
+- [`src/rustpkg/`](../../rustpkg/README.md): `jade_home`, under which `default_root` puts `lib`.
 
-## What each file does
+## Files
 
-- *`mod.rs`* is the cache: it builds each library instance's module, computes its key, reads a hit or writes a miss atomically, builds the program's module with what the library modules declared, and falls back to one module when anything goes wrong before linking. It returns the objects; `build::binary` links them and retries in one module if a cached object does not link. `default_root` is `~/.jade/lib`.
-- *`shared.rs`* has `Cx::state` and `Cx::shared_fn`, through which every piece of mutable state and every class-dependent support function is made, so the program defines each once and library objects declare it, and `Cx::define_exports`, which defines in the program what the library objects declared. It was `codegen/shared.rs` until 2.0.13; it moved here because it exists for the cache, and in a build with no cache every state stays internal to the one module.
-- *`plan.rs`* decides how each function is compiled: with the program, in a cached object, or copied into each caller, and gives each cacheable instance its symbol.
-- *`tests.rs`* builds programs with a cache root of their own under the system's temp directory, removed when the test ends, so no test reads or writes `~/.jade`. It checks that a second build writes no object and prints the same; that two type instances of one function get two objects; that a class-typed instance, such as `random.choice` over an array of a program's class, or `time.parts`, is not cached; that `math.sqrt` and `math.clamp` are copied into their callers; that a cache root under a file still builds, through the scratch objects; that two builds at once on threads both link; that an object that is not an object is rebuilt, and one that does not link makes the build link without the cache; that no std instance's module asks for anything only the program knows, and that each defines no mutable state; that a module's IR, and so its key, is the same each time it is built; that demoting an instance demotes its callers; and that a program with no library code builds in one module and makes no directory.
+- `mod.rs`: the cache. `objects` builds each instance's module, computes its key, links a hit or writes a miss with `write_atomic`, builds the program's module with what the library modules declared, and returns the objects with a `Report`; `default_root` is `~/.jade/lib`.
+- `plan.rs`: `LibPlan`, which decides whether each function compiles with the program, gets a cached object, or is copied into each caller, and gives each cached instance its symbol.
+- `shared.rs`: `Cx::state` and `Cx::shared_fn`, through which every piece of mutable state and every class-dependent support function is made, and `Cx::define_exports`, which defines in the program what the library objects declared.
+- `tests.rs`: builds and runs real programs, each with a cache root of its own under the system's temp directory, to check hits, copies, demotion, concurrent builds, damaged objects and that every key is stable.
 
-## Who uses it
-
-*Used by:* `../mod.rs`, whose `objects` calls `objects` here when given a cache root, and which builds the program's module from the plan. `build::binary` reads the `Report` to warn about a damaged cache.
-
-*Depends on:* `../func/` to lower each instance, and `sha2` for keys and symbols.
-
-## Building and testing
+## Build and test
 
 ```sh
 cargo test codegen::libcache
+HOME=$(mktemp -d) ./compiler/src/scripts/golden.sh   # every example from a cold cache
 ```
+
+## Who uses it
+
+- `../mod.rs`: `objects` calls `libcache::objects` when given a cache root, and builds the program's module from `LibPlan`.
+- Every file in codegen that makes a global or a class-dependent function: goes through `Cx::state` or `Cx::shared_fn`.
+- `../infer/nvidia/kernels.rs`: `write_atomic`, to keep the kernels' object.
+- `src/build/mod.rs`: `binary` reads the `Report`, links without the cache when a cached object does not link, and warns about the directory.
+- `src/cli/build.rs`: `default_root`, as `codegen::default_lib_cache`.

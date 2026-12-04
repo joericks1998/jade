@@ -8,24 +8,16 @@ The `jade` command is built from subcommands. Every operation has a name, so the
 
 ## `jade run`
 
-Run a Jade source file, a named script from `jade.toml`, or the project entry point. With no argument, the entry point defaults to `main.jde`.
+Run a Jade source file, a named script from `jade.toml`, or the project entry point. With no argument, the entry point defaults to `main.jde`. `jade run` builds the file into a scratch directory, runs the binary with the same input and output, and exits with its status.
 
 ```bash
 jade run program.jde          # run a specific file
 jade run                      # run the project entry point (main.jde)
 jade run build                # run the script named "build" in jade.toml
+jade run program.jde -- a b   # pass "a" and "b" to the program
 ```
 
-### Flags
-
-| Flag | Description |
-|------|-------------|
-| `-v`, `--verbose` | Print all global variables and their final values after execution. Variables are printed in alphabetical order. |
-
-```bash
-jade run program.jde --verbose
-jade run program.jde -v
-```
+Arguments for the program go after `--`, and the program reads them with [`env.args()`](stdlib#stdenv).
 
 ## `jade check`
 
@@ -125,21 +117,6 @@ jade init --template basic
 |------|-------------|
 | `--template <basic\|llm>` | Project template. Defaults to `basic`. |
 
-## `jade repl`
-
-Start an interactive REPL session. Each line is evaluated against the running environment, and definitions from earlier lines stay in scope.
-
-```bash
-jade repl
-jade repl --verbose
-```
-
-### Flags
-
-| Flag | Description |
-|------|-------------|
-| `-v`, `--verbose` | Print extra debug info for each evaluated expression. |
-
 ## `jade test`
 
 Find and run every test file whose name matches `test_*.jde` or `*_test.jde`.
@@ -190,28 +167,6 @@ jade fmt .
 
 Apart from those parentheses, formatting only moves whitespace, so the result must lex to the same tokens as the original. `jade fmt` checks that before writing, and leaves the file alone if the tokens differ. A file that does not lex at all is skipped without a report, so running the formatter mid-edit is safe.
 
-## `jade register` / `jade use`
-
-Choose the inference provider that `?p` calls, and store its API key. Both settings are global and per-user, kept under `~/.jade` rather than in a project.
-
-```bash
-jade register                    # list installed providers, pick one, enter a key
-jade register anthropic sk-...   # or name the provider and key outright
-jade register --list             # show what is installed and which is active
-jade register --remove anthropic # forget a stored key
-
-jade use openai                  # switch providers without re-entering a key
-```
-
-Providers ship with Jade, so there is usually nothing to install first. Until you register one, a `?` dereference fails with "no inference backend available".
-
-### Flags
-
-| Flag | Description |
-|------|-------------|
-| `--list` | List installed providers and the active selection, then exit. |
-| `--remove` | Remove the provider's stored credential instead of setting one. |
-
 ## `jade env`
 
 Show the Jade environment: version, binary path, platform, cache statistics, and project information.
@@ -255,10 +210,8 @@ jade reinstall --clean --yes  # no confirmation prompt
 
 | Flag | Description |
 |------|-------------|
-| `--clean` | Remove `~/.jade` before reinstalling, which clears the cache, config, credentials, and installed providers. |
+| `--clean` | Remove `~/.jade` before reinstalling, which clears the build cache, the std library cache and built Rust packages. |
 | `--yes` | Do not ask before removing anything. |
-
-`--clean` takes your API key with it, so run `jade register` again afterwards.
 
 ## `jade uninstall`
 
@@ -274,10 +227,10 @@ jade uninstall --yes
 
 | Flag | Description |
 |------|-------------|
-| `--purge` | Also remove `~/.jade`, which holds the cache, config, credentials, and installed providers. |
+| `--purge` | Also remove `~/.jade`, which holds the build cache, the std library cache and built Rust packages. |
 | `--yes` | Do not ask before removing anything. |
 
-`~/.jade` holds your API key and your installed providers. None of that belongs to the toolchain, so it survives unless you ask for it to go with `--purge`.
+`~/.jade` does not belong to the toolchain, so it survives unless you ask for it to go with `--purge`.
 
 :::note
 Both `uninstall` and `reinstall --clean` refuse to run without a terminal to confirm at, unless you pass `--yes`. So a script that never asked for a deletion does not get one. Both follow symlinks to the real install path, because removing a link would leave the file behind. If a path is owned by root, run the command again with `sudo`.
@@ -285,7 +238,7 @@ Both `uninstall` and `reinstall --clean` refuse to run without a terminal to con
 
 ## `jade cache`
 
-Manage the build cache. The cache stores compiled AST and bytecode so Jade can skip work it has already done.
+Manage the build cache. The cache stores each file's parsed tree so Jade can skip work it has already done.
 
 ```bash
 jade cache info
@@ -311,6 +264,8 @@ jade cache clean --dry-run
 ### The std library cache
 
 `jade build`, `jade run` and `jade test` compile each std library function a program uses once per machine, for each set of argument types it is called with, and keep the object files in `~/.jade/lib/<version>/<target>/`. A later build of any program that uses the same functions links those files instead of compiling the functions again. The first build that uses a function pays for it; the files are a few kilobytes each.
+
+A program that runs a model on an NVIDIA GPU links its kernels as one more object, kept in `~/.jade/lib/<version>/kernels/` by the SHA-256 of their IR. The first build after an upgrade compiles them, which takes about 10 seconds; later builds link the same file.
 
 `jade cache clean` does not touch this directory, and no command removes the directories older versions of Jade left there. To clear it, remove it:
 
@@ -363,26 +318,24 @@ jade pkg list
 See [Packages](packages) for the full workflow.
 
 :::note
-LLM configuration lives in a provider package, not in the language. `jade register` installs one and stores your API key, `jade use` switches between installed providers, and `jade env` shows which is active. See [LLM Integration](llm).
+A program that dereferences a prompt runs a model the dovata process holds: the one `[model] name` in `jade.toml` names, or else the first model dovata added. There is no provider to install and no API key. See [LLM Integration](llm).
 :::
 
 ## Backward-Compatible File Execution
 
-The old `jade <file.jde>` form, written without the `run` subcommand, still works as a hidden shorthand. It calls `jade run <file>` for you. Prefer `jade run` in new scripts and documentation.
+The old `jade <file.jde>` form, written without the `run` subcommand, still works as a hidden shorthand. It calls `jade run <file>` for you, and passes every argument after the file to the program. Prefer `jade run` in new scripts and documentation.
 
 ```bash
 jade program.jde          # equivalent to: jade run program.jde
-jade program.jde -v       # equivalent to: jade run program.jde --verbose
+jade program.jde one two  # equivalent to: jade run program.jde -- one two
 ```
-
-The shorthand is also the only interpreter form that accepts extra arguments. `jade run program.jde one two` is rejected, while `jade program.jde one two` passes the arguments through to `env.args()`. When you need real command-line arguments, build the program instead. See [`std/env`](stdlib#stdenv).
 
 ## Error Output
 
-Errors are written to stderr with a source location prefix:
+Errors are written to stderr, prefixed with the file, the phase and the source location:
 
 ```
-[line:col] error description
+file.jde: phase error: [line:col] error description
 ```
 
-One example is `[3:5] undefined variable 'x'`. The message text tells you which phase produced the error, whether that was the lexer, the parser, or the evaluator.
+One example is `app.jde: type error: [3:7] undefined variable 'x'`. The phase is `lexer`, `parse`, `type` or `build`. `jade check` leaves out the phase for a type error, as in `app.jde: [3:7] undefined variable 'x'`.

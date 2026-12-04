@@ -1,24 +1,30 @@
-# `examples/bytes/`: building and writing into a binary blob
+# `examples/bytes/`
 
-## What this subtree is
+## Purpose
 
-The fixtures for `std::bytes` and for `b[i] = v`. Two programs, each built and run by `compiler/src/scripts/golden.sh`, which compares what the binary prints with the `.expected` file beside it.
+The fixtures for `std::bytes` and for writing an octet with `b[i] = v`, each built and run against its `.expected` output. `buffer.jde` writes through both a module-level binding and a function parameter, because MIR's `Op::BytesSet` reaches a `Place::Global` and a `Place::Local` by different paths. Blobs written to files and tainted blobs have their fixtures in `fs/bytes_roundtrip/` and `trust/`.
 
-- *`construct/construct.jde`* covers `bytes.zeros`, `bytes.from_ints`, and `bytes.concat`, including every failure each can raise.
-- *`buffer/buffer.jde`* covers writing an octet, and the reference semantics that come with it.
+## Dependencies
 
-The other blob fixtures live elsewhere because they are about something else. `examples/fs/bytes_roundtrip/` is about surviving a trip through the filesystem, and `examples/trust/bytes_taint/` and `examples/trust/bytes_concat_taint/` are about the taint checker.
+- `jade`: checks, builds and runs the fixtures.
+- `compiler/src/codegen/support/bytes.rs`: the support code under test, which raises the refusals the fixtures catch.
 
-## Why `buffer.jde` writes to a blob twice
+## Files
 
-Because a module-level binding and a local inside a function reach the write by different paths. Until v1.4.8 they were two bytecode instructions, `SetIndexGlobal` and `SetIndex`, and both engines had separate arms for each. In MIR the write is one `Op::BytesSet`, but its target is a `Place::Global` for one and a `Place::Local` for the other, and the backend reads each its own way. A fixture that only wrote to a module-level buffer would leave the other path untested, and the failure it misses is the ordinary one: `fn fill(buf) { buf[0] = 1 }` is how buffer code is actually written.
+- `construct/construct.jde`, `construct.expected`: `bytes.zeros`, `bytes.from_ints` and `bytes.concat`, with every failure each can raise.
+- `buffer/buffer.jde`, `buffer.expected`: writing an octet, and the reference semantics that come with it.
+- `construct_types_error.jde`, `construct_types_error.stderr`: refuses `bytes.from_ints` on an array of mixed kinds or of strings.
+- `write_non_int_error.jde`, `write_non_int_error.stderr`: refuses writing a string into a blob.
 
-## Why the `try` blocks print a literal
+## Build and test
 
-Until v1.4.8 the parity gate diffed stdout, stderr, and the exit code byte for byte. The VM prefixed a raised message with its source span and a compiled binary has no span at run time, so a fixture that printed `e.message` would have failed the gate on plumbing rather than on behavior. Printing `"refused a negative length"` still proves the raise happened, still proves it was catchable, and proved both engines agreed on *whether* it raises. The `.expected` files were recorded from those runs, so the literal stays.
-
-The wording itself lives in `compiler/src/codegen/support/bytes.rs`, which emits the support code that raises it.
+```sh
+./target/debug/jade run examples/bytes/buffer/buffer.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+./compiler/src/scripts/errors.sh   # each rejected program keeps its recorded error
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` runs both files. `compiler/src/cli/check.rs` asserts every example passes `jade check`, and `compiler/src/cli/tests.rs` asserts the formatter leaves them alone. See [`examples/README.md`](../README.md) for the rules a fixture has to follow.
+- `compiler/src/scripts/golden.sh` and `errors.sh`: hold each fixture to its `.expected` or `.stderr`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.

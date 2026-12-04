@@ -1,15 +1,26 @@
-# `examples/random/`: `std::random`
+# `examples/random/`
 
-## What this subtree is
+## Purpose
 
-The fixture for `std::random`. Since 2.0.8 the package is written in Jade, `compiler/src/lib/random.jde`: ranges, `float`, `choice` and `shuffle` are Jade, and the generator, v1's xoshiro256** seeded through splitmix64, stays behind two hooks in `compiler/src/codegen/sys/random.rs`, under a lock, since tasks share it.
+The fixture for `std::random`, which pins every value a seeded program draws, since programs rely on a seed giving the same values every time. Since 2.0.8 ranges, `float`, `choice` and `shuffle` are written in Jade, while the generator, `xoshiro256**` seeded through `splitmix64`, stays behind two hooks under a lock, since tasks share it; the `.expected` was recorded from the Rust version before the move.
 
-- *`seeded/`* seeds the generator and prints what it draws: ints in small ranges, the whole int range and half of it, ranges whose size is not a power of two, which the draw rejects and retries rather than bias, floats, `choice` over arrays of strings, ints, floats and classes, and `shuffle` of each; that seeding again starts the sequence again; and the two refusals, `min > max` and an empty array.
+## Dependencies
 
-## Why it was built
+- `jade`: checks, builds and runs the fixture.
+- `compiler/src/lib/random.jde` and `compiler/src/codegen/sys/random.rs`: the `std::random` source and the generator's hooks, under test.
 
-A seeded program draws the same values every time, and programs rely on that. Until 2.0.8 nothing pinned the sequence; this fixture was recorded from the backend version before the move, so it holds the Jade version to every value the backend drew.
+## Files
+
+- `seeded/seeded.jde`, `seeded.expected`: seeds the generator and prints ints over small, whole and odd-sized ranges, floats, `choice` and `shuffle` over arrays of each kind, the sequence starting again on a second seed, and the refusals of `min > max` and an empty array.
+
+## Build and test
+
+```sh
+./target/debug/jade run examples/random/seeded/seeded.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` builds it and compares its output with `seeded.expected`.
+- `compiler/src/scripts/golden.sh`: holds the fixture to `seeded.expected`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.

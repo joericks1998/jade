@@ -27,26 +27,6 @@ Output:
 
 `jade run` also accepts the name of a script defined in `jade.toml`. With no argument at all, it runs the current project's entry file. See the [CLI Reference](cli#jade-run).
 
-## Seeing what a program left behind
-
-Pass `--verbose` to print every global variable after the program finishes:
-
-```bash
-jade run hello.jde --verbose
-```
-
-Output:
-
-```
-42
-Grammar = {"new": <builtin new>}
-answer = 42
-x = 10
-y = 32
-```
-
-The program's own output comes first. The globals follow, in alphabetical order. Built-in globals such as `Grammar` appear alongside the ones you defined.
-
 ## A slightly bigger program
 
 Here is `greet.jde`, which uses functions, f-strings, arrays, and a `for` loop:
@@ -99,7 +79,7 @@ Hello, Grace!
 Hello, Alan!
 ```
 
-`jade run` and `jade build` are two engines for one language. A program means the same thing under either one.
+`jade run` compiles the same binary and runs it, so a program means the same thing under either one.
 
 ## Starting a project
 
@@ -133,7 +113,7 @@ Hello from myapp!
 
 ## Calling a model
 
-This step is the reason Jade exists. A `prompt` is a value. The `?` operator sends it to the model. `toInt` around it asks the model for an `int`, and raises if it cannot give one:
+This step is the reason Jade exists. A `prompt` is a value. The `?` operator sends it to the model. `toInt` around it reads an `int` from the reply, and raises if the reply holds none:
 
 ```jade
 prompt p = "How many moons does Mars have? Reply with just the number."
@@ -144,4 +124,12 @@ print(n + 1)
 
 To show a reply as the model writes it, pipe it into `print`: `?p |> print` writes each piece as it arrives.
 
-This program needs an inference provider registered first, so run `jade register` before you try it. See [LLM Integration](llm) for the whole picture.
+The model runs on your own machine, on an NVIDIA GPU under Linux or on an Apple Silicon Mac, from memory the dovata process holds. Before you try this program, install dovata, start it, and add a model:
+
+```bash
+curl -fsSL https://jadelang.org/dovata/install.sh | sh
+dovata start
+dovata add <model>
+```
+
+`<model>` is a GGUF file or a Hugging Face link. See [LLM Integration](llm) for the whole picture.

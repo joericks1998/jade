@@ -139,7 +139,7 @@ impl fmt::Display for LayoutError {
             LayoutError::NoLayout { architecture, supported } => write!(
                 f,
                 "dovata has no built-in layout for architecture `{architecture}`. Built-in layouts: {}.\n  \
-                 To plan this model anyway, write a layout for `{architecture}` (see src/layout/README.md, \
+                 To plan this model anyway, write a layout for `{architecture}` (see dovata/docs/layout-format.md, \
                  \"Adding a layout\") and pass it as the caller's layout.",
                 supported.join(", ")
             ),

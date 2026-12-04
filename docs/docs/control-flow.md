@@ -14,7 +14,7 @@ The `if` statement tests a condition and runs the *then* block when the conditio
 
 The `while` statement checks its condition and runs its body, over and over, for as long as the condition stays `true`. Once the condition turns `false`, the program continues after the closing `}`. If the condition is `false` on the very first check, the body never runs at all.
 
-Both constructs need a condition that produces a `bool`. Any other type is a compile error, so `if (1) { … }` fails with `type mismatch: expected bool, got int`. Non-boolean types are never treated as true or false.
+Both constructs need a condition that produces a `bool`. Any other type is a compile error, so `if (1) { … }` fails with `type mismatch in an if condition: int and bool do not mix`. Non-boolean types are never treated as true or false.
 
 Control flow statements can appear at the top level or inside a function body. A `return` inside a branch or a loop exits the function that encloses it. Using `return` with no enclosing function raises a `ReturnOutsideFunction` error.
 
@@ -169,7 +169,7 @@ fn sign(x) {
 |-----------|---------------|--------|
 | `if (<cond>)` where the condition is `true` | `bool` | The then block runs |
 | `if (<cond>)` where the condition is `false` | `bool` | The else block runs, if there is one |
-| `if (<cond>)` where the condition is not a `bool` | `int`, `float`, `str`, `fn`, … | Compile error: `type mismatch: expected bool, got <type>` |
+| `if (<cond>)` where the condition is not a `bool` | `int`, `float`, `str`, `fn`, … | Compile error: `type mismatch in an if condition: <type> and bool do not mix` |
 | `return` inside a branch | Any | Propagates return value up to enclosing function |
 
 :::note
@@ -189,7 +189,7 @@ while (<condition>) {
 ```
 
 :::note
-Keep the condition's closing `)` and the opening `{` on one line. The lexer inserts a semicolon after any line ending in an integer, a float, an identifier, `true`, `false`, or `)`. Putting the brace on the next line would therefore insert a semicolon where you did not want one. Write `while (i < 5) {` on a single line.
+Keep the condition's closing `)` and the opening `{` on one line. A line that ends in `)` ends the statement, so a brace on the next line is refused with ``expected `{`, found `;` ``. Write `while (i < 5) {` on a single line.
 :::
 
 ### Counting up to a limit
@@ -264,19 +264,19 @@ while (i < 3) {
 The inner loop runs all the way through on every pass of the outer loop. After both finish, `total` holds `9`.
 
 :::warning
-*A `let` inside a loop body does not shadow. It overwrites.* If you `let` a name that already exists outside the loop, you are reassigning the outer variable, and the last value written survives after the loop ends.
+*A `let` inside a loop body binds a new variable for one pass.* If you `let` a name that already exists outside the loop, the outer variable is left alone. Assign without `let` to change it.
 
 ```jade
 let x = "outer"
 let i = 0
 while (i < 3) {
-    let x = i     // this is the same x
+    let x = i     // a new x, for this pass only
     i = i + 1
 }
-print(x)          // 2, not "outer"
+print(x)          // outer
 ```
 
-The same is true inside a `for` body. Pick a different name for a value that belongs to the loop.
+The same is true inside a `for` body.
 :::
 
 ## for Loops
@@ -290,16 +290,18 @@ for <var> in <sequence> {
 ```
 
 - `<var>` is a name bound to each element in turn. It is visible throughout the loop body.
-- `<sequence>` is an expression producing one of four types. Jade evaluates it once, before the loop starts.
+- `<sequence>` is an expression producing one of the types below. Jade evaluates it once, before the loop starts.
 
 | Sequence type | The loop variable holds |
 |---------------|-------------------------|
 | `array` | each element |
 | `str` | each character, as a `char` |
 | `bytes` | each byte, as an `int` |
+| `dict` | each key, in sorted order |
 | stream (from a `pipe fn`) | each yielded value |
+| handle (from an `async pipe fn`) | each value as the producer sends it; see [`async pipe fn`](functions#async-pipe-fn) |
 
-Anything else is a compile error, such as `cannot iterate over dict`.
+Anything else is a compile error, such as `cannot loop over int`.
 
 ### Basic iteration
 
@@ -383,10 +385,6 @@ for x in doubles(3) {
 // 4
 ```
 
-:::note
-A `dict` cannot be iterated. Writing `for k in some_dict { … }` is a compile error. Loop over `some_dict.keys()` instead.
-:::
-
 ## break and continue
 
 `break` leaves the innermost loop around it. `continue` skips the rest of the body and starts that loop's next pass. Both work in `while` and in `for`.
@@ -445,7 +443,7 @@ while (true) {
 
 ### Where they are not allowed
 
-`break` and `continue` need a loop in the *same* function. A loop outside the enclosing `fn` or closure does not count. Leaving it would mean crossing a call frame, and `return` is the statement for that.
+`break` and `continue` need a loop in the *same* function. A loop outside the enclosing `fn` does not count. Leaving it would mean crossing a call frame, and `return` is the statement for that.
 
 ```jade
 for i in [1, 2] {

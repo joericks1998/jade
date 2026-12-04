@@ -1,18 +1,19 @@
-# `zlib-jade`: zlib for Jade
+# `examples/ffi/rust_zlib/zlib/`
 
-## What this subtree is
+## Purpose
 
-A Rust crate that wraps zlib through [`libz-sys`](https://crates.io/crates/libz-sys) and exports four functions with `#[jade::export]`: `compress`, `decompress`, `crc32` and `version`. A zlib status other than `Z_OK` comes back as an `Err`, which a Jade program catches as a raise.
+zlib-jade is a Rust crate that wraps zlib and exports four functions with `#[jade::export]`: `compress`, `decompress`, `crc32` and `version`, with a zlib status other than `Z_OK` returned as an `Err` that a Jade program catches as a raise. It is the pattern for reaching any C library from Jade, with zlib built from source and linked into the crate so the program needs no zlib where it runs; `compiler/src/scripts/ffi-gate/` covers the other case, the system's zlib.
 
-## Why it exists
+## Dependencies
 
-It is what `../rust_zlib.jde` calls, and the pattern for reaching any C library from Jade. `libz-sys` is used with its `static` feature, which builds zlib from the source it carries and links it into the crate, so the program needs no zlib where it runs. (`compiler/src/scripts/ffi-gate/` uses the other case, the system's zlib.)
+- [`jade-rs`](../../../../jade-rs/README.md), by path: `#[jade::export]` and the code it calls.
+- `libz-sys` 1.1, with the `libc` and `static` features: builds zlib from the source it carries and declares its functions.
 
-## What each file does
+## Files
 
-- *`Cargo.toml`* names the crate `zlib-jade` and its dependencies, `jade-rs` by path and `libz-sys`.
-- *`src/lib.rs`* holds the four functions, each a safe wrapper around zlib's C calls.
+- `Cargo.toml`: the `zlib-jade` package and its dependencies.
+- `src/lib.rs`: the four functions, each a safe wrapper around zlib's C calls.
 
 ## Who uses it
 
-`examples/ffi/rust_zlib/`, whose `jade.toml` names it.
+- `examples/ffi/rust_zlib/`: its `jade.toml` names the crate, and `rust_zlib.jde` calls it.

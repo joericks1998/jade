@@ -1,318 +1,45 @@
-# cli: the `dovata` command line
+# `dovata/src/cli/`
 
-`dovata` is the package's command-line program. It has four groups of commands:
-`dovata start`, `add`, `remove`, `status`, `check` and `kill` run the dovata process and the
-models in it through [`src/host/`](../host/README.md), `dovata machine` reports the current machine's memory
-and GPUs through [`src/machine/`](../machine/README.md), `dovata plan` places a
-model's tensors in memory through [`src/memplan/`](../memplan/README.md), and
-`dovata setup` and `upgrade` install dovata's own files: the llama.cpp build it
-quantizes with, through [`src/quantize/`](../quantize/README.md), and newer releases. `dovata version`, or
-`dovata --version`, prints a line such as `dovata 3.0.0`; the release workflow checks it
-against the tag it builds. `gguf-inspect` can join it later as
-`dovata inspect`, so dovata has one program with subcommands instead of one program per
-job.
+## Purpose
 
-## `dovata start`, `add`, `remove`, `status`, `check` and `kill`
+cli is `dovata`, the package's command-line program and the one place in dovata that prints for a person; the library returns values and these files parse arguments and format them. `dovata start`, `add`, `remove`, `status`, `check` and `kill` run the dovata process and the models in it, `dovata host` is that process itself, `dovata machine` reports this machine's memory and GPUs, `dovata plan` places a model's tensors in memory, and `dovata setup` and `upgrade` install the llama.cpp build dovata quantizes with, huge pages on Linux, and newer dovata releases. A bad or incomplete command line exits with 2 and a command that fails exits with 1.
 
-```text
-dovata start [--foreground]
-dovata add <model> [--name NAME] [--cpu] [--json] [model and step options]
-dovata remove <name>
-dovata status [NAME] [--json]
-dovata check <name>
-dovata kill
-```
+## Dependencies
 
-There is one dovata process per user. `dovata start` starts it with no models, and
-returns once it answers; a second `dovata start` finds it running and says so.
-`dovata add` puts a model in it: it gets the model the way `dovata plan` does, has the
-process plan it for this machine and load it, and returns once the model is in memory,
-printing its status:
-
-```text
-$ dovata start
-dovata is running, pid 88464. Add a model with `dovata add <model>`.
-Its log is /Users/joericks/.dovata/run/dovata.log.
-
-$ dovata add https://huggingface.co/unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M
-dovata: adding .../Qwen3-0.6B-Q4_K_M.gguf as qwen3-0.6b
-qwen3-0.6b, ready, added 0 s ago
-  model      Qwen3-0.6B (qwen3, Q4_K_M)
-  weights    378.3 MiB in RAM, mapped from the file
-  KV cache   448.0 MiB in unified memory
-  scratch    24.0 MiB in unified memory
-  file       ~/.cache/huggingface/hub/models--unsloth--Qwen3-0.6B-GGUF/snapshots/50968a4468ef4233ed78cd7c3de230dd1d61a56b/Qwen3-0.6B-Q4_K_M.gguf
-  programs   none running
-```
-
-Weights mapped from the file can be paged out by the system when memory runs short;
-the weights line then says how much, such as `, 120.0 MiB paged out to the file`.
-`programs` lists the programs running the model now. `--json` has the rest: each
-region's id and resident bytes, the tokenizer, and the plan's table hash, the one a
-program compiled against that plan asks for when it maps the model.
-
-The model's name comes from the model unless `--name` gives one, and the process holds
-each name once. `--cpu` plans for the CPU even on a machine with a GPU. The model and
-step options are `dovata plan`'s, below, `--tokenizer` included; the machine options are not, since the process
-holds models on this machine. A model that does not fit beside the ones already held is
-refused, and `dovata remove` makes room. `dovata add` with no process running stops
-before downloading anything and says to run `dovata start`.
-
-On a machine with an NVIDIA GPU, a model goes in VRAM unless `--cpu` is given, and its
-weights, KV cache and scratch show as `in VRAM`; the file was read once to copy the
-weights in.
-
-`dovata status` shows the process and every model in it; with a name, that model alone.
-A program's lease on a model is removed when dovata finds the program has exited, so a
-program that crashed is not listed and leaves nothing behind. `--json` prints the same as JSON, the
-form a program reads. `dovata remove` takes one model out; programs that mapped it keep
-their mappings, and a model in VRAM keeps its memory until they let go. `dovata kill`
-stops the process with every model in it, and refuses while a running program holds
-VRAM, naming the programs; SIGTERM stops it anyway.
-
-`dovata check` maps a model from its own process, the way a program does, reads every
-weight back and compares each byte with the model's file. For a model in VRAM it opens
-each region by its IPC handle, so a check that passes means a program sees the right
-weights. On a Mac, where the weights are the mapped file, a debug build prints:
-
-```text
-$ dovata check qwen3-0.6b
-qwen3-0.6b: every weight matches its file, 310 tensors and 372.7 MiB, read back from RAM, mapped from the file in 7.7 s
-```
-
-On an NVIDIA machine the line says `read back from VRAM`.
-
-`dovata start --foreground` runs the process in the terminal instead, with its log on
-standard error, until Ctrl-C or `dovata kill` stops it. `dovata host` is the process
-itself, which `dovata start` and the library run in the background: it writes one line
-when it takes requests. It is not in the help. A running process also stops on SIGTERM
-or SIGINT, removing the names of its models' memory as `dovata kill` does.
-
-## `dovata machine`
-
-```text
-dovata machine info [--json]                    memory capacity, page size, GPU memory limits
-dovata machine usage [--json] [--process N]     memory in use right now
-dovata machine watch [--every S] [--process N]  memory in use on a full screen, until you press q
-dovata machine target [--json] [--cpu]          the memory and limits the planner will use here
-```
-
-On a Mac Mini with an M4:
-
-```text
-$ dovata machine info
-Apple M4, macOS 26.5.2
-  memory      24.0 GiB, 16 KiB pages
-  Metal GPU   17.8 GiB working set, 13.3 GiB largest buffer, unified memory
-  plans for   Apple GPU, 17.8 GiB of unified memory, buffers up to 13.3 GiB
-
-$ dovata machine usage --process zsh
-  memory     18.8 GiB used of 24.0 GiB, 5.2 GiB available
-             immovable 2.2 GiB, compressed 8.2 GiB, cached 4.3 GiB
-  swap       0 B used of 0 B
-  pressure   55% free
-  process    92385 /bin/zsh, 2.4 MiB resident
-```
-
-`watch` shows the same reading as `usage` on a full screen of its own, the way vim and
-`top` do, and redraws it in place every `--every` seconds, one second by default. Press q
-or Ctrl-C to quit, and the terminal comes back exactly as it was, with nothing added to
-its scrollback. Any other key redraws right away. On a machine with NVIDIA GPUs, each
-GPU's line shows its memory, load, temperature and clocks.
-
-The full screen needs two terminal features. The program switches to the terminal's
-second screen with the codes `ESC[?1049h` and `ESC[?1049l`. It also runs `stty` so each
-key arrives as soon as it is pressed, and puts the old settings back on the way out.
-Clearing the whole screen with `ESC[2J` on every reading, as `watch` used to, made macOS
-Terminal and iTerm2 push each reading into the scrollback.
-
-`--lines` writes one line per reading instead, with the seconds since it started. That
-is also what `watch` does when its output is a file or a pipe instead of a terminal, so a
-log of a long run can be kept with `dovata machine watch > memory.log`, and a program
-such as Claude Code, which reads the output rather than watching a screen, gets a line
-per reading. Line mode stops when Ctrl-C ends it or when its output is closed, as when it
-is piped into `head`.
-
-`usage` and `watch` also show the dovata process when it runs, and one line per model:
-
-```text
-  dovata     pid 88464, 2 models in 1.0 GiB
-  model      qwen3-0.6b, 850.3 MiB
-  model      smol, 204.7 MiB
-```
-
-`--process NAME` matches running programs whose command, or the last part of its path,
-is exactly `NAME`, and shows each one's resident memory, the bytes it holds in physical
-memory.
-
-`info` and `target` answer different questions. `info` describes the hardware: all of
-its memory, its page size and every GPU. `target` describes the budget the planner gets
-from that hardware, the `target::Target` that `Machine::target` builds: Apple on a Mac
-with Metal, CUDA for the first NVIDIA GPU, and CPU otherwise. On a Mac, the budget is
-Metal's working set, not all of memory:
-
-```text
-$ dovata machine target
-Apple GPU
-  memory          17.8 GiB the plan may use
-  largest buffer  13.3 GiB
-  page size       16 KiB
-```
-
-`--json` prints the same target in bytes, the form a program reads. `--cpu` asks for
-the CPU target even when there is a GPU.
-
-## `dovata plan`
-
-```text
-dovata plan <model> [--quant TYPE] [--allow-requantize] [--layout FILE] [--tokenizer FILE]
-                    [--target apple|cpu|cuda] [--memory SIZE] [--max-buffer SIZE] [--page SIZE]
-                    [--ctx N] [--tokens N] [--outputs N] [--kv TYPE] [--kv-k TYPE] [--kv-v TYPE]
-                    [--json]
-```
-
-The model is a GGUF file, or a Hugging Face link to a repo or to one file in it. The
-machine is this one, as `dovata machine target` shows it, unless `--target` and
-`--memory` describe another. The step defaults to 512 tokens per step, up to 32 replies
-of them, and an f16 KV cache as long as the model was trained for, its
-`<arch>.context_length`, or as long as fits when that does not: on CUDA, the VRAM the
-weights leave. `--ctx N` caps it below that, and a note says when the cache is shorter
-than asked for.
-
-```text
-$ dovata plan https://huggingface.co/unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M
-dovata: using the tokenizer at .../models--Qwen--Qwen3-0.6B/snapshots/c1899de289a04d12100db370d81485cdf75e47ca/tokenizer.json
-Qwen3-0.6B (qwen3, Q4_K_M)
-  machine    Apple GPU, 17.8 GiB of unified memory, buffers up to 13.3 GiB
-  context    4096 tokens, its KV cache in f16
-  step       reads up to 512 prompt tokens at once, and runs up to 32 replies together
-  tokenizer  gpt2, 151669 tokens, stops on 151645
-  memory
-     378.3 MiB  in RAM, mapped from the file, weights, part 1 from byte 0
-     448.0 MiB  in unified memory, KV cache
-      24.0 MiB  in unified memory, step inputs, scratch and outputs
-  total      850.3 MiB
-Add --json for every tensor's place in memory.
-```
-
-The plan carries the model's tokenizer, so dovata finds its `tokenizer.json`: beside the
-model file, then in its Hub repo, then in the repo of the base model the GGUF header
-names, which is where Qwen3's came from above. A tokenizer whose vocabulary differs from
-the GGUF's is refused. `--tokenizer FILE` names one instead. How it is found and checked
-is in [`src/tokenize/`](../tokenize/README.md).
-
-`--json` prints the whole plan, the form the Jade compiler reads, with the tokenizer's
-`tokenizer.json` in it as text.
-
-### Choosing a quantization
-
-`--quant` names the quantization to plan, and dovata gets it the cheapest way it can:
-
-- A Hub repo that offers that type: dovata downloads only that file.
-- A Hub repo that does not: dovata downloads its unquantized model and quantizes it
-  with llama.cpp's `llama-quantize`, into a `dovata` directory inside the repo's
-  folder in the Hugging Face cache. A later run reuses the copy.
-- A local file of another type: dovata quantizes it next to the file, and reuses that
-  copy later too.
-
-A model that is already quantized is not quantized a second time unless
-`--allow-requantize` says so, since that loses more quality than quantizing once.
-
-Without `--quant`, a Hub repo that offers several types stops the command before
-anything is downloaded, and lists them:
-
-```text
-$ dovata plan https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF
-dovata: https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF offers 7 models. Choose one with --quant, or link to its file:
-  F16          SmolLM2-135M-Instruct-F16.gguf
-  Q8_0         SmolLM2-135M-Instruct-Q8_0.gguf
-  ...
-```
-
-The unquantized model of a 30B repo is 60 GB, so dovata asks instead of guessing.
-
-## `dovata setup` and `upgrade`
-
-```text
-dovata setup
-dovata upgrade
-```
-
-`dovata setup` installs the llama.cpp build dovata quantizes with into
-`~/.dovata/llama.cpp`. dovata pins one build of llama.cpp's own release, b12110, which
-is llama.cpp v0.9.0, and checks the download against the SHA-256 it was released with
-before unpacking it. The install script runs `setup`, so a new install has llama.cpp
-already, and dovata runs it itself the first time it quantizes with no llama.cpp at
-all. A second `setup` finds the build there and downloads nothing:
-
-```text
-$ dovata setup
-dovata: downloading llama.cpp b12110 for macOS on Apple Silicon, which holds the llama-quantize program
-llama.cpp b12110 is installed; dovata quantizes with /Users/joericks/.dovata/llama.cpp/b12110/llama-quantize
-```
-
-`dovata upgrade` installs the newest dovata release over the one running. It reads the
-repo's releases from GitHub and takes the newest `dovata-v*` one, skipping the
-compiler's, drafts and prereleases. It checks the archive against the release's
-`checksums.txt`, unpacks it in a private directory, and replaces `dovata` and
-`gguf-inspect` in the running program's directory. Each program is copied beside the old
-one and renamed over it, so a program starting at the same moment runs the old file or
-the new one, never half of one. When that directory is not yours to write, as with
-`/usr/local/bin`, the copy and the rename run under sudo, which asks for your password.
-Then the new program runs its own `setup`, since a new release can pin a new llama.cpp
-build; the old build is removed.
-
-```text
-$ dovata upgrade
-dovata: upgrading dovata 3.2.1 to 3.2.2
-dovata 3.2.2 is installed in /usr/local/bin
-llama.cpp b12110 is installed; dovata quantizes with /Users/joericks/.dovata/llama.cpp/b12110/llama-quantize
-
-The dovata process, pid 88464, still runs 3.2.1. `dovata kill` and `dovata start` restart it on 3.2.2; then add its models again.
-```
-
-Neither runs under sudo. llama.cpp goes in your own home, and under sudo it would land
-in root's, or in yours owned by root. `upgrade` refuses a cargo build, one in a
-`target/debug` or `target/release` directory, since replacing it would only hide the
-source it came from.
-
-## Exit codes
-
-A bad or incomplete command line, including a repo that needs `--quant`, exits with 2.
-A command that fails, such as a model that does not fit or a machine that cannot be
-read, exits with 1.
+- `host/`: starts, signals and reads the dovata process, maps models for `check`, and turns on huge pages for `setup huge-pages`.
+- `machine/` and `target/`: this machine's memory, GPUs and use, and the planner target built from them.
+- `hf_hub/`, `load/`, `layout/`, `quantize/`, `tokenize/` and `memplan/`: get, quantize and open a model, find and check its tokenizer, and plan it.
+- `quantize::install`: the download, checksum and unpacking that `setup` and `upgrade` share with installing llama.cpp.
+- The `machine`, `host` and `quantize` cargo features, all on by default: the binary requires them.
+- `stty` and a terminal with an alternate screen: the full screen of `dovata machine watch`.
+- `sudo`: only when `upgrade` cannot write the install directory, and for `setup huge-pages`.
 
 ## Files
 
-- `main.rs` dispatches to the four groups, prints the version, and holds what they share: the `Fail` type
-  that picks the exit code, `out`, which writes to standard output and stops quietly
-  when the output is closed, and the size formatting and parsing.
-- `machine.rs` is `dovata machine`: argument parsing, the four commands, and their text.
-- `plan.rs` is `dovata plan`: argument parsing, getting and quantizing the model,
-  finding its tokenizer, building the target, and the plan's summary. `dovata add`
-  reuses its parsing, its model download and its tokenizer search.
-- `host.rs` is `dovata start`, `add`, `remove`, `status`, `check`, `kill` and `host`:
-  their parsing, the status text, the weight comparison `check` makes, and the lines `machine usage` and `watch` show for the
-  process.
-- `install.rs` is `dovata setup` and `upgrade`: finding the newest release and its
-  checksum, replacing the programs, with sudo when it must, and asking the new program
-  to install its llama.cpp. The download, the checksum and the unpacking are
-  `dovata::quantize::install`'s, shared with installing llama.cpp.
+- `main.rs`: dispatches to each command, prints the help and the version, and holds what they share: `Fail`, which picks the exit code, `out`, which stops quietly when standard output is closed, and size formatting and parsing.
+- `host.rs`: `dovata start`, `add`, `remove`, `status`, `check`, `kill` and the hidden `host`, with the status text, the byte-for-byte weight comparison `check` makes, and the lines `machine usage` and `watch` show for the process.
+- `machine.rs`: `dovata machine info`, `usage`, `watch` and `target`, with `watch`'s full screen and its line mode for a file or pipe.
+- `plan.rs`: `dovata plan`: getting and, when `--quant` asks, quantizing the model, finding its tokenizer, building the target, and the plan's summary or `--json`. `dovata add` reuses its parsing, its model download and its tokenizer search.
+- `install.rs`: `dovata setup`, `setup huge-pages` and `upgrade`: installing the pinned llama.cpp build, finding the newest `dovata-v*` release and replacing the programs, with sudo when it must.
 
-Each file's tests cover its parser and its text.
-
-## Building
-
-The binary needs the `machine`, `host` and `quantize` features, which are on by default.
-`quantize` brings the HTTPS client `setup` and `upgrade` download with:
+## Build and test
 
 ```sh
+cargo test -p dovata
+cargo test -p dovata --test host-process   # starts the real program, adds a model, maps it, stops it
 cargo run -p dovata --bin dovata -- machine info
 cargo run -p dovata --bin dovata -- plan /path/to/model.gguf
+cargo run -p dovata --bin dovata -- start
+cargo run -p dovata --bin dovata -- add https://huggingface.co/unsloth/Qwen3-0.6B-GGUF --quant Q4_K_M
+cargo run -p dovata --bin dovata -- status
+cargo run -p dovata --bin dovata -- kill
 ```
 
 ## Who uses it
 
-People, at a terminal. Programs such as the Jade compiler call `dovata::machine`,
-`dovata::memplan` and `dovata::host` directly. The library's `host::start` runs this
-program as `dovata host`, so a machine that starts dovata from code needs it installed.
+- People at a terminal.
+- `host/client.rs`: `host::start` runs this program as `dovata host`, found on `PATH` or through `DOVATA_PROGRAM`.
+- `host/process_test.rs`: the `host-process` test runs the built program.
+- `dovata/install.sh`: runs `dovata setup`, and `sudo dovata setup huge-pages` on Linux.
+- `dovata-ci.yml`: runs `dovata setup`, `--version`, `machine info` and `machine target` on each runner.
+- `dovata-release.yml`: builds and ships the program, and checks `dovata --version` against the release tag.

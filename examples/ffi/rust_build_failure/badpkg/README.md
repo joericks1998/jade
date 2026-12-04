@@ -1,18 +1,18 @@
-# `badpkg`: a Rust package that does not compile
+# `examples/ffi/rust_build_failure/badpkg/`
 
-## What this subtree is
+## Purpose
 
-A Rust crate whose one exported function returns `HashMap<String, i64>`. No Jade type holds a `HashMap`, so the crate does not compile, on purpose.
+badpkg is a Rust crate whose one exported function, `counts`, returns `HashMap<String, i64>`, which no Jade type holds, so the crate does not compile, on purpose. It shows the message a user sees when a package exports a type that does not cross.
 
-## Why it exists
+## Dependencies
 
-It is what `../rust_build_error.jde` uses, to show the message a user sees when a package exports a type that does not cross.
+- [`jade-rs`](../../../../jade-rs/README.md), by path: `#[jade::export]`, whose trait bounds rustc reports against.
 
-## What each file does
+## Files
 
-- *`Cargo.toml`* names the crate and its one dependency, `jade-rs` by path.
-- *`src/lib.rs`* holds the function.
+- `Cargo.toml`: the `badpkg` package and its one dependency.
+- `src/lib.rs`: the exported function.
 
 ## Who uses it
 
-`examples/ffi/rust_build_failure/`.
+- `examples/ffi/rust_build_failure/`: its `jade.toml` names the crate, and `rust_build_error.jde` uses it.

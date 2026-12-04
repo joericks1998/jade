@@ -1,35 +1,31 @@
-# jade-rs-macros: the `#[jade::export]` attribute
+# `jade-rs/macros/`
 
-## What this subtree is
+## Purpose
 
-The proc macro behind `#[jade::export]`. It reads the function or struct it is on and writes, beside it, what a Jade program needs to call it: an `extern "C"` wrapper, a function that frees what the wrapper returned, a `#[repr(C)]` mirror for a struct, and a description record. Packages never depend on this crate directly; [`jade-rs`](../README.md), the directory above, re-exports the macro.
+jade-rs-macros is the proc macro behind `#[jade::export]`: it reads the function or struct it is on and writes beside it an `extern "C"` wrapper, a `__free` companion for what the wrapper returns, a `#[repr(C)]` mirror for a struct, and the description record the compiler reads. A proc-macro crate can export nothing but macros, so the traits and functions the expansion calls live in [`jade-rs`](../README.md), which re-exports this macro, and packages never depend on this crate directly. The expansion compiles in the package's edition, so what it writes must compile under every edition from 2015 to 2024.
 
-## Why it was built
+## Dependencies
 
-A proc-macro crate can export macros and nothing else, and the code the macro writes calls traits and functions that have to live in an ordinary crate. So the macro is here and its runtime is in `jade-rs`. The reasons for each part of the expansion are in [`design/v2-rust-packages.md`](../../design/v2-rust-packages.md).
+- `syn`, with the `full` and `visit-mut` features: parses the item and rewrites its lifetimes.
+- `quote` and `proc-macro2`: write the expansion.
 
-## What each file does
+## Files
 
-- *`src/lib.rs`* is the attribute's entry point. It reads the crate's name from `CARGO_CRATE_NAME`, which the symbols carry, parses the optional `crate = "name"` argument, and hands the item to `func.rs` or `record.rs`. `expand` works on `proc_macro2` tokens so tests can call it.
-- *`src/func.rs`* expands a function. It refuses what no wrapper can call, naming the fix, and decides for each parameter whether it is lifted as its own type or lifted into a value the wrapper owns and lent as `&T`. Then it writes the wrapper, the `__free` companion and the record.
-- *`src/record.rs`* expands a struct into the mirror and the `Type`, `Elem`, `Lift` and `Lower` impls, and holds `emit`, which writes the `#[used]` static that puts a record in the `jade_meta` section.
-- *`src/types.rs`* spells a type the two ways the wrapper needs: with every lifetime `'static`, to name a C form, and with named lifetimes `'_`, to lift a value whose borrow rustc infers.
-- *`src/tests.rs`* checks every refusal for the fix it names, and the shape of an expansion.
+- `src/lib.rs`: the attribute's entry point; reads the crate name from `CARGO_CRATE_NAME` for the symbol names, parses the optional `crate = "name"` argument for a package that renamed `jade-rs`, and hands the item to `func.rs` or `record.rs`. `expand` works on `proc_macro2` tokens so tests can call it.
+- `src/func.rs`: expands a function; refuses what no wrapper can call, such as a generic, `async` or `unsafe fn`, a `&mut` argument or a method, naming the fix, then writes the wrapper, the `__free` companion and the record.
+- `src/record.rs`: expands a struct into the mirror and its `Type`, `Elem`, `Lift` and `Lower` impls, and holds `emit`, which writes the `#[used]` static that puts a record in the `jade_meta` section.
+- `src/types.rs`: spells a type with every lifetime `'static`, to name its C form, and with every named lifetime `'_`, to lift a value whose borrow rustc infers.
+- `src/tests.rs`: checks every refusal for the fix it names, and the shape of an expansion.
+- `Cargo.toml`: the `jade-rs-macros` proc-macro package.
 
-## Who uses it
-
-*Used by:* `jade-rs`, which re-exports it.
-
-*Depends on:* `syn`, `quote` and `proc-macro2`.
-
-## Gotchas
-
-*The generated code writes `#[unsafe(no_mangle)]` and `unsafe(link_section = ...)`*, which edition 2024 requires and Rust accepts in every edition from 1.82. So a package needs Rust 1.82 or later; the crates do not declare `rust-version`, because the workspace's resolver would then prefer dependency versions for 1.82 across every member.
-
-*Tokens from `quote!` take the package's edition*, not this crate's, so anything the expansion writes must compile under 2015 through 2024 rules. `examples/ffi/rust_values/values/` is edition 2024 and the crate's own tests are 2021, which covers both ends that matter.
-
-## Building and testing
+## Build and test
 
 ```sh
 cargo test -p jade-rs-macros
+cargo clippy -p jade-rs -p jade-rs-macros --all-targets
 ```
+
+## Who uses it
+
+- `jade-rs`: depends on it at the exact version and re-exports `export`.
+- The `build` job in `.github/workflows/ci.yml`: tests, lints and format-checks it.

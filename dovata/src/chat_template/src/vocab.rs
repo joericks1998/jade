@@ -8,7 +8,7 @@ use crate::ChatError;
 
 /// Purpose: This function checks that a tokenizer and a GGUF file give every token id
 /// the same text. The check is dovata's, `dovata::tokenize::check_vocab`, which dovata
-/// also runs when a plan takes a tokenizer; its README explains the rules.
+/// also runs when a plan takes a tokenizer.
 ///
 /// Inputs:
 /// - `gguf_tokens`: the GGUF's token list.

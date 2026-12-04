@@ -1,26 +1,20 @@
-# `src/string/`: `std::string` and the str methods
+# `compiler/src/string/`
 
-## What this subtree is
+## Purpose
 
-`use std::string` binds `string`, whose functions take a string first, `string.upper(s)` for `s.upper()`. A string value has the same functions as methods, which need no import, plus `len` and `encode`.
+string holds the names of `std::string` and of the methods a `str` value has, and nothing that runs. `use std::string` binds `string`, whose functions take a string first, `string.upper(s)` for `s.upper()`, while a string's methods need no import. The code each one runs is support code codegen writes into the program that calls it, and none changes the string it is given, since strings never change after they are made.
 
-This directory holds only names. Nothing here runs: the code each function runs is support code the backend writes into the program that calls it. Until v1.4.8 this directory also held the bytecode VM's half of the package, and until 2.0.6 a function that registered the package's name with the per-file pass, which now binds the name itself.
+## Dependencies
 
-## Why it was built
+- [`src/builtins/`](../builtins/README.md): `Package`, the shape of its entry.
 
-Each std package is a flat top-level module, so the registry in `src/builtins/` can list every package in one table, and the checker, MIR and the backend can each find a package's functions by name. Every method returns a new string, since strings never change after they are made.
+## Files
 
-## What each file does
-
-- *`mod.rs`* holds `STRING_PKG`, the `Package` entry that names the package's import path, the global it binds, and its functions, and `STR_METHODS`, the names of the methods a `str` value has.
+- `mod.rs`: `STRING_PKG`, the package entry, and `STR_METHODS`, the methods a `str` has: the package's functions plus `len` and `encode`.
 
 ## Who uses it
 
-*Depends on:* `builtins::Package`, the shape of its entry.
-
-*Used by:*
-
-- [`src/builtins/`](../builtins/README.md) lists `STRING_PKG` in the package table, which the per-file pass in `typechecker/resolve.rs` reads to bind the `string` name where a `use` names the package and to refuse a function the package does not have.
-- `typechecker/infer/builtins.rs` gives each call its static type, and `mir/lower/packages.rs` and `mir/lower/ops.rs` lower it to a MIR operation.
-- `src/codegen/support/text.rs` emits the code, into a program only when that program uses it.
-- `builtins::primitive_method_tables` lists `STR_METHODS` under `str`, and `builtins::primitive_method_arity` holds each method's argument count.
+- [`src/builtins/`](../builtins/README.md): lists `STRING_PKG` in `PACKAGES`, which the per-file pass in `typechecker/resolve.rs` reads to bind the `string` name and refuse a function the package does not have, and lists `STR_METHODS` in `primitive_method_tables`.
+- `src/typechecker/infer/builtins.rs`: reads `STR_METHODS` to know which methods a `str` has, and types each call.
+- `src/mir/lower/packages.rs` and `src/mir/lower/ops.rs`: lower each call to a MIR operation.
+- [`src/codegen/support/text.rs`](../codegen/support/README.md): emits the code, into a program only when it uses it.

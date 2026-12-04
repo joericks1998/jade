@@ -1,38 +1,30 @@
-# `examples/streams/`: `yield` and stream values
+# `examples/streams/`
 
-## What this subtree is
+## Purpose
 
-These are the fixtures for the stream type introduced in v1.2.3. A function whose body contains a `yield` returns a *stream* rather than a single value. The body runs all the way through, filling a buffer, and the caller reads that buffer.
+The fixtures for streams: a `pipe fn` whose body contains a `yield` returns a stream, a buffer the body fills as it runs to the end and the caller reads. A stream is a buffer, not a one-shot channel, so reading one twice gives the same values twice, `len` and indexing work, and it prints like an array. Piping a generator instead of calling it, where each value goes through the stages as it is yielded, is covered in `pipe/per_piece/`.
 
-## Why the model matters to the fixtures
+## Dependencies
 
-A stream *is a buffer*, not a one-shot channel. That single decision is most of what `yield_basic.jde` checks, because it removes a whole category of rules that would otherwise need defining:
+- `jade`: checks, builds and runs the fixtures.
 
-- Reading a stream twice gives the same values twice, so the fixture iterates the same stream in two consecutive `for` loops and expects identical output.
-- There is no "already consumed" error to hit, so nothing tests for one.
-- `len` and indexing both work, because a buffer has both.
+## Files
 
-The earlier design had `?p` produce a one-shot token stream that raised `DoubleStreamDrain` on a second read. Making a stream a buffer is what let that error disappear rather than move somewhere else.
+- `yield_basic/yield_basic.jde`, `yield_basic.expected`: a generator, `len`, indexing, iterating twice, printing, an early bare `return`, and a generator calling another.
+- `raise_midstream/raise_midstream.jde`, `raise_midstream.expected`: a generator that raises, and the caller's next `yield` landing in its own buffer, not the abandoned one.
+- `yield_mixed_error.jde`, `yield_mixed_error.stderr`: refuses yields of different kinds, since a stream holds one kind of value.
+- `yield_toplevel_error.jde`, `yield_toplevel_error.stderr`: refuses `yield` outside any function.
 
-## What each file does
-
-- *`yield_basic/`* covers the whole surface in one file: a generator, `len`, indexing, iterating twice, printing, an early bare `return`, mixed yield types widening, and a generator calling another generator.
-- *`yield_toplevel_error.jde`* puts `yield` outside any function. It is rejected for the same reason a top-level `return` is: there is no stream for the value to join. The `_error` suffix means CI asserts that `jade check` *fails* on it.
-
-## Called or piped
-
-Called, a generator runs to the end into its buffer. Piped, `doubles(4) |> print`, each value goes through the pipe's stages at the moment it is yielded, before the generator makes the next. `examples/pipe/per_piece/` covers that side, and `design/v2-pipes.md` has the rules.
-
-## Gotchas
-
-*A generator cannot also return a value.* A bare `return` is fine and stops it early. But `return x` asks the function to be both a stream producer and a plain function, which is a compile error called `YieldAndReturn`. The fixture covers the legal half. The illegal half is a Rust test in `typechecker/tests.rs`, because a second `_error` fixture would add a file to prove one line.
-
-*A stream renders like an array*, and that is deliberate rather than incidental. In a compiled binary, a stream *is* an ordinary array, so `len`, indexing, `for`, and printing all reuse what arrays already do. The parity gate diffs stdout, which makes that rendering a contract.
-
-## Running them
+## Build and test
 
 ```sh
 ./target/debug/jade run examples/streams/yield_basic/yield_basic.jde
 ./target/debug/jade check examples/streams/yield_toplevel_error.jde   # must fail
-./compiler/src/scripts/golden.sh
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+./compiler/src/scripts/errors.sh   # each rejected program keeps its recorded error
 ```
+
+## Who uses it
+
+- `compiler/src/scripts/golden.sh` and `errors.sh`: hold each fixture to its `.expected` or `.stderr`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.

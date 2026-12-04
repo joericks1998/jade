@@ -95,7 +95,7 @@ Commit `jade.lock`. Do not commit `libs/`, which `jade new` already adds to `.gi
 
 ## Rust packages
 
-A Rust package is a library crate that depends on `jade-rs` and marks what Jade may call:
+A Rust package is a library crate that depends on `jade-rs`, at the tag of the Jade release that builds it, and marks what Jade may call:
 
 ```toml
 # rust/imgtools/Cargo.toml
@@ -105,7 +105,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-jade-rs = { git = "https://github.com/joericks1998/jade", tag = "v2.0.5" }
+jade-rs = { git = "https://github.com/joericks1998/jade", tag = "v2.0.27" }
 ```
 
 ```rust

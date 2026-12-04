@@ -1,14 +1,28 @@
-# `examples/path/`: `std::path`
+# `examples/path/`
 
-## What this subtree is
+## Purpose
 
-The fixtures for `std::path`, which treats a path as text the way Rust's `std::path::Path` does on Unix. Since 2.0.8 the package is written in Jade, `compiler/src/lib/path.jde`, and these fixtures were checked against the backend version it replaced, which printed the same.
+The fixtures for `std::path`, which treats a path as text the way Rust's `std::path::Path` does on Unix. Since 2.0.8 the package is written in Jade, and `components/` was checked against the Rust version it replaced, which printed the same.
 
-## What each file does
+## Dependencies
 
-- *`components/`* runs every function over the edge cases: an empty path, the root, doubled and trailing slashes, a leading `./`, the `.` and `..` components, a dot that starts a name, and a name that is not ASCII. It joins two paths and more, makes paths absolute without printing anything that depends on the machine, shows that a result keeps the trust of a path from outside the program, and passes a `str?` the way `env.get` returns one.
-- *`segment_type_error.jde`* gives `path.join` an int, which the checker refuses at the call, naming the library function.
+- `jade`: checks, builds and runs the fixtures.
+- `compiler/src/lib/path.jde`: the `std::path` source under test.
+
+## Files
+
+- `components/components.jde`, `components.expected`: every function over the edge cases, from an empty path, the root and doubled slashes to `.` and `..` and names that are not ASCII; joins, absolute paths that print nothing machine-dependent, results that keep an outside path's trust, and a `str?` as `env.get` returns one.
+- `segment_type_error.jde`, `segment_type_error.stderr`: refuses an int passed to `path.join`, at the call, naming the library function.
+
+## Build and test
+
+```sh
+./target/debug/jade run examples/path/components/components.jde
+./compiler/src/scripts/golden.sh   # each example's output matches its .expected file
+./compiler/src/scripts/errors.sh   # each rejected program keeps its recorded error
+```
 
 ## Who uses it
 
-`compiler/src/scripts/golden.sh` builds `components/` and compares its output with `components.expected`, and the `every_example_matches_its_expected_check_result` test in `compiler/src/cli/check.rs` holds `segment_type_error.jde` to failing `jade check`.
+- `compiler/src/scripts/golden.sh` and `errors.sh`: hold each fixture to its `.expected` or `.stderr`.
+- CI and `cargo test`: check, format-check and fuzz every fixture, as [`examples/README.md`](../README.md) lists.
