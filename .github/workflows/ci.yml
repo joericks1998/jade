@@ -275,7 +275,7 @@ jobs:
         run: |
           sudo apt-get update
           # liblld-18-dev too: the base compiler built below may still link LLD
-          # in-process, as every jade before 2.0.28 does.
+          # in-process, as jade did before compiler/ld/.
           sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev lld-18 liblld-18-dev zlib1g-dev
           echo "version=$(/usr/lib/llvm-18/bin/llvm-config --version)" >> "$GITHUB_OUTPUT"
 
