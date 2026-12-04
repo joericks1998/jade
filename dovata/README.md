@@ -35,7 +35,7 @@ dovata is Jade's model memory layer: a Rust library that reads a model's GGUF fi
 - [`src/window/`](src/window/README.md): splits a mapped model file into page-aligned windows no larger than one GPU buffer.
 - [`src/arena/`](src/arena/README.md): packs a step's short-lived tensors into shared memory.
 - [`src/memplan/`](src/memplan/README.md): the planner, which gives every tensor a region and offset on one target.
-- `src/repack/`: weight layouts the GPU kernels read better than GGUF's, and the lossless repacking into them.
+- [`src/repack/`](src/repack/README.md): weight layouts the GPU kernels read better than GGUF's, and the lossless repacking into them.
 - [`src/tokenize/`](src/tokenize/README.md): finds and checks a model's `tokenizer.json` for its plan, and runs it.
 - [`src/template/`](src/template/README.md): the Jinja environment chat templates render in, and each model's turn format.
 - [`src/moe/`](src/moe/README.md): ranks each MoE layer's experts by use.

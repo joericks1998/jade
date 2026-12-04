@@ -21,7 +21,7 @@ pkg is the package manager behind `jade pkg add`, `remove`, `install`, `update` 
 - `lock.rs`: the `jade.lock` format, `Lockfile`, `LockedPackage` and `LockedArtifact`, with its read and write.
 - `fetch.rs`: the `Fetcher` trait every download goes through, so tests run offline against canned responses, `HttpFetcher`, `sha256_hex` and `platform_tag`.
 - `manifest.rs`: `add_dependency`, `add_entry` and `remove_dependency`, format-preserving edits to `jade.toml`.
-- `fetch/`, `lock/`, `manifest/`: each holds the `tests.rs` of the file of the same name.
+- [`fetch/`](fetch/README.md), [`lock/`](lock/README.md), [`manifest/`](manifest/README.md): each holds the `tests.rs` of the file of the same name.
 - `tests.rs`: the package manager's tests, all offline.
 
 ## Build and test
