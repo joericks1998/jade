@@ -696,3 +696,29 @@ fn a_plan_with_instances_names_each_ones_regions_and_the_lock_directory() {
     let one = read_test(&plan(json!([]), Vec::new())).unwrap();
     assert!(one.instances.is_empty());
 }
+
+#[test]
+fn a_plan_of_several_outputs_marks_the_rows_its_logits_come_from() {
+    let entry = |name: &str, dims: serde_json::Value, offset: i64| {
+        json!({"tensor": name, "role": {"kind": "scratch"}, "ggml_type": 0, "dims": dims,
+               "region": 1, "offset": offset})
+    };
+    let mut p = plan(
+        json!([{"op": "get_rows", "inputs": ["inpL", "inp_out_ids"], "outputs": ["out_rows"], "params": {}}]),
+        vec![entry("out_rows", json!([4, 4]), 6144)],
+    );
+    p.step.as_mut().unwrap().options.n_outputs = 4;
+    let r = read_test(&p).unwrap();
+    assert_eq!(r.n_outputs, 4);
+    let rec = &r.ops[0];
+    assert_eq!(rec[1 + 11], 1, "the rows gathered from are the step's tokens");
+    assert_eq!(
+        rec[1 + 4 * 12 + 11],
+        4 + 1,
+        "the gathered rows are its outputs, 4 plus the dimension"
+    );
+
+    p.step.as_mut().unwrap().options.n_outputs = 8;
+    let e = read_test(&p).unwrap_err();
+    assert!(e.contains("fewer outputs"), "{e}");
+}

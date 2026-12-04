@@ -1265,6 +1265,8 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let p = cx.plan().clone();
             let (tokens, n, pos) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
+            // The rows of logits the step returns.
+            let outs = f.i64(1);
             cx.cu_current(f);
             let hi = cx.infer_fill_inputs(f, tokens, n, pos);
             let s = cx.cu_stage_layout();
@@ -1413,6 +1415,7 @@ impl<'ctx> Cx<'ctx> {
                     for d in 0..4usize {
                         let ne = word(f, b + 2 + d as i64);
                         let ne = f.select_int(f.eq(axis, f.i64(d as i64)), n, ne);
+                        let ne = f.select_int(f.eq(axis, f.i64(d as i64 + 4)), outs, ne);
                         f.store(f.at_c(params, word_at(t + d)), ne);
                         f.store(f.at_c(params, word_at(t + 4 + d)), word(f, b + 6 + d as i64));
                     }

@@ -76,7 +76,8 @@ step:
   --ctx N              the most tokens the KV cache may hold. By default the model's
                        trained context length; either way the cache is as long as fits
   --tokens N           tokens in one step, default 512
-  --outputs N          tokens whose logits a step returns, default 1
+  --outputs N          tokens whose logits a step returns, so the replies a program
+                       batches into one step; default 32, at most half of --tokens
   --kv TYPE            K and V cache type: f32, f16, bf16, q8_0, q5_1, q5_0, q4_1 or
                        q4_0, default f16
   --kv-k TYPE          the K cache type alone
@@ -159,6 +160,9 @@ pub(crate) fn main(
     run(&opts)
 }
 
+/// The rows of logits a step returns unless `--outputs` says otherwise.
+const DEFAULT_OUTPUTS: u32 = 32;
+
 /// Purpose: This function reads the arguments of `dovata plan`.
 ///
 /// Inputs:
@@ -186,7 +190,7 @@ pub(crate) fn parse(
         expert_order: None,
         instances: 1,
         kv_tiers: dovata::memplan::KvTiers::default(),
-        step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 1, kv_k: KvType::F16, kv_v: KvType::F16 },
+        step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 0, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
     };
     let mut model = None;
@@ -255,6 +259,12 @@ pub(crate) fn parse(
         i += if takes_value { 2 } else { 1 };
     }
     o.model = model.ok_or("name the model to plan: a GGUF file or a Hugging Face link")?;
+    // A program batches up to this many replies into one step
+    // (design/dovata-batching.md), and finds the outputs dimension by its
+    // length, so it stays below the step's tokens.
+    if o.step.n_outputs == 0 {
+        o.step.n_outputs = DEFAULT_OUTPUTS.min(o.step.n_tokens / 2).max(1);
+    }
     if o.step.n_outputs > o.step.n_tokens {
         return Err(format!("--outputs {} is more than --tokens {}", o.step.n_outputs, o.step.n_tokens));
     }
@@ -699,7 +709,9 @@ mod tests {
     {
         let o = p("m.gguf").unwrap();
         assert_eq!(o.model, "m.gguf");
-        assert_eq!((o.step.n_ctx, o.step.n_tokens, o.step.n_outputs), (0, 512, 1));
+        assert_eq!((o.step.n_ctx, o.step.n_tokens, o.step.n_outputs), (0, 512, 32));
+        assert_eq!(p("m.gguf --tokens 8").unwrap().step.n_outputs, 4, "half a small step");
+        assert_eq!(p("m.gguf --tokens 1").unwrap().step.n_outputs, 1);
         assert_eq!((o.step.kv_k, o.step.kv_v), (KvType::F16, KvType::F16));
         assert_eq!((o.kind, o.memory, o.quant, o.json), (None, None, None, false));
     }

@@ -245,6 +245,9 @@ pub struct InferPlan {
     pub clients: String,
     /// The most tokens one step runs.
     pub n_tokens: i64,
+    /// The most rows of logits one step returns, so the most sequences a
+    /// batch step runs (design/dovata-batching.md); 1 runs no batches.
+    pub n_outputs: i64,
     /// The KV cache's length: the most tokens a prompt and its reply hold.
     pub n_ctx: i64,
     /// The cells in one page of the KV cache, which sequences take whole
@@ -254,7 +257,8 @@ pub struct InferPlan {
     /// kernel, by its place in [`KERNELS`]. Words 1 to 60 are five tensors,
     /// the four sources then the destination, twelve words each: region (-1
     /// for none), byte offset, `ne` four times, `nb` four times, ggml type, and
-    /// the dimension that counts tokens (-1 for none). Words 61 to 64 are
+    /// the dimension that counts tokens (-1 for none), or 4 plus the one that
+    /// counts the rows whose logits come back. Words 61 to 64 are
     /// eight `f32` parameters, two to a word, low half first; words 65 to 72
     /// are eight integer parameters, of which the step sets the last two; word
     /// 73 says what the kernel computes one of, from [`threads`], and word 74
@@ -262,7 +266,8 @@ pub struct InferPlan {
     pub ops: Vec<[i64; OP_WORDS]>,
     /// The step's inputs: token ids (i32), positions (i32), the KV cells each
     /// token is written to (i64, for K and for V), the attention mask (f16,
-    /// `[n_ctx, n_tokens]`), and which row's logits come back (i32).
+    /// `[n_ctx, n_tokens]`), and which rows' logits come back (i32, up to
+    /// `n_outputs`).
     pub tokens: Addr,
     pub positions: Addr,
     pub k_cells: Addr,
@@ -587,11 +592,13 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let opts = step.options;
     let n_tokens = i64::from(opts.n_tokens);
     let n_ctx = i64::from(opts.n_ctx);
-    if opts.n_outputs != 1 {
+    let n_outputs = i64::from(opts.n_outputs);
+    // A tensor's outputs dimension is found by its length, as the token
+    // dimension is, so the two must differ.
+    if n_outputs != 1 && n_outputs >= n_tokens {
         return Err(fail(format!(
-            "the plan returns logits for {} tokens a step, and a program reads one; add the \
-             model to dovata with one output",
-            opts.n_outputs
+            "the plan returns logits for {n_outputs} tokens a step of {n_tokens}, and a program \
+             reads fewer rows than a step has tokens; add the model to dovata with fewer outputs"
         )));
     }
     let entries: HashMap<&str, &AddressEntry> =
@@ -660,10 +667,14 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             }
         }
         let grows = !matches!(base.role, Role::Weight | Role::Kv | Role::State) && n_tokens > 1;
-        let token_axis = if grows {
-            (0..4).filter(|&i| ne[i] == n_tokens).max_by_key(|&i| nb[i]).map_or(-1, |i| i as i64)
-        } else {
-            -1
+        // The token dimension, or for a tensor after the step gathers the rows
+        // whose logits it returns, 4 plus the outputs dimension.
+        let largest = |len: i64| (0..4).filter(|&i| ne[i] == len).max_by_key(|&i| nb[i]);
+        let token_axis = match (grows, largest(n_tokens)) {
+            (false, _) => -1,
+            (true, Some(i)) => i as i64,
+            (true, None) if n_outputs > 1 => largest(n_outputs).map_or(-1, |i| i as i64 + 4),
+            (true, None) => -1,
         };
         Ok(Tensor {
             addr: Addr { region: i64::from(e.region), offset: e.offset as i64 },
@@ -1084,6 +1095,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         regions,
         clients,
         n_tokens,
+        n_outputs,
         n_ctx,
         page,
         ops,
