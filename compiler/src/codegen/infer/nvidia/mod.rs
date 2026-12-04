@@ -762,7 +762,7 @@ impl<'ctx> Cx<'ctx> {
             // A batch step's columns as k_mul_mv_q8 readies them for
             // k_mul_mv_cols: an entry for each 32 values of the widest matmul,
             // for each token of the largest batch it takes.
-            if cx.batch_max() > 1 {
+            {
                 let widest = cx
                     .plan()
                     .ops
@@ -772,7 +772,7 @@ impl<'ctx> Cx<'ctx> {
                     .map(|r| r[3])
                     .max()
                     .unwrap_or(0);
-                let tokens = cx.batch_max().min(kernels::MVC_MAX_TOKENS);
+                let tokens = cx.batch_max().clamp(1, kernels::MVC_MAX_TOKENS);
                 let bytes = (widest + 1023) / 1024 * kernels::MVC_GROUP_BYTES * tokens;
                 let q8 = f.var(f.i64(0));
                 cx.cu_check(
@@ -1801,8 +1801,13 @@ impl<'ctx> Cx<'ctx> {
                 // A batch step of a few tokens multiplies them all with one read
                 // of the weights, k_mul_mv_cols, when the rows read whole and come
                 // in whole blocks; the tensor cores' tiles would be mostly empty.
+                // So does every matmul of one token, the columns rounded to bytes
+                // the same way, so a reply's token comes out the same whether it
+                // ran alone or in a batch: a column's arithmetic in the kernel
+                // does not depend on the columns beside it.
                 let mvc_rows = kernels::MVC_ROWS * kernels::MVC_WARPS;
-                let mvc = if batched {
+                let cnt = ne(f, 4, 1);
+                let mvc = {
                     // Columns of f32 on 16 bytes, packed, K a multiple of 32,
                     // and weights of a block type.
                     let x_addr = f.load_i64(f.at_c(params, word_at(1)));
@@ -1824,19 +1829,23 @@ impl<'ctx> Cx<'ctx> {
                         ),
                         x_ok,
                     );
-                    f.and(
-                        f.and(tensor, aligned),
-                        f.and(shape, f.sle(n, f.i64(kernels::MVC_MAX_TOKENS))),
-                    )
-                } else {
-                    f.bool(false)
+                    let fits = if batched {
+                        f.sle(cnt, f.i64(kernels::MVC_MAX_TOKENS))
+                    } else {
+                        f.eq(cnt, f.i64(1))
+                    };
+                    f.and(f.and(f.eq(rule, f.i64(threads::MAT)), aligned), f.and(shape, fits))
                 };
                 let cols = f.select_int(
-                    f.sle(n, f.i64(2)),
-                    f.i64(2),
-                    f.select_int(f.sle(n, f.i64(4)), f.i64(4), f.i64(8)),
+                    f.sle(cnt, f.i64(1)),
+                    f.i64(1),
+                    f.select_int(
+                        f.sle(cnt, f.i64(2)),
+                        f.i64(2),
+                        f.select_int(f.sle(cnt, f.i64(4)), f.i64(4), f.i64(8)),
+                    ),
                 );
-                let passes = f.sdiv(f.add(n, f.sub(cols, f.i64(1))), cols);
+                let passes = f.sdiv(f.add(cnt, f.sub(cols, f.i64(1))), cols);
                 let mvc_blocks = f.mul(f.sdiv(ne(f, 4, 0), f.i64(mvc_rows)), passes);
                 let blocks = f.select_int(mvc, mvc_blocks, blocks);
                 let width = f.select_int(mvc, f.i64(kernels::MVC_WARPS * 32), width);
@@ -1884,7 +1893,7 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.and(mvc, f.sgt(count, f.i64(0))), |f| {
                     let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
-                    let threads = f.mul(n, f.sdiv(ne(f, 0, 0), f.i64(32)));
+                    let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
                     f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
                     let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
                     let one = f.i32(1);

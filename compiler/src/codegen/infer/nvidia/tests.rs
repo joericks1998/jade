@@ -758,7 +758,8 @@ fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
 
 /// Every `k_mul_mv_cols` kernel, a batch step's matmul of a few tokens,
 /// matches the CPU for every block type, within the rounding of its columns
-/// to bytes, and for batches that fill its
+/// to bytes, gives every column the same bits as every other kernel, and for
+/// batches that fill its
 /// columns, leave some empty, and take several passes.
 #[test]
 fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
@@ -775,6 +776,9 @@ fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
             for n in [1i64, 2, 3, 5, 8, 11, 16] {
                 let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
                 let dst = T::zeros(0, [rows, n, 1, 1]);
+                // Every kernel's column is the same bits: a reply's token must
+                // not depend on how many others shared its step.
+                let mut first: Option<T> = None;
                 for (kernel, cols) in super::kernels::MVC_KERNELS {
                     let blocks = rows / per_block * ((n + cols - 1) / cols);
                     let width = 32 * super::kernels::MVC_WARPS;
@@ -786,6 +790,21 @@ fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
                     EXTRA.with(|e| e.borrow_mut().push((5, q8)));
                     THEN.with(|t| *t.borrow_mut() = Some((kernel, blocks, -2000 - width)));
                     let out = run(gpu, "k_mul_mv_q8", srcs, &dst, [0.0; 8], [0; 6], entries, 1, 0);
+                    match &first {
+                        None => first = Some(out.clone()),
+                        Some(f) => {
+                            for r in 0..rows {
+                                for c in 0..n {
+                                    let (a, b) = (f.get([r, c, 0, 0]), out.get([r, c, 0, 0]));
+                                    assert!(
+                                        a.to_bits() == b.to_bits(),
+                                        "{kernel} {name} row {r} token {c} of {n}: {b} where \
+                                         k_mul_mv_c1 gave {a}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     for r in 0..rows {
                         let wr = w.row(r, 0, 0);
                         for c in 0..n {

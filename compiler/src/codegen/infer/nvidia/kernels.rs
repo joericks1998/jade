@@ -2283,11 +2283,11 @@ pub const MV_KERNELS: [(&str, i64, i64); 9] = [
 /// each worked by `slices` warps.
 pub const MV_WARPS: i64 = 4;
 
-/// The `k_mul_mv_cols` kernels, `mul_mat` for a batch step, by the columns
-/// each block multiplies at once: a batch of B tokens runs the one of the
-/// fewest columns that holds B, or several passes of the widest.
-pub const MVC_KERNELS: [(&str, i64); 3] =
-    [("k_mul_mv_c2", 2), ("k_mul_mv_c4", 4), ("k_mul_mv_c8", 8)];
+/// The `k_mul_mv_cols` kernels, `mul_mat` for a step of one token or a batch
+/// step, by the columns each block multiplies at once: B tokens run the one of
+/// the fewest columns that holds B, or several passes of the widest.
+pub const MVC_KERNELS: [(&str, i64); 4] =
+    [("k_mul_mv_c1", 1), ("k_mul_mv_c2", 2), ("k_mul_mv_c4", 4), ("k_mul_mv_c8", 8)];
 
 /// The rows each warp of a `k_mul_mv_cols` block works, and its warps: a
 /// block works `MVC_ROWS * MVC_WARPS` rows, and M must be a multiple of that.
