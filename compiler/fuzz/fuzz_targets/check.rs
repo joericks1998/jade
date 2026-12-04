@@ -5,7 +5,15 @@
 
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|data: &[u8]| {
+fuzz_target!(|data: &[u8]| check_bytes(data));
+
+/// Purpose: This function runs `jade check` over one fuzz input.
+///
+/// Inputs:
+/// - `data`: the input's bytes.
+///
+/// Outputs: nothing; a crash, overflow or hang is the finding.
+fn check_bytes(data: &[u8]) {
     // `jade check` reads the file as UTF-8 and refuses anything else before the
     // lexer sees it, so invalid UTF-8 is not an input the compiler can get.
     let Ok(source) = std::str::from_utf8(data) else {
@@ -23,4 +31,4 @@ fuzz_target!(|data: &[u8]| {
         .expect("spawn the checking thread")
         .join()
         .expect("the checking thread panicked");
-});
+}

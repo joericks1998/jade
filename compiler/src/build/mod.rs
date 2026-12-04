@@ -117,11 +117,9 @@ fn merge(program: Program, source_path: Option<&Path>) -> Result<Merged, imports
 ///
 /// Outputs: the MIR, or the first error.
 fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
-    let check = |p: &Program| {
-        crate::typechecker::infer::check_program_with(p, &m.sigs).map_err(|e| e.to_string())
-    };
     let mut program = m.program.clone();
-    let mut typed = check(&program)?;
+    let mut typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
+        .map_err(|e| e.to_string())?;
     // A program whose prompts name models sends each dereference to the
     // prelude's copy for its prompt's model, which the types say, by node, and
     // is checked again with the copies.
@@ -131,7 +129,8 @@ fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
             by_node.entry(*a).or_default().push(t.clone());
         }
         if crate::infer::rewrite::route(&mut program.stmts, &by_node, &m.pinned)? {
-            typed = check(&program)?;
+            typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
+                .map_err(|e| e.to_string())?;
         }
     }
     let program = &program;
@@ -318,6 +317,24 @@ fn model_plan_of(
     }
 }
 
+/// Purpose: This function words the error reading a program's own model gave.
+///
+/// Inputs:
+/// - `e`: the error.
+/// - `named`: the other models the program names.
+///
+/// Outputs: the error, saying it is the program's own model when it names others.
+fn own_model_error(e: String, named: &[String]) -> String {
+    if named.is_empty() {
+        e
+    } else {
+        format!(
+            "this program runs its own model too, for an undecorated prompt or a \
+             dovata::kv or dovata::experts call without model =: {e}"
+        )
+    }
+}
+
 /// Purpose: This function reads the plan of every model a program runs: its
 /// own, the one jade.toml names, when an undecorated prompt or a `dovata::kv`
 /// call without `model =` runs it, and each model `promptkit.model` named.
@@ -337,16 +354,7 @@ fn model_plans(
     let (own, named) = mir.models_run();
     let mut plans = Vec::new();
     if own || named.is_empty() {
-        let p = model_plan(source_path, None).map_err(|e| {
-            if named.is_empty() {
-                e
-            } else {
-                format!(
-                    "this program runs its own model too, for an undecorated prompt or a \
-                     dovata::kv or dovata::experts call without model =: {e}"
-                )
-            }
-        })?;
+        let p = model_plan(source_path, None).map_err(|e| own_model_error(e, &named))?;
         plans.push(p);
     }
     for n in &named {

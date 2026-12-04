@@ -214,22 +214,26 @@ pub fn panicked(stderr: &str) -> bool {
     stderr.contains("panicked at") || stderr.contains("RUST_BACKTRACE")
 }
 
+/// Purpose: This function reads a pipe to its end.
+///
+/// Inputs:
+/// - `r`: the pipe.
+///
+/// Outputs: the bytes read before the end or an error.
+fn read_all(r: &mut impl std::io::Read) -> Vec<u8> {
+    let mut b = Vec::new();
+    let _ = r.read_to_end(&mut b);
+    b
+}
+
 /// Run `c` to completion or until `limit`, killing it then. `None` on a timeout.
 pub fn output_within(c: &mut Command, limit: Duration) -> Option<Output> {
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("spawn jade");
     // Drain both pipes on threads, so a chatty child cannot fill one and stall.
     let mut out = child.stdout.take().expect("stdout");
     let mut err = child.stderr.take().expect("stderr");
-    let t_out = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut out, &mut b);
-        b
-    });
-    let t_err = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut err, &mut b);
-        b
-    });
+    let t_out = std::thread::spawn(move || read_all(&mut out));
+    let t_err = std::thread::spawn(move || read_all(&mut err));
     let start = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait().expect("wait") {
