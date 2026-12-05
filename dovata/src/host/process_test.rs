@@ -102,6 +102,24 @@ fn a_program_starts_dovata_adds_a_model_maps_it_and_kills_dovata()
     assert!(ok, "{err}");
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["table_hash"].as_str(), Some(m.table_hash.as_str()));
+
+    // `dovata plan NAME` prints the plan dovata made for a model it holds.
+    let (ok, text, err) = dovata(&dir.path, &["plan", "host-fixture", "--json"]);
+    assert!(ok, "{err}");
+    let held: dovata::memplan::Plan = serde_json::from_str(&text).unwrap();
+    assert_eq!(held, plan, "the plan the process holds, not a new one");
+    let (ok, text, err) = dovata(&dir.path, &["plan", "host-fixture"]);
+    assert!(ok && text.contains("  tokenizer  ") && text.ends_with("Add --json for every tensor's place in memory.\n"), "{text}{err}");
+    let (ok, _, err) = dovata(&dir.path, &["plan", "host-fixture", "--ctx", "32"]);
+    assert!(!ok && err.contains("takes no option but --json") && err.contains(&format!("dovata plan {} ...", model.display())), "{err}");
+    let (ok, _, err) = dovata(&dir.path, &["plan", "nosuch"]);
+    assert!(!ok && err.contains("there is no file at nosuch, and dovata holds no model named nosuch; it holds host-fixture, second"), "{err}");
+    // A model's name where the command goes says which commands take it.
+    let (ok, _, err) = dovata(&dir.path, &["host-fixture", "plan", "--json"]);
+    assert!(!ok && err.contains("`dovata plan host-fixture` prints its plan"), "{err}");
+    let (ok, _, err) = dovata(&dir.path, &["nosuch", "plan"]);
+    assert!(!ok && err.contains("unknown command \"nosuch\""), "{err}");
+
     let (ok, text, err) = dovata(&dir.path, &["machine", "usage"]);
     assert!(ok, "{err}");
     assert!(text.contains(&format!("  dovata     pid {}, 2 models", s.pid)) && text.contains("  model      second, "), "{text}");
