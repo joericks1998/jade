@@ -121,8 +121,8 @@ pub struct AddOptions {
     /// A layout file to use instead of dovata's built-in one.
     pub layout: Option<PathBuf>,
     /// The model's `tokenizer.json`. `None` finds it the way
-    /// [`crate::tokenize::find`] does: beside the model file, in its Hub repo, or in its
-    /// base model's repo.
+    /// [`crate::tokenize::find`] does: beside the model file, rebuilt from the GGUF's own
+    /// tokenizer, in its Hub repo, or in its base model's repo.
     pub tokenizer: Option<PathBuf>,
     /// The step to plan for. The default is `dovata plan`'s: a KV cache as long as the
     /// model was trained for, or as fits (`n_ctx` 0), in f16, 512 tokens per step, and

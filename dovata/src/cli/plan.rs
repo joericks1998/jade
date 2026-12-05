@@ -32,7 +32,8 @@ model:
   --allow-requantize   let --quant quantize a model that is already quantized
   --layout FILE        a layout file to use instead of dovata's built-in one
   --tokenizer FILE     the model's tokenizer.json. By default dovata looks beside the
-                       model file, then in its Hub repo, then in its base model's repo
+                       model file, then rebuilds it from a local GGUF's own tokenizer,
+                       then looks in its Hub repo, then in its base model's repo
 
 machine (default: this machine, as `dovata machine target` shows it):
   --target KIND        apple, cpu or cuda

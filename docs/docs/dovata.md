@@ -164,6 +164,8 @@ prompt ask = "What is 17 * 3? Answer with the number."
 
 ### The turn format
 
+The plan's tokenizer comes from the model's `tokenizer.json`: one beside the model file, or else, for a GGUF on disk, one dovata rebuilds from the tokenizer the GGUF carries and keeps in `~/.dovata/tokenizers`, or else one from the model's or its base model's Hugging Face repo. dovata rebuilds byte-level BPE with Qwen 2's, Llama 3's, GPT-2's or SmolLM's split, and gets the same ids as the Hugging Face file on llama.cpp's tokenizer tests; a GGUF with another tokenizer still needs its `tokenizer.json`, or `--tokenizer FILE`.
+
 When `dovata add` adds a model, dovata renders its chat template with marker messages and keeps a *turn format* in the plan's tokenizer section:
 
 - the text that starts every prompt, such as Llama 3's `<|begin_of_text|>`;
