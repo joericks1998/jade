@@ -204,3 +204,171 @@ fn qwen3_s_real_tokenizer_streams_whole_characters()
     assert_eq!(pieces.concat(), text);
     assert!(pieces.iter().all(|p| !p.contains('\u{fffd}')), "{pieces:?}");
 }
+
+
+/// The byte-level BPE fixture's vocabulary, in id order, with each token's type: 3 for
+/// control, 4 for user-defined, 1 for normal, and 5 for the converter's padding.
+const BPE_WORDS: &[(&str, i32)] = &[
+    ("<|endoftext|>", 3),
+    ("<think>", 4),
+    ("h", 1),
+    ("e", 1),
+    ("l", 1),
+    ("o", 1),
+    ("\u{120}", 1),
+    ("w", 1),
+    ("r", 1),
+    ("d", 1),
+    ("he", 1),
+    ("ll", 1),
+    ("hell", 1),
+    ("hello", 1),
+    ("\u{120}w", 1),
+    ("or", 1),
+    ("\u{120}wor", 1),
+    ("ld", 1),
+    ("\u{120}world", 1),
+    ("[PAD19]", 5),
+];
+/// The fixture's merges, in rank order, as llama.cpp's converter writes them.
+const BPE_MERGES: &[&str] = &["h e", "l l", "he ll", "hell o", "\u{120} w", "o r", "\u{120}w or", "l d", "\u{120}wor ld"];
+
+/// Purpose: This function builds a model whose GGUF carries a byte-level BPE tokenizer
+/// over [`BPE_WORDS`], and no `tokenizer.json` anywhere.
+///
+/// Inputs:
+/// - `kind`: `tokenizer.ggml.model`.
+/// - `pre`: `tokenizer.ggml.pre`.
+/// - `add_bos`: `tokenizer.ggml.add_bos_token`, or `None` to leave it out.
+///
+/// Outputs: the model, opened from the header bytes.
+fn bpe_model(
+    kind: &str,
+    pre: &str,
+    add_bos: Option<bool>,
+) -> Model
+{
+    let s = |v: &str| Kv::String(v.into());
+    let mut w = Writer::new();
+    w.kv("general.architecture", s("llama"))
+        .kv("llama.block_count", Kv::U32(1))
+        .kv("llama.context_length", Kv::U32(64))
+        .kv("llama.embedding_length", Kv::U32(8))
+        .kv("llama.feed_forward_length", Kv::U32(16))
+        .kv("llama.attention.head_count", Kv::U32(1))
+        .kv("llama.attention.head_count_kv", Kv::U32(1))
+        .kv("llama.attention.layer_norm_rms_epsilon", Kv::F32(1e-5))
+        .kv("tokenizer.ggml.model", s(kind))
+        .kv("tokenizer.ggml.pre", s(pre))
+        .kv("tokenizer.ggml.tokens", Kv::Array(BPE_WORDS.iter().map(|(t, _)| s(t)).collect()))
+        .kv("tokenizer.ggml.token_type", Kv::Array(BPE_WORDS.iter().map(|(_, k)| Kv::I32(*k)).collect()))
+        .kv("tokenizer.ggml.merges", Kv::Array(BPE_MERGES.iter().map(|m| s(m)).collect()))
+        .kv("tokenizer.ggml.bos_token_id", Kv::U32(0))
+        .kv("tokenizer.ggml.eos_token_id", Kv::U32(0));
+    if let Some(b) = add_bos {
+        w.kv("tokenizer.ggml.add_bos_token", Kv::Bool(b));
+    }
+    w.f32_tensor("token_embd.weight", &[8, BPE_WORDS.len() as u64], &vec![0.0; 8 * BPE_WORDS.len()]);
+    Model::from_headers(&[(PathBuf::from("bpe.gguf"), w.to_bytes().unwrap())]).unwrap()
+}
+
+#[test]
+fn a_gguf_s_own_tokenizer_is_rebuilt_and_runs()
+{
+    let m = bpe_model("gpt2", "qwen2", None);
+    let definition = from_gguf(m.meta()).unwrap();
+    assert_eq!(from_gguf(m.meta()).unwrap(), definition, "the same GGUF gives the same text, so the same hash");
+
+    let plan = describe(&m, definition).unwrap();
+    assert_eq!((plan.tokens, plan.embedding_rows), (19, 20), "the padding entry is left out");
+    let t = Tokenizer::from_plan(&plan).unwrap();
+    assert_eq!(t.encode("hello world", false).unwrap(), [13, 18]);
+    assert_eq!(t.encode("hello world", true).unwrap(), [13, 18], "qwen2 adds no BOS");
+    assert_eq!(t.encode("<|endoftext|>hello<think>", false).unwrap(), [0, 13, 1], "control and user-defined tokens are single ids");
+    assert_eq!(t.decode(&[0, 13, 18], true).unwrap(), "hello world", "the control token is special");
+    assert_eq!(t.decode(&[1, 13], true).unwrap(), "<think>hello", "the user-defined token is not");
+}
+
+#[test]
+fn a_rebuilt_tokenizer_adds_bos_as_the_gguf_says()
+{
+    let encode = |pre: &str, add_bos: Option<bool>| {
+        let m = bpe_model("gpt2", pre, add_bos);
+        let plan = describe(&m, from_gguf(m.meta()).unwrap()).unwrap();
+        Tokenizer::from_plan(&plan).unwrap().encode("hello", true).unwrap()
+    };
+    assert_eq!(encode("llama-bpe", None), [0, 13], "Llama 3 starts with BOS unless the GGUF says otherwise");
+    assert_eq!(encode("llama-bpe", Some(false)), [13]);
+    assert_eq!(encode("gpt-2", None), [13]);
+    assert_eq!(encode("gpt-2", Some(true)), [0, 13]);
+}
+
+#[test]
+fn a_tokenizer_dovata_cannot_rebuild_is_refused()
+{
+    let e = from_gguf(bpe_model("gpt2", "deepseek-llm", None).meta()).unwrap_err();
+    assert!(e.to_string().contains("pre-tokenizer \"deepseek-llm\""), "{e}");
+    let e = from_gguf(bpe_model("llama", "default", None).meta()).unwrap_err();
+    assert!(e.to_string().contains("\"llama\""), "{e}");
+    // The first fixture has no merges and no pre-tokenizer, so finding it on disk says
+    // why the GGUF's own tokenizer was not used.
+    let dir = std::env::temp_dir().join(format!("dovata-tok-none-{}", std::process::id()));
+    let e = find(&dir.join("m.gguf"), model(EOS).meta(), None, &FetchOptions::default()).unwrap_err();
+    assert!(e.to_string().contains("in the GGUF itself, but its pre-tokenizer \"none\""), "{e}");
+}
+
+#[test]
+fn a_rebuilt_tokenizer_is_saved_under_its_hash()
+{
+    let dir = std::env::temp_dir().join(format!("dovata-tok-save-{}", std::process::id()));
+    let definition = from_gguf(bpe_model("gpt2", "qwen2", None).meta()).unwrap();
+    let path = embedded::save(&definition, &dir).unwrap();
+    assert_eq!(path, dir.join(format!("{}.json", sha256_hex(&definition))));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), definition);
+    assert_eq!(embedded::save(&definition, &dir).unwrap(), path, "saving it again keeps the file");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no partial file is left behind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Purpose: This function checks that the tokenizer rebuilt from a cached GGUF encodes
+/// like the Hugging Face `tokenizer.json` of the model it was converted from.
+///
+/// Inputs:
+/// - `gguf`: the GGUF's cache folder and file name.
+/// - `json`: the base model's cache folder.
+fn rebuilt_matches_hugging_face(
+    gguf: (&str, &str),
+    json: &str,
+)
+{
+    let (Some(gguf), Some(json)) = (cached(gguf.0, gguf.1), cached(json, TOKENIZER_JSON)) else {
+        eprintln!("skipped: {} or {json}'s tokenizer.json is not in the Hugging Face cache", gguf.1);
+        return;
+    };
+    let model = Model::open(&gguf).unwrap();
+    let ours = Tokenizer::from_plan(&describe(&model, from_gguf(model.meta()).unwrap()).unwrap()).unwrap();
+    let theirs = Tokenizer::from_plan(&describe(&model, std::fs::read_to_string(json).unwrap()).unwrap()).unwrap();
+    let texts = [
+        "<|im_start|>user\nKV caches 缓存 🚀<|im_end|>",
+        "  leading spaces, then\ttabs\n\n\nand 12345678 digits",
+        "I'll say it's DON'T, they've, we'd",
+        "fn main() { println!(\"{}\", 3.14159); }",
+        "Ünïcödé café naïve — “quotes” 日本語のテキスト",
+    ];
+    for text in texts {
+        assert_eq!(ours.encode(text, false).unwrap(), theirs.encode(text, false).unwrap(), "{text:?}");
+        assert_eq!(ours.encode(text, true).unwrap(), theirs.encode(text, true).unwrap(), "{text:?}");
+    }
+}
+
+#[test]
+fn qwen3_s_rebuilt_tokenizer_matches_hugging_face_s()
+{
+    rebuilt_matches_hugging_face(("models--unsloth--Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q4_K_M.gguf"), "models--Qwen--Qwen3-0.6B");
+}
+
+#[test]
+fn smollm2_s_rebuilt_tokenizer_matches_hugging_face_s()
+{
+    rebuilt_matches_hugging_face(("models--HuggingFaceTB--SmolLM2-360M-Instruct-GGUF", "smollm2-360m-instruct-q8_0.gguf"), "models--HuggingFaceTB--SmolLM2-360M-Instruct");
+}
