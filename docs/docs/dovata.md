@@ -14,7 +14,7 @@ The dovata library is how a program that runs a model reaches the model's memory
 
 ## `dovata::kv`
 
-A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the model's trained context length or the `--ctx` it was added with, and as far as fits the machine; `dovata status` and `dovata plan` show its capacity.
+A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the model's trained context length or the `--ctx` it was added with, and as far as fits the machine; `dovata status` and `dovata plan` show its capacity; `dovata plan NAME`, with the name `dovata status` gives a model dovata holds, prints the plan dovata made for it, and `--json` every tensor's place.
 
 When a conversation needs more cells than the cache has, inference stops at once, wherever it is: before a prompt that does not fit runs, or in the middle of a reply. What happens next is the program's decision. `dovata::kv` works the way Unix signals do in C: the cache raises a signal, and a handler the program installed, as `signal(2)` installs one, says what happens next.
 
