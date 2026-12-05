@@ -112,7 +112,7 @@ jade/
 │   │   ├── typechecker/      the type checker
 │   │   ├── mir/              the typed middle layer between the checked program and LLVM
 │   │   ├── codegen/          MIR to LLVM IR to object files
-│   │   ├── link/             linking object files into a program, with LLD inside
+│   │   ├── link/             linking object files into a program with LLD
 │   │   ├── build/            the driver: one file's tree in, a binary out
 │   │   ├── infer/            compiling a prompt dereference into a program that runs a model
 │   │   ├── cache/            each file's checked tree, stored by content hash
@@ -130,7 +130,8 @@ jade/
 │   │   ├── future/           std::future
 │   │   ├── stdio/            stdout writes that survive a closed pipe
 │   │   └── scripts/          the gates CI runs over the built jade binary
-│   └── fuzz/                 the fuzz targets and their regressions
+│   ├── fuzz/                 the fuzz targets and their regressions
+│   └── ld/                   the linker a release ships beside jade
 ├── dovata/                   dovata, the process that holds a model's memory
 │   ├── src/
 │   │   ├── cli/              the dovata command-line program

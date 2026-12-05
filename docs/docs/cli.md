@@ -29,7 +29,7 @@ jade check program.jde
 
 ## `jade build`
 
-Compile a Jade file into a native binary. Every step runs inside the `jade` process: the frontend lexes and parses the file, imports are merged, types are checked, the program is lowered to MIR, LLVM compiles it into object files, and the LLD inside `jade` links them. Unix only.
+Compile a Jade file into a native binary. Every step runs inside the `jade` process: the frontend lexes and parses the file, imports are merged, types are checked, the program is lowered to MIR, LLVM compiles it into object files, and LLD, which `jade` runs as its own program, links them. Unix only.
 
 ```bash
 jade build program.jde

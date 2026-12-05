@@ -45,12 +45,12 @@ jobs:
       # `jade build` compiles in-process, so LLVM 18 is a hard build dependency
       # of the toolchain. libpolly-18-dev is not optional: llvm-config lists
       # Polly in --libnames, so without it llvm-sys fails with "could not find
-      # native static library `Polly`". liblld-18-dev carries LLD's static
-      # libraries, which the static backend links programs with in-process.
+      # native static library `Polly`". lld-18 carries `ld.lld`, which `jade
+      # build` runs to link every program; jade finds it in /usr/lib/llvm-18/bin.
       - name: Install LLVM 18
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev lld-18
 
       # The FFI gate's Rust package links the system zlib through libz-sys, which
       # finds it with pkg-config. See compiler/src/scripts/ffi-gate.sh.
@@ -185,7 +185,7 @@ jobs:
       - name: Install LLVM 18
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev lld-18
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
@@ -223,7 +223,7 @@ jobs:
       - name: Install LLVM 18 and its ASan runtime
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev libclang-rt-18-dev
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev lld-18 libclang-rt-18-dev
 
       # The examples under examples/ffi/rust_* build Rust packages, one of
       # which links the system zlib through libz-sys.
@@ -274,7 +274,9 @@ jobs:
         id: llvm
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev liblld-18-dev zlib1g-dev
+          # liblld-18-dev too: the base compiler built below may still link LLD
+          # in-process, as jade did before compiler/ld/.
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev lld-18 liblld-18-dev zlib1g-dev
           echo "version=$(/usr/lib/llvm-18/bin/llvm-config --version)" >> "$GITHUB_OUTPUT"
 
       # `jade` links LLVM statically, so the LLVM point release is part of the

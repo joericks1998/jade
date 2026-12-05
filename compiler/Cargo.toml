@@ -36,6 +36,3 @@ dovata = { path = "../dovata", default-features = false }
 # in a `jade_meta` section of one of them. Reading only; see src/rustpkg/meta.rs.
 object = { version = "0.41", default-features = false, features = ["read_core", "archive", "elf", "macho", "std"] }
 
-[build-dependencies]
-# Compiles src/link/lld.cpp, the bridge into LLD; see build.rs.
-cc = "1"

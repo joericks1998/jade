@@ -12,7 +12,7 @@ src is the source of the `jade` package: `lib.rs` is the `jade` library, which h
 - [`typechecker/`](typechecker/README.md): the per-file pass and the type checker over the merged program.
 - [`mir/`](mir/README.md): merges imports and lowers the checked program to MIR, the typed middle layer.
 - [`codegen/`](codegen/README.md): MIR to LLVM IR and object files.
-- [`link/`](link/README.md): joins the object files into a binary with the LLD built into `jade`.
+- [`link/`](link/README.md): joins the object files into a binary with LLD, run as its own program.
 - [`build/`](build/README.md): the driver that runs the stages in order for `jade build`, `run`, `test` and `check`.
 - [`infer/`](infer/README.md): compiles a prompt dereference against the plan of a model the dovata process holds.
 - [`cli/`](cli/README.md): one module per `jade` subcommand.

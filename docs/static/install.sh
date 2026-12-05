@@ -90,6 +90,15 @@ install_file() {
 
 install_file "$TMP_DIR/$BINARY" "$INSTALL_DIR/$BINARY"
 
+# The linker `jade build` runs goes in <prefix>/lib/jade/, beside <prefix>/bin/jade,
+# where jade looks for it first, so it is never on PATH.
+LIB_DIR="$(dirname "$INSTALL_DIR")/lib/jade"
+for linker in "$TMP_DIR"/lib/*; do
+  [ -f "$linker" ] || continue
+  chmod +x "$linker"
+  install_file "$linker" "$LIB_DIR/$(basename "$linker")"
+done
+
 echo ""
 echo "jade $TAG installed to $INSTALL_DIR/$BINARY"
 

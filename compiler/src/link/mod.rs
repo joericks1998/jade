@@ -1,11 +1,12 @@
-//! Linking object files into a program, with LLD inside the compiler.
+//! Linking object files into a program, with LLD run as its own process.
 //!
 //! Codegen writes the program's object file through LLVM, beside the cached
 //! objects of the library instances it uses (`codegen/libcache/`). The driver
-//! in `build/` hands the list here, and they are linked in-process through
-//! `lld.cpp`, the C entry point into LLVM's own linker. No `cc`, no Xcode and
-//! no development packages are needed: a program links the C library and
-//! nothing else, so all the linker needs is that library.
+//! in `build/` hands the list here, and LLD, LLVM's own linker, links them as
+//! a separate program: `ld.lld` or `ld64.lld`, which a release installs in
+//! `<prefix>/lib/jade/` (see `find_lld`). No `cc`, no Xcode and no development
+//! packages are needed: a program links the C library and nothing else, so all
+//! the linker needs is that library.
 //!
 //! *macOS.* The C library is `libSystem.B.dylib`, which lives in the dyld
 //! shared cache rather than on disk, so a linker normally reads a text stub of
@@ -32,20 +33,10 @@
 //! needs that SDK already: rustc links every build script and proc macro with
 //! the system's `cc`.
 
-use std::ffi::{CString, c_char, c_int};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::rustpkg::Link;
-
-unsafe extern "C" {
-    /// Runs LLD on a command line; see `lld.cpp`.
-    fn jade_lld_link(
-        argc: c_int,
-        argv: *const *const c_char,
-        msg: *mut c_char,
-        msg_len: usize,
-    ) -> c_int;
-}
 
 /// Purpose: This function links object files into a program.
 ///
@@ -556,30 +547,72 @@ fn c_library_in(root: &Path, arch: &str) -> Result<CLibrary, String> {
     ))
 }
 
-/// Purpose: This function runs LLD.
+/// Purpose: This function runs LLD as its own process.
 ///
 /// Inputs:
-/// - `args`: the command line, its first word naming the flavor.
+/// - `args`: the command line, its first word naming the flavor: `ld.lld` for
+///   ELF or `ld64.lld` for Mach-O.
 ///
 /// Outputs: `Ok(())`, or what the linker printed.
 fn run_lld(args: &[String]) -> Result<(), String> {
-    let owned: Vec<CString> = args
-        .iter()
-        .map(|a| CString::new(a.as_str()))
-        .collect::<Result<_, _>>()
-        .map_err(|_| "a path passed to the linker holds a NUL byte".to_string())?;
-    let argv: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
-    let mut msg = vec![0 as c_char; 16 * 1024];
-    // SAFETY: `argv` points at NUL-terminated strings `owned` keeps alive for
-    // the call, and `msg` is a writable buffer of the length passed, which the
-    // bridge writes at most that many bytes of, NUL included.
-    let code =
-        unsafe { jade_lld_link(argv.len() as c_int, argv.as_ptr(), msg.as_mut_ptr(), msg.len()) };
-    if code == 0 {
+    let Some((flavor, rest)) = args.split_first() else {
+        return Err("the linker was given no command line".to_string());
+    };
+    let linker = find_lld(flavor)?;
+    let out = match Command::new(&linker).args(rest).output() {
+        Ok(out) => out,
+        Err(e) => return Err(format!("could not run the linker {}: {e}", linker.display())),
+    };
+    if out.status.success() {
         return Ok(());
     }
-    let bytes: Vec<u8> = msg.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
-    Err(format!("linking failed\n{}", String::from_utf8_lossy(&bytes).trim()))
+    let printed = if out.stderr.is_empty() { &out.stdout } else { &out.stderr };
+    Err(format!("linking failed\n{}", String::from_utf8_lossy(printed).trim()))
+}
+
+/// Purpose: This function finds the LLD program for a flavor.
+///
+/// A release installs it in `<prefix>/lib/jade/`, beside `<prefix>/bin/jade`,
+/// so it is never on `PATH`. A build from source uses the one in the LLVM
+/// install it was built against, which `build.rs` records as `JADE_LLVM_BIN`.
+/// Last, it is looked up on `PATH`.
+///
+/// Inputs:
+/// - `flavor`: `ld.lld` or `ld64.lld`.
+///
+/// Outputs: the program's path, or an error naming where it was looked for.
+fn find_lld(flavor: &str) -> Result<PathBuf, String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(lib) = installed_lib_dir() {
+        dirs.push(lib);
+    }
+    if let Some(bin) = option_env!("JADE_LLVM_BIN") {
+        dirs.push(PathBuf::from(bin));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    for dir in &dirs {
+        let candidate = dir.join(flavor);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "linking needs LLD's `{flavor}`, which is not in jade's lib/jade directory, in the \
+         LLVM install jade was built with, or on PATH; reinstall jade, or install LLVM 18's lld"
+    ))
+}
+
+/// Purpose: This function gives `<prefix>/lib/jade/` for the running `jade`,
+/// resolved through any symlink to the real binary.
+///
+/// Outputs: the directory, or `None` when the binary's path is unknown.
+fn installed_lib_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let prefix = exe.parent()?.parent()?;
+    Some(prefix.join("lib").join("jade"))
 }
 
 #[cfg(test)]
