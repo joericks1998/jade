@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "dovata"
-version = "3.5.1"
+version = "3.6.0"
 dependencies = [
  "hf-hub",
  "libc",
