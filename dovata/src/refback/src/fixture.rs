@@ -114,30 +114,47 @@ pub fn write_llama(
     let head = N_EMBD / N_HEAD;
     let kv = head * N_HEAD_KV;
     let mut n = 0usize;
-    let mut big = |w: &mut Writer, name: &str, dims: &[u64]| {
-        let ty = ROTATION[n % ROTATION.len()];
-        w.tensor(name, dims, ty, data(ty, dims, n as u64));
-        n += 1;
-    };
     let norm = |w: &mut Writer, name: &str, salt: u64| {
         w.tensor(name, &[N_EMBD], F32, data(F32, &[N_EMBD], 1000 + salt));
     };
 
-    big(&mut w, "token_embd.weight", &[N_EMBD, N_VOCAB]);
+    add_big_tensor(&mut w, &mut n, "token_embd.weight", &[N_EMBD, N_VOCAB]);
     norm(&mut w, "output_norm.weight", 0);
-    big(&mut w, "output.weight", &[N_EMBD, N_VOCAB]);
+    add_big_tensor(&mut w, &mut n, "output.weight", &[N_EMBD, N_VOCAB]);
     for l in 0..u64::from(N_LAYER) {
         norm(&mut w, &format!("blk.{l}.attn_norm.weight"), 1 + 2 * l);
-        big(&mut w, &format!("blk.{l}.attn_q.weight"), &[N_EMBD, head * N_HEAD]);
-        big(&mut w, &format!("blk.{l}.attn_k.weight"), &[N_EMBD, kv]);
-        big(&mut w, &format!("blk.{l}.attn_v.weight"), &[N_EMBD, kv]);
-        big(&mut w, &format!("blk.{l}.attn_output.weight"), &[head * N_HEAD, N_EMBD]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.attn_q.weight"), &[N_EMBD, head * N_HEAD]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.attn_k.weight"), &[N_EMBD, kv]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.attn_v.weight"), &[N_EMBD, kv]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.attn_output.weight"), &[head * N_HEAD, N_EMBD]);
         norm(&mut w, &format!("blk.{l}.ffn_norm.weight"), 2 + 2 * l);
-        big(&mut w, &format!("blk.{l}.ffn_gate.weight"), &[N_EMBD, N_FF]);
-        big(&mut w, &format!("blk.{l}.ffn_down.weight"), &[N_FF, N_EMBD]);
-        big(&mut w, &format!("blk.{l}.ffn_up.weight"), &[N_EMBD, N_FF]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.ffn_gate.weight"), &[N_EMBD, N_FF]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.ffn_down.weight"), &[N_FF, N_EMBD]);
+        add_big_tensor(&mut w, &mut n, &format!("blk.{l}.ffn_up.weight"), &[N_EMBD, N_FF]);
     }
     w.write(path).map_err(|e| e.to_string())
+}
+
+/// Purpose: This function adds one weight tensor, taking its type in turn from the
+/// rotation.
+///
+/// Inputs:
+/// - `w`: the GGUF writer.
+/// - `n`: how many weight tensors are added so far; counted up by one.
+/// - `name`: the tensor's name.
+/// - `dims`: the tensor's shape.
+///
+/// Outputs: none.
+fn add_big_tensor(
+    w: &mut Writer,
+    n: &mut usize,
+    name: &str,
+    dims: &[u64],
+)
+{
+    let ty = ROTATION[*n % ROTATION.len()];
+    w.tensor(name, dims, ty, data(ty, dims, *n as u64));
+    *n += 1;
 }
 
 /// Purpose: This function returns the next value of a deterministic pseudo-random stream.

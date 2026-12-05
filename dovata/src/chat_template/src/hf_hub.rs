@@ -75,7 +75,7 @@ pub(crate) fn from_hub(
         .with_token(token.clone())
         .with_user_agent("dovata-chat-template", env!("CARGO_PKG_VERSION"))
         .build()
-        .map_err(hub_error(repo))?;
+        .map_err(|e| hub_error(repo, e))?;
 
     let at = Repo::with_revision(repo.to_owned(), RepoType::Model, revision.to_owned());
     let remote = api.repo(at.clone());
@@ -100,7 +100,7 @@ pub(crate) fn from_hub(
     };
 
     let tokenizer_path = if files.contains(&TOKENIZER_JSON) {
-        remote.get(TOKENIZER_JSON).map_err(hub_error(repo))?
+        remote.get(TOKENIZER_JSON).map_err(|e| hub_error(repo, e))?
     } else {
         let base = base_repo(&header).or_else(|| info.card_base_model()).ok_or_else(|| {
             ChatError::Hub(format!(
@@ -109,7 +109,7 @@ pub(crate) fn from_hub(
                  model's tokenizer.json and use Chat::from_files"
             ))
         })?;
-        api.model(base.clone()).get(TOKENIZER_JSON).map_err(hub_error(&base))?
+        api.model(base.clone()).get(TOKENIZER_JSON).map_err(|e| hub_error(&base, e))?
     };
     let tokenizer = Tokenizer::from_file(&tokenizer_path)
         .map_err(|e| ChatError::Tokenizer(format!("{}: {e}", tokenizer_path.display())))?;
@@ -164,14 +164,26 @@ fn is_later_split_part(
     stem: &str,
 ) -> bool
 {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let Some((head, total)) = stem.rsplit_once("-of-") else {
         return false;
     };
     let Some((_, part)) = head.rsplit_once('-') else {
         return false;
     };
-    digits(total) && digits(part) && part.trim_start_matches('0') != "1"
+    is_all_digits(total) && is_all_digits(part) && part.trim_start_matches('0') != "1"
+}
+
+/// Purpose: This function tells whether a string is a non-empty run of ASCII digits.
+///
+/// Inputs:
+/// - `s`: the string.
+///
+/// Outputs: `true` if every byte is a digit and there is at least one.
+fn is_all_digits(
+    s: &str,
+) -> bool
+{
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Purpose: This function reads the base model's repo id from a GGUF header.
@@ -215,51 +227,71 @@ fn range_fetch(
         .try_proxy_from_env(true)
         .user_agent(concat!("dovata-chat-template/", env!("CARGO_PKG_VERSION")))
         .build();
-    let io = |e: std::io::Error| ChatError::Hub(format!("{url}: {e}"));
 
-    header::grow(|buf, want| {
-        let start = buf.len() as u64;
-        let mut req = agent.get(url).set("Range", &format!("bytes={start}-{}", want - 1));
-        if let Some(t) = token {
-            req = req.set("Authorization", &format!("Bearer {t}"));
-        }
-        let resp = match req.call() {
-            Ok(r) => r,
-            // The previous read ended exactly at the end of the file.
-            Err(ureq::Error::Status(416, _)) => return Ok(true),
-            Err(e) => return Err(ChatError::Hub(format!("{url}: {e}"))),
-        };
-        if resp.status() == 200 {
-            // The server ignored the range and is sending the file from byte 0. Read
-            // the prefix wanted and drop the connection, rather than the whole file.
-            buf.clear();
-            resp.into_reader().take(want).read_to_end(buf).map_err(io)?;
-            return Ok((buf.len() as u64) < want);
-        }
-        let need = want - start;
-        let before = buf.len();
-        resp.into_reader().take(need).read_to_end(buf).map_err(io)?;
-        Ok(((buf.len() - before) as u64) < need)
-    })
+    header::grow(|buf, want| fetch_more(&agent, url, token, buf, want))
 }
 
-/// Purpose: This function makes a converter from hf-hub errors to `ChatError::Hub`.
+/// Purpose: This function fetches more of a GGUF file on the Hub with a range request,
+/// up to `want` bytes in all.
+///
+/// Inputs:
+/// - `agent`: the HTTP agent.
+/// - `url`: the file's download URL.
+/// - `token`: the Hugging Face access token, if any.
+/// - `buf`: the bytes fetched so far; the new bytes are appended.
+/// - `want`: how many bytes `buf` should hold.
+///
+/// Outputs: `true` if the file ended first, or an error if the request fails.
+fn fetch_more(
+    agent: &ureq::Agent,
+    url: &str,
+    token: Option<&str>,
+    buf: &mut Vec<u8>,
+    want: u64,
+) -> Result<bool>
+{
+    let io = |e: std::io::Error| ChatError::Hub(format!("{url}: {e}"));
+    let start = buf.len() as u64;
+    let mut req = agent.get(url).set("Range", &format!("bytes={start}-{}", want - 1));
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    let resp = match req.call() {
+        Ok(r) => r,
+        // The previous read ended exactly at the end of the file.
+        Err(ureq::Error::Status(416, _)) => return Ok(true),
+        Err(e) => return Err(ChatError::Hub(format!("{url}: {e}"))),
+    };
+    if resp.status() == 200 {
+        // The server ignored the range and is sending the file from byte 0. Read
+        // the prefix wanted and drop the connection, rather than the whole file.
+        buf.clear();
+        resp.into_reader().take(want).read_to_end(buf).map_err(io)?;
+        return Ok((buf.len() as u64) < want);
+    }
+    let need = want - start;
+    let before = buf.len();
+    resp.into_reader().take(need).read_to_end(buf).map_err(io)?;
+    Ok(((buf.len() - before) as u64) < need)
+}
+
+/// Purpose: This function converts an hf-hub error to a `ChatError::Hub`.
 ///
 /// Inputs:
 /// - `repo`: the repo id to name in the message.
+/// - `e`: the hf-hub error.
 ///
-/// Outputs: the converter.
+/// Outputs: the `ChatError::Hub`.
 fn hub_error(
     repo: &str,
-) -> impl Fn(ApiError) -> ChatError + '_
+    e: ApiError,
+) -> ChatError
 {
-    move |e| {
-        let hint = match &e {
-            ApiError::RequestError(inner) => status_hint(inner),
-            _ => "",
-        };
-        ChatError::Hub(format!("{repo}: {e}{hint}"))
-    }
+    let hint = match &e {
+        ApiError::RequestError(inner) => status_hint(inner),
+        _ => "",
+    };
+    ChatError::Hub(format!("{repo}: {e}{hint}"))
 }
 
 /// Purpose: This function converts an HTTP request error into a `ChatError::Hub`.

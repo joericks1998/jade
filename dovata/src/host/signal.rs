@@ -105,7 +105,13 @@ fn install() -> io::Result<()>
 {
     static ONCE: Once = Once::new();
     static FAILED: AtomicI32 = AtomicI32::new(0);
-    ONCE.call_once(|| {
+    /// Purpose: This function installs the handler for each signal dovata handles.
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs: none; a failure is kept in `FAILED`.
+    fn install_each()
+    {
         for sig in [libc::SIGUSR1, libc::SIGTERM, libc::SIGINT] {
             // SAFETY: a zeroed sigaction is a valid empty one, and the handler is an
             // `extern "C" fn(c_int)`, the form sa_sigaction takes without SA_SIGINFO.
@@ -120,7 +126,8 @@ fn install() -> io::Result<()>
                 }
             }
         }
-    });
+    }
+    ONCE.call_once(install_each);
     match FAILED.load(Ordering::Relaxed) {
         0 => Ok(()),
         e => Err(io::Error::from_raw_os_error(e)),

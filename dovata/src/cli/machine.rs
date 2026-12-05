@@ -82,17 +82,16 @@ fn parse(
     let (mut json, mut cpu, mut process, mut every, mut lines) = (false, false, None, Duration::from_secs(1), false);
     let mut i = 0;
     while i < rest.len() {
-        let value = |i: usize| rest.get(i + 1).copied().ok_or_else(|| format!("{} needs a value", rest[i]));
         match rest[i] {
             "--json" => json = true,
             "--cpu" => cpu = true,
             "--lines" => lines = true,
             "--process" => {
-                process = Some(value(i)?.to_owned());
+                process = Some(flag_value(rest, i)?.to_owned());
                 i += 1;
             }
             "--every" => {
-                let v = value(i)?;
+                let v = flag_value(rest, i)?;
                 let secs: f64 = v.parse().map_err(|_| format!("--every takes a number of seconds, not {v:?}"))?;
                 if !(0.1..=3600.0).contains(&secs) {
                     return Err(format!("--every must be between 0.1 and 3600 seconds, not {v}"));
@@ -121,6 +120,21 @@ fn parse(
         "watch" => Cmd::Watch { every, process, lines },
         _ => Cmd::Target { json, cpu },
     })
+}
+
+/// Purpose: This function reads the value that follows an option.
+///
+/// Inputs:
+/// - `rest`: the arguments.
+/// - `i`: the option's index in `rest`.
+///
+/// Outputs: the value, or a message if the option is last.
+fn flag_value<'a>(
+    rest: &[&'a str],
+    i: usize,
+) -> Result<&'a str, String>
+{
+    rest.get(i + 1).copied().ok_or_else(|| format!("{} needs a value", rest[i]))
 }
 
 /// Purpose: This function carries out one command and prints its result.
@@ -312,16 +326,27 @@ fn stty(
 fn read_keys() -> mpsc::Receiver<u8>
 {
     let (send, keys) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        // The thread ends when stdin closes, or with the program.
-        while let Ok(1) = std::io::stdin().read(&mut byte) {
-            if send.send(byte[0]).is_err() {
-                break;
-            }
-        }
-    });
+    std::thread::spawn(move || forward_keys(send));
     keys
+}
+
+/// Purpose: This function sends each key read from stdin to a channel.
+///
+/// Inputs:
+/// - `send`: the sending end, which gets one byte for each key.
+///
+/// Outputs: none.
+fn forward_keys(
+    send: mpsc::Sender<u8>,
+)
+{
+    let mut byte = [0u8; 1];
+    // The thread ends when stdin closes, or with the program.
+    while let Ok(1) = std::io::stdin().read(&mut byte) {
+        if send.send(byte[0]).is_err() {
+            break;
+        }
+    }
 }
 
 /// Purpose: This function tells whether a key asks `watch` to quit.

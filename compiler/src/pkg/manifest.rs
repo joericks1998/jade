@@ -94,9 +94,13 @@ pub fn add_entry(
     name: &str,
     entry: &crate::project::DependencyEntry,
 ) -> Result<(), String> {
-    let git_ref = [("rev", &entry.rev), ("tag", &entry.tag), ("branch", &entry.branch)]
-        .into_iter()
-        .find_map(|(k, v)| v.as_deref().map(|v| (k, v)));
+    let mut git_ref = None;
+    for (k, v) in [("rev", &entry.rev), ("tag", &entry.tag), ("branch", &entry.branch)] {
+        if let Some(v) = v.as_deref() {
+            git_ref = Some((k, v));
+            break;
+        }
+    }
     let source = match (&entry.path, &entry.url, &entry.git) {
         (Some(p), _, _) => Source::Path(p),
         (_, Some(u), _) => Source::Url(u),

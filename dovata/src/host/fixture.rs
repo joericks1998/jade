@@ -57,6 +57,29 @@ impl Drop for TempDir {
     }
 }
 
+/// Purpose: This function writes one f32 weight whose values differ from every other
+/// weight's.
+///
+/// Inputs:
+/// - `w`: the GGUF writer.
+/// - `salt`: the count of weights written so far, which this one adds to.
+/// - `name`: the weight's name.
+/// - `dims`: its dims.
+///
+/// Outputs: none.
+fn write_salted_tensor(
+    w: &mut Writer,
+    salt: &mut u64,
+    name: &str,
+    dims: &[u64],
+)
+{
+    *salt += 1;
+    let n: u64 = dims.iter().product();
+    let values: Vec<f32> = (0..n).map(|i| ((i * 7 + *salt * 13) % 251) as f32 / 251.0 - 0.5).collect();
+    w.f32_tensor(name, dims, &values);
+}
+
 /// Purpose: This function writes the fixture model: two llama layers, 64 wide, every
 /// weight f32 with values that differ from tensor to tensor, and a word-level
 /// `tokenizer.json` over the same 32 tokens beside it, where dovata looks first.
@@ -85,12 +108,7 @@ pub fn write_llama(
         .kv("tokenizer.ggml.tokens", Value::Array((0..N_VOCAB).map(|i| s(&format!("t{i}"))).collect()));
     let head = N_EMBD / 2;
     let mut salt = 0u64;
-    let mut t = |w: &mut Writer, name: &str, dims: &[u64]| {
-        salt += 1;
-        let n: u64 = dims.iter().product();
-        let values: Vec<f32> = (0..n).map(|i| ((i * 7 + salt * 13) % 251) as f32 / 251.0 - 0.5).collect();
-        w.f32_tensor(name, dims, &values);
-    };
+    let mut t = |w: &mut Writer, name: &str, dims: &[u64]| write_salted_tensor(w, &mut salt, name, dims);
     t(&mut w, "token_embd.weight", &[N_EMBD, N_VOCAB]);
     t(&mut w, "output_norm.weight", &[N_EMBD]);
     t(&mut w, "output.weight", &[N_EMBD, N_VOCAB]);

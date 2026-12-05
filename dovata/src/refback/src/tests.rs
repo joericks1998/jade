@@ -84,6 +84,21 @@ fn failures(
     r.failures().iter().map(|o| o.to_string()).collect::<Vec<_>>().join("\n")
 }
 
+/// Purpose: This function counts a report's outcomes of one check.
+///
+/// Inputs:
+/// - `r`: the report.
+/// - `c`: the check.
+///
+/// Outputs: how many outcomes are of that check.
+fn count_outcomes(
+    r: &Report,
+    c: Check,
+) -> usize
+{
+    r.outcomes.iter().filter(|o| o.check == c).count()
+}
+
 #[test]
 fn a_true_plan_passes_every_check()
 {
@@ -91,15 +106,14 @@ fn a_true_plan_passes_every_check()
         let (_f, parts, plan) = planned(target);
         let r = run(&parts, &plan).unwrap();
         assert!(r.passed(), "{target:?}:\n{}", failures(&r));
-        let count = |c: Check| r.outcomes.iter().filter(|o| o.check == c).count();
         let weights = plan.entries.iter().filter(|e| e.role == Role::Weight).count();
-        assert_eq!(count(Check::Identity), 1);
-        assert_eq!(count(Check::Region), plan.regions.len());
-        assert_eq!(count(Check::Bytes), weights);
-        assert_eq!(count(Check::Sharing), 1);
+        assert_eq!(count_outcomes(&r, Check::Identity), 1);
+        assert_eq!(count_outcomes(&r, Check::Region), plan.regions.len());
+        assert_eq!(count_outcomes(&r, Check::Bytes), weights);
+        assert_eq!(count_outcomes(&r, Check::Sharing), 1);
         // Every 2-D weight is a covered type, and each type appears.
         let two_d: Vec<_> = plan.entries.iter().filter(|e| e.role == Role::Weight && e.dims.len() == 2).collect();
-        assert_eq!(count(Check::Matvec), two_d.len());
+        assert_eq!(count_outcomes(&r, Check::Matvec), two_d.len());
         for ty in [quant::F32, quant::F16, quant::Q8_0, quant::Q4_0] {
             assert!(two_d.iter().any(|e| e.ggml_type == ty), "no 2-D weight of type {ty}");
         }
@@ -172,7 +186,7 @@ fn two_scratch_tensors_alive_together_at_one_offset_fail_sharing()
         // attn_norm-0 is read by the Q, K and V matmuls; the Q matmul writes Qcur-0
         // while attn_norm-0 is still needed by K and V.
         let step = plan.step.clone().unwrap();
-        let q = step.ops.iter().find(|o| o.op == "mul_mat" && o.inputs.iter().any(|n| n == "attn_norm-0")).unwrap();
+        let q = step.ops.iter().find(|o| o.op == "mul_mat" && o.inputs.contains(&"attn_norm-0".to_owned())).unwrap();
         let (x, y) = (at(&plan, "attn_norm-0"), at(&plan, &q.outputs[0]));
         let (lx, ly) = (plan.entries[x].live.unwrap(), plan.entries[y].live.unwrap());
         assert!(lx.0 <= ly.1 && ly.0 <= lx.1, "{lx:?} and {ly:?} should overlap");

@@ -129,16 +129,13 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// Only top-level statements are inspected: an import is a top-level form, so a
 /// nested one cannot exist to be missed.
 pub fn program_import_paths(program: &Program) -> Vec<(String, Span)> {
-    program
-        .stmts
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } => {
-                Some((path.clone(), *span))
-            }
-            _ => None,
-        })
-        .collect()
+    let mut paths = Vec::new();
+    for s in &program.stmts {
+        if let Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } = s {
+            paths.push((path.clone(), *span));
+        }
+    }
+    paths
 }
 
 /// Check that every import reachable from these paths resolves to something

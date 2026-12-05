@@ -14,7 +14,7 @@ The dovata library is how a program that runs a model reaches the model's memory
 
 ## `dovata::kv`
 
-A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the model's trained context length or the `--ctx` it was added with, and as far as fits the machine; `dovata status` and `dovata plan` show its capacity.
+A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the model's trained context length or the `--ctx` it was added with, and as far as fits the machine; `dovata status` and `dovata plan` show its capacity; `dovata plan NAME`, with the name `dovata status` gives a model dovata holds, prints the plan dovata made for it, and `--json` every tensor's place.
 
 When a conversation needs more cells than the cache has, inference stops at once, wherever it is: before a prompt that does not fit runs, or in the middle of a reply. What happens next is the program's decision. `dovata::kv` works the way Unix signals do in C: the cache raises a signal, and a handler the program installed, as `signal(2)` installs one, says what happens next.
 
@@ -163,6 +163,8 @@ prompt ask = "What is 17 * 3? Answer with the number."
 ```
 
 ### The turn format
+
+The plan's tokenizer comes from the model's `tokenizer.json`: one beside the model file, or else, for a GGUF on disk, one dovata rebuilds from the tokenizer the GGUF carries and keeps in `~/.dovata/tokenizers`, or else one from the model's or its base model's Hugging Face repo. dovata rebuilds byte-level BPE with Qwen 2's, Llama 3's, GPT-2's or SmolLM's split, and gets the same ids as the Hugging Face file on llama.cpp's tokenizer tests; a GGUF with another tokenizer still needs its `tokenizer.json`, or `--tokenizer FILE`.
 
 When `dovata add` adds a model, dovata renders its chat template with marker messages and keeps a *turn format* in the plan's tokenizer section:
 

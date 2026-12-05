@@ -192,8 +192,20 @@ fn is_repo_id(
     s: &str,
 ) -> bool
 {
-    let ok = |n: &str| !n.is_empty() && n != "." && !n.contains("..") && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-    matches!(s.split_once('/'), Some((org, name)) if ok(org) && ok(name))
+    matches!(s.split_once('/'), Some((org, name)) if is_repo_id_part(org) && is_repo_id_part(name))
+}
+
+/// Purpose: This function tells whether text is one half of a Hub repo id.
+///
+/// Inputs:
+/// - `n`: the org or the repo name.
+///
+/// Outputs: `true` when it is.
+fn is_repo_id_part(
+    n: &str,
+) -> bool
+{
+    !n.is_empty() && n != "." && !n.contains("..") && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 /// Purpose: This function decodes the `%XX` escapes in one part of a link.
@@ -332,20 +344,40 @@ pub fn levels(
         };
         groups.entry(key).or_default().push((part, path.clone()));
     }
-    let mut out: Vec<Level> = groups
-        .into_values()
-        .map(|mut parts| {
-            parts.sort();
-            let files: Vec<String> = parts.into_iter().map(|(_, p)| p).collect();
-            let (label, ftype) = classify(&files[0]);
-            Level { label, ftype, files }
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        let rank = |l: &Level| l.ftype.map(Ftype::rank);
-        rank(b).cmp(&rank(a)).then_with(|| a.label.cmp(&b.label)).then_with(|| a.files.cmp(&b.files))
-    });
+    let mut out: Vec<Level> = groups.into_values().map(level_from_parts).collect();
+    out.sort_by(compare_levels);
     out
+}
+
+/// Purpose: This function makes one model from the files of its group.
+///
+/// Inputs:
+/// - `parts`: each file with its part number.
+///
+/// Outputs: the model, its files in part order.
+fn level_from_parts(
+    mut parts: Vec<(u16, String)>,
+) -> Level
+{
+    parts.sort();
+    let files: Vec<String> = parts.into_iter().map(|(_, p)| p).collect();
+    let (label, ftype) = classify(&files[0]);
+    Level { label, ftype, files }
+}
+
+/// Purpose: This function orders models most precise first, then by label and files.
+///
+/// Inputs:
+/// - `a`, `b`: the models to compare.
+///
+/// Outputs: the order of `a` before `b`.
+fn compare_levels(
+    a: &Level,
+    b: &Level,
+) -> std::cmp::Ordering
+{
+    let rank = |l: &Level| l.ftype.map(Ftype::rank);
+    rank(b).cmp(&rank(a)).then_with(|| a.label.cmp(&b.label)).then_with(|| a.files.cmp(&b.files))
 }
 
 /// Purpose: This function tells whether a file is a GGUF that holds a model.
@@ -451,7 +483,7 @@ pub fn select(
     if all.is_empty() {
         return Err(SelectError::NoGguf);
     }
-    let of = |t: Ftype| all.iter().filter(|l| l.ftype == Some(t)).cloned().collect::<Vec<_>>();
+    let of = |t: Ftype| levels_of(&all, t);
     match want {
         Want::Ftype(t) => match of(t) {
             found if found.is_empty() => Err(SelectError::NotOffered { want: t, offered: all }),
@@ -471,6 +503,21 @@ pub fn select(
             }
         }
     }
+}
+
+/// Purpose: This function lists the models of one file type.
+///
+/// Inputs:
+/// - `all`: the models.
+/// - `t`: the file type.
+///
+/// Outputs: the models of that type.
+fn levels_of(
+    all: &[Level],
+    t: Ftype,
+) -> Vec<Level>
+{
+    all.iter().filter(|l| l.ftype == Some(t)).cloned().collect()
 }
 
 /// Purpose: This function returns the only model in a list.
@@ -505,14 +552,21 @@ pub fn select_file(
 {
     let name = name.trim_matches('/');
     let all = levels(files);
-    if let Some(level) = all.iter().find(|l| l.files.iter().any(|f| f == name)) {
-        return Ok(level.clone());
+    for level in &all {
+        if level.files.iter().any(|f| f == name) {
+            return Ok(level.clone());
+        }
     }
     if files.iter().any(|f| f == name) {
         return Err(SelectError::NotAModel(name.to_owned()));
     }
     let prefix = format!("{name}/");
-    let mut inside: Vec<Level> = all.iter().filter(|l| l.files.iter().all(|f| f.starts_with(&prefix))).cloned().collect();
+    let mut inside: Vec<Level> = Vec::new();
+    for l in &all {
+        if l.files.iter().all(|f| f.starts_with(&prefix)) {
+            inside.push(l.clone());
+        }
+    }
     match inside.len() {
         0 => Err(SelectError::NoSuchFile { file: name.to_owned(), offered: all }),
         1 => Ok(inside.remove(0)),
@@ -1031,46 +1085,101 @@ mod tests {
         }
     }
 
+    /// Purpose: This function parses a model source that the test expects to parse.
+    ///
+    /// Inputs:
+    /// - `s`: the text.
+    ///
+    /// Outputs: the source; panics with the error if it does not parse.
+    fn parse_ok(
+        s: &str,
+    ) -> ModelSource
+    {
+        ModelSource::parse(s).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Purpose: This function selects one file type from a saved Hub file list.
+    ///
+    /// Inputs:
+    /// - `list`: the list's short name.
+    /// - `t`: the file type.
+    ///
+    /// Outputs: the chosen model's files; panics with the error if none is chosen.
+    fn pick_ftype(
+        list: &str,
+        t: Ftype,
+    ) -> Vec<String>
+    {
+        select(&repo(list), Want::Ftype(t)).unwrap_or_else(|e| panic!("{e}")).files
+    }
+
+    /// Purpose: This function selects the unquantized model from a file list.
+    ///
+    /// Inputs:
+    /// - `files`: the file paths.
+    ///
+    /// Outputs: the chosen model; panics with the error if none is chosen.
+    fn select_unquantized(
+        files: &[String],
+    ) -> Level
+    {
+        select(files, Want::Unquantized).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Purpose: This function finds a model by its label.
+    ///
+    /// Inputs:
+    /// - `all`: the models.
+    /// - `label`: the label.
+    ///
+    /// Outputs: the model; panics if no model has the label.
+    fn level_named<'a>(
+        all: &'a [Level],
+        label: &str,
+    ) -> &'a Level
+    {
+        all.iter().find(|l| l.label == label).unwrap_or_else(|| panic!("{label} in {all:#?}"))
+    }
+
     const CODER: &str = "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF";
 
     #[test]
     fn parses_urls_blob_and_resolve_links()
     {
-        let p = |s: &str| ModelSource::parse(s).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(p(&format!("https://huggingface.co/{CODER}")), hub(CODER, None, None));
-        assert_eq!(p(&format!("https://huggingface.co/{CODER}/")), hub(CODER, None, None));
-        assert_eq!(p(&format!("https://hf.co/{CODER}")), hub(CODER, None, None), "an alias, at the host it redirects to");
-        assert_eq!(p(&format!("http://huggingface.co/{CODER}")), hub(CODER, None, None), "always https");
+        assert_eq!(parse_ok(&format!("https://huggingface.co/{CODER}")), hub(CODER, None, None));
+        assert_eq!(parse_ok(&format!("https://huggingface.co/{CODER}/")), hub(CODER, None, None));
+        assert_eq!(parse_ok(&format!("https://hf.co/{CODER}")), hub(CODER, None, None), "an alias, at the host it redirects to");
+        assert_eq!(parse_ok(&format!("http://huggingface.co/{CODER}")), hub(CODER, None, None), "always https");
         assert_eq!(
-            p(&format!("https://huggingface.co/{CODER}/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf")),
+            parse_ok(&format!("https://huggingface.co/{CODER}/blob/main/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf")),
             hub(CODER, Some("main"), Some("Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"))
         );
         assert_eq!(
-            p(&format!("https://huggingface.co/{CODER}/resolve/main/BF16/Qwen3-Coder-30B-A3B-Instruct-BF16-00001-of-00002.gguf?download=true")),
+            parse_ok(&format!("https://huggingface.co/{CODER}/resolve/main/BF16/Qwen3-Coder-30B-A3B-Instruct-BF16-00001-of-00002.gguf?download=true")),
             hub(CODER, Some("main"), Some("BF16/Qwen3-Coder-30B-A3B-Instruct-BF16-00001-of-00002.gguf")),
             "a subdirectory path, and the download query dropped"
         );
         assert_eq!(
-            p(&format!("https://huggingface.co/{CODER}/tree/b17cb02dd882d5b6ab62fc777ad2995f19668350")),
+            parse_ok(&format!("https://huggingface.co/{CODER}/tree/b17cb02dd882d5b6ab62fc777ad2995f19668350")),
             hub(CODER, Some("b17cb02dd882d5b6ab62fc777ad2995f19668350"), None)
         );
-        assert_eq!(p(&format!("https://huggingface.co/{CODER}/tree/main/BF16")), hub(CODER, Some("main"), Some("BF16")));
+        assert_eq!(parse_ok(&format!("https://huggingface.co/{CODER}/tree/main/BF16")), hub(CODER, Some("main"), Some("BF16")));
         assert_eq!(
-            p("https://huggingface.co/org/repo/blob/refs%2Fpr%2F1/m.gguf"),
+            parse_ok("https://huggingface.co/org/repo/blob/refs%2Fpr%2F1/m.gguf"),
             hub("org/repo", Some("refs/pr/1"), Some("m.gguf")),
             "an escaped revision"
         );
 
-        assert_eq!(p("/models/x.gguf"), ModelSource::Path("/models/x.gguf".into()));
-        assert_eq!(p("./x.gguf"), ModelSource::Path("./x.gguf".into()));
-        assert_eq!(p("../models/x"), ModelSource::Path("../models/x".into()), "a leading dot is always a path");
-        assert_eq!(p("x.gguf"), ModelSource::Path("x.gguf".into()));
-        assert_eq!(p("org/model.gguf"), ModelSource::Path("org/model.gguf".into()), "a .gguf name is not a repo");
+        assert_eq!(parse_ok("/models/x.gguf"), ModelSource::Path("/models/x.gguf".into()));
+        assert_eq!(parse_ok("./x.gguf"), ModelSource::Path("./x.gguf".into()));
+        assert_eq!(parse_ok("../models/x"), ModelSource::Path("../models/x".into()), "a leading dot is always a path");
+        assert_eq!(parse_ok("x.gguf"), ModelSource::Path("x.gguf".into()));
+        assert_eq!(parse_ok("org/model.gguf"), ModelSource::Path("org/model.gguf".into()), "a .gguf name is not a repo");
         if let Some(home) = std::env::var_os("HOME") {
-            assert_eq!(p("~/m.gguf"), ModelSource::Path(PathBuf::from(home).join("m.gguf")));
+            assert_eq!(parse_ok("~/m.gguf"), ModelSource::Path(PathBuf::from(home).join("m.gguf")));
         }
         // `src/hf_hub` has the shape of a repo id, but it exists here, the package root.
-        assert_eq!(p("src/hf_hub"), ModelSource::Path("src/hf_hub".into()), "an existing path wins");
+        assert_eq!(parse_ok("src/hf_hub"), ModelSource::Path("src/hf_hub".into()), "an existing path wins");
 
         // A bare repo id names no server, so it is refused, with the link it meant.
         let err = ModelSource::parse(CODER).unwrap_err();
@@ -1107,52 +1216,49 @@ mod tests {
     #[test]
     fn exact_quant_file_selected()
     {
-        let pick = |list: &str, t: Ftype| select(&repo(list), Want::Ftype(t)).unwrap_or_else(|e| panic!("{e}")).files;
-        assert_eq!(pick("coder", Ftype::Q4_K_M), ["Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"]);
-        assert_eq!(pick("coder", Ftype::IQ4_XS), ["Qwen3-Coder-30B-A3B-Instruct-IQ4_XS.gguf"]);
-        assert_eq!(pick("coder", Ftype::Q2_K), ["Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf"], "not Q2_K_L");
-        assert_eq!(pick("thebloke", Ftype::Q8_0), ["llama-2-7b.Q8_0.gguf"], "a dot before the type");
-        assert_eq!(pick("bartowski", Ftype::Q4_K_M), ["Qwen_Qwen3-8B-Q4_K_M.gguf"], "not Q4_K_L");
-        assert_eq!(pick("bartowski", Ftype::Q6_K), ["Qwen_Qwen3-8B-Q6_K.gguf"], "not Q6_K_L");
-        assert_eq!(pick("bartowski", Ftype::IQ3_XXS), ["Qwen_Qwen3-8B-IQ3_XXS.gguf"], "not IQ3_XS");
+        assert_eq!(pick_ftype("coder", Ftype::Q4_K_M), ["Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf"]);
+        assert_eq!(pick_ftype("coder", Ftype::IQ4_XS), ["Qwen3-Coder-30B-A3B-Instruct-IQ4_XS.gguf"]);
+        assert_eq!(pick_ftype("coder", Ftype::Q2_K), ["Qwen3-Coder-30B-A3B-Instruct-Q2_K.gguf"], "not Q2_K_L");
+        assert_eq!(pick_ftype("thebloke", Ftype::Q8_0), ["llama-2-7b.Q8_0.gguf"], "a dot before the type");
+        assert_eq!(pick_ftype("bartowski", Ftype::Q4_K_M), ["Qwen_Qwen3-8B-Q4_K_M.gguf"], "not Q4_K_L");
+        assert_eq!(pick_ftype("bartowski", Ftype::Q6_K), ["Qwen_Qwen3-8B-Q6_K.gguf"], "not Q6_K_L");
+        assert_eq!(pick_ftype("bartowski", Ftype::IQ3_XXS), ["Qwen_Qwen3-8B-IQ3_XXS.gguf"], "not IQ3_XS");
         assert_eq!(
-            pick("qwen25", Ftype::Q4_K_M),
+            pick_ftype("qwen25", Ftype::Q4_K_M),
             ["qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf", "qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf"],
             "lower case, and split"
         );
-        assert_eq!(pick("235b", Ftype::Q4_K_M).len(), 3);
+        assert_eq!(pick_ftype("235b", Ftype::Q4_K_M).len(), 3);
     }
 
     #[test]
     fn unquantized_prefers_bf16()
     {
-        let un = |files: &[String]| select(files, Want::Unquantized).unwrap_or_else(|e| panic!("{e}"));
-        let coder = un(&repo("coder"));
+        let coder = select_unquantized(&repo("coder"));
         assert_eq!((coder.label.as_str(), coder.ftype), ("BF16", Some(Ftype::BF16)));
         assert_eq!(
             coder.files,
             ["BF16/Qwen3-Coder-30B-A3B-Instruct-BF16-00001-of-00002.gguf", "BF16/Qwen3-Coder-30B-A3B-Instruct-BF16-00002-of-00002.gguf"]
         );
-        assert_eq!(un(&repo("gemma")).files, ["gemma-3-4b-it-BF16.gguf"], "not mmproj-BF16.gguf");
-        assert_eq!(un(&repo("bartowski")).files, ["Qwen_Qwen3-8B-bf16.gguf"]);
-        let qwen = un(&repo("qwen25"));
+        assert_eq!(select_unquantized(&repo("gemma")).files, ["gemma-3-4b-it-BF16.gguf"], "not mmproj-BF16.gguf");
+        assert_eq!(select_unquantized(&repo("bartowski")).files, ["Qwen_Qwen3-8B-bf16.gguf"]);
+        let qwen = select_unquantized(&repo("qwen25"));
         assert_eq!((qwen.ftype, qwen.files.len()), (Some(Ftype::F16), 4), "fp16 is F16");
 
-        assert_eq!(un(&names(&["m-F32.gguf", "m-F16.gguf", "m-BF16.gguf", "m-Q8_0.gguf"])).files, ["m-BF16.gguf"]);
-        assert_eq!(un(&names(&["m-F32.gguf", "m-F16.gguf", "m-Q8_0.gguf"])).files, ["m-F16.gguf"], "F16 before F32");
-        assert_eq!(un(&names(&["m-F32.gguf", "m-Q8_0.gguf"])).files, ["m-F32.gguf"]);
+        assert_eq!(select_unquantized(&names(&["m-F32.gguf", "m-F16.gguf", "m-BF16.gguf", "m-Q8_0.gguf"])).files, ["m-BF16.gguf"]);
+        assert_eq!(select_unquantized(&names(&["m-F32.gguf", "m-F16.gguf", "m-Q8_0.gguf"])).files, ["m-F16.gguf"], "F16 before F32");
+        assert_eq!(select_unquantized(&names(&["m-F32.gguf", "m-Q8_0.gguf"])).files, ["m-F32.gguf"]);
     }
 
     #[test]
     fn missing_unquantized_picks_highest_precision()
     {
-        let un = |files: &[String]| select(files, Want::Unquantized).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(un(&repo("thebloke")).files, ["llama-2-7b.Q8_0.gguf"]);
+        assert_eq!(select_unquantized(&repo("thebloke")).files, ["llama-2-7b.Q8_0.gguf"]);
         // A dynamic quant has no rank, however large: Q5_K_M wins over UD-Q8_K_XL.
         let files = names(&["m-Q4_K_M.gguf", "m-Q5_K_M.gguf", "m-UD-Q8_K_XL.gguf", "m-Q4_1.gguf"]);
-        assert_eq!(un(&files).files, ["m-Q5_K_M.gguf"]);
+        assert_eq!(select_unquantized(&files).files, ["m-Q5_K_M.gguf"]);
         // One model with no type in its name is still the only choice.
-        assert_eq!(un(&names(&["README.md", "stories260K.gguf"])).files, ["stories260K.gguf"]);
+        assert_eq!(select_unquantized(&names(&["README.md", "stories260K.gguf"])).files, ["stories260K.gguf"]);
         let err = select(&names(&["a.gguf", "b.gguf"]), Want::Unquantized).unwrap_err();
         assert!(matches!(err, SelectError::Unclear { .. }), "{err:?}");
     }
@@ -1209,12 +1315,11 @@ mod tests {
     fn labels_that_are_not_ftypes_are_kept()
     {
         let all = levels(&repo("coder"));
-        let get = |label: &str| all.iter().find(|l| l.label == label).unwrap_or_else(|| panic!("{label} in {all:#?}"));
-        assert_eq!(get("UD-Q4_K_XL").ftype, None);
-        assert_eq!(get("Q2_K_L").ftype, None);
-        assert_eq!(get("UD-IQ1_M").ftype, None, "a dynamic quant is not llama-quantize's IQ1_M");
-        assert_eq!(get("UD-TQ1_0").ftype, None);
-        assert_eq!(get("Q4_K_M").ftype, Some(Ftype::Q4_K_M));
+        assert_eq!(level_named(&all, "UD-Q4_K_XL").ftype, None);
+        assert_eq!(level_named(&all, "Q2_K_L").ftype, None);
+        assert_eq!(level_named(&all, "UD-IQ1_M").ftype, None, "a dynamic quant is not llama-quantize's IQ1_M");
+        assert_eq!(level_named(&all, "UD-TQ1_0").ftype, None);
+        assert_eq!(level_named(&all, "Q4_K_M").ftype, Some(Ftype::Q4_K_M));
         assert_eq!(all.len(), 27, "27 models; imatrix_unsloth.gguf_file is not one");
         let bart = levels(&repo("bartowski"));
         assert!(bart.iter().any(|l| l.label == "Q4_K_L" && l.ftype.is_none()));

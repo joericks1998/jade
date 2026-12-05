@@ -162,15 +162,14 @@ fn value(rng: &mut Rng) -> OsString {
 /// Random printable-ish text, never starting with `/` (see the module note).
 fn garbage(rng: &mut Rng) -> OsString {
     let len = rng.below(24);
-    let s: String = (0..len)
-        .map(|_| {
-            let c = *rng.pick(&[
-                'a', 'z', '0', '.', '-', '_', '=', ' ', '/', '\\', '\'', '"', '*', '?', '~', 'é',
-                '\u{202e}', '\u{0}',
-            ]);
-            if c == '\u{0}' { 'n' } else { c }
-        })
-        .collect();
+    let mut s = String::new();
+    for _ in 0..len {
+        let c = *rng.pick(&[
+            'a', 'z', '0', '.', '-', '_', '=', ' ', '/', '\\', '\'', '"', '*', '?', '~', 'é',
+            '\u{202e}', '\u{0}',
+        ]);
+        s.push(if c == '\u{0}' { 'n' } else { c });
+    }
     OsString::from(s.trim_start_matches('/').to_string())
 }
 
@@ -281,13 +280,16 @@ fn escapes(p: &Path) -> bool {
     false
 }
 
+/// Write one fixture file under `dir`, making its directories.
+fn write_fixture(dir: &Path, rel: &str, body: &[u8]) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
 /// The files each case starts with.
 fn fixtures(dir: &Path, rng: &mut Rng) {
-    let w = |rel: &str, body: &[u8]| {
-        let p = dir.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-    };
+    let w = |rel: &str, body: &[u8]| write_fixture(dir, rel, body);
     w("ok.jde", b"print(\"ok\")\n");
     w("main.jde", b"print(\"main\")\n");
     w("broken.jde", b"let = = (\n");
@@ -327,6 +329,95 @@ fn unlock(dir: &Path) {
 #[cfg(not(unix))]
 fn unlock(_: &Path) {}
 
+/// What every fuzz worker shares: the limits and the running tallies.
+struct FuzzRun {
+    cases: usize,
+    budget: Duration,
+    seed: u64,
+    next: AtomicUsize,
+    done: AtomicUsize,
+    failures: Mutex<Vec<String>>,
+    start: Instant,
+}
+
+/// Start `workers` fuzz workers in the scope `s`.
+fn spawn_workers<'scope>(
+    s: &'scope std::thread::Scope<'scope, '_>,
+    workers: usize,
+    run: &'scope FuzzRun,
+) {
+    for w in 0..workers {
+        s.spawn(move || fuzz_worker(w, run));
+    }
+}
+
+/// Run cases until the count, the budget or ten failures stop worker `w`.
+fn fuzz_worker(w: usize, run: &FuzzRun) {
+    // One sandbox per worker, so the std library's cache under
+    // HOME is built once and reused; each case gets a fresh
+    // working directory inside it.
+    let sb = Sandbox::new(&format!("fuzz{w}"));
+    // One check-cache entry, so `cache clean` has an entry to age
+    // rather than an empty cache that skips the arithmetic.
+    sb.write("seed.jde", "print(1)\n");
+    sb.jade(["check", "seed.jde"]).ok();
+    loop {
+        let i = run.next.fetch_add(1, Ordering::Relaxed);
+        if i >= run.cases
+            || run.start.elapsed() > run.budget
+            || run.failures.lock().unwrap().len() >= 10
+        {
+            break;
+        }
+        let mut rng = Rng(run.seed ^ (i as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
+        let args = argv(&mut rng);
+        let dir = sb.work().join(format!("case{i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        fixtures(&dir, &mut rng);
+
+        let mut c = sb.cmd_in(&dir, &args);
+        let out = common::output_within(&mut c, Duration::from_secs(60));
+        let verdict = match &out {
+            None => Some("did not finish within 60s".to_string()),
+            Some(o) => {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                match o.status.code() {
+                    _ if common::panicked(&stderr) => Some("panicked".to_string()),
+                    None => Some(format!("killed: {}", o.status)),
+                    Some(0..=2) => None,
+                    Some(n) => Some(format!("exit code {n}")),
+                }
+            }
+        };
+        if let Some(why) = verdict {
+            let stderr = out
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                .unwrap_or_default();
+            let shown: Vec<String> = args.iter().map(shown_arg).collect();
+            run.failures.lock().unwrap().push(format!(
+                "case {i} (JADE_FUZZ_SEED={}): {why}\n  argv: jade {}\n  stderr: {}",
+                run.seed,
+                shown.join(" "),
+                stderr.trim().lines().take(6).collect::<Vec<_>>().join("\n          ")
+            ));
+        }
+        run.done.fetch_add(1, Ordering::Relaxed);
+        unlock(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An argument as a failure shows it, cut to 80 characters.
+fn shown_arg(a: &OsString) -> String {
+    let s = format!("{a:?}");
+    if s.chars().count() > 80 {
+        format!("{}…\"", s.chars().take(80).collect::<String>())
+    } else {
+        s
+    }
+}
+
 #[test]
 fn generated_argv_never_panics() {
     let cases: usize =
@@ -338,88 +429,23 @@ fn generated_argv_never_panics() {
         std::env::var("JADE_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x6a61_6465);
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
 
-    let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let start = Instant::now();
+    let run = FuzzRun {
+        cases,
+        budget,
+        seed,
+        next: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+        failures: Mutex::new(Vec::new()),
+        start: Instant::now(),
+    };
 
-    std::thread::scope(|s| {
-        for w in 0..workers {
-            let next = &next;
-            let done = &done;
-            let failures = &failures;
-            s.spawn(move || {
-                // One sandbox per worker, so the std library's cache under
-                // HOME is built once and reused; each case gets a fresh
-                // working directory inside it.
-                let sb = Sandbox::new(&format!("fuzz{w}"));
-                // One check-cache entry, so `cache clean` has an entry to age
-                // rather than an empty cache that skips the arithmetic.
-                sb.write("seed.jde", "print(1)\n");
-                sb.jade(["check", "seed.jde"]).ok();
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= cases
-                        || start.elapsed() > budget
-                        || failures.lock().unwrap().len() >= 10
-                    {
-                        break;
-                    }
-                    let mut rng = Rng(seed ^ (i as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
-                    let args = argv(&mut rng);
-                    let dir = sb.work().join(format!("case{i}"));
-                    std::fs::create_dir_all(&dir).unwrap();
-                    fixtures(&dir, &mut rng);
+    std::thread::scope(|s| spawn_workers(s, workers, &run));
 
-                    let mut c = sb.cmd_in(&dir, &args);
-                    let out = common::output_within(&mut c, Duration::from_secs(60));
-                    let verdict = match &out {
-                        None => Some("did not finish within 60s".to_string()),
-                        Some(o) => {
-                            let stderr = String::from_utf8_lossy(&o.stderr);
-                            match o.status.code() {
-                                _ if common::panicked(&stderr) => Some("panicked".to_string()),
-                                None => Some(format!("killed: {}", o.status)),
-                                Some(0..=2) => None,
-                                Some(n) => Some(format!("exit code {n}")),
-                            }
-                        }
-                    };
-                    if let Some(why) = verdict {
-                        let stderr = out
-                            .as_ref()
-                            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
-                            .unwrap_or_default();
-                        let shown: Vec<String> = args
-                            .iter()
-                            .map(|a| {
-                                let s = format!("{a:?}");
-                                if s.chars().count() > 80 {
-                                    format!("{}…\"", s.chars().take(80).collect::<String>())
-                                } else {
-                                    s
-                                }
-                            })
-                            .collect();
-                        failures.lock().unwrap().push(format!(
-                            "case {i} (JADE_FUZZ_SEED={seed}): {why}\n  argv: jade {}\n  stderr: {}",
-                            shown.join(" "),
-                            stderr.trim().lines().take(6).collect::<Vec<_>>().join("\n          ")
-                        ));
-                    }
-                    done.fetch_add(1, Ordering::Relaxed);
-                    unlock(&dir);
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-            });
-        }
-    });
-
-    let failures = failures.into_inner().unwrap();
+    let failures = run.failures.into_inner().unwrap();
     eprintln!(
         "cli_fuzz: {} cases on {workers} threads in {:.1}s",
-        done.load(Ordering::Relaxed),
-        start.elapsed().as_secs_f64()
+        run.done.load(Ordering::Relaxed),
+        run.start.elapsed().as_secs_f64()
     );
     assert!(failures.is_empty(), "{} failing argv:\n\n{}", failures.len(), failures.join("\n\n"));
 }

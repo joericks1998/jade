@@ -524,18 +524,19 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
         if usize::from(r.id) != i {
             return Err(format!("dovata lists region {} of {} at {i}; {again}", r.id, held.name));
         }
-        let text = |p: &Path| {
-            p.to_str().filter(|t| !t.contains('\0')).map(str::to_string).ok_or_else(|| {
-                format!("{} is not a path a program can carry; move the model to a plain path and {again}", p.display())
-            })
-        };
         let open = match &r.open {
             Open::File { .. } => {
                 let f = held
                     .file_of(r)
                     .ok_or_else(|| format!("region {i} of {} names no file; {again}", held.name))?;
+                let Some(name) = carried_path(&f.path) else {
+                    return Err(format!(
+                        "{} is not a path a program can carry; move the model to a plain path and {again}",
+                        f.path.display()
+                    ));
+                };
                 RegionOpen {
-                    name: text(&f.path)?,
+                    name,
                     shared: false,
                     offset: r.offset as i64,
                     bytes: r.bytes as i64,
@@ -565,28 +566,178 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     && r.holds.iter().all(|h| matches!(h, dovata::host::Holds::KvCache)),
             },
             // VRAM dovata shares by IPC handle, which the program opens itself.
-            Open::Vram { device, handle } => RegionOpen {
-                name: format!("VRAM region {i} on the GPU at {device}"),
-                shared: false,
-                offset: r.offset as i64,
-                bytes: r.bytes as i64,
-                writable: r.writable,
-                file_bytes: 0,
-                modified_sec: 0,
-                modified_nsec: 0,
-                device: device.clone(),
-                grows: false,
-                handle: hex(handle).ok_or_else(|| {
-                    format!(
+            Open::Vram { device, handle } => {
+                let Some(handle) = hex(handle) else {
+                    return Err(format!(
                         "region {i} of {} carries no IPC handle dovata wrote; {again}",
                         held.name
-                    )
-                })?,
-            },
+                    ));
+                };
+                RegionOpen {
+                    name: format!("VRAM region {i} on the GPU at {device}"),
+                    shared: false,
+                    offset: r.offset as i64,
+                    bytes: r.bytes as i64,
+                    writable: r.writable,
+                    file_bytes: 0,
+                    modified_sec: 0,
+                    modified_nsec: 0,
+                    device: device.clone(),
+                    grows: false,
+                    handle,
+                }
+            }
         };
         out.push(open);
     }
     Ok(out)
+}
+
+/// Purpose: This function reads one tensor of a plan into the shape and
+/// address an op record carries.
+///
+/// Inputs:
+/// - `name`: the tensor.
+/// - `entries`: the plan's entries, by tensor name.
+/// - `n_tokens`: the tokens a step takes.
+/// - `n_outputs`: the tokens a step returns logits for.
+///
+/// Outputs: the tensor, or a message naming what these kernels cannot read.
+fn plan_tensor(
+    name: &str,
+    entries: &HashMap<&str, &AddressEntry>,
+    n_tokens: i64,
+    n_outputs: i64,
+) -> Result<Tensor, String> {
+    let e = entries.get(name).ok_or_else(|| format!("tensor {name} is not in the plan"))?;
+    let ty = i64::from(e.ggml_type);
+    let (blk, bytes) = block(ty).ok_or_else(|| {
+        format!("tensor {name} has ggml type {ty}, which these kernels do not read")
+    })?;
+    let mut ne = [1i64; 4];
+    for (i, d) in e.dims.iter().take(4).enumerate() {
+        ne[i] = *d as i64;
+    }
+    let nb = match &e.role {
+        Role::View { nb, .. } => nb.map(|x| x as i64),
+        _ => {
+            let row = row_bytes(ty, ne[0]).unwrap_or(ne[0] / blk * bytes);
+            [bytes, row, row * ne[1], row * ne[1] * ne[2]]
+        }
+    };
+    // A view grows with the step only if what it views does: a view of the KV
+    // cache, such as attention's `[D, n_kv, Hkv]`, has cells, not tokens, even
+    // when the cache is exactly `n_tokens` long.
+    let mut base = *e;
+    for _ in 0..entries.len() {
+        match &base.role {
+            Role::View { of, .. } => match entries.get(of.as_str()) {
+                Some(b) => base = *b,
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    let grows = !matches!(base.role, Role::Weight | Role::Kv | Role::State) && n_tokens > 1;
+    // The token dimension, or for a tensor after the step gathers the rows
+    // whose logits it returns, 4 plus the outputs dimension.
+    let token_axis = match (grows, largest_axis(&ne, &nb, n_tokens)) {
+        (false, _) => -1,
+        (true, Some(i)) => i as i64,
+        (true, None) if n_outputs > 1 => {
+            largest_axis(&ne, &nb, n_outputs).map_or(-1, |i| i as i64 + 4)
+        }
+        (true, None) => -1,
+    };
+    Ok(Tensor {
+        addr: Addr { region: i64::from(e.region), offset: e.offset as i64 },
+        ne,
+        nb,
+        ty,
+        token_axis,
+    })
+}
+
+/// Purpose: This function finds the dimension of a tensor of a given length
+/// with the largest stride.
+///
+/// Inputs:
+/// - `ne`: the tensor's lengths.
+/// - `nb`: its strides.
+/// - `len`: the length wanted.
+///
+/// Outputs: the dimension, or `None` when none has that length.
+fn largest_axis(ne: &[i64; 4], nb: &[i64; 4], len: i64) -> Option<usize> {
+    (0..4).filter(|&i| ne[i] == len).max_by_key(|&i| nb[i])
+}
+
+/// Purpose: This function finds where a cache tensor, or a view of one, has
+/// its cells past the split.
+///
+/// Inputs:
+/// - `entries`: the plan's entries, by tensor name.
+/// - `name`: the tensor.
+///
+/// Outputs: the split, and the host region and byte offset of cell `split`
+/// in the tensor, or `None` when its cache does not spill.
+fn spill_in(entries: &HashMap<&str, &AddressEntry>, name: &str) -> Option<(i64, i64, i64)> {
+    let e = entries.get(name)?;
+    let mut root = *e;
+    for _ in 0..entries.len() {
+        match &root.role {
+            Role::View { of, .. } => root = entries.get(of.as_str())?,
+            _ => break,
+        }
+    }
+    let sp = root.spill?;
+    let within = e.offset as i64 - root.offset as i64;
+    Some((sp.cells as i64, i64::from(sp.region), sp.offset as i64 + within))
+}
+
+/// Purpose: This function writes a tensor into one of an op record's slots.
+///
+/// Inputs:
+/// - `rec`: the record.
+/// - `slot`: the slot: 0 to 3 for sources, 4 for the destination.
+/// - `t`: the tensor.
+///
+/// Outputs: nothing; `rec` holds the tensor.
+fn put_tensor(rec: &mut [i64; OP_WORDS], slot: usize, t: Tensor) {
+    let b = 1 + slot * 12;
+    rec[b] = t.addr.region;
+    rec[b + 1] = t.addr.offset;
+    rec[b + 2..b + 6].copy_from_slice(&t.ne);
+    rec[b + 6..b + 10].copy_from_slice(&t.nb);
+    rec[b + 10] = t.ty;
+    rec[b + 11] = t.token_axis;
+}
+
+/// Purpose: This function reads the address of an input a step fills,
+/// checking its type.
+///
+/// Inputs:
+/// - `t`: the input's tensor.
+/// - `name`: its name.
+/// - `ty`: the ggml type it must have.
+/// - `model`: the model, which the message names.
+///
+/// Outputs: the input's address, or a message when its type differs.
+fn typed_input(t: Tensor, name: &str, ty: i64, model: &str) -> Result<Addr, String> {
+    if t.ty != ty {
+        return Err(format!("model {model}: input {name} has ggml type {}, not {ty}", t.ty));
+    }
+    Ok(t.addr)
+}
+
+/// Purpose: This function says whether a path is one a program can carry,
+/// as text with no NUL in it.
+///
+/// Inputs:
+/// - `p`: the path.
+///
+/// Outputs: the path as text, or `None` when it cannot be carried.
+fn carried_path(p: &Path) -> Option<String> {
+    p.to_str().filter(|t| !t.contains('\0')).map(str::to_string)
 }
 
 /// Purpose: This function reads a plan into what the backend writes.
@@ -632,86 +783,22 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     };
     // The record sits beside the clients directory, as dovata's run directory lays
     // them out: models/<name>/model and models/<name>/clients.
-    let record = clients
-        .parent()
-        .map(|d| d.join("model"))
-        .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
-        .ok_or_else(|| fail(format!("{} is not a path a program can carry", clients.display())))?;
-    let lock_dir = clients
-        .parent()
-        .and_then(|p| p.to_str().filter(|t| !t.contains('\0')).map(str::to_string))
-        .unwrap_or_default();
+    let record =
+        clients.parent().map(|d| d.join("model")).and_then(|p| carried_path(&p)).ok_or_else(
+            || fail(format!("{} is not a path a program can carry", clients.display())),
+        )?;
+    let lock_dir = clients.parent().and_then(carried_path).unwrap_or_default();
     let clients = clients
         .to_str()
         .filter(|t| !t.contains('\0'))
         .ok_or_else(|| fail(format!("{} is not a path a program can carry", clients.display())))?
         .to_string();
 
-    let tensor = |name: &str| -> Result<Tensor, String> {
-        let e =
-            entries.get(name).ok_or_else(|| fail(format!("tensor {name} is not in the plan")))?;
-        let ty = i64::from(e.ggml_type);
-        let (blk, bytes) = block(ty).ok_or_else(|| {
-            fail(format!("tensor {name} has ggml type {ty}, which these kernels do not read"))
-        })?;
-        let mut ne = [1i64; 4];
-        for (i, d) in e.dims.iter().take(4).enumerate() {
-            ne[i] = *d as i64;
-        }
-        let nb = match &e.role {
-            Role::View { nb, .. } => nb.map(|x| x as i64),
-            _ => {
-                let row = row_bytes(ty, ne[0]).unwrap_or(ne[0] / blk * bytes);
-                [bytes, row, row * ne[1], row * ne[1] * ne[2]]
-            }
-        };
-        // A view grows with the step only if what it views does: a view of the KV
-        // cache, such as attention's `[D, n_kv, Hkv]`, has cells, not tokens, even
-        // when the cache is exactly `n_tokens` long.
-        let mut base = *e;
-        for _ in 0..entries.len() {
-            match &base.role {
-                Role::View { of, .. } => match entries.get(of.as_str()) {
-                    Some(b) => base = *b,
-                    None => break,
-                },
-                _ => break,
-            }
-        }
-        let grows = !matches!(base.role, Role::Weight | Role::Kv | Role::State) && n_tokens > 1;
-        // The token dimension, or for a tensor after the step gathers the rows
-        // whose logits it returns, 4 plus the outputs dimension.
-        let largest = |len: i64| (0..4).filter(|&i| ne[i] == len).max_by_key(|&i| nb[i]);
-        let token_axis = match (grows, largest(n_tokens)) {
-            (false, _) => -1,
-            (true, Some(i)) => i as i64,
-            (true, None) if n_outputs > 1 => largest(n_outputs).map_or(-1, |i| i as i64 + 4),
-            (true, None) => -1,
-        };
-        Ok(Tensor {
-            addr: Addr { region: i64::from(e.region), offset: e.offset as i64 },
-            ne,
-            nb,
-            ty,
-            token_axis,
-        })
-    };
+    let tensor = |name: &str| plan_tensor(name, &entries, n_tokens, n_outputs).map_err(fail);
 
     // Where a cache tensor, or a view of one, has its cells past the split: the
     // split, and the host region and byte offset of cell `split` in the view.
-    let spill_of = |name: &str| -> Option<(i64, i64, i64)> {
-        let e = entries.get(name)?;
-        let mut root = *e;
-        for _ in 0..entries.len() {
-            match &root.role {
-                Role::View { of, .. } => root = entries.get(of.as_str())?,
-                _ => break,
-            }
-        }
-        let sp = root.spill?;
-        let within = e.offset as i64 - root.offset as i64;
-        Some((sp.cells as i64, i64::from(sp.region), sp.offset as i64 + within))
-    };
+    let spill_of = |name: &str| spill_in(&entries, name);
     let mut ops = Vec::new();
     // Each record's op, sources and destination, by name, for fuse_norms.
     let mut named: Vec<(&str, Vec<&str>, &str)> = Vec::new();
@@ -760,19 +847,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         for slot in 0..5 {
             rec[1 + slot * 12] = -1;
         }
-        let mut put = |slot: usize, t: Tensor| {
-            let b = 1 + slot * 12;
-            rec[b] = t.addr.region;
-            rec[b + 1] = t.addr.offset;
-            rec[b + 2..b + 6].copy_from_slice(&t.ne);
-            rec[b + 6..b + 10].copy_from_slice(&t.nb);
-            rec[b + 10] = t.ty;
-            rec[b + 11] = t.token_axis;
-        };
         for (i, name) in inputs.iter().enumerate().take(4) {
-            put(i, tensor(name)?);
+            put_tensor(&mut rec, i, tensor(name)?);
         }
-        put(4, tensor(output)?);
+        put_tensor(&mut rec, 4, tensor(output)?);
         let mut f = [0f32; 8];
         let mut ints = [0i64; 8];
         match kind {
@@ -898,19 +976,23 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     && let Some(x) = &e.experts
                 {
                     let row = picked.iter().position(|p| *p == ids).map_or(-1, |r| r as i64);
-                    let at = *tables.entry(w.to_string()).or_insert_with(|| {
-                        let table = expert_tensors.last().map_or(0, |t| t.table + t.n);
-                        expert_tensors.push(ExpertTensor {
-                            host: Addr { region: i64::from(e.region), offset: e.offset as i64 },
-                            stride: x.stride as i64,
-                            n: x.order.len() as i64,
-                            slots: i64::from(x.resident),
-                            order: x.order.iter().map(|id| i64::from(*id)).collect(),
-                            table,
-                            row,
-                        });
-                        expert_tensors.len() - 1
-                    });
+                    let at = match tables.get(w) {
+                        Some(at) => *at,
+                        None => {
+                            let table = expert_tensors.last().map_or(0, |t| t.table + t.n);
+                            expert_tensors.push(ExpertTensor {
+                                host: Addr { region: i64::from(e.region), offset: e.offset as i64 },
+                                stride: x.stride as i64,
+                                n: x.order.len() as i64,
+                                slots: i64::from(x.resident),
+                                order: x.order.iter().map(|id| i64::from(*id)).collect(),
+                                table,
+                                row,
+                            });
+                            tables.insert(w.to_string(), expert_tensors.len() - 1);
+                            expert_tensors.len() - 1
+                        }
+                    };
                     ints[1] = expert_tensors[at].table + 1;
                 }
             }
@@ -974,16 +1056,14 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let expert_tensors = tie_rows(expert_tensors);
     mark_stages(&mut ops, &expert_tensors);
     let mut shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
-    let spill_addr =
-        |name: &str| spill_of(name).map(|(c, r, o)| (c, Addr { region: r, offset: o }));
     if let Some(sh) = shift.as_mut() {
         for (l, layer) in sh.layers.iter_mut().enumerate() {
-            let k = spill_addr(&format!("cache_k_l{l}"));
-            let v = spill_addr(&format!("cache_v_l{l}"));
-            if let (Some((c, ka)), Some((_, va))) = (k, v) {
+            let k = spill_of(&format!("cache_k_l{l}"));
+            let v = spill_of(&format!("cache_v_l{l}"));
+            if let (Some((c, kr, ko)), Some((_, vr, vo))) = (k, v) {
                 sh.split = c;
-                layer.k_spill = Some(ka);
-                layer.v_spill = Some(va);
+                layer.k_spill = Some(Addr { region: kr, offset: ko });
+                layer.v_spill = Some(Addr { region: vr, offset: vo });
             }
         }
     }
@@ -1057,13 +1137,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             )));
         }
     }
-    let at = |name: &str, ty: i64| -> Result<Addr, String> {
-        let t = tensor(name)?;
-        if t.ty != ty {
-            return Err(fail(format!("input {name} has ggml type {}, not {ty}", t.ty)));
-        }
-        Ok(t.addr)
-    };
+    let at = |name: &str, ty: i64| typed_input(tensor(name)?, name, ty, model);
     let tokens = at("inp_tokens", 26)?;
     let positions = at("inp_pos", 26)?;
     let k_cells = at("inp_k_idxs", 27)?;
@@ -1100,6 +1174,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         None => pages,
     };
     let tok = read_tokenizer(model, plan)?;
+    let mut instances: Vec<Vec<(i64, i64)>> = Vec::new();
+    for i in &plan.instances {
+        instances.push(i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect());
+    }
     Ok(InferPlan {
         model: model.to_string(),
         gpu,
@@ -1135,11 +1213,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         rot,
         expert_picks: (picked.len() as i64, n_expert),
         expert_tensors,
-        instances: plan
-            .instances
-            .iter()
-            .map(|i| i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect())
-            .collect(),
+        instances,
         lock_dir,
         script: Vec::new(),
         scratch: 0,
@@ -1157,17 +1231,10 @@ const MV_WARPS_FLOOR: i64 = 512;
 /// row plus one. A step of more than one token copies a layer's experts not in its slots
 /// into a staging buffer before the first, and may reuse the buffer after the last.
 fn mark_stages(ops: &mut [[i64; OP_WORDS]], tensors: &[ExpertTensor]) {
-    let row_of = |rec: &[i64; OP_WORDS]| -> Option<i64> {
-        if rec[0] != 16 || rec[65 + 1] <= 0 {
-            return None;
-        }
-        let table = rec[65 + 1] - 1;
-        tensors.iter().find(|t| t.table == table).map(|t| t.row).filter(|r| *r >= 0)
-    };
     let mut first: HashMap<i64, usize> = HashMap::new();
     let mut last: HashMap<i64, usize> = HashMap::new();
     for (i, rec) in ops.iter().enumerate() {
-        if let Some(r) = row_of(rec) {
+        if let Some(r) = expert_row(rec, tensors) {
             first.entry(r).or_insert(i);
             last.insert(r, i);
         }
@@ -1178,6 +1245,23 @@ fn mark_stages(ops: &mut [[i64; OP_WORDS]], tensors: &[ExpertTensor]) {
     for (r, i) in last {
         ops[i][65 + 3] = r + 1;
     }
+}
+
+/// Purpose: This function finds the layer row of an op that reads an
+/// offloaded expert tensor.
+///
+/// Inputs:
+/// - `rec`: the op's record.
+/// - `tensors`: the offloaded expert tensors.
+///
+/// Outputs: the row, or `None` when the op is not such a `mul_mat_id` or its
+/// tensor's layer counts no picks.
+fn expert_row(rec: &[i64; OP_WORDS], tensors: &[ExpertTensor]) -> Option<i64> {
+    if rec[0] != 16 || rec[65 + 1] <= 0 {
+        return None;
+    }
+    let table = rec[65 + 1] - 1;
+    tensors.iter().find(|t| t.table == table).map(|t| t.row).filter(|r| *r >= 0)
 }
 
 /// Purpose: This function gives the bytes of one layer's experts not in its slots, the
@@ -1205,10 +1289,11 @@ pub fn align_to(v: i64, a: i64) -> i64 {
 /// so a layer's tensors must agree on their experts, slots and starting order. A tensor
 /// that does not, or whose layer counts no picks, keeps its slots as they start.
 fn tie_rows(mut tensors: Vec<ExpertTensor>) -> Vec<ExpertTensor> {
-    let first: Vec<Option<(i64, i64, Vec<i64>)>> = tensors
-        .iter()
-        .map(|t| tensors.iter().find(|u| u.row == t.row).map(|u| (u.n, u.slots, u.order.clone())))
-        .collect();
+    let mut first: Vec<Option<(i64, i64, Vec<i64>)>> = Vec::with_capacity(tensors.len());
+    for t in &tensors {
+        first
+            .push(tensors.iter().find(|u| u.row == t.row).map(|u| (u.n, u.slots, u.order.clone())));
+    }
     for (t, f) in tensors.iter_mut().zip(first) {
         if t.row < 0 || f != Some((t.n, t.slots, t.order.clone())) {
             t.row = -1;
@@ -1252,12 +1337,10 @@ fn fuse_norms(
     readers: &HashMap<&str, usize>,
 ) -> Vec<[i64; OP_WORDS]> {
     let slot = |rec: &[i64; OP_WORDS], s: usize| -> [i64; 12] {
-        let b = 1 + s * 12;
-        rec[b..b + 12].try_into().expect("twelve words")
+        rec[1 + s * 12..13 + s * 12].try_into().expect("twelve words")
     };
     let put = |rec: &mut [i64; OP_WORDS], s: usize, words: [i64; 12]| {
-        let b = 1 + s * 12;
-        rec[b..b + 12].copy_from_slice(&words);
+        rec[1 + s * 12..13 + s * 12].copy_from_slice(&words)
     };
     // ne, nb, type and token axis: the same tensor shape and layout.
     let same_shape = |a: [i64; 12], b: [i64; 12]| a[2..12] == b[2..12];
@@ -1337,16 +1420,24 @@ pub fn mv_layout(k: i64, m: i64) -> (i64, i64) {
     } else {
         4
     };
-    let pick = |rows: i64| {
-        let groups = m / rows;
-        [1, 2, 4]
-            .into_iter()
-            .filter(|s| *s <= most)
-            .find(|s| groups * s >= MV_WARPS_WANTED)
-            .unwrap_or(most)
-    };
-    let slices = pick(8);
-    if m / 8 * slices >= MV_WARPS_FLOOR { (8, slices) } else { (4, pick(4)) }
+    let slices = mv_slices(m / 8, most);
+    if m / 8 * slices >= MV_WARPS_FLOOR { (8, slices) } else { (4, mv_slices(m / 4, most)) }
+}
+
+/// Purpose: This function takes the fewest slices, 1, 2 or 4, that make
+/// [`MV_WARPS_WANTED`] warps of `groups` groups.
+///
+/// Inputs:
+/// - `groups`: the groups of rows the matrix makes.
+/// - `most`: the most slices K allows.
+///
+/// Outputs: the slices, or `most` when none make enough warps.
+fn mv_slices(groups: i64, most: i64) -> i64 {
+    [1, 2, 4]
+        .into_iter()
+        .filter(|s| *s <= most)
+        .find(|s| groups * s >= MV_WARPS_WANTED)
+        .unwrap_or(most)
 }
 
 /// Purpose: This function works out how to slide the KV cache in place, for

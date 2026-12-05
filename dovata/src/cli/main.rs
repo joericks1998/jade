@@ -71,7 +71,7 @@ fn main() -> ExitCode
         Some("plan") => plan::main(&args[1..]),
         Some("setup") => install::setup(&args[1..]),
         Some("upgrade") => install::upgrade(&args[1..]),
-        Some(other) => Err(Fail::Usage(format!("unknown command {other:?}\n\n{HELP}"))),
+        Some(other) => Err(Fail::Usage(unknown_command(other))),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -84,6 +84,26 @@ fn main() -> ExitCode
             ExitCode::FAILURE
         }
     }
+}
+
+
+/// Purpose: This function says what is wrong with a command dovata does not know. A
+/// model's name in the command's place, as in `dovata NAME plan`, gets the commands that
+/// take it.
+///
+/// Inputs:
+/// - `other`: the word given as the command.
+///
+/// Outputs: the message.
+fn unknown_command(
+    other: &str,
+) -> String
+{
+    let held = dovata::host::connect().and_then(|p| p.model(other)).is_ok();
+    if held {
+        return format!("{other} is a model dovata holds; the command comes before its name: `dovata plan {other}` prints its plan, and `dovata status {other}` its memory");
+    }
+    format!("unknown command {other:?}\n\n{HELP}")
 }
 
 /// Purpose: This function gives the line `dovata version` prints.

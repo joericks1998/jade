@@ -2,7 +2,7 @@
 
 ## Purpose
 
-cli is `dovata`, the package's command-line program and the one place in dovata that prints for a person; the library returns values and these files parse arguments and format them. `dovata start`, `add`, `remove`, `status`, `check` and `kill` run the dovata process and the models in it, `dovata host` is that process itself, `dovata machine` reports this machine's memory and GPUs, `dovata plan` places a model's tensors in memory, and `dovata setup` and `upgrade` install the llama.cpp build dovata quantizes with, huge pages on Linux, and newer dovata releases. A bad or incomplete command line exits with 2 and a command that fails exits with 1.
+cli is `dovata`, the package's command-line program and the one place in dovata that prints for a person; the library returns values and these files parse arguments and format them. `dovata start`, `add`, `remove`, `status`, `check` and `kill` run the dovata process and the models in it, `dovata host` is that process itself, `dovata machine` reports this machine's memory and GPUs, `dovata plan` places a model's tensors in memory, or with a held model's name prints the plan dovata made for it, and `dovata setup` and `upgrade` install the llama.cpp build dovata quantizes with, huge pages on Linux, and newer dovata releases. A bad or incomplete command line exits with 2 and a command that fails exits with 1.
 
 ## Dependencies
 
@@ -16,10 +16,10 @@ cli is `dovata`, the package's command-line program and the one place in dovata 
 
 ## Files
 
-- `main.rs`: dispatches to each command, prints the help and the version, and holds what they share: `Fail`, which picks the exit code, `out`, which stops quietly when standard output is closed, and size formatting and parsing.
+- `main.rs`: dispatches to each command, prints the help and the version, points a held model's name given as the command to `dovata plan` and `dovata status`, and holds what they share: `Fail`, which picks the exit code, `out`, which stops quietly when standard output is closed, and size formatting and parsing.
 - `host.rs`: `dovata start`, `add`, `remove`, `status`, `check`, `kill` and the hidden `host`, with the status text, the byte-for-byte weight comparison `check` makes, and the lines `machine usage` and `watch` show for the process.
 - `machine.rs`: `dovata machine info`, `usage`, `watch` and `target`, with `watch`'s full screen and its line mode for a file or pipe.
-- `plan.rs`: `dovata plan`: getting and, when `--quant` asks, quantizing the model, finding its tokenizer, building the target, and the plan's summary or `--json`. `dovata add` reuses its parsing, its model download and its tokenizer search.
+- `plan.rs`: `dovata plan`: getting and, when `--quant` asks, quantizing the model, finding its tokenizer, building the target, and the plan's summary or `--json`; for the name of a model the process holds, that model's plan as the process keeps it. `dovata add` reuses its parsing, its model download and its tokenizer search.
 - `install.rs`: `dovata setup`, `setup huge-pages` and `upgrade`: installing the pinned llama.cpp build, finding the newest `dovata-v*` release and replacing the programs, with sudo when it must.
 
 ## Build and test

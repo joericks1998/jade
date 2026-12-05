@@ -32,16 +32,36 @@ struct Running;
 
 impl Running {
     fn enter() -> Self {
-        HOOK.call_once(|| {
-            let before = panic::take_hook();
-            panic::set_hook(Box::new(move |info| {
-                if DEPTH.with(Cell::get) == 0 {
-                    before(info);
-                }
-            }));
-        });
+        HOOK.call_once(install_quiet_hook);
         DEPTH.with(|d| d.set(d.get() + 1));
         Running
+    }
+}
+
+/// Purpose: This function installs the panic hook that stays quiet during exported calls.
+///
+/// Inputs: none.
+///
+/// Outputs: none.
+fn install_quiet_hook() {
+    let before = panic::take_hook();
+    panic::set_hook(Box::new(move |info| report_outside_calls(&before, info)));
+}
+
+/// Purpose: This function passes a panic to the hook that was there before, unless an
+/// exported call is running on this thread.
+///
+/// Inputs:
+/// - `before`: the hook that was installed before the quiet one.
+/// - `info`: the panic.
+///
+/// Outputs: none.
+fn report_outside_calls(
+    before: &(dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send),
+    info: &panic::PanicHookInfo<'_>,
+) {
+    if DEPTH.with(Cell::get) == 0 {
+        before(info);
     }
 }
 
@@ -124,12 +144,25 @@ pub unsafe fn call<R: Return>(
 /// Each pointer must be null or hold what [`call`] wrote, not freed already.
 pub unsafe fn free<R: Return>(out: *mut R::C, err: *mut CVec<u8>) {
     // Dropping a package's own values runs its code, which must not unwind either.
-    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        if !out.is_null() {
-            R::free(&mut *out);
-        }
-        if !err.is_null() {
-            <String as Lower>::free(&mut *err);
-        }
-    }));
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| free_each::<R>(out, err)));
+}
+
+/// Purpose: This function drops the result and the message, each when it is not null.
+///
+/// Inputs:
+/// - `out`: the result's C form, or null.
+/// - `err`: the message, or null.
+///
+/// Outputs: none.
+///
+/// # Safety
+///
+/// As for [`free`].
+unsafe fn free_each<R: Return>(out: *mut R::C, err: *mut CVec<u8>) {
+    if !out.is_null() {
+        R::free(&mut *out);
+    }
+    if !err.is_null() {
+        <String as Lower>::free(&mut *err);
+    }
 }

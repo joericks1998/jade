@@ -123,7 +123,12 @@ impl ClassMembers {
     ///
     /// Outputs: true when one of its decorators is `public`.
     pub fn is_public(&self, name: &str) -> bool {
-        self.decorators.iter().any(|(m, ds)| m == name && ds.iter().any(|d| d == "public"))
+        for (m, ds) in &self.decorators {
+            if m == name && ds.iter().any(|d| d == "public") {
+                return true;
+            }
+        }
+        false
     }
 }
 

@@ -846,7 +846,8 @@ fn reachable_modules_follows_imports_transitively() {
 
     let names: std::collections::HashSet<String> = reached
         .iter()
-        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
         .collect();
     assert!(names.contains("mid.jde"), "a direct import: {names:?}");
     assert!(names.contains("leaf.jde"), "a transitive import: {names:?}");

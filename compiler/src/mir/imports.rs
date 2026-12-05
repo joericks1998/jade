@@ -90,8 +90,8 @@ pub fn resolve_and_namespace(
     // from the main file), so `use "<lib>/<module>"` resolves the way `jade
     // check` resolves it. Locked dependencies join them as synthetic [lib]
     // entries, so `use <dep>` lowers exactly like a hand-written library.
-    if let Some((root, manifest)) = crate::project::find_project_root_from(&main_dir)
-        .and_then(|r| crate::project::load_project(&r).ok().map(|m| (r, m)))
+    if let Some(root) = crate::project::find_project_root_from(&main_dir)
+        && let Ok(manifest) = crate::project::load_project(&root)
     {
         reg.libraries = crate::pkg::resolved_libraries(&root, &manifest);
         reg.manifest = Some(manifest);
@@ -406,11 +406,12 @@ fn collect_globals(stmts: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
 ///
 /// Outputs: the module's id, or the circular import error.
 fn module_id(reg: &Registry, dep: &Path, path: &str, span: Span) -> Result<u32, ResolveError> {
-    reg.id.get(dep).copied().ok_or_else(|| {
-        ResolveError::Program(
+    match reg.id.get(dep) {
+        Some(id) => Ok(*id),
+        None => Err(ResolveError::Program(
             JadeError::CircularImport { path: path.to_string(), span }.to_string(),
-        )
-    })
+        )),
+    }
 }
 
 /// Ensure `dep_canon` is loaded: parse, assign an id, record its globals, mangle
@@ -537,17 +538,8 @@ fn process_file(
                         let (mut values, mut types) =
                             (reg.values[&dep].clone(), reg.types[&dep].clone());
                         if let Some(ex) = exports {
-                            let kept = |set: &mut HashSet<String>| {
-                                let gone: HashSet<String> = set
-                                    .iter()
-                                    .filter(|n| !ex.names.contains(*n))
-                                    .cloned()
-                                    .collect();
-                                set.retain(|n| ex.names.contains(n));
-                                gone
-                            };
-                            let mut gone = kept(&mut values);
-                            gone.extend(kept(&mut types));
+                            let mut gone = keep_exported(&mut values, &ex.names);
+                            gone.extend(keep_exported(&mut types, &ex.names));
                             hidden.insert(alias.clone(), (ex.package.clone(), gone));
                         }
                         aliases.insert(alias, (id, values, types));
@@ -585,16 +577,16 @@ fn process_file(
                         let pkgid = reg.rust_pkg_id(&name)?;
                         // A struct the package exports is a class, not a function.
                         let types = reg.native_types.get(&pkgid).cloned().unwrap_or_default();
-                        let names: Vec<String> = names
-                            .into_iter()
-                            .filter(|n| match types.get(n) {
+                        let mut functions: Vec<String> = Vec::new();
+                        for n in names {
+                            match types.get(&n) {
                                 Some(class) => {
                                     from_type.insert(n.clone(), class.clone());
-                                    false
                                 }
-                                None => true,
-                            })
-                            .collect();
+                                None => functions.push(n),
+                            }
+                        }
+                        let names = functions;
                         // The name is right here, so an undeclared one is caught
                         // now rather than waiting for a reference to it.
                         if let Some(declared) = reg.native_symbols.get(&pkgid) {
@@ -687,6 +679,19 @@ enum Resolved {
     /// A Jade module, and the names an importer may use when it is a source
     /// package's entry module that lists its exports.
     Jade(PathBuf, Option<Exports>),
+}
+
+/// Purpose: This function keeps only the names a source package exports.
+///
+/// Inputs:
+/// - `set`: an imported module's names, cut down in place.
+/// - `exported`: the names the package exports.
+///
+/// Outputs: the names taken out.
+fn keep_exported(set: &mut HashSet<String>, exported: &HashSet<String>) -> HashSet<String> {
+    let gone: HashSet<String> = set.iter().filter(|n| !exported.contains(*n)).cloned().collect();
+    set.retain(|n| exported.contains(n));
+    gone
 }
 
 /// What a source package lets other projects use from its entry module.
@@ -1298,6 +1303,31 @@ impl Renamer {
 
     // ── Expressions ───────────────────────────────────────────────────────────
 
+    /// Purpose: This function renames `alias.field` where `alias` is an import.
+    ///
+    /// Inputs:
+    /// - `alias`: the name before the dot.
+    /// - `field`: the name after it.
+    /// - `span`: where the reference is, for the messages.
+    ///
+    /// Outputs: the mangled name, or `None` when `alias` names no import.
+    fn rename_qualified(&mut self, alias: &str, field: &str, span: Span) -> Option<String> {
+        self.check_exported(alias, field, span);
+        if let Some(m) = self.ref_native_qual(alias, field, span) {
+            return Some(m);
+        }
+        if let Some(m) = self.ref_value_qual(alias, field) {
+            return Some(m);
+        }
+        // `shapes.Animal` as a value is a class view, `shapes.Animal(x)`,
+        // and `shapes.Animal::speak` a parent call: both name a class.
+        if let Some(m) = self.ref_type(&format!("{alias}.{field}")) {
+            return Some(m);
+        }
+        let (class, member) = field.split_once("::")?;
+        self.ref_type(&format!("{alias}.{class}")).map(|c| format!("{c}::{member}"))
+    }
+
     fn rename_expr(&mut self, e: &mut Expr) {
         let span = e.span;
         // `alias.foo` → `foo$<id>` (.jde) or `__native$<pkgid>$foo` (native),
@@ -1311,18 +1341,8 @@ impl Renamer {
             },
             _ => None,
         };
-        let collapse = qualified.and_then(|(alias, field)| {
-            self.check_exported(&alias, &field, e.span);
-            self.ref_native_qual(&alias, &field, e.span)
-                .or_else(|| self.ref_value_qual(&alias, &field))
-                // `shapes.Animal` as a value is a class view, `shapes.Animal(x)`,
-                // and `shapes.Animal::speak` a parent call: both name a class.
-                .or_else(|| self.ref_type(&format!("{alias}.{field}")))
-                .or_else(|| {
-                    let (class, member) = field.split_once("::")?;
-                    self.ref_type(&format!("{alias}.{class}")).map(|c| format!("{c}::{member}"))
-                })
-        });
+        let collapse =
+            qualified.and_then(|(alias, field)| self.rename_qualified(&alias, &field, span));
         if let Some(m) = collapse {
             e.kind = ExprKind::Identifier(m);
             return;

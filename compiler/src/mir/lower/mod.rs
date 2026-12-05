@@ -138,13 +138,13 @@ pub fn lower_program_with(
         .map(|(n, (id, t))| (*id, Global { name: n.clone(), ty: t.clone() }))
         .collect();
     globals.sort_by_key(|(id, _)| id.0);
-    let mut drops: Vec<(String, Vec<FuncId>)> = typed
-        .drops
-        .iter()
-        .map(|(class, keys)| {
-            (class.clone(), keys.iter().filter_map(|k| l.func_ids.get(k).copied()).collect())
-        })
-        .collect();
+    let mut drops: Vec<(String, Vec<FuncId>)> = Vec::new();
+    for (class, keys) in typed.drops.iter() {
+        drops.push((
+            class.clone(),
+            keys.iter().filter_map(|k| l.func_ids.get(k).copied()).collect(),
+        ));
+    }
     drops.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Program {
         funcs,
@@ -231,6 +231,56 @@ pub(super) fn internal(what: impl std::fmt::Display, span: Span) -> JadeError {
     JadeError::TypeError {
         message: format!("internal compiler error in the static backend: {what}"),
         span,
+    }
+}
+
+/// Purpose: This function notes whether an expression names a variable
+/// anywhere inside it.
+///
+/// Inputs:
+/// - `e`: the expression.
+/// - `name`: the variable.
+/// - `found`: set when it does; never cleared.
+///
+/// Outputs: nothing.
+fn note_if_named(e: &Expr, name: &str, found: &mut bool) {
+    crate::typechecker::resolve::visit_expr(e, &mut |x| {
+        *found |= matches!(&x.kind, ExprKind::Identifier(n) if n == name)
+    })
+}
+
+/// Purpose: This function gives the arithmetic op a binary operator is.
+///
+/// Inputs:
+/// - `o`: the operator.
+///
+/// Outputs: the op, or `None` when it is not arithmetic.
+fn arith_op(o: &BinOpKind) -> Option<ArithOp> {
+    match o {
+        BinOpKind::Add => Some(ArithOp::Add),
+        BinOpKind::Sub => Some(ArithOp::Sub),
+        BinOpKind::Mul => Some(ArithOp::Mul),
+        BinOpKind::Div => Some(ArithOp::Div),
+        BinOpKind::Mod => Some(ArithOp::Rem),
+        _ => None,
+    }
+}
+
+/// Purpose: This function gives the comparison a binary operator is.
+///
+/// Inputs:
+/// - `o`: the operator.
+///
+/// Outputs: the comparison, or `None` when it is not one.
+fn cmp_op(o: &BinOpKind) -> Option<CmpOp> {
+    match o {
+        BinOpKind::Eq => Some(CmpOp::Eq),
+        BinOpKind::Ne => Some(CmpOp::Ne),
+        BinOpKind::Lt => Some(CmpOp::Lt),
+        BinOpKind::Le => Some(CmpOp::Le),
+        BinOpKind::Gt => Some(CmpOp::Gt),
+        BinOpKind::Ge => Some(CmpOp::Ge),
+        _ => None,
     }
 }
 
@@ -398,10 +448,16 @@ impl<'a> Lowerer<'a> {
         ft: &crate::typechecker::infer::FnTy,
         span: Span,
     ) -> Result<FuncId> {
-        let made =
-            self.extra.borrow().iter().position(|x| {
-                x.adapter.as_ref().is_some_and(|(n, t)| n.as_str() == name && t == ft)
-            });
+        let mut made = None;
+        for (i, x) in self.extra.borrow().iter().enumerate() {
+            if let Some((n, t)) = &x.adapter
+                && n.as_str() == name
+                && t == ft
+            {
+                made = Some(i);
+                break;
+            }
+        }
         if let Some(i) = made {
             return Ok(FuncId((self.n_instances + i) as u32));
         }
@@ -568,28 +624,46 @@ impl<'a> Lowerer<'a> {
     ///
     /// Outputs: the nearest common ancestor, if any.
     fn common_ancestor(&self, a: &str, b: &str) -> Option<String> {
-        let line = |n: &str| -> Vec<String> {
-            let mut v = vec![n.to_string()];
-            if let Some(s) = self.strukt(n) {
-                v.extend(s.ancestors.iter().cloned());
+        let lb = self.lineage(b);
+        self.lineage(a).into_iter().find(|x| lb.contains(x))
+    }
+
+    /// Purpose: This function lists a struct and its ancestors, nearest first.
+    ///
+    /// Inputs:
+    /// - `n`: the struct's name.
+    ///
+    /// Outputs: the struct's name, then its ancestors'.
+    fn lineage(&self, n: &str) -> Vec<String> {
+        let mut v = vec![n.to_string()];
+        if let Some(s) = self.strukt(n) {
+            v.extend(s.ancestors.iter().cloned());
+        }
+        v
+    }
+
+    /// Purpose: This function lists the ids of a class and every class that
+    /// descends from it, which an `is` or a `catch` of the class matches.
+    ///
+    /// Inputs:
+    /// - `class`: the class's name.
+    ///
+    /// Outputs: the ids, in id order.
+    fn class_ids(&self, class: &str) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for (i, s) in self.structs.iter().enumerate() {
+            if s.name == class || s.ancestors.iter().any(|a| a == class) {
+                ids.push(i as i64);
             }
-            v
-        };
-        let lb = line(b);
-        line(a).into_iter().find(|x| lb.contains(x))
+        }
+        ids
     }
 
     /// Purpose: This function says whether any function's body names a
     /// variable, which a global another function reads must hold a value for.
     pub(super) fn read_in_functions(&self, name: &str) -> bool {
         let mut found = false;
-        let mut check = |e: &Expr| {
-            crate::typechecker::resolve::visit_expr(e, &mut |x| {
-                if matches!(&x.kind, ExprKind::Identifier(n) if n == name) {
-                    found = true;
-                }
-            })
-        };
+        let mut check = |e: &Expr| note_if_named(e, name, &mut found);
         for d in self.fns.values().chain(self.methods.values()) {
             for st in d.body {
                 crate::typechecker::resolve::walk_stmt_exprs(st, &mut check);
@@ -650,12 +724,12 @@ impl<'a> Lowerer<'a> {
         let (name, body) = match &k.func {
             FnKey::Main => ("main".to_string(), self.top),
             other => {
-                let def = self.def_of(other).ok_or_else(|| {
-                    internal(
+                let Some(def) = self.def_of(other) else {
+                    return Err(internal(
                         format!("no definition for {}", inst_label(k)),
                         Span { line: 0, col: 0 },
-                    )
-                })?;
+                    ));
+                };
                 // An async function's body returns its value; a call to it
                 // starts a task that holds the value in a future.
                 if def.is_async
@@ -1628,14 +1702,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         for arm in arms {
             let (bound, next) = match &arm.catch_type {
                 Some(class) => {
-                    let ids: Vec<i64> = self
-                        .l
-                        .structs
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| s.name == *class || s.ancestors.iter().any(|a| a == class))
-                        .map(|(i, _)| i as i64)
-                        .collect();
+                    let ids: Vec<i64> = self.l.class_ids(class);
                     let hit = self.new_local(Ty::Bool, None);
                     self.emit(Stmt::Assign(
                         Place::Local(hit),
@@ -1913,14 +1980,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             ExprKind::Is { value, class } => {
                 let (v, _) = self.expr(value)?;
-                let ids: Vec<i64> = self
-                    .l
-                    .structs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.name == *class || s.ancestors.iter().any(|a| a == class))
-                    .map(|(i, _)| i as i64)
-                    .collect();
+                let ids: Vec<i64> = self.l.class_ids(class);
                 self.assign_temp(Ty::Bool, Rvalue::IsA(v, ids))
             }
             // A deferred pipe read as a value runs here and is its stream.
@@ -2260,24 +2320,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         }
         let (l, lt) = self.expr(left)?;
         let (r, rt) = self.expr(right)?;
-        let arith = |o: &BinOpKind| match o {
-            BinOpKind::Add => Some(ArithOp::Add),
-            BinOpKind::Sub => Some(ArithOp::Sub),
-            BinOpKind::Mul => Some(ArithOp::Mul),
-            BinOpKind::Div => Some(ArithOp::Div),
-            BinOpKind::Mod => Some(ArithOp::Rem),
-            _ => None,
-        };
-        let cmp = |o: &BinOpKind| match o {
-            BinOpKind::Eq => Some(CmpOp::Eq),
-            BinOpKind::Ne => Some(CmpOp::Ne),
-            BinOpKind::Lt => Some(CmpOp::Lt),
-            BinOpKind::Le => Some(CmpOp::Le),
-            BinOpKind::Gt => Some(CmpOp::Gt),
-            BinOpKind::Ge => Some(CmpOp::Ge),
-            _ => None,
-        };
-        if let Some(a) = arith(op) {
+        if let Some(a) = arith_op(op) {
             return Ok(match et {
                 Ty::Str => {
                     let l = self.char_as_str(l, &lt);
@@ -2301,7 +2344,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 _ => self.assign_temp(Ty::Int, Rvalue::Bin(BinOp::Arith(a, NumTy::Int), l, r)),
             });
         }
-        if let Some(c) = cmp(op) {
+        if let Some(c) = cmp_op(op) {
             let ordered = !matches!(c, CmpOp::Eq | CmpOp::Ne);
             // A char compares with a string as the one-character string it spells.
             if matches!((&lt, &rt), (Ty::Char, Ty::Str) | (Ty::Str, Ty::Char)) {

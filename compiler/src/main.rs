@@ -233,16 +233,24 @@ fn main() {
         .name("jade-main".to_string())
         .stack_size(jade::frontend::error::COMPILER_STACK_SIZE)
         .spawn(move || run_cli(cli))
-        .unwrap_or_else(|e| {
-            eprintln!("jade: could not start the main thread: {e}");
-            eprintln!("jade: the process is at its thread limit; raise it (ulimit -u).");
-            std::process::exit(1);
-        })
+        .unwrap_or_else(|e| report_thread_limit(e))
         .join()
         // The panic hook has already printed the message. Saying so a second
         // time from this thread only adds a line of noise; 101 is the code an
         // unjoined panic would have exited with.
         .unwrap_or_else(|_| std::process::exit(101));
+}
+
+/// Purpose: This function reports that the main thread could not start and exits.
+///
+/// Inputs:
+/// - `e`: why spawning it failed.
+///
+/// Outputs: none; it exits with code 1.
+fn report_thread_limit(e: std::io::Error) -> ! {
+    eprintln!("jade: could not start the main thread: {e}");
+    eprintln!("jade: the process is at its thread limit; raise it (ulimit -u).");
+    std::process::exit(1);
 }
 
 fn run_cli(cli: Cli) {

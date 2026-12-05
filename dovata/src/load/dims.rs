@@ -105,7 +105,7 @@ impl ModelDims {
     {
         let arch = model.architecture()?;
         let u32_key = |suffix: &str| -> Option<u32> {
-            model.u64(&format!("{arch}.{suffix}")).and_then(|v| u32::try_from(v).ok())
+            model.u64(&format!("{arch}.{suffix}")).map(u32::try_from).and_then(Result::ok)
         };
         let heads = u32_key("attention.head_count")?;
         Some(ModelDims {

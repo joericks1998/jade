@@ -258,9 +258,10 @@ impl Ftype {
             "Q5_K" => Some(Ftype::Q5_K_M),
             _ => None,
         };
-        alias
-            .or_else(|| Ftype::ALL.iter().copied().find(|f| f.name() == up))
-            .ok_or_else(|| UnknownFtype(s.to_owned()))
+        match alias {
+            Some(f) => Ok(f),
+            None => Ftype::ALL.iter().copied().find(|f| f.name() == up).ok_or_else(|| UnknownFtype(s.to_owned())),
+        }
     }
 
     /// Purpose: This function finds the file type a `general.file_type` number names.

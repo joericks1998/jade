@@ -30,9 +30,7 @@ pub fn current() -> Result<Machine, MachineError>
         })
     } else if cfg!(target_os = "linux") {
         let meminfo = read("/proc/meminfo")?;
-        let chip = read("/proc/cpuinfo").ok().and_then(|c| {
-            c.lines().find_map(|l| Some(l.strip_prefix("model name")?.split_once(':')?.1.trim().to_owned()))
-        });
+        let chip = read("/proc/cpuinfo").ok().and_then(cpu_model_name);
         let page = run("getconf", &["PAGESIZE"])?;
         Ok(Machine {
             os: run("uname", &["-sr"])?.trim().to_owned(),
@@ -93,18 +91,43 @@ fn proc_processes(
 ) -> Result<Vec<ProcessUse>, MachineError>
 {
     let dir = std::fs::read_dir("/proc").map_err(|e| MachineError::Command { program: "/proc".into(), detail: e.to_string() })?;
-    let mut found: Vec<ProcessUse> = dir
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            // A process can end between the listing and these reads. It is skipped then.
-            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
-            let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
-            parse_proc_process(pid, &cmdline, &status, name)
-        })
-        .collect();
+    let mut found: Vec<ProcessUse> = dir.filter_map(|entry| proc_entry_process(entry, name)).collect();
     found.sort_by_key(|p| p.pid);
     Ok(found)
+}
+
+/// Purpose: This function reads one `/proc` entry, when it is a process of the program
+/// asked for.
+///
+/// Inputs:
+/// - `entry`: the directory entry, as `read_dir` gives it.
+/// - `name`: the program name, such as `qwen-chat`, or its whole path.
+///
+/// Outputs: the process, or `None` when it is something else or cannot be read.
+fn proc_entry_process(
+    entry: std::io::Result<std::fs::DirEntry>,
+    name: &str,
+) -> Option<ProcessUse>
+{
+    let entry = entry.ok()?;
+    let pid = entry.file_name().to_str()?.parse().ok()?;
+    // A process can end between the listing and these reads. It is skipped then.
+    let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+    let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+    parse_proc_process(pid, &cmdline, &status, name)
+}
+
+/// Purpose: This function reads the CPU's model name from Linux `/proc/cpuinfo`.
+///
+/// Inputs:
+/// - `cpuinfo`: the file's contents.
+///
+/// Outputs: the first `model name`, or `None` when there is none.
+fn cpu_model_name(
+    cpuinfo: String,
+) -> Option<String>
+{
+    cpuinfo.lines().find_map(|l| Some(l.strip_prefix("model name")?.split_once(':')?.1.trim().to_owned()))
 }
 
 /// Purpose: This function reads every NVIDIA GPU through `nvidia-smi`.

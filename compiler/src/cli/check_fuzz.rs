@@ -118,18 +118,9 @@ fn jde_files(dir: &Path) -> Vec<PathBuf> {
 fn pieces(src: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
-    let class = |c: char| {
-        if c.is_alphanumeric() || c == '_' {
-            0
-        } else if c.is_whitespace() {
-            1
-        } else {
-            2
-        }
-    };
     let mut prev: Option<u8> = None;
     for (i, c) in src.char_indices() {
-        let k = class(c);
+        let k = char_class(c);
         if prev.is_some() && (prev != Some(k) || k == 2) {
             out.push(&src[start..i]);
             start = i;
@@ -140,6 +131,43 @@ fn pieces(src: &str) -> Vec<&str> {
         out.push(&src[start..]);
     }
     out
+}
+
+/// The class of a character for [`pieces`]: 0 a word character, 1 white space,
+/// 2 punctuation.
+fn char_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        0
+    } else if c.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Join the pieces of a source back up, dropping the one at `skip`, doubling
+/// the one at `dup` and replacing the one `swap` names.
+fn join_pieces(
+    toks: &[&str],
+    capacity: usize,
+    skip: Option<usize>,
+    dup: Option<usize>,
+    swap: Option<(usize, &str)>,
+) -> String {
+    let mut s = String::with_capacity(capacity);
+    for (i, t) in toks.iter().enumerate() {
+        if skip == Some(i) {
+            continue;
+        }
+        match swap {
+            Some((j, with)) if j == i => s.push_str(with),
+            _ => s.push_str(t),
+        }
+        if dup == Some(i) {
+            s.push_str(t);
+        }
+    }
+    s
 }
 
 /// The mutants of one source file: about a hundred, the same every run.
@@ -160,20 +188,7 @@ fn mutants(name: &str, src: &str, donor: &str) -> Vec<(String, String)> {
 
     let toks = pieces(src);
     let join = |skip: Option<usize>, dup: Option<usize>, swap: Option<(usize, &str)>| {
-        let mut s = String::with_capacity(src.len() + 16);
-        for (i, t) in toks.iter().enumerate() {
-            if skip == Some(i) {
-                continue;
-            }
-            match swap {
-                Some((j, with)) if j == i => s.push_str(with),
-                _ => s.push_str(t),
-            }
-            if dup == Some(i) {
-                s.push_str(t);
-            }
-        }
-        s
+        join_pieces(&toks, src.len() + 16, skip, dup, swap)
     };
     // Only pieces that are not whitespace are worth dropping or doubling.
     let solid: Vec<usize> = (0..toks.len()).filter(|&i| !toks[i].trim().is_empty()).collect();
@@ -276,51 +291,54 @@ fn panicking(inputs: Vec<(String, String)>) -> Vec<(String, String, String)> {
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            std::thread::Builder::new()
-                .stack_size(crate::frontend::error::COMPILER_STACK_SIZE)
-                .spawn_scoped(scope, || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((what, src)) = inputs.get(i) else { break };
-                        if let Err(e) = catch_unwind(AssertUnwindSafe(|| check_detached(src))) {
-                            let msg = e
-                                .downcast_ref::<String>()
-                                .cloned()
-                                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            failures.lock().unwrap().push((what.clone(), msg, src.clone()));
-                        }
-                    }
-                })
-                .expect("spawn a checking thread");
-        }
-    });
+    std::thread::scope(|scope| spawn_checkers(scope, workers, &next, &inputs, &failures));
     let mut f = failures.into_inner().unwrap();
     f.sort();
     f
 }
 
+/// Start `workers` checking threads with the compiler's stack in `scope`.
+fn spawn_checkers<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    workers: usize,
+    next: &'env AtomicUsize,
+    inputs: &'env [(String, String)],
+    failures: &'env Mutex<Vec<(String, String, String)>>,
+) {
+    for _ in 0..workers {
+        std::thread::Builder::new()
+            .stack_size(crate::frontend::error::COMPILER_STACK_SIZE)
+            .spawn_scoped(scope, move || check_inputs(next, inputs, failures))
+            .expect("spawn a checking thread");
+    }
+}
+
+/// Check inputs, taking the next unclaimed one each time, until none are
+/// left, and note each that panicked with its message.
+fn check_inputs(
+    next: &AtomicUsize,
+    inputs: &[(String, String)],
+    failures: &Mutex<Vec<(String, String, String)>>,
+) {
+    loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some((what, src)) = inputs.get(i) else { break };
+        if let Err(e) = catch_unwind(AssertUnwindSafe(|| check_detached(src))) {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(ToString::to_string))
+                .unwrap_or_default();
+            failures.lock().unwrap().push((what.clone(), msg, src.clone()));
+        }
+    }
+}
+
 /// Fail with every panicking input, each shown in full up to a point, so the
 /// report alone is enough to reproduce one.
 fn assert_none(kind: &str, failures: &[(String, String, String)]) {
-    let shown: Vec<String> = failures
-        .iter()
-        .take(8)
-        .map(|(what, msg, src)| {
-            let mut s = src.clone();
-            if s.len() > 600 {
-                let mut cut = 600;
-                while !s.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                s.truncate(cut);
-                s.push_str("…");
-            }
-            format!("{what}\n    panicked: {msg}\n    input: {s:?}")
-        })
-        .collect();
+    let shown: Vec<String> =
+        failures.iter().take(8).map(|(what, msg, src)| shown_failure(what, msg, src)).collect();
     assert!(
         failures.is_empty(),
         "{} {kind} input(s) panicked `jade check`. Minimize one, fix the panic, and add it to \
@@ -328,6 +346,20 @@ fn assert_none(kind: &str, failures: &[(String, String, String)]) {
         failures.len(),
         shown.join("\n  ")
     );
+}
+
+/// One panicking input as the report shows it, the input cut to 600 bytes.
+fn shown_failure(what: &str, msg: &str, src: &str) -> String {
+    let mut s = src.to_string();
+    if s.len() > 600 {
+        let mut cut = 600;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("…");
+    }
+    format!("{what}\n    panicked: {msg}\n    input: {s:?}")
 }
 
 fn compiler_dir() -> &'static Path {
@@ -340,13 +372,11 @@ fn compiler_dir() -> &'static Path {
 fn fuzz_regressions_do_not_panic() {
     let files = jde_files(&compiler_dir().join("fuzz/regressions"));
     assert!(!files.is_empty(), "compiler/fuzz/regressions/ holds no .jde files");
-    let inputs = files
-        .iter()
-        .map(|p| {
-            let src = fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            (p.file_name().unwrap().to_string_lossy().into_owned(), src)
-        })
-        .collect();
+    let mut inputs = Vec::new();
+    for p in &files {
+        let src = fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        inputs.push((p.file_name().unwrap().to_string_lossy().into_owned(), src));
+    }
     assert_none("regression", &panicking(inputs));
 }
 
@@ -362,13 +392,13 @@ fn mutated_examples_do_not_panic() {
     let root = compiler_dir().parent().unwrap_or(compiler_dir());
     let files = jde_files(&root.join("examples"));
     assert!(!files.is_empty(), "no .jde fixtures found under examples/");
-    let sources: Vec<(String, String)> = files
-        .iter()
-        .filter_map(|p| {
-            let rel = p.strip_prefix(root).unwrap_or(p).display().to_string();
-            fs::read_to_string(p).ok().map(|s| (rel, s))
-        })
-        .collect();
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for p in &files {
+        let rel = p.strip_prefix(root).unwrap_or(p).display().to_string();
+        if let Ok(s) = fs::read_to_string(p) {
+            sources.push((rel, s));
+        }
+    }
     let mut inputs = Vec::new();
     for (i, (name, src)) in sources.iter().enumerate() {
         let donor = &sources[(i * 7 + 3) % sources.len()].1;

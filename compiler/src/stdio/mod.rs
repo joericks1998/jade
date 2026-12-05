@@ -70,18 +70,31 @@ fn exit_if_broken_pipe(e: &std::io::Error) {
 /// normal hook with its message and backtrace intact.
 pub fn install_broken_pipe_hook() {
     let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let payload = info.payload();
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
-        if is_broken_pipe_message(message) {
-            std::process::exit(0);
-        }
-        default_hook(info);
-    }));
+    std::panic::set_hook(Box::new(move |info| exit_on_broken_pipe(info, &default_hook)));
+}
+
+/// Purpose: This function exits quietly on a broken-pipe panic and hands any
+/// other panic to the default hook.
+///
+/// Inputs:
+/// - `info`: the panic.
+/// - `default_hook`: the hook that was installed before.
+///
+/// Outputs: none; it exits with code 0 on a broken pipe.
+fn exit_on_broken_pipe(
+    info: &std::panic::PanicHookInfo<'_>,
+    default_hook: &(dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync),
+) {
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    if is_broken_pipe_message(message) {
+        std::process::exit(0);
+    }
+    default_hook(info);
 }
 
 /// Whether a panic message describes a closed downstream pipe.

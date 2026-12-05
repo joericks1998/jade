@@ -721,15 +721,21 @@ pub(super) fn one(argv: Vec<(Operand, Ty)>, span: Span) -> Result<(Operand, Ty)>
 ///
 /// Outputs: true when the function is a generator.
 pub(super) fn body_yields(body: &[ast::Stmt]) -> bool {
-    body.iter().any(|s| match s {
-        ast::Stmt::Yield { .. } => true,
-        ast::Stmt::If { then_body, else_body, .. } => {
-            body_yields(then_body) || else_body.as_deref().is_some_and(body_yields)
+    for s in body {
+        let yields = match s {
+            ast::Stmt::Yield { .. } => true,
+            ast::Stmt::If { then_body, else_body, .. } => {
+                body_yields(then_body) || else_body.as_deref().is_some_and(body_yields)
+            }
+            ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } => body_yields(body),
+            ast::Stmt::TryCatch { body, arms, .. } => {
+                body_yields(body) || arms.iter().any(|a| body_yields(&a.body))
+            }
+            _ => false,
+        };
+        if yields {
+            return true;
         }
-        ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } => body_yields(body),
-        ast::Stmt::TryCatch { body, arms, .. } => {
-            body_yields(body) || arms.iter().any(|a| body_yields(&a.body))
-        }
-        _ => false,
-    })
+    }
+    false
 }

@@ -75,18 +75,19 @@ fn first_deref(e: &Expr) -> Option<Span> {
         | ExprKind::FieldAccess { object: x, .. }
         | ExprKind::Await { expr: x }
         | ExprKind::PromptLiteral { body: x } => first_deref(x),
-        ExprKind::Call { callee, args, kwargs } => first_deref(callee)
-            .or_else(|| first_in(args.iter()))
-            .or_else(|| first_in(kwargs.iter().map(|(_, v)| v))),
+        ExprKind::Call { callee, args, kwargs } => first_in(
+            std::iter::once(callee.as_ref())
+                .chain(args.iter())
+                .chain(kwargs.iter().map(|(_, v)| v)),
+        ),
         ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
             first_deref(left).or_else(|| first_deref(right))
         }
         ExprKind::RawPipe { value, stage } => first_deref(value).or_else(|| first_deref(stage)),
         ExprKind::Sources { items } => first_in(items.iter()),
-        ExprKind::StructLiteral { base, fields, .. } => base
-            .as_deref()
-            .and_then(first_deref)
-            .or_else(|| first_in(fields.iter().map(|(_, v, _)| v))),
+        ExprKind::StructLiteral { base, fields, .. } => {
+            first_in(base.as_deref().into_iter().chain(fields.iter().map(|(_, v, _)| v)))
+        }
         ExprKind::Array { elements } => first_in(elements.iter()),
         ExprKind::FStr { parts } => first_in(parts.iter().filter_map(|p| match p {
             FStrPart::Expr(x) => Some(x),
@@ -94,11 +95,17 @@ fn first_deref(e: &Expr) -> Option<Span> {
         })),
         ExprKind::Dict { entries } => first_in(entries.iter().flat_map(|(k, v)| [k, v])),
         ExprKind::Pipe { source, stages } => {
-            first_deref(source).or_else(|| {
-                first_in(stages.iter().flat_map(|st| {
-                    std::iter::once(&st.callee).chain(st.kwargs.iter().map(|(_, v)| v))
-                }))
-            })
+            if let Some(found) = first_deref(source) {
+                return Some(found);
+            }
+            for st in stages {
+                let found =
+                    first_in(std::iter::once(&st.callee).chain(st.kwargs.iter().map(|(_, v)| v)));
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
         }
         ExprKind::Integer(_)
         | ExprKind::Float(_)
@@ -118,39 +125,38 @@ fn first_deref(e: &Expr) -> Option<Span> {
 ///
 /// Outputs: the default, inside one call per built-in type decorator, such as
 /// `@int` or `@byte`.
-fn type_checked_default(decorators: &Decorators, default: Expr) -> Expr {
+fn type_checked_default(decorators: &Decorators, mut default: Expr) -> Expr {
     let span = default.span;
-    decorators
-        .iter()
-        .filter(|(n, _)| {
-            matches!(
-                n.as_str(),
-                "int"
-                    | "float"
-                    | "str"
-                    | "bool"
-                    | "char"
-                    | "byte"
-                    | "short"
-                    | "ushort"
-                    | "int32"
-                    | "uint32"
-                    | "long"
-                    | "ulong"
-                    | "float32"
-                    | "double"
-            )
-        })
-        .fold(default, |acc, (n, _)| {
-            Expr::new(
+    for (n, _) in decorators.iter() {
+        let is_type = matches!(
+            n.as_str(),
+            "int"
+                | "float"
+                | "str"
+                | "bool"
+                | "char"
+                | "byte"
+                | "short"
+                | "ushort"
+                | "int32"
+                | "uint32"
+                | "long"
+                | "ulong"
+                | "float32"
+                | "double"
+        );
+        if is_type {
+            default = Expr::new(
                 ExprKind::Call {
                     callee: Box::new(Expr::new(ExprKind::Identifier(n.clone()), span)),
-                    args: vec![acc],
+                    args: vec![default],
                     kwargs: vec![],
                 },
                 span,
-            )
-        })
+            );
+        }
+    }
+    default
 }
 
 impl Parser {
@@ -1485,11 +1491,13 @@ impl Parser {
     /// Re-lex and re-parse the raw expression source from inside an f-string slot.
     /// Called once per `{…}` interpolation during `parse_primary` for `FStr` tokens.
     fn parse_fstr_expr(src: &str, span: Span, fn_depth: usize, depth: usize) -> Result<Expr> {
-        let sub_tokens = super::lexer::tokenize(src).map_err(|_| JadeError::UnexpectedToken {
-            expected: "expression".to_string(),
-            got: format!("invalid expression `{}`", src),
-            span,
-        })?;
+        let Ok(sub_tokens) = super::lexer::tokenize(src) else {
+            return Err(JadeError::UnexpectedToken {
+                expected: "expression".to_string(),
+                got: format!("invalid expression `{}`", src),
+                span,
+            });
+        };
         let mut sub = Parser {
             tokens: sub_tokens,
             pos: 0,

@@ -23,13 +23,14 @@ impl Drop for TempCacheRoot {
     }
 }
 
-/// Run `f` with the cache root redirected into a fresh temp dir private to this
-/// thread.  `f` receives the simulated home directory, whose cache root is
-/// `home/.jade/cache` — mirroring the real `HOME`-derived layout.
+/// Redirect the cache root into a fresh temp dir private to this thread until
+/// the returned guard drops.  The guard's `home` is the simulated home
+/// directory, whose cache root is `home/.jade/cache` — mirroring the real
+/// `HOME`-derived layout.
 ///
 /// Deliberately does not touch the `HOME` env var: see the note on
 /// `CACHE_ROOT_OVERRIDE` in `cache/mod.rs`.
-fn with_temp_home<F: FnOnce(&std::path::Path)>(f: F) {
+fn temp_home() -> TempCacheRoot {
     let unique = format!(
         "jade-cache-test-{}-{}",
         std::process::id(),
@@ -40,9 +41,7 @@ fn with_temp_home<F: FnOnce(&std::path::Path)>(f: F) {
     std::fs::create_dir_all(&root).unwrap();
 
     let prev = set_cache_root_override(Some(root));
-    let _guard = TempCacheRoot { home: home.clone(), prev };
-
-    f(&home);
+    TempCacheRoot { home, prev }
 }
 
 // ── file_hash ─────────────────────────────────────────────────────────────
@@ -106,48 +105,44 @@ fn cache_root_is_derived_from_home() {
 
 #[test]
 fn cache_root_honours_the_temp_redirect() {
-    with_temp_home(|home| {
-        assert_eq!(cache_root(), home.join(".jade").join("cache"));
-    });
+    let temp = temp_home();
+    assert_eq!(cache_root(), temp.home.join(".jade").join("cache"));
 }
 
 #[test]
 fn cache_dir_uses_two_char_prefix() {
-    with_temp_home(|_home| {
-        let mut hash = [0u8; 32];
-        hash[0] = 0xde;
-        hash[1] = 0xad;
-        let dir = cache_dir(&hash);
-        let full = hex(&hash);
-        // .../cache/de/deadbeef...
-        assert!(dir.ends_with(std::path::Path::new(&full)));
-        assert_eq!(dir.parent().unwrap().file_name().unwrap(), "de");
-    });
+    let _home = temp_home();
+    let mut hash = [0u8; 32];
+    hash[0] = 0xde;
+    hash[1] = 0xad;
+    let dir = cache_dir(&hash);
+    let full = hex(&hash);
+    // .../cache/de/deadbeef...
+    assert!(dir.ends_with(std::path::Path::new(&full)));
+    assert_eq!(dir.parent().unwrap().file_name().unwrap(), "de");
 }
 
 // ── AST cache round-trip ──────────────────────────────────────────────────
 
 #[test]
 fn ast_cache_write_then_read() {
-    with_temp_home(|_home| {
-        let hash = [7u8; 32];
-        let prog = Program { stmts: vec![] };
-        assert!(read_ast_cache(&hash).is_none(), "cold cache should miss");
-        write_ast_cache(&hash, "test.jde", &prog);
-        let loaded = read_ast_cache(&hash).expect("should hit after write");
-        assert_eq!(loaded.stmts.len(), 0);
-    });
+    let _home = temp_home();
+    let hash = [7u8; 32];
+    let prog = Program { stmts: vec![] };
+    assert!(read_ast_cache(&hash).is_none(), "cold cache should miss");
+    write_ast_cache(&hash, "test.jde", &prog);
+    let loaded = read_ast_cache(&hash).expect("should hit after write");
+    assert_eq!(loaded.stmts.len(), 0);
 }
 
 #[test]
 fn ast_cache_miss_for_unknown_hash() {
-    with_temp_home(|_home| {
-        let hash = [1u8; 32];
-        write_ast_cache(&hash, "a.jde", &Program { stmts: vec![] });
-        // Different hash → miss.
-        let other = [2u8; 32];
-        assert!(read_ast_cache(&other).is_none());
-    });
+    let _home = temp_home();
+    let hash = [1u8; 32];
+    write_ast_cache(&hash, "a.jde", &Program { stmts: vec![] });
+    // Different hash → miss.
+    let other = [2u8; 32];
+    assert!(read_ast_cache(&other).is_none());
 }
 
 // ── A tree the per-file pass rewrote ──────────────────────────────────────
@@ -156,73 +151,68 @@ fn ast_cache_miss_for_unknown_hash() {
 /// rewritten tree: a pipe with its stages, rather than the parser's raw pipe.
 #[test]
 fn ast_cache_round_trips_a_resolved_tree() {
-    with_temp_home(|_home| {
-        let src = "pipe fn double(src) { for x in src { yield x * 2 } }\nlet n = 5 |> double";
-        let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
-        let program = crate::frontend::parser::parse(tokens).expect("parses");
-        let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
-        let hash = [9u8; 32];
-        assert!(read_ast_cache(&hash).is_none());
-        write_ast_cache(&hash, "test.jde", &resolved);
-        let loaded = read_ast_cache(&hash).expect("should hit after write");
-        assert_eq!(loaded.stmts.len(), 2);
-        let Stmt::Let { value, .. } = &loaded.stmts[1] else { panic!("expected Let") };
-        let ExprKind::Pipe { stages, .. } = &value.kind else {
-            panic!("expected a Pipe, got {:?}", value.kind)
-        };
-        assert_eq!(stages.len(), 1);
-    });
+    let _home = temp_home();
+    let src = "pipe fn double(src) { for x in src { yield x * 2 } }\nlet n = 5 |> double";
+    let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
+    let program = crate::frontend::parser::parse(tokens).expect("parses");
+    let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
+    let hash = [9u8; 32];
+    assert!(read_ast_cache(&hash).is_none());
+    write_ast_cache(&hash, "test.jde", &resolved);
+    let loaded = read_ast_cache(&hash).expect("should hit after write");
+    assert_eq!(loaded.stmts.len(), 2);
+    let Stmt::Let { value, .. } = &loaded.stmts[1] else { panic!("expected Let") };
+    let ExprKind::Pipe { stages, .. } = &value.kind else {
+        panic!("expected a Pipe, got {:?}", value.kind)
+    };
+    assert_eq!(stages.len(), 1);
 }
 
 // ── introspection: list / purge ───────────────────────────────────────────
 
 #[test]
 fn list_entries_reflects_written_cache() {
-    with_temp_home(|_home| {
-        assert_eq!(list_entries().len(), 0);
-        write_ast_cache(&[3u8; 32], "x.jde", &Program { stmts: vec![] });
-        write_ast_cache(&[4u8; 32], "y.jde", &Program { stmts: vec![] });
-        let entries = list_entries();
-        assert_eq!(entries.len(), 2);
-        for e in &entries {
-            assert_eq!(e.version, JADE_VERSION);
-            assert!(e.size_bytes > 0);
-        }
-    });
+    let _home = temp_home();
+    assert_eq!(list_entries().len(), 0);
+    write_ast_cache(&[3u8; 32], "x.jde", &Program { stmts: vec![] });
+    write_ast_cache(&[4u8; 32], "y.jde", &Program { stmts: vec![] });
+    let entries = list_entries();
+    assert_eq!(entries.len(), 2);
+    for e in &entries {
+        assert_eq!(e.version, JADE_VERSION);
+        assert!(e.size_bytes > 0);
+    }
 }
 
 #[test]
 fn purge_dry_run_removes_nothing() {
-    with_temp_home(|_home| {
-        write_ast_cache(&[5u8; 32], "x.jde", &Program { stmts: vec![] });
-        let (count, bytes) = purge_entries(|_| true, true);
-        assert_eq!(count, 1);
-        assert!(bytes > 0);
-        // dry run → entry still present
-        assert_eq!(list_entries().len(), 1);
-    });
+    let _home = temp_home();
+    write_ast_cache(&[5u8; 32], "x.jde", &Program { stmts: vec![] });
+    let (count, bytes) = purge_entries(|_| true, true);
+    assert_eq!(count, 1);
+    assert!(bytes > 0);
+    // dry run → entry still present
+    assert_eq!(list_entries().len(), 1);
 }
 
 #[test]
 fn purge_removes_matching_entries() {
-    with_temp_home(|_home| {
-        write_ast_cache(&[6u8; 32], "x.jde", &Program { stmts: vec![] });
-        write_ast_cache(&[8u8; 32], "y.jde", &Program { stmts: vec![] });
-        let (count, _) = purge_entries(|_| true, false);
-        assert_eq!(count, 2);
-        assert_eq!(list_entries().len(), 0);
-    });
+    let _home = temp_home();
+    write_ast_cache(&[6u8; 32], "x.jde", &Program { stmts: vec![] });
+    write_ast_cache(&[8u8; 32], "y.jde", &Program { stmts: vec![] });
+    let (count, _) = purge_entries(|_| true, false);
+    assert_eq!(count, 2);
+    assert_eq!(list_entries().len(), 0);
 }
 
 #[test]
 fn purge_predicate_filters() {
-    with_temp_home(|_home| {
-        write_ast_cache(&[10u8; 32], "keep.jde", &Program { stmts: vec![] });
-        // Predicate that never matches → nothing removed.
-        let (count, _) = purge_entries(|_| false, false);
-        assert_eq!(count, 0);
-        assert_eq!(list_entries().len(), 1);
-    });
+    let _home = temp_home();
+    write_ast_cache(&[10u8; 32], "keep.jde", &Program { stmts: vec![] });
+    // Predicate that never matches → nothing removed.
+    let (count, _) = purge_entries(|_| false, false);
+    assert_eq!(count, 0);
+    assert_eq!(list_entries().len(), 1);
 }
 
 // ── format version constants ──────────────────────────────────────────────

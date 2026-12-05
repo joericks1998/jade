@@ -93,13 +93,13 @@ pub fn is_package_dir(dir: &Path) -> bool {
 pub fn package_section(dir: &Path) -> Result<PackageSection, String> {
     let manifest = crate::project::load_project(dir)
         .map_err(|e| format!("{} is not a Jade source package: {e}", dir.display()))?;
-    let section = manifest.package.ok_or_else(|| {
-        format!(
+    let Some(section) = manifest.package else {
+        return Err(format!(
             "{} has a jade.toml with no [package] section, so it is a project rather than a \
              package; add [package] with a name to share it",
             dir.display()
-        )
-    })?;
+        ));
+    };
     section.validate()?;
     let entry = dir.join(section.entry_file());
     if !entry.is_file() {
@@ -402,29 +402,37 @@ fn relative_to(path: &Path, base: &Path) -> Option<String> {
 ///
 /// Outputs: the full id of the commit checked out, or git's message.
 fn git_checkout(url: &str, reference: &str, into: &Path) -> Result<String, String> {
-    let run = |args: &[&str], dir: Option<&Path>| -> Result<String, String> {
-        let mut cmd = Command::new("git");
-        if let Some(d) = dir {
-            cmd.arg("-C").arg(d);
-        }
-        let out = cmd
-            .args(args)
-            .output()
-            .map_err(|e| format!("cannot run git ({e}); a git dependency needs git installed"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git {} failed: {}",
-                args.first().copied().unwrap_or(""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
     let target = into.to_string_lossy().into_owned();
-    run(&["clone", "--quiet", "--no-checkout", url, &target], None)?;
-    run(&["checkout", "--quiet", "--detach", reference], Some(into))
+    run_git(&["clone", "--quiet", "--no-checkout", url, &target], None)?;
+    run_git(&["checkout", "--quiet", "--detach", reference], Some(into))
         .map_err(|e| format!("{e}\n  '{reference}' names no commit, tag or branch of {url}"))?;
-    run(&["rev-parse", "HEAD"], Some(into))
+    run_git(&["rev-parse", "HEAD"], Some(into))
+}
+
+/// Purpose: This function runs one git command.
+///
+/// Inputs:
+/// - `args`: git's arguments.
+/// - `dir`: the repository to run it in, or `None` for the current directory.
+///
+/// Outputs: git's output, trimmed, or a message naming the command that failed.
+fn run_git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
+    let mut cmd = Command::new("git");
+    if let Some(d) = dir {
+        cmd.arg("-C").arg(d);
+    }
+    let out = cmd
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run git ({e}); a git dependency needs git installed"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or(""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// Purpose: This function unpacks a `.tar.gz` archive of a source package.
@@ -459,7 +467,8 @@ fn unpack(bytes: &[u8], into: &Path) -> Result<PathBuf, String> {
     }
     let entries: Vec<PathBuf> = std::fs::read_dir(into)
         .map_err(|e| format!("cannot read {} ({e})", into.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter_map(Result::ok)
+        .map(|e| e.path())
         .collect();
     match entries.as_slice() {
         [only] if only.is_dir() => Ok(only.clone()),

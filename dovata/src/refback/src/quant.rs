@@ -227,12 +227,12 @@ pub fn matvec(
 {
     let rb = row_bytes(ty, cols).expect("matvec is called only for covered types and whole rows");
     let mut row = vec![0f32; cols];
-    (0..rows)
-        .map(|r| {
-            decode_row(ty, &w[r * rb..(r + 1) * rb], &mut row);
-            row.iter().zip(x).fold(0f32, |acc, (a, b)| acc + a * b)
-        })
-        .collect()
+    let mut y = Vec::with_capacity(rows);
+    for r in 0..rows {
+        decode_row(ty, &w[r * rb..(r + 1) * rb], &mut row);
+        y.push(row.iter().zip(x).fold(0f32, |acc, (a, b)| acc + a * b));
+    }
+    y
 }
 
 /// Purpose: This struct holds the f64 reference for y = W·x and how far an f32 result may

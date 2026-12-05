@@ -411,6 +411,25 @@ mod tests {
         ]
     }
 
+    /// Purpose: This function finds one tensor's data in a written GGUF file.
+    ///
+    /// Inputs:
+    /// - `g`: the file's parsed header.
+    /// - `bytes`: the whole file.
+    /// - `name`: the tensor's name.
+    ///
+    /// Outputs: the tensor's bytes; panics when the tensor is missing.
+    fn tensor_data<'a>(
+        g: &Gguf,
+        bytes: &'a [u8],
+        name: &str,
+    ) -> &'a [u8]
+    {
+        let t = g.tensor(name).unwrap();
+        let start = g.file_offset(t).unwrap() as usize;
+        &bytes[start..start + t.bytes().unwrap() as usize]
+    }
+
     #[test]
     fn round_trips_through_the_reader()
     {
@@ -446,14 +465,9 @@ mod tests {
         assert_eq!(g.tensor("c").unwrap().dims, [64, 2]);
         assert_eq!(g.tensor("c").unwrap().kind, 8);
 
-        let at = |name: &str| {
-            let t = g.tensor(name).unwrap();
-            let start = g.file_offset(t).unwrap() as usize;
-            &bytes[start..start + t.bytes().unwrap() as usize]
-        };
-        assert_eq!(at("a"), f32_values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
-        assert_eq!(at("b"), vec![1u8; 64]);
-        assert_eq!(at("c"), q8);
+        assert_eq!(tensor_data(&g, &bytes, "a"), f32_values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        assert_eq!(tensor_data(&g, &bytes, "b"), vec![1u8; 64]);
+        assert_eq!(tensor_data(&g, &bytes, "c"), q8);
         assert_eq!(bytes.len() as u64, data + 64 + 64 + 192, "the last tensor is padded too");
     }
 

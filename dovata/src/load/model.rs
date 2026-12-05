@@ -66,7 +66,7 @@ impl PartIdentity {
         let data = g.data_offset.unwrap_or(bytes.len() as u64);
         let header = &bytes[..usize::try_from(data).unwrap_or(bytes.len()).min(bytes.len())];
         let digest = Sha256::digest(header);
-        let end = g.tensors.iter().filter_map(|t| t.bytes().map(|b| t.offset + b)).max().unwrap_or(0);
+        let end = g.tensors.iter().filter_map(|t| Some(t.offset + t.bytes()?)).max().unwrap_or(0);
         PartIdentity {
             header_sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
             file_bytes: data + end.div_ceil(g.alignment) * g.alignment,
@@ -265,17 +265,27 @@ impl Model {
     /// Outputs: each tensor with its part and file offset.
     pub fn tensors(&self) -> impl Iterator<Item = TensorRef<'_>>
     {
-        (0..self.part_count()).flat_map(move |i| {
-            let g = self.part(i);
-            // A complete header always has a data offset; preflight and `assemble` both
-            // refuse a truncated one.
-            let data = g.data_offset.unwrap_or(0);
-            g.tensors.iter().map(move |t| TensorRef {
-                part: u16::try_from(i).unwrap_or(u16::MAX),
-                info: t,
-                file_offset: data + t.offset,
-            })
-        })
+        (0..self.part_count()).flat_map(move |i| self.part_tensors(i))
+    }
+
+    /// Purpose: This function lists the tensors of one part file, with their file
+    /// offsets.
+    ///
+    /// Inputs:
+    /// - `i`: the part's index, from 0.
+    ///
+    /// Outputs: each tensor of that part with its part and file offset.
+    fn part_tensors(
+        &self,
+        i: usize,
+    ) -> impl Iterator<Item = TensorRef<'_>>
+    {
+        let g = self.part(i);
+        // A complete header always has a data offset; preflight and `assemble` both
+        // refuse a truncated one.
+        let data = g.data_offset.unwrap_or(0);
+        let part = u16::try_from(i).unwrap_or(u16::MAX);
+        g.tensors.iter().map(move |t| TensorRef { part, info: t, file_offset: data + t.offset })
     }
 
     /// Purpose: This function finds one tensor of the model by name.

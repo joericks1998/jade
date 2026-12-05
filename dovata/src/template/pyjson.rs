@@ -151,8 +151,10 @@ fn write_value(
             out.push(']');
         }
         ValueKind::Map => {
-            let mut keys: Vec<(String, Value)> =
-                value.try_iter()?.map(|k| key_string(&k).map(|s| (s, k))).collect::<Result<_, _>>()?;
+            let mut keys: Vec<(String, Value)> = Vec::new();
+            for k in value.try_iter()? {
+                keys.push((key_string(&k)?, k));
+            }
             if keys.is_empty() {
                 out.push_str("{}");
                 return Ok(());

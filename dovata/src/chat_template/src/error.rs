@@ -124,9 +124,8 @@ impl fmt::Display for ChatError {
                     "tokenizer.json does not match the GGUF: the GGUF has {gguf} tokens, tokenizer.json \
                      defines ids up to {tokenizer}, and {count} ids disagree"
                 )?;
-                let show = |s: &Option<String>| s.as_ref().map_or_else(|| "no such id".to_owned(), |s| format!("{s:?}"));
                 for m in examples {
-                    write!(f, "; id {}: GGUF {}, tokenizer.json {}", m.id, show(&m.gguf), show(&m.tokenizer))?;
+                    write!(f, "; id {}: GGUF {}, tokenizer.json {}", m.id, show_token(&m.gguf), show_token(&m.tokenizer))?;
                 }
                 write!(f, ". Token ids from this pair would be wrong; use the tokenizer.json published with this model")
             }
@@ -137,6 +136,19 @@ impl fmt::Display for ChatError {
             ChatError::Hub(detail) => write!(f, "Hugging Face Hub: {detail}"),
         }
     }
+}
+
+/// Purpose: This function shows one side of a vocabulary mismatch.
+///
+/// Inputs:
+/// - `token`: the token's text, or `None` if that side has no such id.
+///
+/// Outputs: the token quoted, or "no such id".
+fn show_token(
+    token: &Option<String>,
+) -> String
+{
+    token.as_ref().map_or_else(|| "no such id".to_owned(), |s| format!("{s:?}"))
 }
 
 impl std::error::Error for ChatError {

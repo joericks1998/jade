@@ -23,7 +23,6 @@ const HEADER_BUDGET: u64 = 64 * 1024 * 1024;
 fn main() -> ExitCode
 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |f: &str| args.iter().any(|a| a == f);
     let Some(path) = args.iter().find(|a| !a.starts_with("--")) else {
         eprintln!(
             "usage: gguf-inspect <model.gguf> [--all]\n\
@@ -49,7 +48,7 @@ fn main() -> ExitCode
         }
     };
 
-    print_report(path, &model, flag("--all"));
+    print_report(path, &model, args.iter().any(|a| a == "--all"));
     if model.report().blocking().is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 

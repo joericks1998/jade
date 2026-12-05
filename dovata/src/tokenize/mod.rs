@@ -8,15 +8,16 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[cfg(feature = "tokenize")]
 use crate::gguf::{Gguf, Value};
 
+mod embedded;
 mod find;
 #[cfg(feature = "tokenize")]
 mod engine;
 #[cfg(feature = "tokenize")]
 mod vocab;
 
+pub use embedded::from_gguf;
 pub use find::{find, TOKENIZER_JSON};
 #[cfg(feature = "tokenize")]
 pub use engine::{describe, Stream, Tokenizer};
@@ -24,13 +25,10 @@ pub use engine::{describe, Stream, Tokenizer};
 pub use vocab::check_vocab;
 
 /// The GGUF key naming the tokenizer's kind, such as `gpt2` for byte-level BPE.
-#[cfg(feature = "tokenize")]
 const KEY_MODEL: &str = "tokenizer.ggml.model";
 /// The GGUF key holding the vocabulary, one string per token id.
-#[cfg(feature = "tokenize")]
 pub(crate) const KEY_TOKENS: &str = "tokenizer.ggml.tokens";
 /// The GGUF key holding each token's type, from gguf-py's `TokenType`.
-#[cfg(feature = "tokenize")]
 pub(crate) const KEY_TOKEN_TYPE: &str = "tokenizer.ggml.token_type";
 /// The GGUF key holding the BOS token's id.
 #[cfg(feature = "tokenize")]
@@ -159,9 +157,8 @@ impl fmt::Display for TokenizeError {
                     "tokenizer.json does not match the GGUF: the GGUF has {} tokens, tokenizer.json defines ids up to {}, and {} ids disagree",
                     v.gguf, v.tokenizer, v.count
                 )?;
-                let show = |s: &Option<String>| s.as_ref().map_or_else(|| "no such id".to_owned(), |s| format!("{s:?}"));
                 for m in &v.examples {
-                    write!(f, "; id {}: GGUF {}, tokenizer.json {}", m.id, show(&m.gguf), show(&m.tokenizer))?;
+                    write!(f, "; id {}: GGUF {}, tokenizer.json {}", m.id, token_text_or_missing(&m.gguf), token_text_or_missing(&m.tokenizer))?;
                 }
                 Ok(())
             }
@@ -172,6 +169,17 @@ impl fmt::Display for TokenizeError {
 
 impl std::error::Error for TokenizeError {}
 
+/// Purpose: This function shows one side's text for a token id in a vocabulary mismatch.
+///
+/// Inputs:
+/// - `s`: the token's text, or `None` when that side has no such id.
+///
+/// Outputs: the quoted text, or "no such id".
+fn token_text_or_missing(s: &Option<String>) -> String
+{
+    s.as_ref().map_or_else(|| "no such id".to_owned(), |s| format!("{s:?}"))
+}
+
 /// Purpose: This function reads a GGUF's vocabulary.
 ///
 /// Inputs:
@@ -179,7 +187,6 @@ impl std::error::Error for TokenizeError {}
 ///
 /// Outputs: one string per token id, or [`TokenizeError::Unreadable`] when the header
 /// has no vocabulary.
-#[cfg(feature = "tokenize")]
 pub(crate) fn gguf_tokens(
     gguf: &Gguf,
 ) -> Result<Vec<&str>, TokenizeError>
@@ -202,7 +209,6 @@ pub(crate) fn gguf_tokens(
 /// - `gguf`: the parsed GGUF header.
 ///
 /// Outputs: one type per token id, or `None` when the header has none.
-#[cfg(feature = "tokenize")]
 pub(crate) fn gguf_token_types(
     gguf: &Gguf,
 ) -> Option<Vec<u64>>

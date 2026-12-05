@@ -104,7 +104,7 @@ impl Library {
     /// as `kv.FULL`.
     pub fn public_names(&self) -> &'static [String] {
         static PUBLIC: OnceLock<Vec<Vec<String>>> = OnceLock::new();
-        let all = PUBLIC.get_or_init(|| LIBRARIES.iter().map(|l| read_public(l, true)).collect());
+        let all = PUBLIC.get_or_init(|| LIBRARIES.iter().map(read_public_names).collect());
         let index = (self.id() - LIB_BASE) as usize;
         all.get(index).map(Vec::as_slice).unwrap_or(&[])
     }
@@ -133,6 +133,12 @@ impl Library {
 /// Purpose: This function reads a module's public function names.
 fn read_public_fns(lib: &Library) -> Vec<String> {
     read_public(lib, false)
+}
+
+/// Purpose: This function reads a module's public functions and top-level
+/// variables.
+fn read_public_names(lib: &Library) -> Vec<String> {
+    read_public(lib, true)
 }
 
 /// Purpose: This function reads a module's public names: its functions, and
@@ -219,33 +225,37 @@ pub fn folds(mangled: &str) -> bool {
 /// Outputs: the program, each library definition once.
 pub fn dedupe(stmts: Vec<Stmt>) -> Vec<Stmt> {
     let mut seen = std::collections::HashSet::new();
-    stmts
-        .into_iter()
-        .filter(|s| {
-            let key = match s {
-                Stmt::FnDef { name, .. }
-                | Stmt::AsyncFnDef { name, .. }
-                | Stmt::StructDef { name, .. }
-                | Stmt::Let { name, .. } => name.clone(),
-                // A class's methods, by the class and the methods' names.
-                Stmt::ExtendBlock { type_name, methods, .. } => {
-                    let names: Vec<&str> = methods
-                        .iter()
-                        .filter_map(|m| match m {
-                            Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } => {
-                                Some(name.as_str())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    format!("{type_name}::{}", names.join(","))
+    stmts.into_iter().filter(|s| is_first_definition(s, &mut seen)).collect()
+}
+
+/// Purpose: This function says whether a statement is the first copy of its
+/// library definition, recording it as seen.
+///
+/// Inputs:
+/// - `s`: the statement.
+/// - `seen`: the library definitions kept so far.
+///
+/// Outputs: false for a second copy of a library definition, else true.
+fn is_first_definition(s: &Stmt, seen: &mut std::collections::HashSet<String>) -> bool {
+    let key = match s {
+        Stmt::FnDef { name, .. }
+        | Stmt::AsyncFnDef { name, .. }
+        | Stmt::StructDef { name, .. }
+        | Stmt::Let { name, .. } => name.clone(),
+        // A class's methods, by the class and the methods' names.
+        Stmt::ExtendBlock { type_name, methods, .. } => {
+            let mut names: Vec<&str> = Vec::new();
+            for m in methods {
+                if let Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } = m {
+                    names.push(name.as_str());
                 }
-                _ => return true,
-            };
-            let name = key.split("::").next().unwrap_or_default();
-            !is_library_name(name) || seen.insert(key)
-        })
-        .collect()
+            }
+            format!("{type_name}::{}", names.join(","))
+        }
+        _ => return true,
+    };
+    let name = key.split("::").next().unwrap_or_default();
+    !is_library_name(name) || seen.insert(key)
 }
 
 #[cfg(test)]

@@ -160,12 +160,16 @@ pub fn cargo_program() -> Result<PathBuf, String> {
         return Ok(PathBuf::from(c));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).map(|d| d.join("cargo")).find(|p| p.is_file()).ok_or_else(|| {
-        "this program uses a Rust package, and building one needs cargo, Rust's build tool, \
-         which is not on PATH. Install a Rust toolchain from https://rustup.rs, or put cargo on \
-         PATH, and build again; jade does not fetch one for you yet"
-            .to_string()
-    })
+    let Some(cargo) = std::env::split_paths(&path).map(|d| d.join("cargo")).find(|p| p.is_file())
+    else {
+        return Err(
+            "this program uses a Rust package, and building one needs cargo, Rust's build \
+                    tool, which is not on PATH. Install a Rust toolchain from https://rustup.rs, \
+                    or put cargo on PATH, and build again; jade does not fetch one for you yet"
+                .to_string(),
+        );
+    };
+    Ok(cargo)
 }
 
 /// Purpose: This struct holds what a successful build produced.
@@ -221,12 +225,12 @@ pub fn build(p: &Places) -> Result<Built, String> {
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let staticlib = staticlib_from(&stdout, &manifest).ok_or_else(|| {
-        format!(
+    let Some(staticlib) = staticlib_from(&stdout, &manifest) else {
+        return Err(format!(
             "cargo built the project's Rust packages but did not name a staticlib for {}",
             manifest.display()
-        )
-    })?;
+        ));
+    };
     // rustc's note is a diagnostic, rendered to stderr; a rustc that prints it
     // as `--print` output instead puts it on stdout, so both are read. When it
     // is in neither, `link` supplies what Rust's standard library
@@ -253,16 +257,15 @@ pub fn diagnostics(stderr: &str) -> String {
         "Adding",
         "Checking",
     ];
-    stderr
-        .lines()
-        .filter(|l| {
-            let t = l.trim_start();
-            !PROGRESS.iter().any(|p| t.starts_with(p)) && !t.starts_with("note: native-static-libs")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
+    let mut kept = Vec::new();
+    for l in stderr.lines() {
+        let t = l.trim_start();
+        if !PROGRESS.iter().any(|p| t.starts_with(p)) && !t.starts_with("note: native-static-libs")
+        {
+            kept.push(l);
+        }
+    }
+    kept.join("\n").trim().to_string()
 }
 
 /// Purpose: This function finds the staticlib in cargo's JSON messages.
@@ -274,21 +277,34 @@ pub fn diagnostics(stderr: &str) -> String {
 /// Outputs: the `.a` file, when cargo named one.
 pub fn staticlib_from(stdout: &str, manifest: &Path) -> Option<PathBuf> {
     let want = manifest.canonicalize().unwrap_or_else(|_| manifest.to_path_buf());
-    stdout.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).find_map(|m| {
-        if m.get("reason")?.as_str()? != "compiler-artifact" {
-            return None;
-        }
-        let path = PathBuf::from(m.get("manifest_path")?.as_str()?);
-        if path.canonicalize().unwrap_or(path) != want {
-            return None;
-        }
-        m.get("filenames")?
-            .as_array()?
-            .iter()
-            .filter_map(|f| f.as_str())
-            .find(|f| f.ends_with(".a"))
-            .map(PathBuf::from)
-    })
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find_map(|m| artifact_staticlib(&m, &want))
+}
+
+/// Purpose: This function reads the staticlib from one of cargo's JSON messages.
+///
+/// Inputs:
+/// - `m`: the message.
+/// - `want`: the canonical manifest whose artifact is wanted.
+///
+/// Outputs: the `.a` file, when the message is that manifest's artifact and
+/// names one.
+fn artifact_staticlib(m: &serde_json::Value, want: &Path) -> Option<PathBuf> {
+    if m.get("reason")?.as_str()? != "compiler-artifact" {
+        return None;
+    }
+    let path = PathBuf::from(m.get("manifest_path")?.as_str()?);
+    if path.canonicalize().unwrap_or(path) != want {
+        return None;
+    }
+    m.get("filenames")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|f| f.ends_with(".a"))
+        .map(PathBuf::from)
 }
 
 /// Purpose: This function reads rustc's `native-static-libs` note.
@@ -302,15 +318,24 @@ pub fn native_libs_from(stderr: &str) -> Vec<String> {
     stderr
         .lines()
         .rev()
-        .find_map(|l| {
-            let l = without_colors(l);
-            let l = l.trim();
-            l.strip_prefix("note: native-static-libs:")
-                .or_else(|| l.strip_prefix("native-static-libs:"))
-                .map(str::to_string)
-        })
+        .find_map(native_libs_note)
         .map(|rest| rest.split_whitespace().map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// Purpose: This function reads one line of cargo's stderr as rustc's
+/// `native-static-libs` note.
+///
+/// Inputs:
+/// - `l`: the line, colored or not.
+///
+/// Outputs: the note's list, when the line is the note.
+fn native_libs_note(l: &str) -> Option<String> {
+    let l = without_colors(l);
+    let l = l.trim();
+    l.strip_prefix("note: native-static-libs:")
+        .or_else(|| l.strip_prefix("native-static-libs:"))
+        .map(str::to_string)
 }
 
 /// Purpose: This function takes a terminal's color codes out of a line, the
@@ -365,16 +390,31 @@ pub fn crate_names(p: &Places) -> Result<BTreeMap<String, String>, String> {
     Ok(crate_names_from(&v))
 }
 
+/// Purpose: This function says whether a package's target in `cargo metadata`
+/// is its library.
+///
+/// Inputs:
+/// - `t`: the target.
+///
+/// Outputs: whether its kinds include `lib` or `rlib`.
+fn is_library(t: &serde_json::Value) -> bool {
+    let Some(kinds) = t.get("kind").and_then(|k| k.as_array()) else {
+        return false;
+    };
+    kinds.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib")))
+}
+
 /// Purpose: This function reads `cargo metadata`'s answer for [`crate_names`].
 pub fn crate_names_from(v: &serde_json::Value) -> BTreeMap<String, String> {
     let mut libs: BTreeMap<&str, String> = BTreeMap::new();
     for p in v.get("packages").and_then(|p| p.as_array()).into_iter().flatten() {
         let Some(id) = p.get("id").and_then(|i| i.as_str()) else { continue };
-        let lib = p.get("targets").and_then(|t| t.as_array()).into_iter().flatten().find(|t| {
-            t.get("kind")
-                .and_then(|k| k.as_array())
-                .is_some_and(|k| k.iter().any(|k| matches!(k.as_str(), Some("lib" | "rlib"))))
-        });
+        let lib = p
+            .get("targets")
+            .and_then(|t| t.as_array())
+            .into_iter()
+            .flatten()
+            .find(|t| is_library(t));
         if let Some(name) = lib.and_then(|t| t.get("name")).and_then(|n| n.as_str()) {
             libs.insert(id, name.replace('-', "_"));
         }

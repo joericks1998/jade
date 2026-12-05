@@ -55,6 +55,12 @@ pub const ANY_PLATFORM: &str = "any";
 /// registry to resolve it against.
 pub const LOCAL_VERSION: &str = "local";
 
+/// The dotted numbers of a version, or `None` when a component is not a plain
+/// number.
+fn version_numbers(v: &str) -> Option<Vec<u64>> {
+    v.split('.').map(|p| p.parse::<u64>().ok()).collect()
+}
+
 /// Order two versions, or `None` when they cannot be ordered.
 ///
 /// Dotted numbers only: `1.2.0` against `1.10.0` compares component-wise, so
@@ -67,9 +73,7 @@ pub const LOCAL_VERSION: &str = "local";
 /// spelling nobody defined would pick a winner on a coin toss. An incomparable
 /// pair falls back to the conflict error, which names both and asks.
 pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    let parse =
-        |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse::<u64>().ok()).collect() };
-    let (x, y) = (parse(a)?, parse(b)?);
+    let (x, y) = (version_numbers(a)?, version_numbers(b)?);
     // `1.2` and `1.2.0` are the same version written two ways, so compare over
     // the longer of the two with the shorter zero-extended.
     let n = x.len().max(y.len());
@@ -154,7 +158,9 @@ fn select_artifact<'a>(
     pkg: &'a LockedPackage,
     platform: Option<&str>,
 ) -> Result<(String, &'a LockedArtifact), String> {
-    if let Some((tag, a)) = platform.and_then(|t| pkg.artifacts.get(t).map(|a| (t, a))) {
+    if let Some(tag) = platform
+        && let Some(a) = pkg.artifacts.get(tag)
+    {
         return Ok((tag.to_string(), a));
     }
     if let Some(a) = pkg.artifacts.get(ANY_PLATFORM) {
@@ -170,12 +176,13 @@ fn select_artifact<'a>(
 
 /// Recover the original local path from a `path+…` lock source.
 fn local_source_path(root: &Path, pkg: &LockedPackage) -> Result<PathBuf, String> {
-    pkg.source.strip_prefix(lock::PATH_SOURCE).map(|rel| root.join(rel)).ok_or_else(|| {
-        format!(
+    let Some(rel) = pkg.source.strip_prefix(lock::PATH_SOURCE) else {
+        return Err(format!(
             "dependency '{}': lock entry has no url and source '{}' is not a local path",
             pkg.name, pkg.source
-        )
-    })
+        ));
+    };
+    Ok(root.join(rel))
 }
 
 // ── Local sources ─────────────────────────────────────────────────────────────
@@ -298,15 +305,15 @@ pub fn verify_in_sync(manifest: &ProjectManifest, lock: &Lockfile) -> Result<(),
     // The two can also name the same dependency and disagree about what it is.
     // Which of the two is right is not for this function to decide — they simply
     // must agree.
-    let mut disagreed: Vec<String> = deps
-        .iter()
-        .filter_map(|(name, entry)| {
-            let locked = lock.get(name)?;
-            let kind = entry.kind().as_str();
-            (locked.abi != kind)
-                .then(|| format!("{name} (jade.toml says {kind}, jade.lock says {})", locked.abi))
-        })
-        .collect();
+    let mut disagreed: Vec<String> = Vec::new();
+    for (name, entry) in deps.iter() {
+        let Some(locked) = lock.get(name) else { continue };
+        let kind = entry.kind().as_str();
+        if locked.abi != kind {
+            disagreed
+                .push(format!("{name} (jade.toml says {kind}, jade.lock says {})", locked.abi));
+        }
+    }
     missing.sort();
     stale.sort();
     disagreed.sort();
@@ -366,11 +373,11 @@ pub fn ensure_ready(root: &Path, manifest: &ProjectManifest) -> Result<(), Strin
         return Ok(());
     }
 
-    let mut lock = lock::read(root)?.ok_or_else(|| {
-        "jade.toml declares source packages under [dependencies] but there is no jade.lock — \
-         run `jade pkg install` to resolve and pin them"
-            .to_string()
-    })?;
+    let Some(mut lock) = lock::read(root)? else {
+        return Err("jade.toml declares source packages under [dependencies] but there is no \
+                    jade.lock — run `jade pkg install` to resolve and pin them"
+            .to_string());
+    };
 
     verify_in_sync(manifest, &lock)?;
 

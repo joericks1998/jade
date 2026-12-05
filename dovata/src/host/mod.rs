@@ -121,8 +121,8 @@ pub struct AddOptions {
     /// A layout file to use instead of dovata's built-in one.
     pub layout: Option<PathBuf>,
     /// The model's `tokenizer.json`. `None` finds it the way
-    /// [`crate::tokenize::find`] does: beside the model file, in its Hub repo, or in its
-    /// base model's repo.
+    /// [`crate::tokenize::find`] does: beside the model file, rebuilt from the GGUF's own
+    /// tokenizer, in its Hub repo, or in its base model's repo.
     pub tokenizer: Option<PathBuf>,
     /// The step to plan for. The default is `dovata plan`'s: a KV cache as long as the
     /// model was trained for, or as fits (`n_ctx` 0), in f16, 512 tokens per step, and
@@ -1122,9 +1122,7 @@ pub fn spec(
 {
     // Absolute, not canonical: a Hugging Face cache path is a link into its `blobs`
     // directory, and the link's path is the one a person can read.
-    let absolute = |p: &PathBuf| {
-        std::fs::metadata(p).and_then(|_| std::path::absolute(p)).map_err(|e| HostError::Model(format!("{}: {e}", p.display())))
-    };
+    let absolute = |p: &PathBuf| absolute_path(p);
     let parts = parts.iter().map(absolute).collect::<Result<Vec<_>, _>>()?;
     let first = parts.first().ok_or_else(|| HostError::Model("the model has no files".into()))?;
     let model = Model::from_parts(&parts).map_err(|e| HostError::Model(format!("{}: {e}", first.display())))?;
@@ -1137,6 +1135,19 @@ pub fn spec(
     };
     let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
     Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, instances: opts.instances.max(1), kv: opts.kv })
+}
+
+/// Purpose: This function makes a path absolute, once it is sure the file is there.
+///
+/// Inputs:
+/// - `p`: the path.
+///
+/// Outputs: the absolute path, or [`HostError::Model`] when the file cannot be found.
+fn absolute_path(
+    p: &Path,
+) -> Result<PathBuf, HostError>
+{
+    std::fs::metadata(p).and_then(|_| std::path::absolute(p)).map_err(|e| HostError::Model(format!("{}: {e}", p.display())))
 }
 
 /// Purpose: This function gives the memory a target lets the plans on it use.
@@ -1305,7 +1316,7 @@ pub fn holds(
     // Another instance's copy of a region holds what instance 0's does.
     let region = plan.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == region).map_or(region, |(of, _)| *of);
     let mut out = Vec::new();
-    for e in plan.entries.iter().filter(|e| e.region == region || e.spill.is_some_and(|s| s.region == region)) {
+    for e in plan.entries.iter().filter(|e| e.region == region || matches!(e.spill, Some(s) if s.region == region)) {
         let h = match e.role {
             Role::Weight => Holds::Weights,
             Role::Kv => Holds::KvCache,

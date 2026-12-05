@@ -55,6 +55,22 @@ fn opts(
     AddOptions { name: Some(name.into()), step, cpu, ..AddOptions::default() }
 }
 
+/// Purpose: This function runs the dovata process and sends what it reports when it is
+/// ready.
+///
+/// Inputs:
+/// - `run_dir`: the run directory.
+/// - `tx`: where the ready report goes.
+///
+/// Outputs: what `serve_in` returned.
+fn serve_and_report_ready(
+    run_dir: PathBuf,
+    tx: mpsc::Sender<super::Ready>,
+) -> Result<(), HostError>
+{
+    serve_in(&run_dir, move |r| tx.send(r.clone()).is_ok())
+}
+
 /// Purpose: This function starts the dovata process on a thread, with a fixture model
 /// written beside it but not yet added, and waits until it answers.
 ///
@@ -68,7 +84,7 @@ fn run() -> Running
     fixture::write_llama(&model);
     let (tx, rx) = mpsc::channel();
     let run_dir = dir.path.clone();
-    let thread = std::thread::spawn(move || serve_in(&run_dir, move |r| tx.send(r.clone()).is_ok()));
+    let thread = std::thread::spawn(move || serve_and_report_ready(run_dir, tx));
     let ready = match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(r) => r,
         Err(_) => panic!("not ready: {:?}", thread.join()),
@@ -309,7 +325,7 @@ fn a_second_process_is_refused_and_a_killed_ones_memory_is_cleared()
     std::fs::write(&old, b"").unwrap();
     let (tx, rx) = mpsc::channel();
     let run_dir = dir.path.clone();
-    let thread = std::thread::spawn(move || serve_in(&run_dir, move |r| tx.send(r.clone()).is_ok()));
+    let thread = std::thread::spawn(move || serve_and_report_ready(run_dir, tx));
     rx.recv_timeout(Duration::from_secs(30)).unwrap();
     for n in names.iter().chain([&junk]) {
         assert!(memory::open_shared(n, false).is_err(), "{n} is removed");

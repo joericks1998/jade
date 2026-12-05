@@ -33,12 +33,29 @@ pub(crate) fn read(
 {
     let io = |source| ChatError::Io { path: path.to_owned(), source };
     let mut file = File::open(path).map_err(io)?;
-    grow(|buf, want| {
-        let need = want.saturating_sub(buf.len() as u64);
-        let before = buf.len();
-        (&mut file).take(need).read_to_end(buf).map_err(io)?;
-        Ok(((buf.len() - before) as u64) < need)
-    })
+    grow(|buf, want| read_more(&mut file, path, buf, want))
+}
+
+/// Purpose: This function reads more of a GGUF file, up to `want` bytes in all.
+///
+/// Inputs:
+/// - `file`: the open file, positioned after the bytes already in `buf`.
+/// - `path`: the file's path, for errors.
+/// - `buf`: the bytes read so far; the new bytes are appended.
+/// - `want`: how many bytes `buf` should hold.
+///
+/// Outputs: `true` if the file ended first, or an error if it cannot be read.
+fn read_more(
+    file: &mut File,
+    path: &Path,
+    buf: &mut Vec<u8>,
+    want: u64,
+) -> Result<bool, ChatError>
+{
+    let need = want.saturating_sub(buf.len() as u64);
+    let before = buf.len();
+    file.take(need).read_to_end(buf).map_err(|source| ChatError::Io { path: path.to_owned(), source })?;
+    Ok(((buf.len() - before) as u64) < need)
 }
 
 /// Purpose: This function parses a GGUF header, reading more of the file until the

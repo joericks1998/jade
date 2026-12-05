@@ -251,9 +251,11 @@ pub fn list_entries() -> Vec<CacheEntry> {
             };
 
             // Sum the size of all files in this entry's directory.
-            let size_bytes = fs::read_dir(&dir)
-                .map(|iter| iter.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
-                .unwrap_or(0);
+            let mut size_bytes = 0;
+            if let Ok(iter) = fs::read_dir(&dir) {
+                size_bytes =
+                    iter.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+            }
 
             let modified = fs::metadata(&meta_path).ok().and_then(|m| m.modified().ok());
 

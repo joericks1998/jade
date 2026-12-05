@@ -55,21 +55,33 @@ impl Options {
     /// Purpose: This function reads `crate = "name"`, the one argument there is.
     fn parse(attr: TokenStream) -> syn::Result<Options> {
         let mut runtime: syn::Path = syn::parse_quote!(::jade);
-        let parser = syn::meta::parser(|meta| {
-            if meta.path.is_ident("crate") {
-                let s: syn::LitStr = meta.value()?.parse()?;
-                let name: syn::Ident = s.parse()?;
-                runtime = syn::parse_quote!(::#name);
-                Ok(())
-            } else {
-                Err(meta.error(
-                    "#[jade::export] takes no arguments but `crate = \"name\"`, for a package \
-                     that renamed its jade-rs dependency",
-                ))
-            }
-        });
+        let parser = syn::meta::parser(|meta| parse_crate_option(meta, &mut runtime));
         syn::parse::Parser::parse2(parser, attr)?;
         Ok(Options { runtime })
+    }
+}
+
+/// Purpose: This function reads one attribute argument, which must be `crate = "name"`.
+///
+/// Inputs:
+/// - `meta`: the argument.
+/// - `runtime`: the path to set from the name.
+///
+/// Outputs: `Ok(())`, or an error naming the one argument there is.
+fn parse_crate_option(
+    meta: syn::meta::ParseNestedMeta,
+    runtime: &mut syn::Path,
+) -> syn::Result<()> {
+    if meta.path.is_ident("crate") {
+        let s: syn::LitStr = meta.value()?.parse()?;
+        let name: syn::Ident = s.parse()?;
+        *runtime = syn::parse_quote!(::#name);
+        Ok(())
+    } else {
+        Err(meta.error(
+            "#[jade::export] takes no arguments but `crate = \"name\"`, for a package \
+             that renamed its jade-rs dependency",
+        ))
     }
 }
 

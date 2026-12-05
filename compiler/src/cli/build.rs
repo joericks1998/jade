@@ -139,21 +139,24 @@ pub(crate) fn compare_sources(
     reached: &std::collections::HashSet<PathBuf>,
     entry: &str,
 ) -> Result<(), String> {
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     // Render a path the way the user wrote it in jade.toml where possible, so
     // the error is something they can search their manifest for.
     let show = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
 
-    let declared_paths: Vec<(&str, PathBuf)> =
-        declared.iter().map(|s| (s.as_str(), canon(&root.join(s)))).collect();
+    let mut declared_paths: Vec<(&str, PathBuf)> = Vec::new();
+    for s in declared {
+        let p = root.join(s);
+        declared_paths.push((s.as_str(), p.canonicalize().unwrap_or(p)));
+    }
 
     let mut unreached: Vec<&str> =
         declared_paths.iter().filter(|(_, p)| !reached.contains(p)).map(|(s, _)| *s).collect();
-    let mut undeclared: Vec<String> = reached
-        .iter()
-        .filter(|p| !declared_paths.iter().any(|(_, d)| d == *p))
-        .map(|p| show(p))
-        .collect();
+    let mut undeclared: Vec<String> = Vec::new();
+    for p in reached {
+        if !declared_paths.iter().any(|(_, d)| d == p) {
+            undeclared.push(show(p));
+        }
+    }
 
     if unreached.is_empty() && undeclared.is_empty() {
         return Ok(());

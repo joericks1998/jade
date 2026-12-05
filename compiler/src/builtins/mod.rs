@@ -131,9 +131,10 @@ pub fn is_std_package(import_name: &str) -> bool {
 /// Outputs: the name, such as `path`, or `None` for a path that is not a std
 /// package.
 pub fn std_global_name(import_name: &str) -> Option<&'static str> {
-    find_package(import_name)
-        .map(|p| p.global_name)
-        .or_else(|| crate::stdlib::find(import_name).map(|l| l.name))
+    if let Some(p) = find_package(import_name) {
+        return Some(p.global_name);
+    }
+    crate::stdlib::find(import_name).map(|l| l.name)
 }
 
 /// Purpose: This function lists the functions a std package bound under a

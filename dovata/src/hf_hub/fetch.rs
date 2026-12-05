@@ -273,16 +273,32 @@ fn token(
     home: Option<&Path>,
 ) -> Option<String>
 {
-    let clean = |t: String| Some(t.trim().to_owned()).filter(|t| !t.is_empty());
-    opts.token
+    let given = opts.token
         .clone()
-        .and_then(clean)
-        .or_else(|| env("HF_TOKEN").and_then(clean))
-        .or_else(|| env("HUGGING_FACE_HUB_TOKEN").and_then(clean))
-        .or_else(|| {
-            let path = env("HF_TOKEN_PATH").map(PathBuf::from).or_else(|| hf_home(&env, home).map(|h| h.join("token")))?;
-            read(&path).and_then(clean)
-        })
+        .and_then(clean_token)
+        .or_else(|| env("HF_TOKEN").and_then(clean_token))
+        .or_else(|| env("HUGGING_FACE_HUB_TOKEN").and_then(clean_token));
+    if given.is_some() {
+        return given;
+    }
+    let path = match env("HF_TOKEN_PATH") {
+        Some(p) => PathBuf::from(p),
+        None => hf_home(&env, home)?.join("token"),
+    };
+    read(&path).and_then(clean_token)
+}
+
+/// Purpose: This function trims a token and drops it if nothing is left.
+///
+/// Inputs:
+/// - `t`: the token as given.
+///
+/// Outputs: the trimmed token, or `None` if it is blank.
+fn clean_token(
+    t: String,
+) -> Option<String>
+{
+    Some(t.trim().to_owned()).filter(|t| !t.is_empty())
 }
 
 /// Purpose: This function turns an hf-hub error into a fetch error with a hint.
@@ -342,7 +358,22 @@ mod tests {
         set: &'a [(&'a str, &'a str)],
     ) -> impl Fn(&str) -> Option<String> + 'a
     {
-        move |k| set.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
+        move |k| lookup_var(set, k)
+    }
+
+    /// Purpose: This function looks a variable up in fixed pairs.
+    ///
+    /// Inputs:
+    /// - `set`: the variables and their values.
+    /// - `k`: the variable's name.
+    ///
+    /// Outputs: its value, or `None` if it is not set.
+    fn lookup_var(
+        set: &[(&str, &str)],
+        k: &str,
+    ) -> Option<String>
+    {
+        set.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned())
     }
 
     #[test]
@@ -363,14 +394,14 @@ mod tests {
     fn the_token_follows_huggingface_hub()
     {
         let home = Some(Path::new("/home/u"));
-        let file = |p: &Path| (p == Path::new("/home/u/.cache/huggingface/token")).then(|| "hf_file\n".to_owned());
+        let file = |p: &Path| (p == Path::new("/home/u/.cache/huggingface/token")).then_some("hf_file\n".to_owned());
         let none = FetchOptions::default();
         assert_eq!(token(&none, vars(&[]), file, home).as_deref(), Some("hf_file"), "the login file, trimmed");
         assert_eq!(token(&none, vars(&[("HF_TOKEN", "hf_env")]), file, home).as_deref(), Some("hf_env"));
         assert_eq!(token(&none, vars(&[("HUGGING_FACE_HUB_TOKEN", "hf_old")]), file, home).as_deref(), Some("hf_old"));
         let given = FetchOptions { cache_dir: None, token: Some("hf_given".into()) };
         assert_eq!(token(&given, vars(&[("HF_TOKEN", "hf_env")]), file, home).as_deref(), Some("hf_given"));
-        let elsewhere = |p: &Path| (p == Path::new("/t")).then(|| "hf_path".to_owned());
+        let elsewhere = |p: &Path| (p == Path::new("/t")).then_some("hf_path".to_owned());
         assert_eq!(token(&none, vars(&[("HF_TOKEN_PATH", "/t")]), elsewhere, home).as_deref(), Some("hf_path"));
         assert_eq!(token(&none, vars(&[]), |_| None, home), None, "no token is fine for a public repo");
         let blank = FetchOptions { cache_dir: None, token: Some("  ".into()) };

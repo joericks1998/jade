@@ -31,13 +31,7 @@ pub(crate) fn llama_metadata(
     tokens.extend(('a'..='z').map(|c| format!("\u{2581}{c}")));
     tokens.extend(["\u{2581}the".to_owned(), "\u{2581}of".to_owned()]);
     assert_eq!(tokens.len(), N_VOCAB as usize);
-    // LLAMA_TOKEN_TYPE_: 1 normal, 2 unknown, 3 control, 6 byte.
-    let types = (0..N_VOCAB).map(|i| Value::I32(match i {
-        0 => 2,
-        1 | 2 => 3,
-        3 => 6,
-        _ => 1,
-    }));
+    let types = (0..N_VOCAB).map(token_type);
 
     w.kv("general.architecture", s("llama"))
         .kv("general.name", s("dovata tiny llama"))
@@ -58,6 +52,25 @@ pub(crate) fn llama_metadata(
         .kv("tokenizer.ggml.bos_token_id", Value::U32(1))
         .kv("tokenizer.ggml.eos_token_id", Value::U32(2))
         .kv("tokenizer.ggml.unknown_token_id", Value::U32(0));
+}
+
+/// Purpose: This function gives the token type of one token of the tiny test model.
+///
+/// Inputs:
+/// - `i`: the token's id.
+///
+/// Outputs: the token type, as a GGUF value.
+fn token_type(
+    i: u32,
+) -> Value
+{
+    // LLAMA_TOKEN_TYPE_: 1 normal, 2 unknown, 3 control, 6 byte.
+    Value::I32(match i {
+        0 => 2,
+        1 | 2 => 3,
+        3 => 6,
+        _ => 1,
+    })
 }
 
 /// Purpose: This function lists every tensor of the tiny test model with its shape.

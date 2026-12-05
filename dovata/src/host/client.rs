@@ -137,20 +137,30 @@ pub(crate) fn leases(
 ) -> Vec<LeaseFile>
 {
     let Ok(entries) = std::fs::read_dir(clients) else { return Vec::new() };
-    entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let pid = name.to_str()?.split('.').next()?.parse::<u32>().ok()?;
-            let written = e.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let started = std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok());
-            if !memory::holder_alive(pid, started) {
-                let _ = std::fs::remove_file(e.path());
-                return None;
-            }
-            Some(LeaseFile { path: e.path(), pid, started, written })
-        })
-        .collect()
+    entries.flatten().filter_map(live_lease).collect()
+}
+
+/// Purpose: This function reads one lease file, and removes it when its program has
+/// stopped.
+///
+/// Inputs:
+/// - `e`: the lease file's directory entry.
+///
+/// Outputs: the lease, or `None` when its program no longer runs or the file is not a
+/// lease.
+fn live_lease(
+    e: std::fs::DirEntry,
+) -> Option<LeaseFile>
+{
+    let name = e.file_name();
+    let pid = name.to_str()?.split('.').next()?.parse::<u32>().ok()?;
+    let written = e.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let started = std::fs::read_to_string(e.path()).ok().and_then(|t| t.trim().parse::<u64>().ok());
+    if !memory::holder_alive(pid, started) {
+        let _ = std::fs::remove_file(e.path());
+        return None;
+    }
+    Some(LeaseFile { path: e.path(), pid, started, written })
 }
 
 /// Purpose: This function starts the dovata process, with no models in it.
@@ -308,26 +318,8 @@ fn model_status(
 ) -> ModelStatus
 {
     let file_maps: Vec<Option<Map>> = m.files.iter().map(|f| map_whole(&f.path, f.bytes)).collect();
-    let files = m
-        .files
-        .iter()
-        .zip(&file_maps)
-        .map(|(f, map)| FileUse { path: f.path.clone(), bytes: f.bytes, resident_bytes: map.as_ref().and_then(|x| x.resident(0, x.len()).ok()).unwrap_or(0) })
-        .collect();
-    let regions = m
-        .regions
-        .iter()
-        .map(|r| {
-            let len = usize::try_from(r.bytes).unwrap_or(0);
-            let resident = match &r.open {
-                Open::File { part } => file_maps.get(*part).and_then(Option::as_ref).and_then(|x| x.resident(r.offset as usize, len).ok()),
-                Open::Shared { name } => memory::open_shared(name, false).ok().and_then(|fd| map_object(fd.as_fd(), len)).and_then(|x| x.resident(0, len).ok()),
-                // VRAM is in the GPU's memory from the moment it is allocated.
-                Open::Vram { .. } => Some(r.bytes),
-            };
-            RegionUse { id: r.id, kind: r.kind, holds: r.holds.clone(), bytes: r.bytes, resident_bytes: resident.unwrap_or(0) }
-        })
-        .collect();
+    let files = m.files.iter().zip(&file_maps).map(|(f, map)| file_use(f, map.as_ref())).collect();
+    let regions = m.regions.iter().map(|r| region_use(r, &file_maps)).collect();
     ModelStatus {
         name: m.name.clone(),
         added_unix: m.added_unix,
@@ -340,6 +332,43 @@ fn model_status(
         clients: clients(dir, &m.name),
         tokenizer: m.tokenizer.clone(),
     }
+}
+
+/// Purpose: This function says how much of a held model's part file is in memory.
+///
+/// Inputs:
+/// - `f`: the part file.
+/// - `map`: a read-only mapping of it, or `None` when it could not be mapped.
+///
+/// Outputs: the file's use.
+fn file_use(
+    f: &super::HeldFile,
+    map: Option<&Map>,
+) -> FileUse
+{
+    FileUse { path: f.path.clone(), bytes: f.bytes, resident_bytes: map.and_then(|x| x.resident(0, x.len()).ok()).unwrap_or(0) }
+}
+
+/// Purpose: This function says how much of a held model's region is in memory.
+///
+/// Inputs:
+/// - `r`: the region.
+/// - `file_maps`: read-only mappings of the model's part files, by part.
+///
+/// Outputs: the region's use.
+fn region_use(
+    r: &super::HeldRegion,
+    file_maps: &[Option<Map>],
+) -> RegionUse
+{
+    let len = usize::try_from(r.bytes).unwrap_or(0);
+    let resident = match &r.open {
+        Open::File { part } => file_maps.get(*part).and_then(Option::as_ref).and_then(|x| x.resident(r.offset as usize, len).ok()),
+        Open::Shared { name } => memory::open_shared(name, false).ok().and_then(|fd| map_object(fd.as_fd(), len)).and_then(|x| x.resident(0, len).ok()),
+        // VRAM is in the GPU's memory from the moment it is allocated.
+        Open::Vram { .. } => Some(r.bytes),
+    };
+    RegionUse { id: r.id, kind: r.kind, holds: r.holds.clone(), bytes: r.bytes, resident_bytes: resident.unwrap_or(0) }
 }
 
 /// Purpose: This function maps a whole file read-only, to count its pages in memory.
@@ -597,14 +626,7 @@ pub(crate) fn map(
             }
             Open::File { part } => files.get(*part).ok_or_else(|| HostError::Record(format!("region {} names part {part}, of {}", r.id, files.len())))?.as_fd(),
             Open::Shared { name: object } => {
-                shared = memory::open_shared(object, r.writable).map_err(|e| {
-                    let linger = if cfg!(target_os = "linux") {
-                        "; on Linux, logging out can remove a user's shared memory, which `loginctl enable-linger` stops"
-                    } else {
-                        ""
-                    };
-                    HostError::Refused(format!("dovata no longer holds the memory of {name}'s region {} ({object}: {e}); add the model again{linger}", r.id))
-                })?;
+                shared = memory::open_shared(object, r.writable).map_err(|e| shared_memory_gone(name, r.id, object, &e))?;
                 // Names are shared by every user of the machine, so another user could
                 // have made one before dovata did.
                 if !memory::private_to_me(shared.as_fd()).map_err(|e| HostError::Io(format!("{object}: {e}")))? {
@@ -629,6 +651,30 @@ pub(crate) fn map(
         regions.push(MappedRegion { id: r.id, kind: r.kind, len, writable: r.writable, memory: Memory::Host { base, _map: map } });
     }
     Ok(Mapping { table_hash: m.table_hash, regions, _lease: lease })
+}
+
+/// Purpose: This function explains that a region's shared memory cannot be opened.
+///
+/// Inputs:
+/// - `name`: the model's name.
+/// - `region`: the region's id.
+/// - `object`: the shared memory object's name.
+/// - `e`: why it cannot be opened.
+///
+/// Outputs: the [`HostError::Refused`].
+fn shared_memory_gone(
+    name: &str,
+    region: u16,
+    object: &str,
+    e: &io::Error,
+) -> HostError
+{
+    let linger = if cfg!(target_os = "linux") {
+        "; on Linux, logging out can remove a user's shared memory, which `loginctl enable-linger` stops"
+    } else {
+        ""
+    };
+    HostError::Refused(format!("dovata no longer holds the memory of {name}'s region {region} ({object}: {e}); add the model again{linger}"))
 }
 
 /// Purpose: This function stops the process and waits until it has gone.

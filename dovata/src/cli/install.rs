@@ -3,6 +3,7 @@
 //! Description: The `dovata setup` and `upgrade` commands, which install the llama.cpp
 //! build dovata quantizes with and the newest dovata release.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -427,11 +428,24 @@ fn checksum_for(
     name: &str,
 ) -> Option<String>
 {
-    sums.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let (sum, file) = (fields.next()?, fields.next()?);
-        (file.trim_start_matches('*') == name && sum.len() == 64).then(|| sum.to_ascii_lowercase())
-    })
+    sums.lines().find_map(|line| checksum_in_line(line, name))
+}
+
+/// Purpose: This function reads a file's SHA-256 from one line of a `checksums.txt`.
+///
+/// Inputs:
+/// - `line`: the line, `<sha256>  <name>`.
+/// - `name`: the file to find.
+///
+/// Outputs: the SHA-256 in lowercase hex, or `None` when the line does not name the file.
+fn checksum_in_line(
+    line: &str,
+    name: &str,
+) -> Option<String>
+{
+    let mut fields = line.split_whitespace();
+    let (sum, file) = (fields.next()?, fields.next()?);
+    (file.trim_start_matches('*') == name && sum.len() == 64).then(|| sum.to_ascii_lowercase())
 }
 
 /// Purpose: This function checks whether a directory is a cargo build's output, such
@@ -447,7 +461,7 @@ fn is_cargo_build(
 ) -> bool
 {
     let profile = dir.file_name().and_then(|n| n.to_str());
-    let in_target = dir.ancestors().skip(1).take(2).any(|a| a.file_name().is_some_and(|n| n == "target"));
+    let in_target = dir.ancestors().skip(1).take(2).any(|a| a.file_name() == Some(OsStr::new("target")));
     matches!(profile, Some("debug" | "release")) && in_target
 }
 
