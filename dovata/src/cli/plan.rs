@@ -24,6 +24,9 @@ Place every tensor of a model in memory for one machine, and print where each on
 <model> is a GGUF file, or a Hugging Face link to a repo or to one file in it, such as
 https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF
 
+<model> may also be the name of a model dovata holds, as `dovata status` lists it. Then
+dovata prints the plan it made when the model was added, and takes no option but --json.
+
 model:
   --quant TYPE         the quantization to plan, such as Q4_K_M. A repo's file of that
                        type is downloaded. When the repo has none, or the model is a local
@@ -158,7 +161,57 @@ pub(crate) fn main(
         return Ok(());
     }
     let opts = parse(args).map_err(|msg| Fail::Usage(format!("{msg}\n\nRun `dovata plan --help` for the options.")))?;
+    if held(&opts, args)? {
+        return Ok(());
+    }
     run(&opts)
+}
+
+/// Purpose: This function prints the plan of a model the dovata process holds, when
+/// `<model>` is its name rather than a file or a link.
+///
+/// Inputs:
+/// - `o`: the command line's options.
+/// - `args`: the arguments after `plan`, to refuse options a held plan cannot take.
+///
+/// Outputs: `true` when it printed a held model's plan, `false` when `<model>` is a file,
+/// a link, or a name while dovata is not running, or a [`Fail`]. A name dovata does not
+/// hold, when no file has that name either, fails with the names it does hold.
+fn held(
+    o: &Opts,
+    args: &[String],
+) -> Result<bool, Fail>
+{
+    if Path::new(&o.model).exists() {
+        return Ok(false);
+    }
+    if !matches!(ModelSource::parse(&o.model), Ok(ModelSource::Path(_))) {
+        return Ok(false);
+    }
+    let Ok(process) = dovata::host::connect() else {
+        return Ok(false);
+    };
+    let plan = match process.plan(&o.model) {
+        Ok(p) => p,
+        Err(e) => return Err(Fail::Run(format!("there is no file at {}, and {e}", o.model))),
+    };
+    let held_model = process.model(&o.model).map_err(|e| Fail::Run(e.to_string()))?;
+    let others: Vec<&String> = args.iter().filter(|a| **a != o.model && *a != "--json").collect();
+    if !others.is_empty() {
+        let file = held_model.files.first().map_or_else(|| "<file>".to_owned(), |f| f.path.display().to_string());
+        return Err(Fail::Usage(format!(
+            "{} is a model dovata holds, so `dovata plan {}` prints the plan dovata made for it and takes no option but --json. To plan it again with other options, give its file: dovata plan {file} ...",
+            o.model, o.model
+        )));
+    }
+    if o.json {
+        out(&format!("{}\n", json(&plan)));
+        return Ok(true);
+    }
+    let parts: Vec<PathBuf> = held_model.files.iter().map(|f| f.path.clone()).collect();
+    let model = Model::from_parts(&parts).map_err(|e| Fail::Run(format!("{}: {e}", o.model)))?;
+    out(&summary(&model, &plan));
+    Ok(true)
 }
 
 /// The rows of logits a step returns unless `--outputs` says otherwise.
