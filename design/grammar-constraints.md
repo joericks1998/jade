@@ -158,8 +158,9 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
    then Metal. Inspect the PTX and SASS again.
 5. *The prelude* streams constrained pieces, with thinking left free.
 6. *`dovata::grammarkit`* with `int`, `float`, `bool` and `char`.
-7. *Classes:* a way to get a JSON grammar from a class's fields, such as
-   `grammarkit.json(City)`. Its spelling is open.
+7. *Classes:* `grammarkit.json(City)` turns a class into a grammar for JSON with the
+   class's fields, so `?p |> grammarkit.json(City)` streams JSON that `City(...)` can
+   read. (Joe)
 8. *Later:* fully recursive grammars, which need a stack while sampling.
 
 ## Testing
@@ -183,6 +184,6 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
 
 ## Open questions
 
-- Can `YesNo` also be used as a type, as in `let a: YesNo = ...`, for a str checked
-  against the grammar? This design only uses it as a stage.
-- What is the spelling for a class's JSON grammar in phase 7?
+- Can `YesNo` also check text the program already has, as in `@YesNo let a = text`,
+  raising when the text does not match? This design only uses it as a stage after
+  `?p`.
