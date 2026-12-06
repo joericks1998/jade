@@ -257,6 +257,7 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
     }
     k_mul_mv_q8(ctx, &m);
     k_attn_merge(ctx, &m);
+    k_pick(ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
     Ok((m, tm))
 }
@@ -668,6 +669,49 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         }
         v
     }
+    /// Purpose: This function says whether a candidate `(v, i)` beats the best
+    /// so far `(bv, bi)`: a larger value, or an equal one at a lower index. An
+    /// index below 0 is no candidate.
+    fn better(
+        &self,
+        v: FloatValue<'ctx>,
+        i: IntValue<'ctx>,
+        bv: FloatValue<'ctx>,
+        bi: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let real = self.b.build_int_compare(IntPredicate::SGE, i, self.c32(0), "").unwrap();
+        let none = self.b.build_int_compare(IntPredicate::SLT, bi, self.c32(0), "").unwrap();
+        let larger = self.fcmp(FloatPredicate::OGT, v, bv);
+        let equal = self.fcmp(FloatPredicate::OEQ, v, bv);
+        let lower = self.b.build_int_compare(IntPredicate::SLT, i, bi, "").unwrap();
+        let wins = self.lor(larger, self.land(equal, lower));
+        self.land(real, self.lor(none, wins))
+    }
+    /// Purpose: This function gives the warp's best `(v, i)`, by [`K::better`],
+    /// to every thread of the warp.
+    fn warp_argmax(
+        &self,
+        v: FloatValue<'ctx>,
+        i: IntValue<'ctx>,
+    ) -> (FloatValue<'ctx>, IntValue<'ctx>) {
+        let (i32t, f) = (self.i32t(), self.f32t());
+        let fty = f.fn_type(&[i32t.into(), f.into(), i32t.into(), i32t.into()], false);
+        let ity = i32t.fn_type(&[i32t.into(), i32t.into(), i32t.into(), i32t.into()], false);
+        let shfl_f = self.intrinsic("llvm.nvvm.shfl.sync.bfly.f32", fty);
+        let shfl_i = self.intrinsic("llvm.nvvm.shfl.sync.bfly.i32", ity);
+        let (mut v, mut i) = (v, i);
+        for s in [16, 8, 4, 2, 1] {
+            let args = |x: BasicMetadataValueEnum<'ctx>| {
+                [self.c32(-1).into(), x, self.c32(s).into(), self.c32(31).into()]
+            };
+            let ov = self.callf(shfl_f, &args(v.into()));
+            let oi = self.call(shfl_i, &args(i.into())).expect("a lane's index").into_int_value();
+            let take = self.better(ov, oi, v, i);
+            v = self.b.build_select(take, ov, v, "").unwrap().into_float_value();
+            i = self.sel_i(take, oi, i);
+        }
+        (v, i)
+    }
     /// A mask of the warp's threads for which `p` holds, bit `lane` for each,
     /// given to all of them. Every thread of the warp must reach it.
     fn ballot(&self, p: IntValue<'ctx>) -> IntValue<'ctx> {
@@ -716,6 +760,9 @@ impl<'a, 'ctx> K<'a, 'ctx> {
     }
     fn get_i(&self, v: PointerValue<'ctx>) -> IntValue<'ctx> {
         self.b.build_load(self.i64t(), v, "").unwrap().into_int_value()
+    }
+    fn get_i32(&self, v: PointerValue<'ctx>) -> IntValue<'ctx> {
+        self.b.build_load(self.i32t(), v, "").unwrap().into_int_value()
     }
     fn set(&self, v: PointerValue<'ctx>, x: impl BasicValue<'ctx>) {
         self.b.build_store(v, x).unwrap();
@@ -919,6 +966,13 @@ impl<'a, 'ctx> K<'a, 'ctx> {
     fn st_f(&self, base: PointerValue<'ctx>, off: IntValue<'ctx>, v: FloatValue<'ctx>) {
         let s = self.b.build_store(self.at(base, off), v).unwrap();
         s.set_alignment(4).unwrap();
+    }
+    fn st_i32(&self, base: PointerValue<'ctx>, off: IntValue<'ctx>, v: IntValue<'ctx>) {
+        let s = self.b.build_store(self.at(base, off), v).unwrap();
+        s.set_alignment(4).unwrap();
+    }
+    fn ld_i32(&self, base: PointerValue<'ctx>, off: IntValue<'ctx>) -> IntValue<'ctx> {
+        self.load(self.i32t(), self.at(base, off), 4).into_int_value()
     }
 
     // ── tensors ─────────────────────────────────────────────────────────
@@ -2291,6 +2345,74 @@ fn k_argsort<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         });
         let at = k.at(base, k.mul(k.get_i(rank), k.nb(4, 0)));
         k.b.build_store(at, k.narrow(j)).unwrap().set_alignment(4).unwrap();
+    });
+    k.finish();
+}
+
+/// Purpose: This function defines `k_pick`, the token pick
+/// (`design/grammar-constraints.md`): for row `r` of the logits, src0
+/// `[n_vocab, rows]` f32, dst[r], an i32, is the token with the largest logit
+/// among those grammar state src1[r], an i64, allows, or among all of them for
+/// a state below 0. State `s`'s mask is row src3[s], an i32, of src2: int 1
+/// u32 words a row, bit `t % 32` of word `t / 32` allowing token `t`. Int 0 is
+/// `n_vocab`. Ties go to the lower id, as the host's pick does, and a row with
+/// nothing allowed picks 0. One block of [`BLOCK`] threads a row: each thread
+/// takes every BLOCK-th token, a warp's lanes trade their best by shuffles,
+/// and thread 0 takes the warps' best from shared memory.
+fn k_pick<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let warps = BLOCK / 32;
+    let part_v = shared_array(m, ctx.f32_type(), warps, "pick_v");
+    let part_i = shared_array(m, ctx.i32_type(), warps, "pick_i");
+    let k = K::kernel(ctx, m, "k_pick");
+    let row = k.block_id();
+    k.if_(k.ge(row, k.count()), |k| k.ret());
+    let (n, words) = (k.iparam(0), k.iparam(1));
+    let logits = k.at(k.tp(0), k.mul(row, k.nb(0, 1)));
+    let state = k.load(k.i64t(), k.at(k.tp(1), k.mul(row, k.c(8))), 8).into_int_value();
+    let free = k.b.build_int_compare(IntPredicate::SLT, state, k.c(0), "").unwrap();
+    // A free row reads no mask; state 0's stands in for its address.
+    let s = k.sel_i(free, k.c(0), state);
+    let which = k.load(k.i32t(), k.at(k.tp(3), k.mul(s, k.c(4))), 4).into_int_value();
+    let which = k.b.build_int_z_extend(which, k.i64t(), "").unwrap();
+    let mask = k.at(k.tp(2), k.mul(which, k.mul(words, k.c(4))));
+    let best = k.var_f(f64::NEG_INFINITY);
+    let at = k.var(k.c32(-1).into());
+    k.for_(k.tid(), n, k.c(BLOCK), |k, t| {
+        let word = k.load(k.i32t(), k.at(mask, k.mul(k.lshr(t, k.c(5)), k.c(4))), 4).into_int_value();
+        let shift = k.narrow(k.and(t, k.c(31)));
+        let bit = k.and(k.lshr(word, shift), k.c32(1));
+        let allowed = k.lor(free, k.b.build_int_compare(IntPredicate::NE, bit, k.c32(0), "").unwrap());
+        k.if_(allowed, |k| {
+            let x = k.f(logits, k.mul(t, k.c(4)));
+            k.if_(k.fcmp(FloatPredicate::OGT, x, k.get_f(best)), |k| {
+                k.set(best, x);
+                k.set(at, k.narrow(t));
+            });
+        });
+    });
+    let (v, i) = k.warp_argmax(k.get_f(best), k.get_i32(at));
+    let warp = k.lshr(k.tid(), k.c(5));
+    k.if_(k.eq(k.lane(), k.c(0)), |k| {
+        k.st_f(part_v, k.mul(warp, k.c(4)), v);
+        k.st_i32(part_i, k.mul(warp, k.c(4)), i);
+    });
+    k.barrier();
+    k.if_(k.eq(k.tid(), k.c(0)), |k| {
+        let best = k.var(k.f(part_v, k.c(0)).into());
+        let at = k.var(k.ld_i32(part_i, k.c(0)).into());
+        for w in 1..warps {
+            let v = k.f(part_v, k.c(w * 4));
+            let i = k.ld_i32(part_i, k.c(w * 4));
+            let take = k.better(v, i, k.get_f(best), k.get_i32(at));
+            k.if_(take, |k| {
+                k.set(best, v);
+                k.set(at, i);
+            });
+        }
+        let none = k.b.build_int_compare(IntPredicate::SLT, k.get_i32(at), k.c32(0), "").unwrap();
+        let pick = k.sel_i(none, k.c32(0), k.get_i32(at));
+        k.st_i32(k.tp(4), k.mul(row, k.c(4)), pick);
     });
     k.finish();
 }
