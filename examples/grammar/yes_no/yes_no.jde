@@ -1,0 +1,20 @@
+// A grammar shapes how the model writes a reply: after `?p |> G`, the model
+// can only write tokens that keep the reply inside `G`, so a reply that would
+// have wandered off ends up in the grammar anyway.
+//
+// A grammar is compiled before it is used, the way a regex is: `gbnf.compile`
+// takes GBNF, and a plain string is never a grammar.
+use std::gbnf
+
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
+
+prompt sky = "Is the sky blue?"
+prompt grass = "Is the grass red?"
+
+// Each piece streams as the model writes it.
+?sky |> YesNo |> print
+
+// "Maybe, it depends." is ruled out from its first letter.
+let answer = ""
+?grass |> YesNo |> ?answer |> print
+print(answer == "no")

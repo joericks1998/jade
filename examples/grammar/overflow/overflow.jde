@@ -1,0 +1,19 @@
+// A reply that reaches max_tokens() before its grammar can end raises
+// PromptOverflow, with the reply so far, rather than handing back text the
+// grammar does not match.
+use std::gbnf
+
+grammar Exclaim = gbnf.compile("[0-9]+ \"!\"")
+
+prompt q = "Count up."
+set_max_tokens(3)
+try {
+    ?q |> Exclaim |> print
+} catch PromptOverflow e {
+    print("")
+    print(f"stopped after {e.limit} tokens: {e.partial}")
+}
+
+set_max_tokens(10)
+?q |> Exclaim |> print
+print("")

@@ -318,14 +318,52 @@ mod resolve {
     }
 
     #[test]
-    fn a_grammar_around_a_deref_becomes_a_grammar_expr() {
-        let p =
-            resolve_ok("let g = Grammar.new('\"yes\" | \"no\"')\nprompt p = \"x\"\nlet r = g(?p)");
-        let ExprKind::PromptDeref { output_type, grammar_expr, .. } = &let_value(&p, 2).kind else {
-            panic!("expected PromptDeref, got {:?}", let_value(&p, 2).kind)
-        };
-        assert!(output_type.is_none());
-        assert!(grammar_expr.is_some());
+    fn a_grammar_after_a_deref_stays_a_stage() {
+        let p = resolve_ok(
+            "use std::gbnf\ngrammar G = gbnf.compile('\"yes\" | \"no\"')\nprompt p = \"x\"\nlet r = ?p |> G",
+        );
+        let (source, stages) = pipe_of(let_value(&p, 3));
+        assert!(matches!(source.kind, ExprKind::PromptDeref { output_type: None, .. }));
+        assert!(matches!(&stages[0].callee.kind, ExprKind::Identifier(n) if n == "G"));
+    }
+
+    /// Each rule of a grammar's declaration and use the per-file pass can see
+    /// is a `GrammarRule` error saying what to write.
+    #[test]
+    fn a_grammar_broken_rule_says_what_to_write() {
+        let use_gbnf = "use std::gbnf\n";
+        for (src, want) in [
+            ("grammar G = '\"a\"'".to_string(), "a string is never a grammar"),
+            ("grammar G = gbnf.compile('\"a\"')".to_string(), "needs `use std::gbnf`"),
+            (format!("{use_gbnf}grammar G = other.compile('\"a\"')"), "gbnf.compile"),
+            (
+                format!("{use_gbnf}let s = '\"a\"'\ngrammar G = gbnf.compile(s)"),
+                "one string literal",
+            ),
+            (
+                format!("{use_gbnf}grammar G = gbnf.compile('root ::= nope')"),
+                "no rule is named 'nope'",
+            ),
+            (
+                format!(
+                    "{use_gbnf}grammar G = gbnf.compile('\"a\"')\nprompt p = \"x\"\nlet r = G(?p)"
+                ),
+                "?p |> G",
+            ),
+            ("let g = Grammar.new('\"a\"')".to_string(), "`Grammar.new` was removed"),
+        ] {
+            let err = resolve_err(&src);
+            assert!(matches!(err, JadeError::GrammarRule { .. }), "for {src}: {err}");
+            assert!(err.to_string().contains(want), "for {src}: {err}");
+        }
+    }
+
+    /// A GBNF error points inside the literal, at the char it is about.
+    #[test]
+    fn a_grammar_error_points_inside_the_literal() {
+        let err = resolve_err("use std::gbnf\ngrammar G = gbnf.compile('root ::= nope')");
+        // The literal opens at column 26; `nope` starts nine chars into it.
+        assert!(err.to_string().starts_with("[2:36]"), "{err}");
     }
 
     /// The old spellings of a typed dereference would call the stage on each
@@ -340,7 +378,6 @@ mod resolve {
             ("prompt p = \"x\"\nlet n = ?p |> byte", "toByte(?p)"),
             ("prompt p = \"x\"\nlet d = ?p |> toDict", "toDict(?p)"),
             ("class City {\n    @public name\n}\nprompt p = \"x\"\nlet c = ?p |> City", "City(?p)"),
-            ("let g = Grammar.new('\"a\"')\nprompt p = \"x\"\nlet r = ?p |> g", "g(?p)"),
         ] {
             let err = resolve_err(src);
             let JadeError::WholeReplyStage { fix: got, .. } = &err else {
@@ -440,12 +477,7 @@ mod resolve {
     /// value may hold a function, so the checker decides (`mod types`).
     #[test]
     fn a_stage_that_is_plainly_not_a_function_is_an_error() {
-        for src in [
-            "let x = 5 |> 3",
-            "let x = 5 |> \"nope\"",
-            "prompt p = \"x\"\nlet x = 5 |> p",
-            "let g = Grammar.new('\"a\"')\nlet x = 5 |> g",
-        ] {
+        for src in ["let x = 5 |> 3", "let x = 5 |> \"nope\"", "prompt p = \"x\"\nlet x = 5 |> p"] {
             assert!(
                 matches!(resolve_err(src), JadeError::InvalidPipeStage { .. }),
                 "expected InvalidPipeStage for {src}",
@@ -839,9 +871,13 @@ mod types {
     }
 
     #[test]
-    fn a_grammar_constrained_dereference_gives_a_str() {
-        let t = ok("let g = Grammar.new('\"yes\" | \"no\"')\nprompt p = \"x\"\nlet r = g(?p)");
-        assert_eq!(global(&t, "r"), Ty::Str);
+    fn a_grammar_constrained_dereference_gives_a_stream_of_str() {
+        let g = "use std::gbnf\ngrammar G = gbnf.compile('\"yes\" | \"no\"')\nprompt p = \"x\"\n";
+        let t = ok(&format!("{g}let r = ?p |> G"));
+        assert_eq!(global(&t, "r"), Ty::Stream(Box::new(Ty::Str)));
+        // A converter around it reads the whole reply.
+        assert_eq!(global(&ok(&format!("{g}let r = toString(?p |> G)")), "r"), Ty::Str);
+        assert_eq!(global(&ok(&format!("{g}let r = toInt(?p |> G)")), "r"), Ty::Int);
     }
 
     // ── Dicts ─────────────────────────────────────────────────────────────────

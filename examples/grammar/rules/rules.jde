@@ -1,0 +1,12 @@
+// GBNF with rules: `root` is where the reply starts, a rule can name another,
+// and one that names itself nests up to eight deep.
+use std::gbnf
+
+grammar List = gbnf.compile("""
+root  ::= "[" ( item ( ", " item )* )? "]"
+item  ::= [0-9]+ | root
+""")
+
+prompt q = "List some numbers."
+?q |> List |> print
+print("")

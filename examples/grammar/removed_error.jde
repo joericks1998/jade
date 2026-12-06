@@ -1,0 +1,6 @@
+// `Grammar.new` was removed in 2.0.28: declare the grammar, compiled, and
+// use it as a pipe stage.
+//
+// This file is a fixture: `jade check` must REJECT it.
+
+let g = Grammar.new("\"yes\" | \"no\"")

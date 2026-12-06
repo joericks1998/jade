@@ -1,0 +1,3 @@
+# Replies for the scripted model (src/scripts/golden.sh). After </think>, the
+# grammar rules out the blank lines and "Maybe not."
+grass => Hmm, maybe? Grass is green.\n</think>\n\nMaybe not.<|im_end|>
