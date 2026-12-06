@@ -203,9 +203,11 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
   words for free rows, past the end of a program's buffer when it had no grammars.
 - *The masks go up on the steps' stream.* A plain copy from pageable memory may
   return before it lands, and the steps' stream does not wait for it.
-- *Metal waits.* On Apple's GPU and the scripted model the host applies the same
-  masks over the logits, which unified memory leaves where the host reads them. The
-  Metal kernel needs a Mac to test on.
+- *Metal's `k_pick` is one SIMD group per row,* as its `k_soft_max` reads a row,
+  since Apple runs no batch steps. It was written and its codegen checked on Linux
+  (the IR verifies, the kernel matched a plain argmax in a 32-lane simulation), but
+  it has not run on a Mac yet: run `examples/grammar/` on Apple's GPU before merging.
+  The scripted model keeps the host's masked pick.
 - *Names:* `grammar` is a keyword, so the prelude's parameter is `grammar_id` and the
   `__infer` operation is `grammars`.
 - *A converter around the stage* reads the whole constrained reply through the

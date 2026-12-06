@@ -22,7 +22,7 @@ infer is how a prompt dereference, `?p`, compiles into a program that runs a lan
 - `grammar.rs`: `tables`, which turns the program's grammars, byte DFAs from [`../gbnf/`](../gbnf/README.md), into token tables for one model: the DFAs joined with one dead state, and for each state a mask of the tokens whose bytes the DFA can read from it, `n_vocab` bits, kept once however many states share it. An accepting state also allows the plan's stops. The next state is found by walking a token's bytes, so there is no table of edges.
 - `grammar/tests.rs`: the token tables' tests, with tokens that cross a rule's end and characters split across tokens.
 - `scripted.rs`: the plan of the scripted model a build with `JADE_SCRIPTED_MODEL` set uses instead of dovata's: byte tokens, ChatML's turns, and a step that reads its reply off a replies file.
-- `kernels.metal`: the Metal kernels, one per op, which `src/codegen/infer/metal.rs` puts in the program as source.
+- `kernels.metal`: the Metal kernels, one per op, and `k_pick`, the token pick under a grammar state's mask, which `src/codegen/infer/metal.rs` puts in the program as source.
 - `unicode.rs`: the letter, number and white space ranges the tokenizer's splitter asks about through `__infer.char_class`.
 - `tests.rs`: compares a program's tokens and greedy reply with llama.cpp's on the same GGUF file; skips, saying why, without a supported GPU, a dovata process holding one model, or llama.cpp.
 
