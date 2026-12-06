@@ -123,7 +123,7 @@ fn join(dfas: &[Dfa]) -> (Vec<u32>, Vec<bool>, Vec<u32>) {
     for dfa in dfas {
         // Local state s > 0 is global state base + s - 1.
         let base = accepting.len() as u32;
-        for s in 1..dfa.len() {
+        for s in 1..dfa.states() {
             for b in 0..256 {
                 let t = dfa.next[s * 256 + b];
                 next.push(if t == DEAD { DEAD } else { base + t - 1 });
@@ -153,10 +153,10 @@ fn token_bytes(pieces: &str, added: &str, n_vocab: usize) -> (Vec<u32>, Vec<u8>)
     let mut at = Vec::with_capacity(n_vocab + 1);
     let mut bytes = Vec::new();
     let mut lines = pieces.split('\n');
-    for id in 0..n_vocab {
+    for is_special in special {
         at.push(bytes.len() as u32);
         let piece = lines.next().unwrap_or("");
-        if special[id] {
+        if is_special {
             continue;
         }
         let start = bytes.len();

@@ -46,7 +46,7 @@ pub struct Dfa {
 
 impl Dfa {
     /// Purpose: This function gives the number of states, [`DEAD`] included.
-    pub fn len(&self) -> usize {
+    pub fn states(&self) -> usize {
         self.accepting.len()
     }
 
