@@ -174,6 +174,11 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
 - On a real GPU, the 3090: replies match llama.cpp's `--grammar` on the same model and
   grammar.
 
+## Left out for now
+
+- A grammar checking text the program already has, as in `@YesNo let a = text`. A
+  grammar is only a stage after `?p`. (Joe)
+
 ## Defaults chosen here
 
 - A rule that refers to itself is unrolled to depth 8.
@@ -182,8 +187,4 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
 - The pick kernel replaces `argmax` for every reply, grammar or not, so there is one
   token pick.
 
-## Open questions
 
-- Can `YesNo` also check text the program already has, as in `@YesNo let a = text`,
-  raising when the text does not match? This design only uses it as a stage after
-  `?p`.
