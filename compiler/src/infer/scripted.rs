@@ -48,7 +48,7 @@ pub fn enabled() -> bool {
 /// Purpose: This function gives the char byte-level BPE writes a byte as:
 /// the printable bytes as themselves, the rest moved past 255 in order, as
 /// the prelude's `byte_alphabet` does.
-fn byte_alphabet() -> Vec<char> {
+pub(crate) fn byte_alphabet() -> Vec<char> {
     let mut extra = 256u32;
     let mut out = Vec::with_capacity(256);
     for b in 0..256u32 {
