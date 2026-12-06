@@ -1,7 +1,9 @@
 # Grammars constrain sampling on the GPU
 
-Status: proposed, 2026-12-06. Joe made the decisions marked as his; the others are
-defaults, listed at the end so they can be overruled.
+Status: built, 2026-12-06, on branch `grammar-constraints`: phases 1 to 7; phase 8
+is later. Joe made the decisions marked as his; the others are defaults, listed at
+the end so they can be overruled. "What changed in the building" lists where the
+code went another way than the plan below.
 
 ## The problem
 
@@ -187,4 +189,32 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
 - The pick kernel replaces `argmax` for every reply, grammar or not, so there is one
   token pick.
 
+## What changed in the building
 
+- *No table of edges.* The plan kept, for each state, the state every allowed token
+  ends in. For a permissive state that is about 1.2 MB, so instead the host walks a
+  token's bytes through the byte DFA when it advances the state, which is a few
+  table reads a token.
+- *Masks are kept once.* States with the same allowed tokens share one mask row, so a
+  program pays 19 KB a distinct mask, not a state.
+- *A free row has a mask too.* `k_pick` reads one row after the grammars' that allows
+  every token for a row with no state, so the kernel has one branch-free loop. A
+  first version with two loops was merged by LLVM into one that still read mask
+  words for free rows, past the end of a program's buffer when it had no grammars.
+- *The masks go up on the steps' stream.* A plain copy from pageable memory may
+  return before it lands, and the steps' stream does not wait for it.
+- *Metal waits.* On Apple's GPU and the scripted model the host applies the same
+  masks over the logits, which unified memory leaves where the host reads them. The
+  Metal kernel needs a Mac to test on.
+- *Names:* `grammar` is a keyword, so the prelude's parameter is `grammar_id` and the
+  `__infer` operation is `grammars`.
+- *A converter around the stage* reads the whole constrained reply through the
+  prelude's `reply_text`, which leaves out the end-of-turn marker a kit's stream
+  ends with.
+- *`grammarkit.json(City)`* takes one positional argument, the one stage that does,
+  since a grammar is never called with the stream. It is also a declaration's right
+  side. The rewrite builds it from the class's fields after the merge. `City(?p)`
+  itself is not compiled yet, so the JSON is read as text for now.
+- *Library grammars ride along.* A program that uses `dovata::grammarkit` gets the
+  tables of its four grammars whether it uses them or not. Pruning unused ones is
+  left for later.
