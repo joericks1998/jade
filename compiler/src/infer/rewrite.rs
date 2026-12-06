@@ -86,7 +86,9 @@ pub fn inject_routed(mut stmts: Vec<Stmt>) -> Result<Injected, String> {
     note_model_vars(&stmts);
     let mut found = Seen::for_program(&stmts);
     let classes = class_json_fields(&stmts);
-    let mut grammars = found.collect_grammars(&stmts, &classes)?;
+    let mut staged = std::collections::HashSet::new();
+    each_expr_mut(&mut stmts, &mut |e| note_stage_names(e, &mut staged));
+    let mut grammars = found.collect_grammars(&stmts, &classes, &staged)?;
     found.collect_json_stages(&mut stmts, &classes, &mut grammars)?;
     for s in &mut stmts {
         stmt(s, &mut found)?;
@@ -175,11 +177,19 @@ impl Seen {
         &mut self,
         stmts: &[Stmt],
         classes: &ClassJson,
+        staged: &std::collections::HashSet<String>,
     ) -> Result<Vec<crate::gbnf::Dfa>, String> {
         let json = json_fn_name();
         let mut dfas = Vec::new();
         for s in stmts {
             let Stmt::GrammarDecl { name, body, span } = s else { continue };
+            // A grammar no stage names gets no id and no tables, so a
+            // library's unused grammars cost nothing; the name stays known so
+            // using it as a value is still the misplaced-grammar error.
+            if !staged.contains(name) {
+                self.grammars.insert(name.clone(), -1);
+                continue;
+            }
             let source = match (&body.kind, json_class(body, &json)) {
                 (_, Some(class)) => classes.get(&class).map(|f| crate::gbnf::json_object(f)),
                 (ExprKind::Call { args, .. }, None) => match args.first().map(|a| &a.kind) {
@@ -1269,6 +1279,17 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
         }
         Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Use { .. } | Stmt::FromUse { .. } => {
             Ok(())
+        }
+    }
+}
+
+/// Purpose: This function adds the names a pipe's stages call by a bare
+/// identifier to `staged`.
+fn note_stage_names(e: &mut Expr, staged: &mut std::collections::HashSet<String>) {
+    let ExprKind::Pipe { stages, .. } = &e.kind else { return };
+    for stage in stages {
+        if let ExprKind::Identifier(n) = &stage.callee.kind {
+            staged.insert(n.clone());
         }
     }
 }
