@@ -21,7 +21,8 @@ codegen/infer is the code half of inference: it answers each `__infer` operation
 - `metal.rs`: `setup`, which builds a Metal device, compiles `kernels.metal` and makes a pipeline per kernel and a buffer over each region, and `step`, which encodes one forward step as one command buffer.
 - [`nvidia/`](nvidia/README.md): the NVIDIA GPU: kernels built through LLVM's NVPTX backend, mapping VRAM by IPC handle, and the step on CUDA.
 - `scripted.rs`: the scripted model's step, which reads the reply off the program's replies file instead of running kernels.
-- `next.rs`: `next`, which runs the tokens the model has not seen through as many steps as they take, then picks the likeliest token with `argmax`, or answers -1 at a stop token, -2 when the ids no longer fit in a sequence, and -3 when the pool cannot give the cells.
+- `next.rs`: `next`, which runs the tokens the model has not seen through as many steps as they take, then picks the likeliest token the reply's grammar state allows with `pick`, or answers -1 at a stop token, -2 when the ids no longer fit in a sequence, and -3 when the pool cannot give the cells. On NVIDIA `pick` reads the token `k_pick` picked on the GPU; elsewhere it scans the logits under the state's mask.
+- `grammar.rs`: the program's grammars at run time: the token tables `src/infer/grammar.rs` builds, written in as constants, and `__infer.grammars`, which gives a grammar's start state, the state after a token, and whether a state accepts.
 - `batch.rs`: lets replies running at once share a step; a waiting task with no leader becomes one, gathers the queue, runs one step for all and wakes them.
 - `instance.rs`: claims the instance of the model the program runs, with a lock on `instance-<i>.claim`, and takes `instance-<i>.lock` around every step and cache operation.
 - `owners.rs`: the table of which string owns which KV cache sequence, `jade.infer.owners`.

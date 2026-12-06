@@ -11,7 +11,7 @@ frontend turns `.jde` source text into tokens and then a `Program`, the one synt
 ## Files
 
 - `lexer.rs`: `tokenize`, source text to a `Vec<Token>`, with plain, single-quoted, triple-quoted and f-strings, decimal and `0x` hex numbers with overflow checks, and the prompt sigils; it drops comments.
-- `parser.rs`: `parse`, tokens to a `Program`; operator precedence is its call chain from `parse_or` down to `parse_primary`, a `class` is split into a `StructDef`, a `ClassMembers` record, an `ExtendBlock` and a `Name::new` constructor, a decorator on a `let` or a `prompt` becomes a call, and a pipe is built as `ExprKind::RawPipe` for the per-file pass to flatten.
+- `parser.rs`: `parse`, tokens to a `Program`; operator precedence is its call chain from `parse_or` down to `parse_primary`, a `class` is split into a `StructDef`, a `ClassMembers` record, an `ExtendBlock` and a `Name::new` constructor, a decorator on a `let` or a `prompt` becomes a call, a top-level `grammar Name = …` becomes a `GrammarDecl` (anywhere else it is refused), and a pipe is built as `ExprKind::RawPipe` for the per-file pass to flatten.
 - `ast.rs`: the tree, `Program`, `Stmt` and `Expr`, an `ExprKind` with a `Span`, and the small types later stages share, such as `BinOpKind`, `UnaryOpKind`, `StructFieldDef`, `FStrPart`, `CatchArm` and `DecoratorList`.
 - `error.rs`: `JadeError`, every variant with a `Span`, the crate's `Result` alias, `undefined_variable_hint`, `MAX_NESTING_DEPTH`, how deep the parser goes before refusing the source, and `COMPILER_STACK_SIZE`, the stack the compiler runs on, 3 GiB in a debug build and 256 MiB in a release build.
 - `mod.rs`: the module declarations.

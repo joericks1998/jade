@@ -11,8 +11,8 @@ gbnf is `std::gbnf`, the package whose one function, `gbnf.compile`, turns a GBN
 
 ## Files
 
-- `mod.rs`: `GBNF_PKG`, the package entry; `compile`, which parses rules written `name ::= ...` with one named `root`, or a bare expression, writes them out as one regular expression with each rule that refers to itself unrolled `MAX_DEPTH` levels deep, and builds the `Dfa`, keeping only the states from which the grammar can still end.
-- `tests.rs`: what each piece of GBNF matches, where each error points, and that random text never panics.
+- `mod.rs`: `GBNF_PKG`, the package entry; `compile`, which parses rules written `name ::= ...` with one named `root`, or a bare expression, writes them out as one regular expression with each rule that refers to itself unrolled `MAX_DEPTH` levels deep, and builds the `Dfa`, keeping only the states from which the grammar can still end; and `json_object`, the GBNF for a JSON object with given fields, each value an int, float, bool, char or string, for `grammarkit.json(City)`.
+- `tests.rs`: what each piece of GBNF matches, where each error points, that random text never panics, and what a class's JSON object takes.
 
 ## Build and test
 
@@ -24,4 +24,4 @@ cargo test gbnf::
 
 - [`src/builtins/`](../builtins/README.md): lists `GBNF_PKG` in `PACKAGES`.
 - `src/typechecker/resolve.rs`: compiles each grammar declaration's literal and reports its errors.
-- [`src/infer/`](../infer/README.md): `rewrite.rs` collects each declared grammar's `Dfa`, and `grammar.rs` builds the token tables from it.
+- [`src/infer/`](../infer/README.md): `rewrite.rs` collects each declared grammar's `Dfa` and builds each `grammarkit.json(City)` with `json_object`, and `grammar.rs` builds the token tables from it.
