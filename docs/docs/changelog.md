@@ -4,6 +4,16 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.28
+
+*Grammars constrain the model's sampling again,* now on the GPU.
+
+- *A grammar is a compiled declaration and a pipe stage:* `grammar YesNo = gbnf.compile("\"yes\" | \"no\"")` after `use std::gbnf`, used as `?p |> YesNo`. The build checks the GBNF and points inside the literal at a mistake. A string is never a grammar, and `gbnf.compile` takes a literal. See [Constraining with a Grammar](llm.md#constraining-with-a-grammar).
+- *The model can only write what the grammar allows.* The compiler turns each grammar into a token mask for every state, once for each model a program uses. On NVIDIA a kernel picks each token under its reply's mask, and only the picked tokens cross PCIe, where every step used to copy all the logits; on Apple's GPU and the scripted model the host applies the same masks. Replies running at once each keep their own grammar state.
+- *Thinking stays free:* with `think = true`, the grammar starts once the thinking ends. A reply that reaches `max_tokens()` before its grammar can end raises `PromptOverflow`, with `limit` and the reply so far in `partial`.
+- *`dovata::grammarkit`* holds `int`, `float`, `bool` and `char`, as in `toInt(?p |> grammarkit.int)`, and `grammarkit.json(City)`, the grammar for a JSON object with a class's fields.
+- *`Grammar.new` and `g(?p)` are gone.* Each is a build error naming the new spelling, as is a grammar anywhere but straight after `?p`. `toInt(?p)` and the other converters still read a free reply; a grammar is always written in the code. The check cache's format is 24.
+
 ## v2.0.27
 
 - *Building a program that runs a model takes seconds less.* The NVIDIA kernels, the same for every program, are an object the linker adds, kept in the library cache (`~/.jade/lib/<version>/kernels/`) by the SHA-256 of their IR, so a build whose kernels are unchanged links the one an earlier build left; the code that moves and slides the KV cache loops over the model's layers when it runs instead of being written out for each. A two-line prompt program builds in 1.8 s rather than 11.3; the first build after an upgrade still compiles the kernels, about 10 s.
