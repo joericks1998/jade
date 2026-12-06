@@ -23,10 +23,17 @@ impl<'ctx> Cx<'ctx> {
             let p = cx.plan().clone();
             let (f32t, i32t) = (cx.ctx.f32_type(), cx.i32t());
             let (row, state) = (f.param_int(0), f.param_int(1));
-            // NVIDIA's step picked each row's token already, under the state
-            // the caller wrote with its inputs.
-            if p.gpu == crate::infer::plan::Gpu::Nvidia {
-                let pick = f.load(i32t, f.elem(i32t, cx.cu_picks(f), row)).into_int_value();
+            // NVIDIA's and Apple's steps picked each row's token already,
+            // under the state the caller wrote with its inputs.
+            let picked = match p.gpu {
+                crate::infer::plan::Gpu::Nvidia => Some(cx.cu_picks(f)),
+                crate::infer::plan::Gpu::Apple => {
+                    Some(f.load_ptr(cx.infer_global("jade.infer.mtl_picks_at", Slot::Ptr)))
+                }
+                crate::infer::plan::Gpu::Scripted => None,
+            };
+            if let Some(at) = picked {
+                let pick = f.load(i32t, f.elem(i32t, at, row)).into_int_value();
                 f.ret(f.sext(pick, i64t));
                 return;
             }
@@ -124,8 +131,10 @@ impl<'ctx> Cx<'ctx> {
                 let id = f.load_i64(f.elem(i64t, data, i));
                 f.store(f.elem(i64t, kv_ids, cx.kv_phys(f, slot, i)), id);
             });
-            if p.gpu == crate::infer::plan::Gpu::Nvidia {
-                f.store(cx.cu_states(f), state);
+            match p.gpu {
+                crate::infer::plan::Gpu::Nvidia => f.store(cx.cu_states(f), state),
+                crate::infer::plan::Gpu::Apple => f.store(cx.mtl_state(), state),
+                crate::infer::plan::Gpu::Scripted => {}
             }
             let pos = f.var(from);
             f.while_(

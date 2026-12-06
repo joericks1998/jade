@@ -453,7 +453,9 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` for
     /// the plan's GPU: one forward step over `n` tokens at positions `pos`
-    /// onward, which leaves the logits where [`Cx::gpu_logits`] reads them.
+    /// onward. A GPU's step ends in `k_pick`, which leaves each row's token;
+    /// the scripted model's leaves the logits where [`Cx::gpu_logits`] reads
+    /// them.
     fn gpu_step_fn(&self) -> FunctionValue<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.infer_step_fn(),
@@ -473,12 +475,12 @@ impl<'ctx> Cx<'ctx> {
         }
     }
 
-    /// Purpose: This function returns where the host reads the last step's
-    /// logits: row 0, and after a batch step each member's row after it.
+    /// Purpose: This function returns where the host reads the scripted
+    /// model's last step's logits: row 0, and after a batch step each member's
+    /// row after it.
     fn gpu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
         match self.plan().gpu {
-            Gpu::Apple => self.host_addr(f, self.plan().logits),
-            Gpu::Nvidia => unreachable!("NVIDIA picks its tokens on the GPU, in k_pick"),
+            Gpu::Apple | Gpu::Nvidia => unreachable!("a GPU picks its tokens itself, in k_pick"),
             Gpu::Scripted => self.scripted_addr(f, self.plan().logits),
         }
     }

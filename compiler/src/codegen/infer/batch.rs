@@ -395,8 +395,10 @@ impl<'ctx> Cx<'ctx> {
                         let first = f.elem(i64t, b_ids, j);
                         let pos = f.load_i64(f.elem(i64t, b_pos, j));
                         let state = f.load_i64(f.at_c(r, REQ_STATE));
-                        if p.gpu == Gpu::Nvidia {
-                            f.store(cx.cu_states(f), state);
+                        match p.gpu {
+                            Gpu::Nvidia => f.store(cx.cu_states(f), state),
+                            Gpu::Apple => f.store(cx.mtl_state(), state),
+                            Gpu::Scripted => {}
                         }
                         f.call(cx.gpu_step_fn(), &[first.into(), f.i64(1).into(), pos.into()]);
                         f.if_(f.err_pending(), failed);
