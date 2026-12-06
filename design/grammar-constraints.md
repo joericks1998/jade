@@ -26,21 +26,51 @@ into a function is no longer seen as one.
 
 ## The language
 
-### A grammar is a declared type (Joe)
+### A grammar is a declared type, from a compiled object (Joe)
 
 ```
-grammar YesNo = "\"yes\" | \"no\""
+use std::gbnf
+
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
 ```
 
-- The body is a GBNF string literal. The type checker parses it, so a bad grammar is
-  a build error with a line and column inside the literal.
+- A string is never a grammar. The right side of a declaration must be a compiled
+  grammar object, the way a regex is compiled before it is used, and for now
+  `gbnf.compile` is the only thing that makes one. Later masking standards, such as
+  Jade's own, become other compile functions; the declaration stays the same.
+- `gbnf.compile` takes a string literal. The type checker parses the GBNF, so a bad
+  grammar is a build error with a line and column inside the literal. A value that
+  is not a literal is a build error. (Joe: non-literal grammars may be refused for
+  now.)
+- `std::gbnf` builds only what does not depend on a model: the byte automaton. The
+  token tables come from it later, once per model the grammar is used with, since
+  they depend on that model's vocabulary.
 - `YesNo` is a name in scope like a class, so it works the same inside a function.
-- A grammar built from a value that is not a literal does not exist in this design,
-  so there is nothing to reject at run time. (Joe: phase 5 may refuse non-literal
-  grammars; the declaration makes that the only form.)
+
+### `dovata::grammarkit` holds predefined grammars (Joe)
+
+```
+use dovata::grammarkit
+
+?p |> grammarkit.int |> print
+toInt(?p |> grammarkit.int)    // constrained, then read as an int
+```
+
+`grammarkit` is written in Jade, in `compiler/src/dovata/grammarkit.jde`, with the same
+declarations a program uses: `grammar int = gbnf.compile("...")`, and likewise
+`float`, `bool` and `char` to start. More, such as JSON values, can follow.
+
+### Types do not constrain by themselves (Joe)
+
+`toInt(?p)` stays as it is today: the model writes freely and the first number is
+read out of the reply. Constraining is always written in the code, as a grammar
+stage. `toInt(?p |> grammarkit.int)` does both, since a call waits for the whole
+stream.
 
 `Grammar`, `Grammar.new`, `Ty::Grammar`, `NameKind::Grammar` and `grammar_expr` are
-removed. `Grammar.new(...)` becomes a build error naming the declaration.
+removed. `Grammar.new(...)` becomes a build error naming `gbnf.compile` and the
+declaration, and `grammar G = "..."` with a bare string is a build error naming
+`gbnf.compile`.
 
 ### A grammar is a pipe stage (Joe)
 
@@ -72,13 +102,14 @@ pieces still stream to the stages as they do today.
 
 ### From GBNF to token tables
 
-A new `compiler/src/infer/grammar.rs`, run at build time once the plan is read:
+Two steps, split where the model comes in:
 
-1. *Parse* the GBNF into rules.
-2. *Build a byte automaton:* an NFA over bytes, then a DFA. A rule that refers to
-   itself is unrolled to a fixed depth, so the result is always a DFA. The default
-   depth is listed at the end.
-3. *Build the token tables* from the plan's `pieces`: for each DFA state, a bitmask of
+1. *`std::gbnf`, while checking:* parse the GBNF into rules, then build an NFA over
+   bytes and a DFA from it. A rule that refers to itself is unrolled to a fixed
+   depth, so the result is always a DFA. The default depth is listed at the end.
+   This needs no model, so `jade check` reports every grammar error.
+2. *`compiler/src/infer/grammar.rs`, once the plan is read:* build the token tables
+   from the DFA and the plan's `pieces`: for each DFA state, a bitmask of
    the tokens whose bytes the DFA can read from that state, and for each allowed token
    the state it ends in. An accepting state also allows the plan's `stops`.
 
@@ -109,24 +140,26 @@ The mask is applied in a kernel, not on the host (Joe):
 
 `reply_pieces` takes a grammar id. It passes the state to `__infer.next` with each
 step and advances it from the token it gets back. For `kit` 2 the state stays "no
-grammar" until the token that ends the thinking, then moves to the grammar's start.
+grammar" until the reply closes its thinking, then moves to the grammar's start. The
+closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
 
 ## Phases
 
 1. *Inspect first.* Record the x86 assembly of `jade.infer.argmax` and the PTX and
    SASS of the kernels it sits after, as AGENTS.md asks, so later phases compare
    against a baseline.
-2. *The declaration.* Parse `grammar Name = "..."`, check the GBNF, make `?p |> Name`
-   the only spelling, remove `Grammar` and its special cases, and give the old forms
-   build errors that name the new ones. Update the VS Code grammar and the docs.
-3. *The automaton and the tables,* in `compiler/src/infer/grammar.rs`, with unit tests
-   for each step.
+2. *The declaration and `std::gbnf`.* Parse `grammar Name = gbnf.compile("...")`,
+   parse the GBNF and build its DFA while checking, make `?p |> Name` the only
+   spelling, remove `Grammar` and its special cases, and give the old forms build
+   errors that name the new ones. Update the VS Code grammar and the docs.
+3. *The token tables,* in `compiler/src/infer/grammar.rs`, with unit tests for the DFA
+   and the tables.
 4. *The pick kernel* on NVIDIA, with the state in the inputs and the tables in VRAM;
    then Metal. Inspect the PTX and SASS again.
 5. *The prelude* streams constrained pieces, with thinking left free.
-6. *Typed replies use grammars:* `toInt(?p)`, `toFloat`, `toBool` and `toChar` each get
-   a built-in grammar, and `first_number` and its kin become plain conversions.
-7. *Classes:* `City(?p)` builds a JSON grammar from the class's fields.
+6. *`dovata::grammarkit`* with `int`, `float`, `bool` and `char`.
+7. *Classes:* a way to get a JSON grammar from a class's fields, such as
+   `grammarkit.json(City)`. Its spelling is open.
 8. *Later:* fully recursive grammars, which need a stack while sampling.
 
 ## Testing
@@ -152,4 +185,4 @@ grammar" until the token that ends the thinking, then moves to the grammar's sta
 
 - Can `YesNo` also be used as a type, as in `let a: YesNo = ...`, for a str checked
   against the grammar? This design only uses it as a stage.
-- How does dovata's turn format give the token that ends thinking for each model?
+- What is the spelling for a class's JSON grammar in phase 7?
