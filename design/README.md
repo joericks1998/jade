@@ -18,6 +18,7 @@ Each file is the design for one large change to the language, the compiler or do
 - `dovata-kv-cache.md`: phases 1 and 2 built; a KV cache that grows with the conversation, overflows from VRAM to RAM, and stops inference at a full cache for the program to decide through `dovata::kv`.
 - `dovata-paged-kv.md`: built for 2.0.25; a paged KV cache with one sequence per prompt, freed with the prompt and handed over when the prompt moves.
 - `dovata-batching.md`: agreed for 2.0.26; steps that run tokens from several concurrent sequences at once, so they read the weights once.
+- `grammar-constraints.md`: proposed; a `grammar Name = "..."` declaration used as `?p |> Name`, compiled to token tables and applied by a pick kernel on the GPU.
 - `weight-layouts.md`: proposed, not built; a table of weight layouts by quantization and access pattern, so every byte a warp fetches is one it uses.
 
 ## Who uses it
