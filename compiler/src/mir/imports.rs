@@ -375,7 +375,8 @@ fn collect_globals(stmts: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
             Stmt::Let { name, .. }
             | Stmt::FnDef { name, .. }
             | Stmt::AsyncFnDef { name, .. }
-            | Stmt::PromptDecl { name, .. } => {
+            | Stmt::PromptDecl { name, .. }
+            | Stmt::GrammarDecl { name, .. } => {
                 values.insert(name.clone());
             }
             Stmt::StructDef { name, .. } => {
@@ -1216,6 +1217,13 @@ impl Renamer {
                 self.rename_expr(index);
                 self.rename_expr(value);
                 if let Some(m) = self.ref_value(name) {
+                    *name = m;
+                }
+            }
+            // Only `gbnf.compile("...")` is on the right, so only the name
+            // changes.
+            Stmt::GrammarDecl { name, .. } => {
+                if let Some(m) = self.def_value(name) {
                     *name = m;
                 }
             }

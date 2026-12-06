@@ -30,7 +30,9 @@
 
 use std::collections::HashSet;
 
-use crate::frontend::ast::{CatchArm, Expr, ExprKind, FStrPart, FnKind, Stmt, StructFieldDef};
+use crate::frontend::ast::{
+    CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef,
+};
 use crate::frontend::error::Span;
 
 /// The namespace id the prelude's names are mangled with, as `reply$<id>`.
@@ -62,22 +64,35 @@ fn prelude_source() -> String {
 /// Outputs: the program, unchanged when it dereferences no prompt, or a message
 /// when the prelude does not compile, which is a compiler bug.
 pub fn inject(stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
-    inject_routed(stmts).map(|(s, _)| s)
+    inject_routed(stmts).map(|i| i.stmts)
+}
+
+/// Purpose: This struct holds what [`inject_routed`] gives the build.
+pub struct Injected {
+    /// The program, with the prelude added when it dereferences a prompt, and
+    /// with no grammar declarations left.
+    pub stmts: Vec<Stmt>,
+    /// The start each promptkit model's prompts share, as Jade, which
+    /// [`route`] pins in that model's copy of the prelude.
+    pub pinned: std::collections::HashMap<String, String>,
+    /// Each grammar the program declares, by the id `?p |> G` passes the
+    /// prelude, which the build turns into token tables for each model.
+    pub grammars: Vec<crate::gbnf::Dfa>,
 }
 
 /// Purpose: This function is [`inject`], also giving the start each
-/// promptkit model's prompts share, as Jade, which [`route`] pins in that
-/// model's copy of the prelude.
-pub fn inject_routed(
-    mut stmts: Vec<Stmt>,
-) -> Result<(Vec<Stmt>, std::collections::HashMap<String, String>), String> {
+/// promptkit model's prompts share and the program's grammars.
+pub fn inject_routed(mut stmts: Vec<Stmt>) -> Result<Injected, String> {
     note_model_vars(&stmts);
     let mut found = Seen::for_program(&stmts);
+    let grammars = found.collect_grammars(&stmts)?;
     for s in &mut stmts {
         stmt(s, &mut found)?;
     }
+    // A grammar is not a value: its declaration has done its work.
+    stmts.retain(|s| !matches!(s, Stmt::GrammarDecl { .. }));
     if !found.any {
-        return Ok((stmts, Default::default()));
+        return Ok(Injected { stmts, pinned: Default::default(), grammars });
     }
     let mut per_model = std::collections::HashMap::new();
     for (m, _) in &found.starts {
@@ -98,7 +113,7 @@ pub fn inject_routed(
         crate::mir::imports::namespace_source(&source, "the inference prelude", PRELUDE_ID)
             .map_err(|e| format!("internal compiler error in the inference prelude: {e}"))?;
     prelude.extend(stmts);
-    Ok((prelude, per_model))
+    Ok(Injected { stmts: prelude, pinned: per_model, grammars })
 }
 
 /// Purpose: This function says whether a program dereferences a prompt.
@@ -140,9 +155,48 @@ struct Seen {
     /// The names bound to a pipe's output where the walk is: the program's
     /// globals, then the function being walked's own.
     pipe_vars: Vec<HashSet<String>>,
+    /// Each declared grammar's id, by its name after imports are merged.
+    grammars: std::collections::HashMap<String, i64>,
 }
 
 impl Seen {
+    /// Purpose: This function numbers the program's grammar declarations and
+    /// compiles each one's GBNF, which the per-file pass already checked.
+    ///
+    /// Outputs: each grammar's DFA, by id, or an internal error.
+    fn collect_grammars(&mut self, stmts: &[Stmt]) -> Result<Vec<crate::gbnf::Dfa>, String> {
+        let mut dfas = Vec::new();
+        for s in stmts {
+            let Stmt::GrammarDecl { name, body, span } = s else { continue };
+            let source = match &body.kind {
+                ExprKind::Call { args, .. } => match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Str(text)) => Some(text),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let compiled = source.map(|text| crate::gbnf::compile(text));
+            let Some(Ok(dfa)) = compiled else {
+                return Err(format!(
+                    "[{}:{}] internal compiler error: the grammar '{name}' was not checked",
+                    span.line, span.col
+                ));
+            };
+            self.grammars.insert(name.clone(), dfas.len() as i64);
+            dfas.push(dfa);
+        }
+        Ok(dfas)
+    }
+
+    /// Purpose: This function says which grammar a pipe stage names, if it is
+    /// one, by id.
+    fn grammar_of(&self, stage: &PipeStage) -> Option<i64> {
+        match &stage.callee.kind {
+            ExprKind::Identifier(n) => self.grammars.get(n).copied(),
+            _ => None,
+        }
+    }
+
     /// Purpose: This function starts a walk of a program: its pipe functions,
     /// and the globals bound to a pipe's output.
     fn for_program(stmts: &[Stmt]) -> Seen {
@@ -668,6 +722,9 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 ));
             }
             let mut first = stages.remove(0);
+            if found.grammar_of(&first).is_some() {
+                return Err(grammar_misplaced(first.span));
+            }
             if let ExprKind::Identifier(n) = &first.callee.kind {
                 match found.async_pipes.get(n) {
                     Some(&k) if k == items.len() => {}
@@ -764,6 +821,11 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                     grammar_expr: None,
                     ..
                 } if found.derefs_pipe(inner) => {
+                    if let Some(first) = stages.first()
+                        && found.grammar_of(first).is_some()
+                    {
+                        return Err(grammar_misplaced(first.span));
+                    }
                     expr(inner, found)?;
                     let inner =
                         std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
@@ -782,13 +844,24 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                     let kit = kit_of(inner, span);
                     let inner =
                         std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), span));
+                    let mut kwargs = vec![("kit".to_string(), kit)];
+                    // `?p |> G`: the grammar is no stage of its own; the
+                    // prelude constrains the reply's tokens with it.
+                    let grammar = stages.first().and_then(|s| found.grammar_of(s));
+                    if let Some(id) = grammar {
+                        let g = stages.remove(0);
+                        if g.tap || !g.kwargs.is_empty() {
+                            return Err(grammar_misplaced(g.span));
+                        }
+                        kwargs.push(("grammar".to_string(), node(ExprKind::Integer(id), g.span)));
+                    }
                     source.kind = ExprKind::Call {
                         callee: Box::new(node(
                             ExprKind::Identifier(format!("reply_pieces${PRELUDE_ID}")),
                             span,
                         )),
                         args: vec![text_of(inner, span)],
-                        kwargs: vec![("kit".to_string(), kit)],
+                        kwargs,
                     };
                 }
                 _ => expr(source, found)?,
@@ -807,6 +880,9 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 e.span.line, e.span.col
             ));
         }
+        ExprKind::Identifier(n) if found.grammars.contains_key(n.as_str()) => {
+            return Err(grammar_misplaced(e.span));
+        }
         ExprKind::Integer(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
@@ -814,6 +890,18 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         | ExprKind::Identifier(_) => {}
     }
     Ok(())
+}
+
+/// Purpose: This function gives the error for a grammar used anywhere but
+/// as the first stage after a prompt's `?p`.
+fn grammar_misplaced(span: Span) -> String {
+    crate::frontend::error::JadeError::GrammarRule {
+        reason: "a grammar shapes how the model writes a reply, so it goes straight after a \
+                 prompt's '?', as `?p |> G`, and nowhere else"
+            .to_string(),
+        span,
+    }
+    .to_string()
 }
 
 /// Purpose: This function builds `__infer.text(p)`, a prompt's text.
@@ -912,6 +1000,8 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
             found.prompt(body);
             expr(body, found)
         }
+        // Collected before the walk, and removed after it.
+        Stmt::GrammarDecl { .. } => Ok(()),
         Stmt::Return { value, .. } => match value {
             Some(v) => expr(v, found),
             None => Ok(()),

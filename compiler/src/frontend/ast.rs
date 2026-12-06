@@ -275,6 +275,16 @@ pub enum Stmt {
         span: Span,
     },
 
+    /// `grammar Name = expr`: declare a grammar, which constrains how the model
+    /// writes a reply: `?p |> Name`. `expr` is a compiled grammar, such as
+    /// `gbnf.compile("...")`; the merge step compiles it and removes the
+    /// declaration, so the checker never sees one (`src/infer/rewrite.rs`).
+    GrammarDecl {
+        name: String,
+        body: Expr,
+        span: Span,
+    },
+
     /// `use "path/to/file.jde"` — import all top-level definitions from another file.
     /// Also accepts `::` notation: `use std::time` → path `"std/time"`.
     /// `as_name` binds the module under that name; if absent, the stem of the path is used.

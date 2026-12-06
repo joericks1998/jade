@@ -67,6 +67,9 @@ struct Merged {
     /// The start each promptkit model's prompts share, which that model's
     /// copy of the prelude pins.
     pinned: HashMap<String, String>,
+    /// The program's grammars, by id, which become token tables for each
+    /// model once its plan is read.
+    grammars: Vec<crate::gbnf::Dfa>,
 }
 
 /// Purpose: This function merges a program's imports and applies the rules
@@ -100,13 +103,14 @@ fn merge(program: Program, source_path: Option<&Path>) -> Result<Merged, imports
     crate::typechecker::resolve::fill_struct_literal_defaults(&mut program)
         .map_err(|e| imports::ResolveError::Program(e.to_string()))?;
     // Each `?p` becomes a call into the inference prelude, added here.
-    let (stmts, pinned) = crate::infer::rewrite::inject_routed(program.stmts)
+    let injected = crate::infer::rewrite::inject_routed(program.stmts)
         .map_err(imports::ResolveError::Program)?;
-    program.stmts = stmts;
+    program.stmts = injected.stmts;
+    let (pinned, grammars) = (injected.pinned, injected.grammars);
     // The prelude's library modules, if it used one the program uses too,
     // are defined once.
     program.stmts = crate::stdlib::dedupe(program.stmts);
-    Ok(Merged { program, rust, sigs, pinned })
+    Ok(Merged { program, rust, sigs, pinned, grammars })
 }
 
 /// Purpose: This function lowers a merged program to MIR and runs the passes

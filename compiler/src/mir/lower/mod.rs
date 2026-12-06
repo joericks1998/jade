@@ -830,6 +830,7 @@ fn stmt_span(s: &ast::Stmt) -> Option<Span> {
         | ast::Stmt::FieldAssign { span, .. }
         | ast::Stmt::IndexAssign { span, .. }
         | ast::Stmt::PromptDecl { span, .. }
+        | ast::Stmt::GrammarDecl { span, .. }
         | ast::Stmt::Use { span, .. }
         | ast::Stmt::FromUse { span, .. }
         | ast::Stmt::Raise { span, .. }
@@ -1389,6 +1390,10 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Outputs: `Ok(())` or the first error.
     fn stmt_inner(&mut self, s: &'a ast::Stmt) -> Result<()> {
         match s {
+            // The merge step removes every grammar declaration.
+            ast::Stmt::GrammarDecl { span, .. } => {
+                Err(internal("a grammar declaration reached MIR", *span))
+            }
             // A deferred pipe runs where its name is used.
             ast::Stmt::Let { name, value, .. }
                 if self.deferred.get(name.as_str()).is_some_and(|d| std::ptr::eq(*d, value)) =>

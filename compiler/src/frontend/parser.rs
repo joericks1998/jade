@@ -293,6 +293,10 @@ impl Parser {
                 stmts.extend(self.parse_class_def()?);
                 continue;
             }
+            if self.peek().kind == TokenKind::Grammar {
+                stmts.push(self.parse_grammar_decl()?);
+                continue;
+            }
             stmts.push(self.parse_stmt()?);
         }
         Ok(Program { stmts })
@@ -479,6 +483,10 @@ impl Parser {
             TokenKind::Class => Err(JadeError::ClassNotAtTopLevel { span: self.peek().span }),
             TokenKind::Interface => Err(JadeError::InterfaceRemoved { span: self.peek().span }),
             TokenKind::Prompt => self.parse_prompt_decl_with_decorators(vec![]),
+            TokenKind::Grammar => Err(JadeError::GrammarRule {
+                reason: "declare a grammar at the top level of a file".to_string(),
+                span: self.peek().span,
+            }),
             TokenKind::Use => self.parse_use(),
             TokenKind::From => self.parse_from_use(),
             TokenKind::Raise => self.parse_raise(),
@@ -1119,6 +1127,18 @@ impl Parser {
         self.consume_semicolon()?;
         let body = Self::apply_decorators(body, decorators, span)?;
         Ok(Stmt::PromptDecl { name, body, span })
+    }
+
+    /// Parse `grammar Name = expr ;`. The checker requires `expr` to be a
+    /// compiled grammar, such as `gbnf.compile("...")`.
+    fn parse_grammar_decl(&mut self) -> Result<Stmt> {
+        let span = self.peek().span;
+        self.advance(); // consume `grammar`
+        let name = self.expect_ident("grammar name")?;
+        self.expect(&TokenKind::Equals)?;
+        let body = self.parse_pipe()?;
+        self.consume_semicolon()?;
+        Ok(Stmt::GrammarDecl { name, body, span })
     }
 
     /// Parse `raise expr ;`

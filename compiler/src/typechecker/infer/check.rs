@@ -202,6 +202,8 @@ impl<'a> Checker<'a> {
     /// Outputs: none.
     fn check_stmt(&mut self, s: &'a Stmt, f: &mut Frame) {
         match s {
+            // The merge step removes every grammar declaration before checking.
+            Stmt::GrammarDecl { .. } => {}
             Stmt::Let { name, value, span } => {
                 let t = self.check_expr(value, f);
                 let slot = if f.is_main && f.scopes.len() == 1 {
