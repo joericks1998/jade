@@ -129,3 +129,48 @@ fn every_hook_has_a_name_and_a_type() {
     }
     assert!(SysFn::from_name("system").is_none());
 }
+
+/// dovata::grammarkit's grammars are names a program reaches, though it has
+/// no functions.
+#[test]
+fn grammarkit_offers_its_grammars() {
+    let kit = by_name("grammarkit").expect("grammarkit is written in Jade");
+    assert_eq!(kit.import_name(), "dovata/grammarkit");
+    assert!(kit.public_fns().is_empty());
+    assert_eq!(kit.public_names(), ["int", "float", "bool", "char"]);
+    kit.statements().expect("grammarkit compiles");
+}
+
+/// Each grammarkit grammar takes exactly what its converter reads: an int fits
+/// in 64 bits, and a char is one printable character.
+#[test]
+fn grammarkit_grammars_fit_their_converters() {
+    use crate::frontend::ast::{ExprKind, Stmt};
+    let kit = by_name("grammarkit").unwrap();
+    let mut dfas = std::collections::HashMap::new();
+    for s in kit.statements().unwrap() {
+        let Stmt::GrammarDecl { name, body, .. } = s else { continue };
+        let ExprKind::Call { args, .. } = &body.kind else { panic!("{name}: a call") };
+        let ExprKind::Str(text) = &args[0].kind else { panic!("{name}: a literal") };
+        dfas.insert(name, crate::gbnf::compile(text).unwrap());
+    }
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "int",
+            &["0", "-7", "42", "999999999999999999"],
+            &["", "-", "012", "1.5", "1000000000000000000"],
+        ),
+        ("float", &["0", "-1.5", "3.25e-3", "2E10"], &["", ".5", "1.", "1e", "01"]),
+        ("bool", &["true", "false"], &["", "yes", "True"]),
+        ("char", &["x", "é", " "], &["", "xy", "\n", "\t"]),
+    ];
+    for (name, good, bad) in cases {
+        let dfa = &dfas[*name];
+        for t in *good {
+            assert!(dfa.matches(t), "{name} takes {t:?}");
+        }
+        for t in *bad {
+            assert!(!dfa.matches(t), "{name} refuses {t:?}");
+        }
+    }
+}

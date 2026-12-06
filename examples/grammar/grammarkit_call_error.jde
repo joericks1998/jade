@@ -1,0 +1,8 @@
+// A grammar from dovata::grammarkit is a pipe stage too, `?p |> grammarkit.int`,
+// never a call around the reply.
+//
+// This file is a fixture: `jade check` must REJECT it.
+use dovata::grammarkit
+
+prompt p = "How many legs does a spider have?"
+print(grammarkit.int(?p))

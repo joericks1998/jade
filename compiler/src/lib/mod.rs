@@ -66,6 +66,12 @@ static LIBRARIES: &[Library] = &[
         source: include_str!("../dovata/promptkit.jde"),
         folds: &[],
     },
+    Library {
+        root: "dovata",
+        name: "grammarkit",
+        source: include_str!("../dovata/grammarkit.jde"),
+        folds: &[],
+    },
 ];
 
 /// The hook package's name. Library modules write `use std::__sys`; a program
@@ -135,14 +141,15 @@ fn read_public_fns(lib: &Library) -> Vec<String> {
     read_public(lib, false)
 }
 
-/// Purpose: This function reads a module's public functions and top-level
-/// variables.
+/// Purpose: This function reads a module's public functions, top-level
+/// variables and grammars.
 fn read_public_names(lib: &Library) -> Vec<String> {
     read_public(lib, true)
 }
 
 /// Purpose: This function reads a module's public names: its functions, and
-/// with `values`, its top-level variables too, such as `dovata::kv`'s `FULL`.
+/// with `values`, its top-level variables and grammars too, such as
+/// `dovata::kv`'s `FULL` and `dovata::grammarkit`'s `int`.
 fn read_public(lib: &Library, values: bool) -> Vec<String> {
     let Ok(tokens) = crate::frontend::lexer::tokenize(lib.source) else { return Vec::new() };
     let Ok(ast) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
@@ -152,7 +159,11 @@ fn read_public(lib: &Library, values: bool) -> Vec<String> {
             Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } if !name.starts_with('_') => {
                 Some(name.clone())
             }
-            Stmt::Let { name, .. } if values && !name.starts_with('_') => Some(name.clone()),
+            Stmt::Let { name, .. } | Stmt::GrammarDecl { name, .. }
+                if values && !name.starts_with('_') =>
+            {
+                Some(name.clone())
+            }
             _ => None,
         })
         .collect()
