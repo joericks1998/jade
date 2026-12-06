@@ -29,6 +29,11 @@ const MAX_REGEX_LEN: usize = 1 << 20;
 /// The most states a grammar's DFA may have.
 const MAX_STATES: usize = 1 << 16;
 
+/// The most memory the NFA, the DFA, and the work of building the DFA may each
+/// take, in bytes. Building stops when it is reached, so it also bounds how long
+/// a grammar takes to check: a class's JSON object needs well under 1% of it.
+const MAX_AUTOMATON_BYTES: usize = 4 << 20;
+
 /// The state from which nothing the grammar allows can follow.
 pub const DEAD: u32 = 0;
 
@@ -517,6 +522,7 @@ fn push_char(out: &mut String, c: char) {
 /// alternative can; then keeps only the states that can still reach a match.
 fn build(regex: &str) -> Result<Dfa, GbnfError> {
     use regex_automata::dfa::{Automaton, StartKind, dense};
+    use regex_automata::nfa::thompson;
     use regex_automata::util::start;
     use regex_automata::{Anchored, MatchKind};
 
@@ -527,9 +533,14 @@ fn build(regex: &str) -> Result<Dfa, GbnfError> {
     let config = dense::Config::new()
         .start_kind(StartKind::Anchored)
         .match_kind(MatchKind::All)
-        .dfa_size_limit(Some(64 << 20))
-        .determinize_size_limit(Some(64 << 20));
-    let dfa = dense::Builder::new().configure(config).build(regex).map_err(|e| too_large(&e))?;
+        .dfa_size_limit(Some(MAX_AUTOMATON_BYTES))
+        .determinize_size_limit(Some(MAX_AUTOMATON_BYTES));
+    let nfa = thompson::Config::new().nfa_size_limit(Some(MAX_AUTOMATON_BYTES));
+    let dfa = dense::Builder::new()
+        .configure(config)
+        .thompson(nfa)
+        .build(regex)
+        .map_err(|e| too_large(&e))?;
     let start = dfa
         .start_state(&start::Config::new().anchored(Anchored::Yes))
         .map_err(|e| too_large(&e))?;
