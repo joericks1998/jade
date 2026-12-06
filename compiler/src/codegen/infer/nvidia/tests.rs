@@ -3024,7 +3024,8 @@ fn the_token_pick_matches_the_cpu() {
         let top = vals[..n as usize].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         vals[700] = top + 1.0;
         vals[90_000] = top + 1.0;
-        // Mask 0 allows every token, mask 1 a sparse few, mask 2 none.
+        // Mask 0 allows every token, mask 1 a sparse few, mask 2 none, and
+        // mask 3, the open row a free state uses, every token.
         let mut masks = vec![-1i32; words as usize];
         let sparse = [5usize, 31, 32, 4_097, 90_000, 151_935];
         let mut few = vec![0i32; words as usize];
@@ -3033,6 +3034,7 @@ fn the_token_pick_matches_the_cpu() {
         }
         masks.extend(&few);
         masks.extend(vec![0i32; words as usize]);
+        masks.extend(vec![-1i32; words as usize]);
         // States 0 to 3 use masks 0, 1, 2, 1; rows run free, then each state.
         let mask_of = [0i32, 1, 2, 1];
         let states = [-1i64, 0, 1, 2, 3];
@@ -3044,12 +3046,12 @@ fn the_token_pick_matches_the_cpu() {
             [
                 Some(&logits),
                 Some(&T::i64s([rows, 1, 1, 1], &states)),
-                Some(&T::i32s([words, 3, 1, 1], &masks)),
+                Some(&T::i32s([words, 4, 1, 1], &masks)),
                 Some(&T::i32s([4, 1, 1, 1], &mask_of)),
             ],
             &dst,
             [0.0; 8],
-            [n, words, 0, 0, 0, 0],
+            [n, words, 3, 0, 0, 0],
             rows,
             -2000 - BLOCK,
             0,

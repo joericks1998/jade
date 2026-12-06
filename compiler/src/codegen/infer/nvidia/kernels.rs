@@ -2352,10 +2352,10 @@ fn k_argsort<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// Purpose: This function defines `k_pick`, the token pick
 /// (`design/grammar-constraints.md`): for row `r` of the logits, src0
 /// `[n_vocab, rows]` f32, dst[r], an i32, is the token with the largest logit
-/// among those grammar state src1[r], an i64, allows, or among all of them for
-/// a state below 0. State `s`'s mask is row src3[s], an i32, of src2: int 1
-/// u32 words a row, bit `t % 32` of word `t / 32` allowing token `t`. Int 0 is
-/// `n_vocab`. Ties go to the lower id, as the host's pick does, and a row with
+/// among those grammar state src1[r], an i64, allows. State `s`'s mask is row
+/// src3[s], an i32, of src2: int 1 u32 words a row, bit `t % 32` of word
+/// `t / 32` allowing token `t`; a state below 0 has row int 2, which allows
+/// every token. Int 0 is `n_vocab`. Ties go to the lower id, as the host's pick does, and a row with
 /// nothing allowed picks 0. One block of [`BLOCK`] threads a row: each thread
 /// takes every BLOCK-th token, a warp's lanes trade their best by shuffles,
 /// and thread 0 takes the warps' best from shared memory.
@@ -2371,25 +2371,18 @@ fn k_pick<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let logits = k.at(k.tp(0), k.mul(row, k.nb(0, 1)));
     let state = k.load(k.i64t(), k.at(k.tp(1), k.mul(row, k.c(8))), 8).into_int_value();
     let free = k.b.build_int_compare(IntPredicate::SLT, state, k.c(0), "").unwrap();
-    // A free row reads no mask; state 0's stands in for its address.
     let s = k.sel_i(free, k.c(0), state);
     let which = k.load(k.i32t(), k.at(k.tp(3), k.mul(s, k.c(4))), 4).into_int_value();
     let which = k.b.build_int_z_extend(which, k.i64t(), "").unwrap();
+    let which = k.sel_i(free, k.iparam(2), which);
     let mask = k.at(k.tp(2), k.mul(which, k.mul(words, k.c(4))));
     let best = k.var_f(f64::NEG_INFINITY);
     let at = k.var(k.c32(-1).into());
     k.for_(k.tid(), n, k.c(BLOCK), |k, t| {
-        let word = k.load(k.i32t(), k.at(mask, k.mul(k.lshr(t, k.c(5)), k.c(4))), 4).into_int_value();
-        let shift = k.narrow(k.and(t, k.c(31)));
-        let bit = k.and(k.lshr(word, shift), k.c32(1));
-        let allowed = k.lor(free, k.b.build_int_compare(IntPredicate::NE, bit, k.c32(0), "").unwrap());
-        k.if_(allowed, |k| {
-            let x = k.f(logits, k.mul(t, k.c(4)));
-            k.if_(k.fcmp(FloatPredicate::OGT, x, k.get_f(best)), |k| {
-                k.set(best, x);
-                k.set(at, k.narrow(t));
-            });
-        });
+        let word = k.ld_i32(mask, k.mul(k.lshr(t, k.c(5)), k.c(4)));
+        let bit = k.and(k.lshr(word, k.narrow(k.and(t, k.c(31)))), k.c32(1));
+        let allowed = k.b.build_int_compare(IntPredicate::NE, bit, k.c32(0), "").unwrap();
+        pick_take(k, logits, t, allowed, best, at)
     });
     let (v, i) = k.warp_argmax(k.get_f(best), k.get_i32(at));
     let warp = k.lshr(k.tid(), k.c(5));
@@ -2398,23 +2391,36 @@ fn k_pick<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.st_i32(part_i, k.mul(warp, k.c(4)), i);
     });
     k.barrier();
-    k.if_(k.eq(k.tid(), k.c(0)), |k| {
-        let best = k.var(k.f(part_v, k.c(0)).into());
-        let at = k.var(k.ld_i32(part_i, k.c(0)).into());
-        for w in 1..warps {
-            let v = k.f(part_v, k.c(w * 4));
-            let i = k.ld_i32(part_i, k.c(w * 4));
-            let take = k.better(v, i, k.get_f(best), k.get_i32(at));
-            k.if_(take, |k| {
-                k.set(best, v);
-                k.set(at, i);
-            });
-        }
-        let none = k.b.build_int_compare(IntPredicate::SLT, k.get_i32(at), k.c32(0), "").unwrap();
-        let pick = k.sel_i(none, k.c32(0), k.get_i32(at));
-        k.st_i32(k.tp(4), k.mul(row, k.c(4)), pick);
-    });
+    k.if_(k.ne_i(k.tid(), k.c(0)), |k| k.ret());
+    let (mut bv, mut bi) = (k.f(part_v, k.c(0)), k.ld_i32(part_i, k.c(0)));
+    for w in 1..warps {
+        let v = k.f(part_v, k.c(w * 4));
+        let i = k.ld_i32(part_i, k.c(w * 4));
+        let take = k.better(v, i, bv, bi);
+        bv = k.b.build_select(take, v, bv, "").unwrap().into_float_value();
+        bi = k.sel_i(take, i, bi);
+    }
+    let none = k.b.build_int_compare(IntPredicate::SLT, bi, k.c32(0), "").unwrap();
+    k.st_i32(k.tp(4), k.mul(row, k.c(4)), k.sel_i(none, k.c32(0), bi));
     k.finish();
+}
+
+/// Purpose: This function makes token `t` the thread's best so far, in `best`
+/// and `at`, when `allowed` holds and its logit beats the best; ties keep the
+/// lower id, which the thread saw first.
+fn pick_take<'ctx>(
+    k: &K<'_, 'ctx>,
+    logits: PointerValue<'ctx>,
+    t: IntValue<'ctx>,
+    allowed: IntValue<'ctx>,
+    best: PointerValue<'ctx>,
+    at: PointerValue<'ctx>,
+) {
+    let x = k.f(logits, k.mul(t, k.c(4)));
+    let take = k.land(allowed, k.fcmp(FloatPredicate::OGT, x, k.get_f(best)));
+    let v = k.b.build_select(take, x, k.get_f(best), "").unwrap();
+    k.set(best, v);
+    k.set(at, k.sel_i(take, k.narrow(t), k.get_i32(at)));
 }
 
 /// Purpose: This function defines `k_sum_rows`: dst[0, r] = the sum of row r
