@@ -217,6 +217,5 @@ closing tag is already in the turn format dovata keeps, `__infer.data(15)`.
   since a grammar is never called with the stream. It is also a declaration's right
   side. The rewrite builds it from the class's fields after the merge. `City(?p)`
   itself is not compiled yet, so the JSON is read as text for now.
-- *Library grammars ride along.* A program that uses `dovata::grammarkit` gets the
-  tables of its four grammars whether it uses them or not. Pruning unused ones is
-  left for later.
+- *Only staged grammars get tables.* A grammar no stage names, such as grammarkit's
+  that a program leaves unused, gets no id and no token tables.
