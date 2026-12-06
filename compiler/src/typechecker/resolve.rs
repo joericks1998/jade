@@ -1757,11 +1757,9 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
         ExprKind::PromptLiteral { body } => ExprKind::PromptLiteral { body: boxed(*body, ctx)? },
 
         // ── Prompt dereference ────────────────────────────────────────────────
-        ExprKind::PromptDeref { expr, output_type, style } => ExprKind::PromptDeref {
-            expr: boxed(*expr, ctx)?,
-            output_type,
-            style,
-        },
+        ExprKind::PromptDeref { expr, output_type, style } => {
+            ExprKind::PromptDeref { expr: boxed(*expr, ctx)?, output_type, style }
+        }
 
         // ── Pipes ─────────────────────────────────────────────────────────────
         ExprKind::RawPipe { value, stage } => return resolve_pipe(*value, *stage, span, ctx),

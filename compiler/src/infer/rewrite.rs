@@ -851,12 +851,7 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
             let mut args = Vec::with_capacity(items.len());
             for item in items {
                 let ispan = item.span;
-                let ExprKind::PromptDeref {
-                    expr: inner,
-                    output_type: None,
-                    ..
-                } = item.kind
-                else {
+                let ExprKind::PromptDeref { expr: inner, output_type: None, .. } = item.kind else {
                     return Err(format!(
                         "[{}:{}] each source of a pipe with several is `?x`: a prompt, or a pipe \
                          handle; a typed dereference gives one whole reply, not a stream",
@@ -911,11 +906,9 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         ExprKind::Pipe { source, stages } => {
             match &mut source.kind {
                 // `?s |> f` on a pipe's output: `s` is the source.
-                ExprKind::PromptDeref {
-                    expr: inner,
-                    output_type: None,
-                    ..
-                } if found.derefs_pipe(inner) => {
+                ExprKind::PromptDeref { expr: inner, output_type: None, .. }
+                    if found.derefs_pipe(inner) =>
+                {
                     if let Some(first) = stages.first()
                         && found.grammar_of(first).is_some()
                     {
@@ -926,11 +919,7 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                         std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
                     *source = Box::new(inner);
                 }
-                ExprKind::PromptDeref {
-                    expr: inner,
-                    output_type: None,
-                    ..
-                } => {
+                ExprKind::PromptDeref { expr: inner, output_type: None, .. } => {
                     found.deref(inner);
                     expr(inner, found)?;
                     found.any = true;

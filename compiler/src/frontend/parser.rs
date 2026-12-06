@@ -2072,11 +2072,7 @@ impl Parser {
         }
         let target = Expr::new(ExprKind::FieldAccess { object: Box::new(object), field }, span);
         Ok(Expr::new(
-            ExprKind::PromptDeref {
-                expr: Box::new(target),
-                style,
-                output_type: None,
-            },
+            ExprKind::PromptDeref { expr: Box::new(target), style, output_type: None },
             span,
         ))
     }
