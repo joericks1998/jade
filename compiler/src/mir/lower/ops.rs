@@ -371,7 +371,6 @@ impl<'a, 'l> Fx<'a, 'l> {
             ExprKind::Identifier(n) => {
                 self.lookup(n).is_none()
                     && (self.l.packages.contains(n)
-                        || n == "Grammar"
                         || crate::typechecker::infer::check::is_model_infer(n))
             }
             _ => false,

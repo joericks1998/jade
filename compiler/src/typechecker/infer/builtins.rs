@@ -676,16 +676,6 @@ impl<'a> Checker<'a> {
                 want!(1, Ty::Bytes, "second");
                 Ty::Bytes
             }
-            // ── Grammar ──────────────────────────────────────────────────────
-            ("Grammar", "new") => {
-                if !count(1..=3) {
-                    return bad_count(self, "a pattern and an optional anchor and stop");
-                }
-                for i in 0..r.len() {
-                    want!(i, Ty::Str, "argument");
-                }
-                Ty::Grammar
-            }
             _ => {
                 self.report(span, format!("std/{pkg} has no function '{name}'"));
                 Ty::Nil

@@ -723,23 +723,17 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
     match &mut e.kind {
         // `?s` on a pipe's output with no stages: a pipe of none, which runs it
         // and gives what it made.
-        ExprKind::PromptDeref { expr: inner, output_type: None, grammar_expr: None, .. }
+        ExprKind::PromptDeref { expr: inner, output_type: None, .. }
             if found.derefs_pipe(inner) =>
         {
             expr(inner, found)?;
             let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
             e.kind = ExprKind::Pipe { source: Box::new(inner), stages: Vec::new() };
         }
-        ExprKind::PromptDeref { expr: inner, output_type, grammar_expr, .. } => {
+        ExprKind::PromptDeref { expr: inner, output_type, .. } => {
             found.deref(inner);
             expr(inner, found)?;
-            if let Some(g) = grammar_expr {
-                expr(g, found)?;
-            }
             found.any = true;
-            if grammar_expr.is_some() {
-                return Ok(());
-            }
             let Some(f) = target(output_type.as_deref()) else { return Ok(()) };
             let span = e.span;
             let kit = kit_of(inner, span);
@@ -860,7 +854,6 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 let ExprKind::PromptDeref {
                     expr: inner,
                     output_type: None,
-                    grammar_expr: None,
                     ..
                 } = item.kind
                 else {
@@ -921,7 +914,6 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 ExprKind::PromptDeref {
                     expr: inner,
                     output_type: None,
-                    grammar_expr: None,
                     ..
                 } if found.derefs_pipe(inner) => {
                     if let Some(first) = stages.first()
@@ -937,7 +929,6 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 ExprKind::PromptDeref {
                     expr: inner,
                     output_type: None,
-                    grammar_expr: None,
                     ..
                 } => {
                     found.deref(inner);
@@ -1413,12 +1404,7 @@ fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
                 each_in_expr(v, f);
             }
         }
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            each_in_expr(expr, f);
-            if let Some(g) = grammar_expr {
-                each_in_expr(g, f);
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => each_in_expr(expr, f),
         ExprKind::Pipe { source, stages } => {
             each_in_expr(source, f);
             for st in stages {

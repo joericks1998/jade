@@ -649,12 +649,7 @@ fn fill_in_expr(
                 fill_in_expr(v, defs, filling)?;
             }
         }
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            fill_in_expr(expr, defs, filling)?;
-            if let Some(g) = grammar_expr {
-                fill_in_expr(g, defs, filling)?;
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => fill_in_expr(expr, defs, filling)?,
         ExprKind::PromptLiteral { body } => fill_in_expr(body, defs, filling)?,
         ExprKind::Pipe { source, stages } => {
             fill_in_expr(source, defs, filling)?;
@@ -1561,12 +1556,7 @@ pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }
         ExprKind::PromptLiteral { body } => visit_expr(body, f),
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            visit_expr(expr, f);
-            if let Some(g) = grammar_expr {
-                visit_expr(g, f);
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => visit_expr(expr, f),
         ExprKind::Dict { entries } => {
             for (k, v) in entries {
                 visit_expr(k, f);
@@ -1767,10 +1757,9 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
         ExprKind::PromptLiteral { body } => ExprKind::PromptLiteral { body: boxed(*body, ctx)? },
 
         // ── Prompt dereference ────────────────────────────────────────────────
-        ExprKind::PromptDeref { expr, output_type, grammar_expr, style } => ExprKind::PromptDeref {
+        ExprKind::PromptDeref { expr, output_type, style } => ExprKind::PromptDeref {
             expr: boxed(*expr, ctx)?,
             output_type,
-            grammar_expr: grammar_expr.map(|g| boxed(*g, ctx)).transpose()?,
             style,
         },
 
@@ -1842,9 +1831,9 @@ fn resolve_call(
         && let ExprKind::PromptDeref { expr: inner, style, .. } = arg.kind
     {
         let DerefStage::Type(name) = c;
-        let (output_type, grammar_expr) = (Some(name), None);
+        let output_type = Some(name);
         return Ok(Expr::new(
-            ExprKind::PromptDeref { expr: boxed(*inner, ctx)?, output_type, grammar_expr, style },
+            ExprKind::PromptDeref { expr: boxed(*inner, ctx)?, output_type, style },
             span,
         ));
     }
@@ -2250,7 +2239,7 @@ fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result
         let sspan = s.span;
         let (callee, kwargs) = match s.kind {
             // A tap: `|> ?x` appends each piece to `x` and passes it on.
-            ExprKind::PromptDeref { expr, output_type: None, grammar_expr: None, .. } => {
+            ExprKind::PromptDeref { expr, output_type: None, .. } => {
                 if !matches!(expr.kind, ExprKind::Identifier(_)) {
                     return Err(JadeError::FnKindRule {
                         reason: "a tap after '|>' names a variable, `|> ?x`, which each piece \

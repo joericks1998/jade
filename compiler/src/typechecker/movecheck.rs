@@ -319,12 +319,7 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }),
         ExprKind::PromptLiteral { body } => f(body),
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            f(expr);
-            if let Some(g) = grammar_expr {
-                f(g);
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => f(expr),
         ExprKind::Dict { entries } => entries.iter().for_each(|(k, v)| {
             f(k);
             f(v);

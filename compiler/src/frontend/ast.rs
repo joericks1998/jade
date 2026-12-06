@@ -450,19 +450,16 @@ pub enum ExprKind {
     PromptLiteral { body: Box<Expr> },
 
     /// `?expr`: dereference a prompt, which runs the model. Called with a
-    /// whole dereference as its one argument, a converter, a class or a
-    /// grammar asks the model for that shape: `toInt(?p)`, `City(?p)`, `g(?p)`.
-    /// The per-file pass folds such a call into this node's `output_type` or
-    /// `grammar_expr`; the parser leaves both empty. Piped, `?p |> f` calls
-    /// `f` once per piece of the reply as it arrives.
+    /// whole dereference as its one argument, a converter or a class asks the
+    /// model for that shape: `toInt(?p)`, `City(?p)`. The per-file pass folds
+    /// such a call into this node's `output_type`; the parser leaves it empty.
+    /// Piped, `?p |> f` calls `f` once per piece of the reply as it arrives,
+    /// and `?p |> G`, with a grammar, constrains the reply as it is written.
     PromptDeref {
         expr: Box<Expr>,
         /// The type a converter or class around the dereference names, `int`
         /// for `toInt(?p)` or `City` for `City(?p)`.
         output_type: Option<String>,
-        /// The Grammar value a call around the dereference names, `g` for
-        /// `g(?p)`, which constrains sampling.
-        grammar_expr: Option<Box<Expr>>,
         /// Which surface syntax produced this node. Purely cosmetic: every
         /// form means the same thing and compiles identically; this only
         /// exists so that anything rendering the tree back to source can

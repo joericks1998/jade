@@ -2136,9 +2136,6 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             // `src/infer/rewrite.rs` turns every dereference it can into a call
             // into the inference prelude; what is left is a kind it cannot.
-            ExprKind::PromptDeref { grammar_expr: Some(_), .. } => {
-                return Err(not_yet("a prompt constrained by a grammar", span));
-            }
             ExprKind::PromptDeref { output_type: Some(t), .. } => {
                 return Err(not_yet(format!("a prompt decoded into {t}"), span));
             }

@@ -278,12 +278,10 @@ mod resolve {
     fn a_converter_around_a_deref_becomes_an_output_type() {
         for (conv, ty) in [("toInt", "int"), ("toChar", "char"), ("toBool", "bool")] {
             let p = resolve_ok(&format!("prompt p = \"x\"\nlet n = {conv}(?p)"));
-            let ExprKind::PromptDeref { output_type, grammar_expr, .. } = &let_value(&p, 1).kind
-            else {
+            let ExprKind::PromptDeref { output_type, .. } = &let_value(&p, 1).kind else {
                 panic!("expected PromptDeref, got {:?}", let_value(&p, 1).kind)
             };
             assert_eq!(output_type.as_deref(), Some(ty));
-            assert!(grammar_expr.is_none());
         }
     }
 

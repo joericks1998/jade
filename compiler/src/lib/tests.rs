@@ -130,14 +130,14 @@ fn every_hook_has_a_name_and_a_type() {
     assert!(SysFn::from_name("system").is_none());
 }
 
-/// dovata::grammarkit's grammars are names a program reaches, though it has
-/// no functions.
+/// dovata::grammarkit's grammars are names a program reaches, beside `json`,
+/// which only names the grammar the compiler builds from a class.
 #[test]
 fn grammarkit_offers_its_grammars() {
     let kit = by_name("grammarkit").expect("grammarkit is written in Jade");
     assert_eq!(kit.import_name(), "dovata/grammarkit");
-    assert!(kit.public_fns().is_empty());
-    assert_eq!(kit.public_names(), ["int", "float", "bool", "char"]);
+    assert_eq!(kit.public_fns(), ["json"]);
+    assert_eq!(kit.public_names(), ["int", "float", "bool", "char", "json"]);
     kit.statements().expect("grammarkit compiles");
 }
 

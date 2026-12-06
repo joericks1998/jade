@@ -1422,15 +1422,12 @@ impl Renamer {
                     }
                 }
             }
-            ExprKind::PromptDeref { expr, output_type, grammar_expr, .. } => {
+            ExprKind::PromptDeref { expr, output_type, .. } => {
                 self.rename_expr(expr);
                 if let Some(ot) = output_type.as_mut()
                     && let Some(m) = self.ref_type(ot)
                 {
                     *ot = m;
-                }
-                if let Some(g) = grammar_expr {
-                    self.rename_expr(g);
                 }
             }
             ExprKind::Dict { entries } => {

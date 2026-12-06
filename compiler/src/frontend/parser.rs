@@ -2076,7 +2076,6 @@ impl Parser {
                 expr: Box::new(target),
                 style,
                 output_type: None,
-                grammar_expr: None,
             },
             span,
         ))
@@ -2293,7 +2292,6 @@ impl Parser {
                         expr: Box::new(expr),
                         style: DerefStyle::Prefix,
                         output_type: None,
-                        grammar_expr: None,
                     },
                     span,
                 ))

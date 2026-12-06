@@ -835,7 +835,7 @@ impl<'a> Checker<'a> {
                     _ => Ty::Prompt(None),
                 }
             }
-            ExprKind::PromptDeref { expr, output_type, grammar_expr, .. } => {
+            ExprKind::PromptDeref { expr, output_type, .. } => {
                 let t = self.check_expr(expr, f);
                 match self.store.shallow(&t) {
                     Ty::Prompt(_) | Ty::Str | Ty::Var(_) => {}
@@ -843,10 +843,6 @@ impl<'a> Checker<'a> {
                         let other = self.store.resolve(&other);
                         self.report(span, format!("'?' dereferences a prompt, got {other}"));
                     }
-                }
-                if let Some(g) = grammar_expr {
-                    let gt = self.check_expr(g, f);
-                    self.unify(&gt, &Ty::Grammar, span, "a grammar constraint");
                 }
                 match output_type.as_deref() {
                     None => Ty::Str,
@@ -1081,7 +1077,7 @@ impl<'a> Checker<'a> {
             && let ExprKind::Identifier(pkg) = &object.kind
             && self.read_var(f, pkg).is_none()
             && !self.fns.contains_key(pkg.as_str())
-            && (self.packages.contains(pkg.as_str()) || pkg == "Grammar" || is_model_infer(pkg))
+            && (self.packages.contains(pkg.as_str()) || is_model_infer(pkg))
         {
             return self.package_call(pkg, field, args, kwargs, span, f, node);
         }
