@@ -172,11 +172,66 @@ impl<'ctx> Cx<'ctx> {
                 f.fail_if(f.is_null(buf), "Metal would not take the model's memory as a buffer");
                 f.store(f.elem(ptr, cx.infer_regions("buf"), r), buf);
             });
+            // The token pick: its pipeline, the grammars' masks with a row
+            // after them that allows every token, which mask each state has,
+            // and where the picked token lands, all in shared memory.
+            let n = cx.nsstring(f, cx.cstr("k_pick"));
+            let func = cx.send_ptr(f, lib, "newFunctionWithName:", &[n.into()]);
+            f.fail_if(
+                f.is_null(func),
+                "the GPU kernel k_pick is missing from the compiled library",
+            );
+            let pick = cx.send_ptr(
+                f,
+                dev,
+                "newComputePipelineStateWithFunction:error:",
+                &[func.into(), err.into()],
+            );
+            f.if_(f.is_null(pick), |f| {
+                let e = f.load_ptr(err);
+                cx.fail_ns(f, "the GPU kernel k_pick could not be prepared: ", e);
+            });
+            f.store(cx.infer_obj("mtl_pick"), pick);
+            let g = cx.plan().grammar.clone();
+            let (masks, mask_of) = cx.grammar_masks();
+            let mask_bytes = 4 * g.masks.len() as i64;
+            let open_bytes = 4 * ((cx.plan().n_vocab + 31) / 32);
+            let of_bytes = 4 * g.mask_of.len().max(1) as i64;
+            let mut contents = Vec::new();
+            for (global, bytes) in [
+                ("mtl_masks", mask_bytes + open_bytes),
+                ("mtl_mask_of", of_bytes),
+                ("mtl_picks", 16),
+            ] {
+                let buf = cx.send_ptr(
+                    f,
+                    dev,
+                    "newBufferWithLength:options:",
+                    &[f.i64(bytes.max(16)).into(), f.i64(0).into()],
+                );
+                f.fail_if(f.is_null(buf), "Metal would not make a buffer for the token pick");
+                f.store(cx.infer_obj(global), buf);
+                contents.push(cx.send_ptr(f, buf, "contents", &[]));
+            }
+            if mask_bytes > 0 {
+                f.b.build_memcpy(contents[0], 4, masks, 4, f.i64(mask_bytes)).expect("positioned");
+            }
+            let ones = f.at(contents[0], f.i64(mask_bytes));
+            let ff = cx.i8t().const_int(0xFF, false);
+            f.b.build_memset(ones, 4, ff, f.i64(open_bytes)).expect("positioned");
+            f.b.build_memcpy(contents[1], 4, mask_of, 4, f.i64(of_bytes)).expect("positioned");
+            f.store(cx.infer_obj("mtl_picks_at"), contents[2]);
             f.store(cx.infer_obj("device"), dev);
             f.store(cx.infer_obj("queue"), queue);
             f.store(cx.infer_ready(), f.i64(1));
             f.ret_void();
         })
+    }
+
+    /// Purpose: This function returns where the host writes the grammar state
+    /// of the next step's row, an i64, -1 for none, which its `k_pick` reads.
+    pub(super) fn mtl_state(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.mtl_state", Slot::Word(0))
     }
 
     /// Purpose: This function returns the address of a tensor on the host.
@@ -547,6 +602,53 @@ impl<'ctx> Cx<'ctx> {
                     );
                 });
             });
+            // Last, the token pick over the step's one row of logits, under
+            // the state the caller wrote in `jade.infer.mtl_state`.
+            let pick = f.load_ptr(cx.infer_obj("mtl_pick"));
+            cx.send(f, None, enc, "setComputePipelineState:", &[pick.into()]);
+            let region = f.i64(p.logits.region);
+            let buf = f.load_ptr(f.elem(cx.ptrt(), bufs, region));
+            let offset = f.add(f.load_i64(f.elem(i64t, deltas, region)), f.i64(p.logits.offset));
+            let bound = [
+                (buf, offset, 0),
+                (f.load_ptr(cx.infer_obj("mtl_masks")), f.i64(0), 2),
+                (f.load_ptr(cx.infer_obj("mtl_mask_of")), f.i64(0), 3),
+                (f.load_ptr(cx.infer_obj("mtl_picks")), f.i64(0), 4),
+            ];
+            for (buf, offset, at) in bound {
+                cx.send(
+                    f,
+                    None,
+                    enc,
+                    "setBuffer:offset:atIndex:",
+                    &[buf.into(), offset.into(), f.i64(at).into()],
+                );
+            }
+            let words = (p.n_vocab + 31) / 32;
+            let state = f.load_i64(cx.mtl_state());
+            f.store(f.at_c(args, 32 + 8), f.i64(p.n_vocab * 4));
+            f.store(f.at_c(args, 512), f.i64(p.n_vocab));
+            f.store(f.at_c(args, 512 + 8), f.i64(words));
+            f.store(f.at_c(args, 512 + 2 * 8), f.i64(p.grammar.masks.len() as i64 / words));
+            f.store(f.at_c(args, 512 + 3 * 8), state);
+            f.store(f.at_c(args, 512 + 7 * 8), f.i64(1));
+            cx.send(
+                f,
+                None,
+                enc,
+                "setBytes:length:atIndex:",
+                &[args.into(), f.i64(ARGS_BYTES).into(), f.i64(5).into()],
+            );
+            f.store(groups, f.i64(1));
+            f.store(f.at_c(groups, 8), f.i64(1));
+            f.store(f.at_c(groups, 16), f.i64(1));
+            cx.send(
+                f,
+                None,
+                enc,
+                "dispatchThreadgroups:threadsPerThreadgroup:",
+                &[groups.into(), width.into()],
+            );
             cx.send(f, None, enc, "endEncoding", &[]);
             cx.send(f, None, cb, "commit", &[]);
             cx.send(f, None, cb, "waitUntilCompleted", &[]);

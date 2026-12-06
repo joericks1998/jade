@@ -636,8 +636,10 @@ pub enum InferFn {
     Map,
     /// `() -> nil`: build the GPU buffers and kernels over the mapped regions.
     Setup,
-    /// `(ids: [int], conversation: int, prompt_len: int) -> int`: the token
-    /// the model picks after `ids`, greedily, -1 at a stop token, -2 when
+    /// `(ids: [int], conversation: int, prompt_len: int, state: int) -> int`:
+    /// the token the model picks after `ids`, greedily among the tokens
+    /// grammar state `state` allows, or among all of them when it is -1;
+    /// -1 at a stop token, -2 when
     /// `ids` no longer fits in the KV cache, or -3 when the cache could not get
     /// host memory to grow into. `ids` is the prompt's tokens and then the reply's
     /// so far; only the ones the model has not seen yet go through it.
@@ -663,6 +665,11 @@ pub enum InferFn {
     /// first `a` cells and gives what is pinned, and 9 gives what is pinned
     /// and still held. Emptying it, op 2, keeps the pinned cells.
     Kv,
+    /// `(op: int, a: int, b: int) -> int`: the program's grammars, `__infer.grammars`, for `?p |>
+    /// G`: op 0 gives grammar `a`'s start state, 1 the state after token `b`
+    /// from state `a`, 0 when the grammar rules it out, and 2 whether the
+    /// reply may end in state `a`, 1 or 0. See `src/infer/grammar.rs`.
+    Grammar,
     /// `() -> int`: the most tokens a reply runs to, `max_tokens()`.
     MaxTokens,
     /// `(n: int) -> int`: set it, at least 1, and return what it is now.

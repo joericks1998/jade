@@ -1,0 +1,1 @@
+examples/grammar/removed_error.jde: [6:9] `Grammar.new` was removed in 2.0.28: declare a grammar with `grammar Name = gbnf.compile("...")`, after `use std::gbnf`, and use it as `?p |> Name`

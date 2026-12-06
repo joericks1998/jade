@@ -1,0 +1,11 @@
+// A converter around `?p |> G` reads the grammar's whole reply as one value:
+// the grammar keeps the model to digits, and `toInt` reads them. `toString`
+// gives the reply's text.
+use std::gbnf
+
+grammar Number = gbnf.compile("\"-\"? [0-9]+")
+
+prompt q = "What is 6 times 7?"
+let n = toInt(?q |> Number)
+print(n + 1)
+print(toString(?q |> Number) == "42")

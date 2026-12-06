@@ -59,7 +59,10 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///     v21 tree holds such a dereference parsed, and a hit skips the parser.
 /// v23: `ExprKind::Sources` was added (2.0.25), the sources of `?a, ?b |> f`,
 ///     which the parser used to refuse.
-pub const CACHE_FORMAT_VERSION: u32 = 23;
+/// v24: `Stmt::GrammarDecl` was added and `ExprKind::PromptDeref` lost its
+///     `grammar_expr` field (2.0.28), when `grammar G = gbnf.compile(...)`
+///     replaced `Grammar.new` and `?p |> G` replaced `g(?p)`.
+pub const CACHE_FORMAT_VERSION: u32 = 24;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 

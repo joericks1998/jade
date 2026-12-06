@@ -71,6 +71,8 @@ pub enum TokenKind {
     /// the removal. Nothing parses it; see `JadeError::InterfaceRemoved`.
     Interface,
     Prompt,
+    /// `grammar`, which declares a grammar: `grammar Name = gbnf.compile("...")`.
+    Grammar,
     Use,
     True,
     False,
@@ -172,6 +174,7 @@ pub fn token_kind_desc(kind: &TokenKind) -> String {
         TokenKind::Is => "`is`".to_string(),
         TokenKind::Interface => "`interface`".to_string(),
         TokenKind::Prompt => "`prompt`".to_string(),
+        TokenKind::Grammar => "`grammar`".to_string(),
         TokenKind::Use => "`use`".to_string(),
         TokenKind::True => "`true`".to_string(),
         TokenKind::False => "`false`".to_string(),
@@ -668,6 +671,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                     "class" => TokenKind::Class,
                     "interface" => TokenKind::Interface,
                     "prompt" => TokenKind::Prompt,
+                    "grammar" => TokenKind::Grammar,
                     "use" => TokenKind::Use,
                     "raise" => TokenKind::Raise,
                     "try" => TokenKind::Try,

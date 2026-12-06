@@ -182,6 +182,12 @@ pub enum JadeError {
     /// (`design/v2-pipe-fns-and-processes.md`).
     FnKindRule { reason: String, span: Span },
 
+    /// A rule of grammars broken (`design/grammar-constraints.md`): a
+    /// declaration whose right side is not a compiled grammar, GBNF that does
+    /// not compile, a grammar used anywhere but straight after `?p`, or a
+    /// removed spelling, `Grammar.new(...)` or `G(?p)`.
+    GrammarRule { reason: String, span: Span },
+
     /// `|x| expr` used a closure, which 2.0.1 removed. Named functions are
     /// values, and the pipe passes a value as a function's first argument.
     ClosureRemoved { span: Span },
@@ -490,7 +496,8 @@ impl std::fmt::Display for JadeError {
                 write!(f, "[{}:{}] define classes at the top level of a file", span.line, span.col)
             }
             JadeError::MisplacedDecorator { reason, span }
-            | JadeError::FnKindRule { reason, span } => {
+            | JadeError::FnKindRule { reason, span }
+            | JadeError::GrammarRule { reason, span } => {
                 write!(f, "[{}:{}] {}", span.line, span.col, reason)
             }
             JadeError::ClosureRemoved { span } => write!(

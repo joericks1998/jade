@@ -1,0 +1,5 @@
+// `gbnf.compile` comes from `use std::gbnf`.
+//
+// This file is a fixture: `jade check` must REJECT it.
+
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")

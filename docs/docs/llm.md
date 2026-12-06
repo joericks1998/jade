@@ -297,19 +297,58 @@ A literal system prompt decorated with `promptkit.system_prompt` is pinned in th
 
 ## Constraining with a Grammar
 
-When the shape you want is not a Jade type, build a `Grammar` and call it around the dereference, as you would a converter. Its GBNF constrains what the model writes, and the reply arrives whole.
+A grammar decides what the model may write. Declare one by compiling GBNF, the way you would compile a regex, and put it straight after `?p` in a pipe:
 
 ```jade
-let g = Grammar.new("\"yes\" | \"no\"")
-prompt p = "yes or no?"
+use std::gbnf
 
-let answer = g(?p)   // "yes" or "no", and nothing else
-print(answer)
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
+
+prompt p = "Is the sky blue?"
+?p |> YesNo |> print               // yes
+let answer = toString(?p |> YesNo) // the whole reply, once
 ```
 
-:::note
-The compiled backend does not run grammars yet, so a program that uses one stops at build time with an error naming it. Before 2.0.4 a grammar was a pipe stage, `?p |> g`, and streamed its reply while hiding the text between the grammar's anchors. A pipe now always runs once per piece, so a grammar wraps the whole reply instead.
-:::
+The model can only pick a token that keeps the reply inside the grammar. The compiler turns the grammar into a token mask for each of its states, once for each model a program uses, and the GPU applies the mask as it picks each token, so nothing outside the grammar is ever sampled. Stages after the grammar get each piece as it is written. A call around `?p |> G`, such as `toString` or `toInt`, gets the whole reply.
+
+- *A grammar is compiled, never a string.* `gbnf.compile` takes one string literal, and the build checks it: a bad grammar is a build error that points inside the literal. `grammar G = "..."` is refused.
+- *Declare a grammar at the top level of a file.* It is a name like a class, so a function can use it too.
+- *A grammar goes straight after `?p`.* Anywhere else in a pipe, and as a call, `YesNo(?p)`, it is a build error that names the pipe form.
+- *Thinking is free.* With `think = true`, the model thinks first with no grammar, and the grammar starts once the thinking ends.
+- *A reply that runs out of tokens raises.* If `max_tokens()` comes before the grammar can end, the stream raises `PromptOverflow` after its last piece, with `limit` and the reply so far in `partial`.
+- *A rule may refer to itself,* up to 8 levels deep.
+- *Types do not constrain by themselves.* `toInt(?p)` lets the model write freely and reads the first number out of the reply; `toInt(?p |> grammarkit.int)` constrains it first.
+
+A grammar limits what the model can write, not what it wants to. Ask for the shape in the prompt too: a model asked "What is 17 times 23?" wants to write `17 × 23 = 391`, and a number grammar turns that into `17` followed by more digits. "Answer with just the number" gives `391`.
+
+### Predefined grammars: `dovata::grammarkit`
+
+```jade
+use dovata::grammarkit
+
+prompt legs = "How many legs does a spider have? Answer with just the number."
+print(toInt(?legs |> grammarkit.int))   // 8
+```
+
+`grammarkit.int` is a whole number of at most 18 digits, so `toInt` always reads it. `grammarkit.float`, `grammarkit.bool` (`true` or `false`) and `grammarkit.char` (one printable character) are the others.
+
+### JSON with a class's fields: `grammarkit.json(City)`
+
+```jade
+use dovata::grammarkit
+
+class City {
+    @public name,
+    @public @int population,
+    @public let coastal = false
+}
+
+prompt p = "Tell me about the capital of Norway."
+?p |> grammarkit.json(City) |> print
+// {"name": "Oslo", "population": 709000, "coastal": true}
+```
+
+The JSON holds every field of the class once, in order. A field's type decorator says what its value is: a number for `@int` and its kin or `@float`, `true` or `false` for `@bool`, a one-character string for `@char`, and a string otherwise. With no type, a default's literal says, and a field with neither is a string. A `prompt` field is left out. `grammar CityJson = grammarkit.json(City)` declares it once. Reading the reply into a `City`, `City(?p)`, is not compiled yet, so read the JSON as text for now.
 
 ## Dereferencing a Prompt in a Field
 
@@ -431,9 +470,11 @@ See [Async / Await](async) for the full reference.
 | `dovata is not running` | A build of a program that dereferences a prompt, with no dovata process. Start it with `dovata start` and add a model |
 | `the model's reply holds no number` | A typed dereference whose reply holds no value of the target type, raised as a `RuntimeError`. See [Coercion Failure](#coercion-failure) |
 | `ContextFull` | A prompt and its reply do not fit in the model's KV cache. See [dovata](dovata.md#with-no-handler-contextfull) |
-| `jade cannot compile ... yet` | A dereference into a class, `City(?p)`, or through a grammar, `g(?p)`, which the compiled backend does not run yet |
+| `jade cannot compile ... yet` | A dereference into a class, `City(?p)`, which the compiled backend does not run yet |
+| grammar errors | A string as a grammar, a `gbnf.compile` argument that is not a literal or does not compile, a grammar anywhere but straight after `?p`, or `Grammar.new`, which 2.0.28 removed. See [Constraining with a Grammar](#constraining-with-a-grammar) |
+| `PromptOverflow` | A grammar-constrained reply that reached `max_tokens()` before the grammar could end. `limit` is the limit and `partial` the reply so far |
 | `InvalidPipeStage` | The right side of `\|>` is not a `pipe fn`, `print` or a tap. A plain `fn` is refused with the fix, `pipe fn` |
-| `WholeReplyStage` | A converter, type function, class or grammar piped straight after `?p`, as in `?p \|> toInt`, which would run on each piece of the reply. Call it around the dereference instead: `toInt(?p)` |
+| `WholeReplyStage` | A converter, type function or class piped straight after `?p`, as in `?p \|> toInt`, which would run on each piece of the reply. Call it around the dereference instead: `toInt(?p)` |
 | `PipeBusy` | A second `?h` on a handle while another consumer is attached |
 | promptkit errors | A model name that is not a literal, joining prompts for two models, or a model the build can't use. See [promptkit](#promptkit-the-models-chat-format) |
 | Prompt used after it moved | A prompt used after it was bound to another name, passed to a function, returned or stored. See [A prompt has one owner](#a-prompt-has-one-owner) |

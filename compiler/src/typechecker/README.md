@@ -12,7 +12,7 @@ typechecker takes the `Program` the frontend produced, rewrites each file's tree
 
 ## Files
 
-- `resolve.rs`: the per-file pass; `resolve` binds every name to a `NameKind`, folds each parent's fields into its children, flattens the parser's `RawPipe` into one `ExprKind::Pipe`, folds a converter, class or grammar called around a whole dereference into the `PromptDeref`, and orders and fills class literals; `resolve_library` runs it over a std package written in Jade, which may use `std::__sys`; and `fill_struct_literal_defaults` does the same filling over the merged program for classes from another file.
+- `resolve.rs`: the per-file pass; `resolve` binds every name to a `NameKind`, folds each parent's fields into its children, flattens the parser's `RawPipe` into one `ExprKind::Pipe`, folds a converter or class called around a whole dereference into the `PromptDeref`, checks each `grammar Name = gbnf.compile("...")` declaration's GBNF and each `grammarkit.json(Class)`, refuses a grammar anywhere but as a stage and `Grammar.new`, and orders and fills class literals; `resolve_library` runs it over a std package written in Jade, which may use `std::__sys`; and `fill_struct_literal_defaults` does the same filling over the merged program for classes from another file.
 - [`infer/`](infer/README.md): the whole-program checker, which checks each function once per set of argument types.
 - `movecheck.rs`: `check`, which follows control flow over the typed tree and refuses a prompt used after it was bound to another name, passed, returned or stored.
 - `mod.rs`: the module declarations.

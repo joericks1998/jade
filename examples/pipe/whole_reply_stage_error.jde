@@ -3,7 +3,8 @@
 //
 // A converter that shapes the whole reply goes around it: `toInt(?p)` asks
 // the model for an int. The old spelling is refused with that fix, and so are
-// `?p |> int`, `?p |> City` for a class, and `?p |> g` for a grammar.
+// `?p |> int` and `?p |> City` for a class. A grammar is the one stage that
+// shapes the reply straight after `?p`: see examples/grammar/.
 //
 // This file is a fixture: `jade check` must REJECT it.
 

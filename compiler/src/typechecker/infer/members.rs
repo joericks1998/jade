@@ -312,10 +312,7 @@ impl<'a> Pass<'a> {
                 }
                 Ok(())
             }
-            ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-                self.expr(expr, inside)?;
-                grammar_expr.as_ref().map_or(Ok(()), |g| self.expr(g, inside))
-            }
+            ExprKind::PromptDeref { expr, .. } => self.expr(expr, inside),
             ExprKind::Await { expr } => self.expr(expr, inside),
             ExprKind::Is { value, .. } => self.expr(value, inside),
             ExprKind::PromptLiteral { body } => self.expr(body, inside),

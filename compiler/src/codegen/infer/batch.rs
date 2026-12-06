@@ -28,14 +28,16 @@ pub(super) const BATCH_MAX: i64 = 64;
 pub(super) const ALONE: i64 = -4;
 
 /// A request's words: the sequence's handle, the ids (an array), how many
-/// there are, where the prompt ends, the answer, and 1 once it is written.
+/// there are, where the prompt ends, the answer, 1 once it is written, and
+/// the reply's grammar state, -1 for none.
 const REQ_SEQ: i64 = 0;
 const REQ_IDS: i64 = 8;
 const REQ_N: i64 = 16;
 const REQ_PLEN: i64 = 24;
 const REQ_OUT: i64 = 32;
 const REQ_DONE: i64 = 40;
-const REQ_BYTES: i64 = 48;
+const REQ_STATE: i64 = 48;
+const REQ_BYTES: i64 = 56;
 
 /// The gather waits at least this long, and at most this long, in
 /// nanoseconds: a quarter of the last batch step between.
@@ -110,15 +112,16 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function returns `jade.infer.batch.join(ids, seq,
-    /// prompt_len) -> int`, called with the lock held: the next token of a
+    /// prompt_len, state) -> int`, called with the lock held: the next token of a
     /// decode, run in a batch, as `next` answers it, or [`ALONE`] when the
     /// task must run its own step.
     pub(super) fn batch_join_fn(&self) -> FunctionValue<'ctx> {
         let (ptr, i64t) = (self.ptrt(), self.i64t());
-        let params = [ptr.into(), i64t.into(), i64t.into()];
+        let params = [ptr.into(), i64t.into(), i64t.into(), i64t.into()];
         self.support("jade.infer.batch.join", Some(i64t.into()), &params, |f| {
             let cx = f.cx;
             let (ids, seq, plen) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
+            let state = f.param_int(3);
             let n = f.load_i64(f.at_c(ids, LEN));
             let ready = f.ne(f.load_i64(cx.infer_ready()), f.i64(0));
             let fits = f.and(f.sgt(n, f.i64(0)), f.sle(n, f.i64(cx.plan().n_ctx)));
@@ -135,6 +138,7 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.at_c(req, REQ_PLEN), plen);
             f.store(f.at_c(req, REQ_OUT), f.i64(ALONE));
             f.store(f.at_c(req, REQ_DONE), f.i64(0));
+            f.store(f.at_c(req, REQ_STATE), state);
             let count = cx.batch_count();
             let max = cx.batch_max();
             f.while_(|f| f.sge(f.load_i64(count), f.i64(max)), |f, _| cx.cond_wait(f));
@@ -364,11 +368,18 @@ impl<'ctx> Cx<'ctx> {
             f.if_else(
                 together,
                 |f| {
+                    let states = cx.cu_states(f);
+                    f.for_range(f.i64(0), m, |f, j, _| {
+                        let r = f.load_ptr(f.elem(ptr, members, j));
+                        f.store(f.elem(i64t, states, j), f.load_i64(f.at_c(r, REQ_STATE)));
+                    });
                     let step = cx.cu_batch_step_fn();
                     f.call(step, &[f.null().into(), m.into(), f.i64(0).into()]);
                     f.if_(f.err_pending(), failed);
                     f.for_range(f.i64(0), m, |f, j, _| {
-                        let next = f.call_int(cx.infer_argmax_fn(), &[j.into()]);
+                        let r = f.load_ptr(f.elem(ptr, members, j));
+                        let state = f.load_i64(f.at_c(r, REQ_STATE));
+                        let next = f.call_int(cx.infer_pick_fn(), &[j.into(), state.into()]);
                         f.store(f.elem(i64t, tokens, j), next);
                     });
                 },
@@ -383,9 +394,16 @@ impl<'ctx> Cx<'ctx> {
                         }
                         let first = f.elem(i64t, b_ids, j);
                         let pos = f.load_i64(f.elem(i64t, b_pos, j));
+                        let state = f.load_i64(f.at_c(r, REQ_STATE));
+                        match p.gpu {
+                            Gpu::Nvidia => f.store(cx.cu_states(f), state),
+                            Gpu::Apple => f.store(cx.mtl_state(), state),
+                            Gpu::Scripted => {}
+                        }
                         f.call(cx.gpu_step_fn(), &[first.into(), f.i64(1).into(), pos.into()]);
                         f.if_(f.err_pending(), failed);
-                        let next = f.call_int(cx.infer_argmax_fn(), &[f.i64(0).into()]);
+                        let pick = cx.infer_pick_fn();
+                        let next = f.call_int(pick, &[f.i64(0).into(), state.into()]);
                         f.store(f.elem(i64t, tokens, j), next);
                     });
                 },

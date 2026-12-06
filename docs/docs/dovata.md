@@ -11,6 +11,7 @@ The dovata library is how a program that runs a model reaches the model's memory
 | `use dovata::kv` | `kv` | The model's KV cache, and what happens when a conversation no longer fits in it |
 | `use dovata::experts` | `experts` | A mixture-of-experts model's experts: how often each was picked, and their order for offloading |
 | `use dovata::promptkit` | `promptkit` | Prompts in the model's own chat format: system and user turns, conversations, and a mask for the reply |
+| `use dovata::grammarkit` | `grammarkit` | Grammars to constrain a reply with: `int`, `float`, `bool`, `char`, and `json(City)` for a class's fields |
 
 ## `dovata::kv`
 
@@ -227,3 +228,24 @@ print(kv.held(model = qwen))         // each model's cache is its own
 `dovata::kv` and `dovata::experts` take `model = m`; without it they read the program's own model. `promptkit.mask` reads the tags of the model whose prompt heads its pipe. A function that dereferences its parameter sends each call's prompt to one model, so the build refuses one called with prompts for two models; give each model's prompts a function of their own. Handlers installed with `kv.handle` serve every model.
 
 See [LLM Integration](llm.md#promptkit-the-models-chat-format) for thinking, conversations and the errors.
+
+## `dovata::grammarkit`
+
+Grammars a program constrains a reply with, without writing GBNF. Each goes straight after `?p`, as a program's own grammar does, and the GPU masks every token that would leave it.
+
+```jade
+use dovata::grammarkit
+
+prompt legs = "How many legs does a spider have? Answer with just the number."
+print(toInt(?legs |> grammarkit.int))   // 8
+```
+
+| Name | What the model may write |
+|------|--------------------------|
+| `int` | A whole number: an optional minus, then `0` or up to 18 digits with no leading zero, so `toInt` always reads it |
+| `float` | A number like `int`, with an optional fraction and exponent |
+| `bool` | `true` or `false` |
+| `char` | One printable character |
+| `json(City)` | A JSON object with the class's fields, each once and in order, each value the JSON its type takes |
+
+The tables behind a grammar are built for each model the program uses, from its vocabulary, when the program is built. See [Constraining with a Grammar](llm.md#constraining-with-a-grammar) for declaring your own, thinking, and `PromptOverflow`.

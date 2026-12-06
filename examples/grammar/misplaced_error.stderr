@@ -1,0 +1,1 @@
+examples/grammar/misplaced_error.jde: [15:16] a grammar shapes how the model writes a reply, so it goes straight after a prompt's '?', as `?p |> G`, and nowhere else

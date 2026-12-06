@@ -469,7 +469,7 @@ fn pin_prefix() {
     // A sequence of its own, never ended: every new prompt starts from its
     // whole pages.
     let seq = __infer.conversation()
-    __infer.next(ids, seq, len(ids))
+    __infer.next(ids, seq, len(ids), -1)
     __infer.kv(8, len(ids), 0, seq)
 }
 
@@ -597,7 +597,7 @@ fn reply(text, kit) {
     let limit = max_tokens()
     let out = []
     while (len(out) < limit) {
-        let next = __infer.next(ids, seq, prompt_len)
+        let next = __infer.next(ids, seq, prompt_len, -1)
         if (next == -2) {
             prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
             continue
@@ -626,7 +626,13 @@ fn reply(text, kit) {
 // reply a piece at a time, as the model writes it, each piece tainted. A piece
 // is the text of the tokens since the last one; a character split across two
 // tokens waits for the token that finishes it. `?p |> f` pipes these.
-pipe fn reply_pieces(text = "", kit = 0) {
+//
+// `grammar_id` is the id of the grammar `?p |> G` names, or -1 for none. The
+// model then only writes tokens the grammar allows, and a reply that reaches
+// `max_tokens()` before the grammar can end raises `PromptOverflow`. With
+// thinking on, `kit` 2, the model thinks freely, and the grammar starts once
+// it writes the tag that ends its thinking.
+pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     ensure_model()
     let ids = encode(open_prompt(text, kit))
     let prompt_len = len(ids)
@@ -637,8 +643,20 @@ pipe fn reply_pieces(text = "", kit = 0) {
     let made = 0
     let pending = []
     let out = []
+    // The grammar state, -1 while nothing constrains the reply.
+    let state = -1
+    let thinking = grammar_id >= 0 and kit == 2
+    if (grammar_id >= 0 and not thinking) {
+        state = __infer.grammars(0, grammar_id, 0)
+    }
+    // The end of the thinking so far, which the closing tag is looked for in.
+    let thought = ""
+    let close = ""
+    if (thinking) {
+        close = __infer.data(15)
+    }
     while (made < limit) {
-        let next = __infer.next(ids, seq, prompt_len)
+        let next = __infer.next(ids, seq, prompt_len, state)
         if (next == -2) {
             prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
             continue
@@ -653,6 +671,9 @@ pipe fn reply_pieces(text = "", kit = 0) {
         ids.push(next)
         out.push(next)
         made = made + 1
+        if (state >= 0) {
+            state = __infer.grammars(1, state, next)
+        }
         push_token_bytes(next, pending)
         let piece = utf8_prefix(pending)
         if (len(piece) > 0) {
@@ -664,6 +685,15 @@ pipe fn reply_pieces(text = "", kit = 0) {
                 k = k + 1
             }
             pending = rest
+            if (thinking) {
+                thought = thought + piece
+                if (thought.contains(close)) {
+                    thinking = false
+                    state = __infer.grammars(0, grammar_id, 0)
+                } elif (len(thought) > 4 * len(close)) {
+                    thought = thought.slice(len(thought) - 2 * len(close), len(thought))
+                }
+            }
             yield __infer.taint(piece)
         } elif (len(pending) > 3) {
             // Four bytes that start no character: the model wrote something
@@ -675,9 +705,40 @@ pipe fn reply_pieces(text = "", kit = 0) {
     // A literal's sequence ends here, as in `reply`. A consumer that stops
     // early leaves it live, until the model needs the slot.
     __infer.kv(14, 0, 0, seq)
+    // The grammar could not end in the tokens the reply had.
+    let unfinished = false
+    if (thinking) {
+        unfinished = true
+    } elif (state >= 0) {
+        unfinished = __infer.grammars(2, state, 0) == 0
+    }
+    if (unfinished) {
+        raise PromptOverflow { limit: limit, partial: __infer.taint(decode(out)) }
+    }
     if (kit > 0 and made < limit) {
         yield __infer.taint(__infer.data(13))
     }
+}
+
+// Purpose: This function sends a prompt's text to the model and returns its
+// whole reply as one string, constrained by grammar `grammar_id`. A
+// converter around `?p |> G`, such as `toInt(?p |> G)`, reads this.
+fn reply_text(text, kit, grammar_id) {
+    // The turn's end marker a kit's stream yields last is not the reply's.
+    let end = ""
+    if (kit > 0) {
+        end = __infer.data(13)
+    }
+    let out = ""
+    let last = ""
+    for piece in reply_pieces(text, kit, grammar_id) {
+        out = out + last
+        last = piece
+    }
+    if (kit == 0 or last != end) {
+        out = out + last
+    }
+    return out
 }
 
 // Purpose: This function returns the first number a reply holds, as text.

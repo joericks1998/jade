@@ -1,0 +1,3 @@
+# Replies for the scripted model (src/scripts/golden.sh). The words are ruled
+# out, and the list closes where the grammar lets it.
+List some => [1, [2, 3], 45] and that is all.

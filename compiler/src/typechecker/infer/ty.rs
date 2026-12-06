@@ -200,7 +200,6 @@ pub enum Ty {
     Prompt(Option<Box<Kit>>),
     /// What `promptkit.model("name")` gives: the model, by the literal name.
     Model(String),
-    Grammar,
     /// The value a catch-all `catch e` binds.
     Error,
     /// A slot in the [`Store`].
@@ -751,7 +750,6 @@ impl fmt::Display for Ty {
             Ty::Prompt(None) => write!(f, "prompt"),
             Ty::Prompt(Some(k)) => write!(f, "prompt for {}", k.model),
             Ty::Model(m) => write!(f, "promptkit model {m:?}"),
-            Ty::Grammar => write!(f, "grammar"),
             Ty::Error => write!(f, "error"),
             Ty::Var(_) => write!(f, "an unknown type"),
         }

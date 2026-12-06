@@ -239,6 +239,8 @@ fn each_child<'a>(
         | Stmt::FieldAssign { value, .. }
         | Stmt::Raise { value, .. } => on_expr(value),
         Stmt::PromptDecl { body, .. } => on_expr(body),
+        // The merge step removes every grammar declaration before checking.
+        Stmt::GrammarDecl { .. } => {}
         Stmt::IndexAssign { index, value, .. } => {
             on_expr(index);
             on_expr(value);
@@ -317,12 +319,7 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }),
         ExprKind::PromptLiteral { body } => f(body),
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            f(expr);
-            if let Some(g) = grammar_expr {
-                f(g);
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => f(expr),
         ExprKind::Dict { entries } => entries.iter().for_each(|(k, v)| {
             f(k);
             f(v);
@@ -386,6 +383,7 @@ impl Checker<'_> {
                 self.consume(body, &mut s, name, *span)?;
                 self.bind(name, true, &mut s);
             }
+            Stmt::GrammarDecl { .. } => {}
             Stmt::Yield { value, span } => self.consume(value, &mut s, "the stream", *span)?,
             Stmt::Return { value, span } => {
                 if let Some(v) = value {

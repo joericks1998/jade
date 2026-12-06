@@ -10,7 +10,7 @@ This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage
 |---|---|---|
 | line comment, the only kind | `// note` | `comment.line.double-slash.jade` |
 | control keywords | `if elif else while for in return break continue yield try catch raise await` | `keyword.control.jade` |
-| declaration keywords | `let fn class use from async` | `keyword.declaration.jade` |
+| declaration keywords | `let fn class use from async grammar` | `keyword.declaration.jade` |
 | word operators, read as `&& \|\| !`, and the class test | `and or not is` | `keyword.operator.word.jade` |
 | `self` | `self.count` | `keyword.other.jade` |
 | booleans | `true false` | `constant.language.boolean.jade` |
@@ -18,7 +18,6 @@ This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage
 | integers and floats, decimal only | `42`, `3.14` | `constant.numeric.integer.jade`, `constant.numeric.float.jade` |
 | built-in types | `int float bool str char` | `storage.type.jade` |
 | globals with no import, from `compiler/src/core/mod.rs`, plus `join` | `print len write input wait route join cancelled max_tasks set_max_tasks max_tokens set_max_tokens` | `support.function.builtin.jade` |
-| the built-in class | `Grammar.new(pattern)` | `support.class.builtin.jade` |
 
 ## Strings
 
@@ -90,6 +89,7 @@ The lexer still reads these, so the compiler can name what replaced them. The gr
 | `use "file.jde"`, `from "file.jde" use …` | `use name`, `use sub::name` |
 | `use x as y` | an import binds its last path segment |
 | closures, `\|x\| x * 2` | a named function; the grammar no longer colors their parameters |
+| `Grammar.new(pattern)`, since 2.0.28; `Grammar` is marked | `grammar Name = gbnf.compile("...")`, used as `?p \|> Name` |
 | a bare condition, `if x > 0 {`, `} elif x == 0 {`, `while running {`, since 2.0.10 | the condition in parentheses, `if (x > 0) {`; `jade fmt` adds them |
 
 A bare condition is marked on its keyword, which is struck through when anything but `(` follows it on its line. A keyword that ends its line is left alone, since its condition may start on the next. `if (a) and (b) {`, whose parentheses wrap only part of the condition, is not marked: telling it apart from `if (a and b) {` takes counting parentheses, which a TextMate rule cannot do, and the compiler refuses it with the same message.

@@ -32,6 +32,9 @@ fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
                 ("partial", Ty::Str),
             ],
         ),
+        // Raised when a reply reaches `max_tokens()` before its grammar can
+        // end; see design/grammar-constraints.md.
+        ("PromptOverflow", vec![("limit", Ty::Int), ("partial", Ty::Str)]),
     ]
 }
 
@@ -609,7 +612,10 @@ impl<'a> Checker<'a> {
                     "taint" => (vec![Ty::Str], Ty::Str),
                     "ready" => (Vec::new(), Ty::Bool),
                     "setup" | "map" => (Vec::new(), Ty::Nil),
-                    "next" => (vec![Ty::Array(Box::new(Ty::Int)), Ty::Int, Ty::Int], Ty::Int),
+                    "next" => {
+                        (vec![Ty::Array(Box::new(Ty::Int)), Ty::Int, Ty::Int, Ty::Int], Ty::Int)
+                    }
+                    "grammars" => (vec![Ty::Int, Ty::Int, Ty::Int], Ty::Int),
                     "conversation" => (Vec::new(), Ty::Int),
                     "seq" => (vec![Ty::Str], Ty::Int),
                     "kv" => (vec![Ty::Int, Ty::Int, Ty::Int, Ty::Int], Ty::Int),
@@ -669,16 +675,6 @@ impl<'a> Checker<'a> {
                 want!(0, Ty::Bytes, "first");
                 want!(1, Ty::Bytes, "second");
                 Ty::Bytes
-            }
-            // ── Grammar ──────────────────────────────────────────────────────
-            ("Grammar", "new") => {
-                if !count(1..=3) {
-                    return bad_count(self, "a pattern and an optional anchor and stop");
-                }
-                for i in 0..r.len() {
-                    want!(i, Ty::Str, "argument");
-                }
-                Ty::Grammar
             }
             _ => {
                 self.report(span, format!("std/{pkg} has no function '{name}'"));

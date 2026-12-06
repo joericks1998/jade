@@ -1,0 +1,7 @@
+// GBNF that does not compile is refused where it goes wrong, inside the
+// literal: here, a rule that is never defined.
+//
+// This file is a fixture: `jade check` must REJECT it.
+use std::gbnf
+
+grammar Answer = gbnf.compile("root ::= yes | no")

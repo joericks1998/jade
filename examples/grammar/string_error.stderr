@@ -1,0 +1,1 @@
+examples/grammar/string_error.jde: [5:17] a string is never a grammar: write `grammar Name = gbnf.compile("...")`, after `use std::gbnf`

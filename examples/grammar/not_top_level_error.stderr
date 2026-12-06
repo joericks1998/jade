@@ -1,0 +1,1 @@
+examples/grammar/not_top_level_error.jde: parse error: [7:5] declare a grammar at the top level of a file

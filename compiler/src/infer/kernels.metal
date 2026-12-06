@@ -1091,3 +1091,45 @@ kernel void k_argmax(device const uchar * s0 [[buffer(0)]], device uchar * d [[b
     }
     *(device long *)d = at;
 }
+
+// pick(src0) → dst: for each row of the logits, src0 `[n_vocab, rows]` f32,
+// dst[row], an i32, is the token with the largest logit among those grammar
+// state i[3] allows (design/grammar-constraints.md). The state's mask is row
+// mask_of[state] of masks, i[1] u32 words a row, bit `t % 32` of word `t / 32`
+// allowing token `t`; a state below 0 has row i[2], which allows every token.
+// i[0] is n_vocab. Ties go to the lower id, as NVIDIA's k_pick and the host's
+// pick do, and a row with nothing allowed picks 0. One SIMD group per row: each
+// thread takes every 32nd token and the group trades its best by shuffles.
+// Apple runs no batch steps, so the step has one row.
+kernel void k_pick(device const uchar * s0 [[buffer(0)]], device const uint * masks [[buffer(2)]],
+                   device const uint * mask_of [[buffer(3)]], device int * d [[buffer(4)]],
+                   constant Args & a [[buffer(5)]], uint gid [[thread_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    long row = gid / GROUP;
+    if (row >= a.i[7]) return;
+    device const float * x = (device const float *)(s0 + row * a.src[0].nb[1]);
+    long n = a.i[0];
+    long state = a.i[3];
+    long which = state < 0 ? a.i[2] : long(mask_of[state]);
+    device const uint * mask = masks + which * a.i[1];
+    float best = -INFINITY;
+    int at = -1;
+    for (long t = lane; t < n; t += GROUP) {
+        bool allowed = ((mask[t >> 5] >> (t & 31)) & 1u) != 0;
+        float v = x[t];
+        bool take = allowed && v > best;
+        best = take ? v : best;
+        at = take ? int(t) : at;
+    }
+    for (ushort s = 16; s > 0; s >>= 1) {
+        float ov = simd_shuffle_xor(best, s);
+        int oi = simd_shuffle_xor(at, s);
+        bool wins = ov > best || (ov == best && oi < at);
+        bool take = oi >= 0 && (at < 0 || wins);
+        best = take ? ov : best;
+        at = take ? oi : at;
+    }
+    if (lane == 0) {
+        d[row] = at < 0 ? 0 : at;
+    }
+}

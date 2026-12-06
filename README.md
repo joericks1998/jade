@@ -5,14 +5,15 @@
 Most languages treat a model call like any other library call. You get a string back, and then you parse it, validate it, and write the retry loop yourself. Jade moves that work into the language. A prompt is a type. Dereferencing it calls the model. The type you ask for is a contract the compiler enforces.
 
 ```jade
-prompt p = "How many moons does Mars have? Reply with just the number."
+use dovata::grammarkit
 
-let n = ?p |> int      // n is an int, or the program raises. Never a string to parse.
+prompt p = "How many moons does Mars have? Reply with just the number."
+let n = toInt(?p |> grammarkit.int)   // n is an int, or the program raises. Never a string to parse.
 ```
 
-That `|> int` runs in two stages. First, naming a type builds a grammar that limits how the model generates its reply. A reply shaped like prose or wrapped in a code fence is ruled out before a single token of it exists. Second, whatever comes back is coerced to the type you named. If it still does not fit, the program raises `PromptOverflow` instead of handing you a string to parse. The glue code you would otherwise write by hand is the language's job.
+That line runs in two stages. First, the grammar limits how the model generates its reply: the GPU masks every token that would leave it, so a reply shaped like prose or wrapped in a code fence is ruled out before a single token of it exists. Second, `toInt` reads the value. If the reply runs out of tokens before the grammar can end, the program raises `PromptOverflow` instead of handing you a string to parse. The glue code you would otherwise write by hand is the language's job.
 
-On this branch, Jade 2.0 compiles model inference into the program itself. A program that dereferences a prompt runs a model the dovata process holds, as Metal kernels on Apple Silicon or as PTX on an NVIDIA GPU under Linux, and `?p |> int`, `float`, `bool` and `char` read their value out of the reply. The grammar and `?p |> Class` are not compiled yet.
+On this branch, Jade 2.0 compiles model inference into the program itself. A program that dereferences a prompt runs a model the dovata process holds, as Metal kernels on Apple Silicon or as PTX on an NVIDIA GPU under Linux, and `toInt(?p)`, `toFloat`, `toBool` and `toChar` read their value out of the reply. Grammars constrain sampling on the GPU (`grammar G = gbnf.compile("...")`, then `?p |> G`); `City(?p)` is not compiled yet.
 
 Prompts live wherever values live, including inside classes. You dereference them right where you use them.
 

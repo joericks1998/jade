@@ -375,7 +375,8 @@ fn collect_globals(stmts: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
             Stmt::Let { name, .. }
             | Stmt::FnDef { name, .. }
             | Stmt::AsyncFnDef { name, .. }
-            | Stmt::PromptDecl { name, .. } => {
+            | Stmt::PromptDecl { name, .. }
+            | Stmt::GrammarDecl { name, .. } => {
                 values.insert(name.clone());
             }
             Stmt::StructDef { name, .. } => {
@@ -1219,6 +1220,14 @@ impl Renamer {
                     *name = m;
                 }
             }
+            // The right side names a package's function and maybe a class,
+            // as `grammarkit.json(City)`, which change as any reference does.
+            Stmt::GrammarDecl { name, body, .. } => {
+                self.rename_expr(body);
+                if let Some(m) = self.def_value(name) {
+                    *name = m;
+                }
+            }
             Stmt::PromptDecl { name, body, .. } => {
                 self.rename_expr(body);
                 if top {
@@ -1413,15 +1422,12 @@ impl Renamer {
                     }
                 }
             }
-            ExprKind::PromptDeref { expr, output_type, grammar_expr, .. } => {
+            ExprKind::PromptDeref { expr, output_type, .. } => {
                 self.rename_expr(expr);
                 if let Some(ot) = output_type.as_mut()
                     && let Some(m) = self.ref_type(ot)
                 {
                     *ot = m;
-                }
-                if let Some(g) = grammar_expr {
-                    self.rename_expr(g);
                 }
             }
             ExprKind::Dict { entries } => {
