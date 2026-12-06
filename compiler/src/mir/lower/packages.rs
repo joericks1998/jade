@@ -89,6 +89,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                     "conversation" => (InferFn::Conversation, Ty::Int),
                     "seq" => (InferFn::SeqOf, Ty::Int),
                     "kv" => (InferFn::Kv, Ty::Int),
+                    "grammars" => (InferFn::Grammar, Ty::Int),
                     other => {
                         return Err(internal(
                             format!("an unknown __infer function '{other}'"),

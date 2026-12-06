@@ -188,6 +188,19 @@ impl Seen {
         Ok(dfas)
     }
 
+    /// Purpose: This function says whether an expression is `?p |> G` and
+    /// nothing more, a prompt's reply shaped by a grammar, and which grammar.
+    fn grammar_reply(&self, e: &Expr) -> Option<i64> {
+        let ExprKind::Pipe { source, stages } = &e.kind else { return None };
+        let ExprKind::PromptDeref { expr: inner, output_type: None, .. } = &source.kind else {
+            return None;
+        };
+        if stages.len() != 1 || self.derefs_pipe(inner) {
+            return None;
+        }
+        self.grammar_of(&stages[0])
+    }
+
     /// Purpose: This function says which grammar a pipe stage names, if it is
     /// one, by id.
     fn grammar_of(&self, stage: &PipeStage) -> Option<i64> {
@@ -656,9 +669,16 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         }
         ExprKind::Is { value, .. } => expr(value, found)?,
         ExprKind::Call { callee, args, kwargs } => {
-            expr(callee, found)?;
-            for a in args {
-                expr(a, found)?;
+            // `toInt(?p |> G)`: a converter reads the grammar's whole reply as
+            // one string, which the prelude's `reply_text` collects.
+            match converter_of_grammar(callee, args, found) {
+                Some(id) => whole_grammar_reply(&mut args[0], id, found)?,
+                None => {
+                    expr(callee, found)?;
+                    for a in args {
+                        expr(a, found)?;
+                    }
+                }
             }
             for (_, v) in kwargs {
                 expr(v, found)?;
@@ -853,7 +873,8 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                         if g.tap || !g.kwargs.is_empty() {
                             return Err(grammar_misplaced(g.span));
                         }
-                        kwargs.push(("grammar".to_string(), node(ExprKind::Integer(id), g.span)));
+                        kwargs
+                            .push(("grammar_id".to_string(), node(ExprKind::Integer(id), g.span)));
                     }
                     source.kind = ExprKind::Call {
                         callee: Box::new(node(
@@ -889,6 +910,48 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         | ExprKind::Str(_)
         | ExprKind::Identifier(_) => {}
     }
+    Ok(())
+}
+
+/// Purpose: This function says whether a call is a converter, `toInt` or one
+/// of its kin, around `?p |> G` alone, and which grammar.
+fn converter_of_grammar(callee: &Expr, args: &[Expr], found: &Seen) -> Option<i64> {
+    let ExprKind::Identifier(name) = &callee.kind else { return None };
+    if !name.starts_with("to") || !crate::core::GLOBAL_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    match args {
+        [arg] => found.grammar_reply(arg),
+        _ => None,
+    }
+}
+
+/// Purpose: This function turns `?p |> G` into `reply_text$N(text, kit, id)`,
+/// the grammar's whole reply as one string.
+///
+/// Inputs:
+/// - `arg`: the pipe, which [`converter_of_grammar`] matched.
+/// - `id`: its grammar.
+/// - `found`: what the walk has seen.
+fn whole_grammar_reply(arg: &mut Expr, id: i64, found: &mut Seen) -> Result<(), String> {
+    let span = arg.span;
+    let ExprKind::Pipe { source, .. } = &mut arg.kind else { return Ok(()) };
+    let ExprKind::PromptDeref { expr: inner, .. } = &mut source.kind else { return Ok(()) };
+    found.deref(inner);
+    expr(inner, found)?;
+    found.any = true;
+    let kit = kit_of(inner, span);
+    let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), span));
+    let text = text_of(inner, span);
+    let reply_text = node(ExprKind::Identifier(format!("reply_text${PRELUDE_ID}")), span);
+    *arg = node(
+        ExprKind::Call {
+            callee: Box::new(reply_text),
+            args: vec![text, kit, node(ExprKind::Integer(id), span)],
+            kwargs: Vec::new(),
+        },
+        span,
+    );
     Ok(())
 }
 
@@ -1220,6 +1283,7 @@ const ENTRIES: &[&str] = &[
     "reply_char",
     "reply_pieces",
     "reply_stream",
+    "reply_text",
 ];
 
 /// Purpose: This function sends each dereference of a promptkit prompt to

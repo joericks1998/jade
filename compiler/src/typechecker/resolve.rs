@@ -155,6 +155,10 @@ impl Names {
                 .map(|f| StructFieldDef::Required((*f).into()))
                 .collect(),
         );
+        names.struct_defs.insert(
+            "PromptOverflow".into(),
+            ["limit", "partial"].iter().map(|f| StructFieldDef::Required((*f).into())).collect(),
+        );
         names
     }
 

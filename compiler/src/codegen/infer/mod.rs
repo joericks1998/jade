@@ -35,6 +35,7 @@
 //! before this directory is reached.
 
 mod batch;
+mod grammar;
 mod instance;
 mod map;
 mod metal;
@@ -142,6 +143,7 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Ready => Ty::Bool,
             InferFn::Map | InferFn::Setup => Ty::Nil,
             InferFn::Next | InferFn::Conversation | InferFn::Kv | InferFn::SeqOf => Ty::Int,
+            InferFn::Grammar => Ty::Int,
             InferFn::Adopt => Ty::Nil,
         };
         // The reply's length is the one setting a program without a model has.
@@ -223,9 +225,11 @@ impl<'ctx> Cx<'ctx> {
                 f.i8(0).into()
             }
             InferFn::MaxTokens | InferFn::SetMaxTokens => unreachable!("answered above"),
+            InferFn::Grammar => f.callv(self.infer_grammar_fn(), args),
             InferFn::Next => {
                 let (ptr, i64t) = (self.ptrt().into(), self.i64t().into());
-                let fun = self.infer_locked_fn("next", Some(i64t), &[ptr, i64t, i64t], |f, ps| {
+                let params = [ptr, i64t, i64t, i64t];
+                let fun = self.infer_locked_fn("next", Some(i64t), &params, |f, ps| {
                     // A decode joins a batch with other tasks' (batch.rs); a
                     // prompt to read, or a decode its batch could not take,
                     // runs its own step.

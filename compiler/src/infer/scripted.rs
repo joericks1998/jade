@@ -252,6 +252,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
     let mut turns: Vec<String> = turns.iter().map(|s| s.to_string()).collect();
     turns.push(SPECIAL.join("\n"));
     Ok(InferPlan {
+        grammar: Default::default(),
         model: model.to_string(),
         gpu: Gpu::Scripted,
         record: String::new(),

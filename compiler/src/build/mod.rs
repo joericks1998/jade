@@ -188,7 +188,17 @@ pub fn compile(
     let merged = merge(program, source_path).map_err(|e| e.to_string())?;
     let mut mir = lower(&merged)?;
     if emit != Emit::Mir && mir.runs_a_model() {
-        let (plan, more) = model_plans(&mir, source_path)?;
+        let (mut plan, mut more) = model_plans(&mir, source_path)?;
+        for p in std::iter::once(&mut plan).chain(more.iter_mut()) {
+            let n_vocab = p.n_vocab as usize;
+            p.grammar = crate::infer::grammar::tables(
+                &merged.grammars,
+                &p.pieces,
+                &p.added,
+                &p.stops,
+                n_vocab,
+            );
+        }
         mir.infer = Some(plan);
         mir.more = more;
     }

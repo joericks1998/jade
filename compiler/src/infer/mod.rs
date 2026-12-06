@@ -50,6 +50,7 @@ pub static INFER_PKG: Package = Package {
         "seq",
         "kv",
         "kit",
+        "grammars",
     ],
 };
 

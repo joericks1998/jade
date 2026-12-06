@@ -1,6 +1,7 @@
 //! Generation: `next` gives one token of a reply per call. It runs the tokens
 //! the model has not seen yet through as many steps as they take, then picks
-//! the likeliest next token, greedily, with `argmax`.
+//! the likeliest next token, greedily, with `pick`, among the tokens the
+//! reply's grammar state allows.
 
 use inkwell::values::FunctionValue;
 
@@ -10,34 +11,55 @@ use crate::codegen::libcache::shared::Slot;
 use crate::codegen::memory::layout::{ARR_DATA, LEN};
 
 impl<'ctx> Cx<'ctx> {
-    /// Purpose: This function returns `jade.infer.argmax(row) -> int`: the
-    /// token row `row` of the last step's logits favors, row 0 after a
-    /// prompt step and member `row`'s after a batch step.
-    pub(super) fn infer_argmax_fn(&self) -> FunctionValue<'ctx> {
+    /// Purpose: This function returns `jade.infer.pick(row, state) -> int`:
+    /// the token row `row` of the last step's logits favors, row 0 after a
+    /// prompt step and member `row`'s after a batch step, among the tokens
+    /// grammar state `state` allows, or among all of them when it is -1.
+    pub(super) fn infer_pick_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
-        self.support("jade.infer.argmax", Some(i64t.into()), &[i64t.into()], |f| {
+        let params = [i64t.into(), i64t.into()];
+        self.support("jade.infer.pick", Some(i64t.into()), &params, |f| {
             let cx = f.cx;
             let p = cx.plan().clone();
-            let f32t = cx.ctx.f32_type();
-            let row = f.param_int(0);
+            let (f32t, i32t) = (cx.ctx.f32_type(), cx.i32t());
+            let (row, state) = (f.param_int(0), f.param_int(1));
             let logits = f.elem(f32t, cx.gpu_logits(f), f.mul(row, f.i64(p.n_vocab)));
             let best = f.var(f32t.const_float(f64::NEG_INFINITY));
             let at = f.var(f.i64(0));
-            f.for_range(f.i64(0), f.i64(p.n_vocab), |f, i, _| {
+            let consider = |f: &crate::codegen::F<'_, 'ctx>, i| {
                 let x = f.load(f32t, f.elem(f32t, logits, i)).into_float_value();
                 let b = f.load(f32t, best).into_float_value();
                 f.if_(f.fcmp(inkwell::FloatPredicate::OGT, x, b), |f| {
                     f.store(best, x);
                     f.store(at, i);
                 });
+            };
+            if p.grammar.starts.is_empty() {
+                f.for_range(f.i64(0), f.i64(p.n_vocab), |f, i, _| consider(f, i));
+                f.ret(f.load_i64(at));
+                return;
+            }
+            f.if_(f.slt(state, f.i64(0)), |f| {
+                f.for_range(f.i64(0), f.i64(p.n_vocab), |f, i, _| consider(f, i));
+                f.ret(f.load_i64(at));
+            });
+            // A state's mask: bit `t % 32` of word `t / 32` allows token `t`.
+            let (masks, mask_of) = cx.grammar_masks();
+            let which = f.load(i32t, f.elem(i32t, mask_of, state)).into_int_value();
+            let words = p.grammar.words as i64;
+            let mask = f.elem(i32t, masks, f.mul(f.zext(which, i64t), f.i64(words)));
+            f.for_range(f.i64(0), f.i64(p.n_vocab), |f, i, _| {
+                let w = f.load(i32t, f.elem(i32t, mask, f.lshr(i, f.i64(5)))).into_int_value();
+                let bit = f.lshr(f.zext(w, i64t), f.and(i, f.i64(31)));
+                f.if_(f.ne(f.and(bit, f.i64(1)), f.i64(0)), |f| consider(f, i));
             });
             f.ret(f.load_i64(at));
         })
     }
 
     /// Purpose: This function returns the body of `__infer.next(ids, seq,
-    /// prompt_len)`, called with the lock held: the token after `ids`,
-    /// greedily, -1 at a stop token, -2 when `ids` no longer fits in a
+    /// prompt_len, state)`, called with the lock held: the token after `ids`,
+    /// greedily among those grammar state `state` allows, -1 at a stop token, -2 when `ids` no longer fits in a
     /// sequence, before anything of it runs, or -3 when the pool or the host
     /// memory behind it could not give the cells; the prelude raises
     /// `ContextFull`.
@@ -52,11 +74,12 @@ impl<'ctx> Cx<'ctx> {
     /// rest are in, so a raise part way leaves nothing half read.
     pub(super) fn infer_next_fn(&self) -> FunctionValue<'ctx> {
         let (ptr, i64t) = (self.ptrt(), self.i64t());
-        let params = [ptr.into(), i64t.into(), i64t.into()];
+        let params = [ptr.into(), i64t.into(), i64t.into(), i64t.into()];
         self.support("jade.infer.next.body", Some(i64t.into()), &params, |f| {
             let cx = f.cx;
             let p = cx.plan().clone();
             let (ids, seq, prompt_len) = (f.param_ptr(0), f.param_int(1), f.param_int(2));
+            let state = f.param_int(3);
             let n = f.load_i64(f.at_c(ids, LEN));
             f.if_(f.eq(n, f.i64(0)), |f| f.ret(f.i64(-1)));
             f.if_(f.eq(f.load_i64(cx.infer_ready()), f.i64(0)), |f| {
@@ -115,7 +138,7 @@ impl<'ctx> Cx<'ctx> {
                 cx.kv_set(f, slot, SeqWord::Pure, n);
             });
             cx.kv_set(f, slot, SeqWord::Len, n);
-            let next = f.call_int(cx.infer_argmax_fn(), &[f.i64(0).into()]);
+            let next = f.call_int(cx.infer_pick_fn(), &[f.i64(0).into(), state.into()]);
             let mut stop = f.bool(false);
             for s in &p.stops {
                 stop = f.or(stop, f.eq(next, f.i64(*s)));
