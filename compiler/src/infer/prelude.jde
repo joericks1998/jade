@@ -724,9 +724,19 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
 // whole reply as one string, constrained by grammar `grammar_id`. A
 // converter around `?p |> G`, such as `toInt(?p |> G)`, reads this.
 fn reply_text(text, kit, grammar_id) {
+    // The turn's end marker a kit's stream yields last is not the reply's.
+    let end = ""
+    if (kit > 0) {
+        end = __infer.data(13)
+    }
     let out = ""
+    let last = ""
     for piece in reply_pieces(text, kit, grammar_id) {
-        out = out + piece
+        out = out + last
+        last = piece
+    }
+    if (kit == 0 or last != end) {
+        out = out + last
     }
     return out
 }
