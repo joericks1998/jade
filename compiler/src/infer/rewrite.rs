@@ -85,7 +85,9 @@ pub struct Injected {
 pub fn inject_routed(mut stmts: Vec<Stmt>) -> Result<Injected, String> {
     note_model_vars(&stmts);
     let mut found = Seen::for_program(&stmts);
-    let grammars = found.collect_grammars(&stmts)?;
+    let classes = class_json_fields(&stmts);
+    let mut grammars = found.collect_grammars(&stmts, &classes)?;
+    found.collect_json_stages(&mut stmts, &classes, &mut grammars)?;
     for s in &mut stmts {
         stmt(s, &mut found)?;
     }
@@ -161,21 +163,32 @@ struct Seen {
 
 impl Seen {
     /// Purpose: This function numbers the program's grammar declarations and
-    /// compiles each one's GBNF, which the per-file pass already checked.
+    /// compiles each one's GBNF, which the per-file pass already checked: a
+    /// `gbnf.compile` literal's, or the JSON of a `grammarkit.json(C)` class.
+    ///
+    /// Inputs:
+    /// - `stmts`: the merged program.
+    /// - `classes`: each class's fields as JSON, from [`class_json_fields`].
     ///
     /// Outputs: each grammar's DFA, by id, or an internal error.
-    fn collect_grammars(&mut self, stmts: &[Stmt]) -> Result<Vec<crate::gbnf::Dfa>, String> {
+    fn collect_grammars(
+        &mut self,
+        stmts: &[Stmt],
+        classes: &ClassJson,
+    ) -> Result<Vec<crate::gbnf::Dfa>, String> {
+        let json = json_fn_name();
         let mut dfas = Vec::new();
         for s in stmts {
             let Stmt::GrammarDecl { name, body, span } = s else { continue };
-            let source = match &body.kind {
-                ExprKind::Call { args, .. } => match args.first().map(|a| &a.kind) {
-                    Some(ExprKind::Str(text)) => Some(text),
+            let source = match (&body.kind, json_class(body, &json)) {
+                (_, Some(class)) => classes.get(&class).map(|f| crate::gbnf::json_object(f)),
+                (ExprKind::Call { args, .. }, None) => match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Str(text)) => Some(text.clone()),
                     _ => None,
                 },
                 _ => None,
             };
-            let compiled = source.map(|text| crate::gbnf::compile(text));
+            let compiled = source.map(|text| crate::gbnf::compile(&text));
             let Some(Ok(dfa)) = compiled else {
                 return Err(format!(
                     "[{}:{}] internal compiler error: the grammar '{name}' was not checked",
@@ -186,6 +199,76 @@ impl Seen {
             dfas.push(dfa);
         }
         Ok(dfas)
+    }
+
+    /// Purpose: This function gives each `grammarkit.json(C)` stage the name
+    /// of C's JSON grammar, which no identifier can be, numbering and
+    /// compiling the grammar the first time; a call of `grammarkit.json`
+    /// anywhere but a stage is the misplaced-grammar error.
+    ///
+    /// Inputs:
+    /// - `stmts`: the merged program, whose stages this renames.
+    /// - `classes`: each class's fields as JSON.
+    /// - `dfas`: the grammars so far, which this adds to.
+    ///
+    /// Outputs: `Ok(())`, or the first error.
+    fn collect_json_stages(
+        &mut self,
+        stmts: &mut [Stmt],
+        classes: &ClassJson,
+        dfas: &mut Vec<crate::gbnf::Dfa>,
+    ) -> Result<(), String> {
+        let json = json_fn_name();
+        let mut err = None;
+        each_expr_mut(stmts, &mut |e| self.json_stage(e, &json, classes, dfas, &mut err));
+        if let Some(e) = err {
+            return Err(e);
+        }
+        each_expr_mut(stmts, &mut |e| json_misplaced(e, &json, &mut err));
+        err.map_or(Ok(()), Err)
+    }
+
+    /// Purpose: This function renames the `grammarkit.json(C)` stages of one
+    /// pipe, for [`Seen::collect_json_stages`], keeping its first error.
+    fn json_stage(
+        &mut self,
+        e: &mut Expr,
+        json: &str,
+        classes: &ClassJson,
+        dfas: &mut Vec<crate::gbnf::Dfa>,
+        err: &mut Option<String>,
+    ) {
+        let ExprKind::Pipe { stages, .. } = &mut e.kind else { return };
+        for stage in stages {
+            let Some(class) = json_class(&stage.callee, json) else { continue };
+            let name = format!("grammarkit.json({class})");
+            if !self.grammars.contains_key(&name) {
+                let source = classes.get(&class).map(|f| crate::gbnf::json_object(f));
+                match source.map(|text| crate::gbnf::compile(&text)) {
+                    Some(Ok(dfa)) => {
+                        self.grammars.insert(name.clone(), dfas.len() as i64);
+                        dfas.push(dfa);
+                    }
+                    Some(Err(e)) => {
+                        let at = stage.span;
+                        err.get_or_insert(format!(
+                            "[{}:{}] grammarkit.json: the JSON for this class is too large to \
+                             constrain a reply with: {}",
+                            at.line, at.col, e.message
+                        ));
+                    }
+                    None => {
+                        let at = stage.span;
+                        err.get_or_insert(format!(
+                            "[{}:{}] internal compiler error: grammarkit.json names a class \
+                             the program does not define",
+                            at.line, at.col
+                        ));
+                    }
+                }
+            }
+            stage.callee = node(ExprKind::Identifier(name), stage.span);
+        }
     }
 
     /// Purpose: This function says whether an expression is `?p |> G` and
@@ -953,6 +1036,85 @@ fn whole_grammar_reply(arg: &mut Expr, id: i64, found: &mut Seen) -> Result<(), 
         span,
     );
     Ok(())
+}
+
+/// Each class's fields, in order, with the JSON each takes, by the class's
+/// name as the merged program spells it.
+type ClassJson = std::collections::HashMap<String, Vec<(String, crate::gbnf::JsonValue)>>;
+
+/// Purpose: This function gives the name `grammarkit.json` has once the
+/// import pass has namespaced it.
+fn json_fn_name() -> String {
+    let kit = crate::stdlib::by_name("grammarkit").expect("dovata::grammarkit is a library");
+    format!("json${}", kit.id())
+}
+
+/// Purpose: This function gives the class `e` names when it is a call of
+/// `grammarkit.json`, whose name is `json`.
+fn json_class(e: &Expr, json: &str) -> Option<String> {
+    let ExprKind::Call { callee, args, .. } = &e.kind else { return None };
+    let ExprKind::Identifier(name) = &callee.kind else { return None };
+    if name != json {
+        return None;
+    }
+    match args.as_slice() {
+        [arg] => match &arg.kind {
+            ExprKind::Identifier(class) => Some(class.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Purpose: This function keeps the misplaced-grammar error for a call of
+/// `grammarkit.json` outside a stage, which [`Seen::json_stage`] left.
+fn json_misplaced(e: &mut Expr, json: &str, err: &mut Option<String>) {
+    if json_class(e, json).is_some() {
+        err.get_or_insert(grammar_misplaced(e.span));
+    }
+}
+
+/// Purpose: This function gives every class's fields as JSON, for
+/// `grammarkit.json`. A field's type decorator says what JSON it takes, else
+/// its default's literal does, else it takes a string; a prompt field is an
+/// instruction to the model, not data, and is left out.
+fn class_json_fields(stmts: &[Stmt]) -> ClassJson {
+    use crate::gbnf::JsonValue;
+    let mut classes = ClassJson::new();
+    for s in stmts {
+        let Stmt::StructDef { name, fields, members, .. } = s else { continue };
+        let mut out = Vec::new();
+        for field in fields {
+            let typed = members.decorators.iter().find(|(m, _)| m == field.name());
+            let mut value = None;
+            for d in typed.map(|(_, ds)| ds.as_slice()).unwrap_or(&[]) {
+                let v = match d.as_str() {
+                    "int" | "byte" | "short" | "ushort" | "int32" | "uint32" | "long" | "ulong" => {
+                        Some(JsonValue::Int)
+                    }
+                    "float" | "float32" | "double" => Some(JsonValue::Float),
+                    "bool" => Some(JsonValue::Bool),
+                    "char" => Some(JsonValue::Char),
+                    "str" => Some(JsonValue::Str),
+                    _ => None,
+                };
+                value = value.or(v);
+            }
+            let default = match field {
+                StructFieldDef::Prompt { .. } => continue,
+                StructFieldDef::Required(_) => JsonValue::Str,
+                StructFieldDef::Let { default, .. } => match &default.kind {
+                    ExprKind::Integer(_) => JsonValue::Int,
+                    ExprKind::Float(_) => JsonValue::Float,
+                    ExprKind::Bool(_) => JsonValue::Bool,
+                    _ => JsonValue::Str,
+                },
+            };
+            out.push((field.name().to_string(), value.unwrap_or(default)));
+        }
+        classes.insert(name.clone(), out);
+    }
+    classes
 }
 
 /// Purpose: This function gives the error for a grammar used anywhere but

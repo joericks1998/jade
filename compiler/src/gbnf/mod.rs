@@ -616,3 +616,55 @@ fn keep_live(edges: &[[u32; 256]], accepting: &[bool], start: u32) -> Dfa {
     }
     Dfa { next, accepting: kept_accepting, start: renumber[start as usize] }
 }
+
+/// The JSON a field of a class takes, by the field's type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonValue {
+    /// A whole number of at most 18 digits, as `grammarkit.int` takes.
+    Int,
+    /// A number with an optional fraction and exponent.
+    Float,
+    /// `true` or `false`.
+    Bool,
+    /// A string of one character, or one escape.
+    Char,
+    /// Any JSON string.
+    Str,
+}
+
+/// Purpose: This function writes the GBNF for a JSON object with `fields`,
+/// each once and in order, with up to 12 spaces, tabs or newlines between its
+/// parts, as models lay JSON out.
+///
+/// Inputs:
+/// - `fields`: each field's name, which is a Jade identifier and so needs no
+///   escaping, and the JSON its value takes.
+///
+/// Outputs: the GBNF, which [`compile`] takes.
+pub fn json_object(fields: &[(String, JsonValue)]) -> String {
+    let mut root = String::from("root ::= \"{\" ws");
+    for (i, (name, value)) in fields.iter().enumerate() {
+        if i > 0 {
+            root.push_str(" \",\" ws");
+        }
+        let rule = match value {
+            JsonValue::Int => "int",
+            JsonValue::Float => "float",
+            JsonValue::Bool => "bool",
+            JsonValue::Char => "char",
+            JsonValue::Str => "str",
+        };
+        root.push_str(&format!(" \"\\\"{name}\\\"\" ws \":\" ws {rule} ws"));
+    }
+    root.push_str(" \"}\"\n");
+    root.push_str(concat!(
+        "ws ::= [ \\t\\n]{0,12}\n",
+        "int ::= \"-\"? (\"0\" | [1-9] [0-9]{0,17})\n",
+        "float ::= int (\".\" [0-9]{1,17})? ([eE] [-+]? [0-9]{1,3})?\n",
+        "bool ::= \"true\" | \"false\"\n",
+        "esc ::= \"\\\\\" ([\"\\\\/bfnrt] | \"u\" [0-9a-fA-F]{4})\n",
+        "char ::= \"\\\"\" ([^\"\\\\\\x00-\\x1F] | esc) \"\\\"\"\n",
+        "str ::= \"\\\"\" ([^\"\\\\\\x00-\\x1F] | esc)* \"\\\"\"\n",
+    ));
+    root
+}

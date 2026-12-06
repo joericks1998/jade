@@ -167,3 +167,41 @@ fn random_text_never_panics() {
         seed = seed.wrapping_add(1);
     }
 }
+
+#[test]
+fn a_json_object_takes_its_fields_in_order() {
+    let fields = vec![
+        ("name".to_string(), JsonValue::Str),
+        ("population".to_string(), JsonValue::Int),
+        ("area".to_string(), JsonValue::Float),
+        ("coastal".to_string(), JsonValue::Bool),
+        ("grade".to_string(), JsonValue::Char),
+    ];
+    let dfa = compile(&json_object(&fields)).unwrap();
+    let good = [
+        r#"{"name": "Tokyo", "population": 37400068, "area": 2194.07, "coastal": true, "grade": "A"}"#,
+        "{\n  \"name\": \"S\\u00e3o \\\"P\\\"\",\n  \"population\": 0,\n  \"area\": -1e3,\n  \"coastal\": false,\n  \"grade\": \"\\n\"\n}",
+    ];
+    for t in good {
+        assert!(dfa.matches(t), "takes {t}");
+    }
+    let bad = [
+        r#"{"population": 1, "name": "x", "area": 1, "coastal": true, "grade": "A"}"#,
+        r#"{"name": "x", "population": 1.5, "area": 1, "coastal": true, "grade": "A"}"#,
+        r#"{"name": "x", "population": 1, "area": 1, "coastal": "yes", "grade": "A"}"#,
+        r#"{"name": "x", "population": 1, "area": 1, "coastal": true, "grade": "AB"}"#,
+        r#"{"name": "x", "population": 1, "area": 1, "coastal": true}"#,
+        "{\"name\": \"a\nb\", \"population\": 1, \"area\": 1, \"coastal\": true, \"grade\": \"A\"}",
+    ];
+    for t in bad {
+        assert!(!dfa.matches(t), "refuses {t}");
+    }
+}
+
+#[test]
+fn a_json_object_with_no_fields_is_braces() {
+    let dfa = compile(&json_object(&[])).unwrap();
+    assert!(dfa.matches("{}"));
+    assert!(dfa.matches("{ \n}"));
+    assert!(!dfa.matches("{\"a\": 1}"));
+}

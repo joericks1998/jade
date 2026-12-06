@@ -4,3 +4,5 @@ Is it so => yes
 What fraction => 0.25
 Which letter => xyz
 How many sides => 6
+Describe Tokyo => {"name": "Tokyo", "population": 37400068, "coastal": true}
+Describe Oslo => {\n  "name": "Oslo",\n  "population": 709000,\n  "coastal": true\n}

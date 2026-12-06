@@ -1220,9 +1220,10 @@ impl Renamer {
                     *name = m;
                 }
             }
-            // Only `gbnf.compile("...")` is on the right, so only the name
-            // changes.
-            Stmt::GrammarDecl { name, .. } => {
+            // The right side names a package's function and maybe a class,
+            // as `grammarkit.json(City)`, which change as any reference does.
+            Stmt::GrammarDecl { name, body, .. } => {
+                self.rename_expr(body);
                 if let Some(m) = self.def_value(name) {
                     *name = m;
                 }

@@ -262,6 +262,9 @@ fn is_grammar_new(callee: &Expr) -> bool {
 ///
 /// Outputs: `Ok(())`, or a `GrammarRule` error that says what to write.
 fn check_grammar_body(body: &Expr, ctx: &Names) -> Result<()> {
+    if let Some(checked) = check_json_grammar(body, ctx) {
+        return checked;
+    }
     let rule = |reason: String, span: Span| Err(JadeError::GrammarRule { reason, span });
     let ExprKind::Call { callee, args, kwargs } = &body.kind else {
         let what = match &body.kind {
@@ -306,6 +309,49 @@ fn check_grammar_body(body: &Expr, ctx: &Names) -> Result<()> {
             span_in(source, at, e.offset),
         ),
     }
+}
+
+/// Purpose: This function checks `grammarkit.json(City)`, the grammar for a
+/// JSON object with a class's fields, which the inference rewrite builds once
+/// it sees the class (`infer/rewrite.rs`).
+///
+/// Inputs:
+/// - `e`: an expression, a declaration's right side or a pipe stage.
+/// - `ctx`: the name table, which says whether `grammarkit` is
+///   `use dovata::grammarkit` and whether the argument is a class.
+///
+/// Outputs: `None` when `e` is not a call of `grammarkit.json`; else `Ok(())`,
+/// or a `GrammarRule` error that says what to write.
+fn check_json_grammar(e: &Expr, ctx: &Names) -> Option<Result<()>> {
+    let ExprKind::Call { callee, args, kwargs } = &e.kind else { return None };
+    let ExprKind::FieldAccess { object, field } = &callee.kind else { return None };
+    let ExprKind::Identifier(pkg) = &object.kind else { return None };
+    if pkg != "grammarkit" || field != "json" {
+        return None;
+    }
+    if ctx.get(pkg) != Some(NameKind::Package) {
+        return None;
+    }
+    let class = match (args.as_slice(), kwargs.is_empty()) {
+        ([arg], true) => match &arg.kind {
+            ExprKind::Identifier(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    };
+    let is_class = match class {
+        Some(name) => ctx.get(name) == Some(NameKind::Class),
+        None => false,
+    };
+    if is_class {
+        return Some(Ok(()));
+    }
+    Some(Err(JadeError::GrammarRule {
+        reason: "`grammarkit.json` takes one class of this file, whose fields the JSON has: \
+                 write `grammarkit.json(City)`"
+            .to_string(),
+        span: e.span,
+    }))
 }
 
 /// Purpose: This function finds where a char of a string literal is, from the
@@ -2236,6 +2282,17 @@ fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result
                         .to_string(),
                     span: sspan,
                 });
+            }
+            // A grammar made from a class is a stage with its one argument.
+            ExprKind::Call { .. } if check_json_grammar(&s, ctx).is_some() => {
+                check_json_grammar(&s, ctx).expect("matched")?;
+                stages.push(PipeStage {
+                    callee: resolve_expr(s, ctx)?,
+                    kwargs: Vec::new(),
+                    span: sspan,
+                    tap: false,
+                });
+                continue;
             }
             ExprKind::Call { callee, args, kwargs } => {
                 if let Some(a) = args.first() {
