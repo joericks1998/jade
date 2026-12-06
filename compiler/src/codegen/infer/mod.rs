@@ -478,7 +478,7 @@ impl<'ctx> Cx<'ctx> {
     fn gpu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.host_addr(f, self.plan().logits),
-            Gpu::Nvidia => self.cu_logits(f),
+            Gpu::Nvidia => unreachable!("NVIDIA picks its tokens on the GPU, in k_pick"),
             Gpu::Scripted => self.scripted_addr(f, self.plan().logits),
         }
     }

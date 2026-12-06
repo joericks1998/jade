@@ -368,6 +368,11 @@ impl<'ctx> Cx<'ctx> {
             f.if_else(
                 together,
                 |f| {
+                    let states = cx.cu_states(f);
+                    f.for_range(f.i64(0), m, |f, j, _| {
+                        let r = f.load_ptr(f.elem(ptr, members, j));
+                        f.store(f.elem(i64t, states, j), f.load_i64(f.at_c(r, REQ_STATE)));
+                    });
                     let step = cx.cu_batch_step_fn();
                     f.call(step, &[f.null().into(), m.into(), f.i64(0).into()]);
                     f.if_(f.err_pending(), failed);
@@ -389,9 +394,12 @@ impl<'ctx> Cx<'ctx> {
                         }
                         let first = f.elem(i64t, b_ids, j);
                         let pos = f.load_i64(f.elem(i64t, b_pos, j));
+                        let state = f.load_i64(f.at_c(r, REQ_STATE));
+                        if p.gpu == Gpu::Nvidia {
+                            f.store(cx.cu_states(f), state);
+                        }
                         f.call(cx.gpu_step_fn(), &[first.into(), f.i64(1).into(), pos.into()]);
                         f.if_(f.err_pending(), failed);
-                        let state = f.load_i64(f.at_c(r, REQ_STATE));
                         let pick = cx.infer_pick_fn();
                         let next = f.call_int(pick, &[f.i64(0).into(), state.into()]);
                         f.store(f.elem(i64t, tokens, j), next);

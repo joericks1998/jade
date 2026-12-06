@@ -23,6 +23,13 @@ impl<'ctx> Cx<'ctx> {
             let p = cx.plan().clone();
             let (f32t, i32t) = (cx.ctx.f32_type(), cx.i32t());
             let (row, state) = (f.param_int(0), f.param_int(1));
+            // NVIDIA's step picked each row's token already, under the state
+            // the caller wrote with its inputs.
+            if p.gpu == crate::infer::plan::Gpu::Nvidia {
+                let pick = f.load(i32t, f.elem(i32t, cx.cu_picks(f), row)).into_int_value();
+                f.ret(f.sext(pick, i64t));
+                return;
+            }
             let logits = f.elem(f32t, cx.gpu_logits(f), f.mul(row, f.i64(p.n_vocab)));
             let best = f.var(f32t.const_float(f64::NEG_INFINITY));
             let at = f.var(f.i64(0));
@@ -117,6 +124,9 @@ impl<'ctx> Cx<'ctx> {
                 let id = f.load_i64(f.elem(i64t, data, i));
                 f.store(f.elem(i64t, kv_ids, cx.kv_phys(f, slot, i)), id);
             });
+            if p.gpu == crate::infer::plan::Gpu::Nvidia {
+                f.store(cx.cu_states(f), state);
+            }
             let pos = f.var(from);
             f.while_(
                 |f| f.slt(f.load_i64(pos), n),
