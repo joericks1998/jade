@@ -121,6 +121,10 @@ fn ask() {
             compactions = compactions + 1
             tries = tries + 1
             print(f"[dropped the oldest exchange; asking again with {len(texts)} turns]")
+        } catch OutOfMemory e {
+            print("")
+            print(f"[out of memory: {e.held} tokens need {e.needed} bytes of cache; /clear to start again]")
+            return nil
         }
     }
 }

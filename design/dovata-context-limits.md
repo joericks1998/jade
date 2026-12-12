@@ -1,7 +1,7 @@
 # dovata: no context limit but the model's and the user's
 
-Status: direction decided 2026-12-12 with Joe. The reply limit is removed on branch
-`context-limits`; the rest is proposed.
+Status: decided with Joe and built 2026-12-12, on branch `context-limits`. "As built"
+says where the build went another way than the plan.
 
 ## Decided
 
@@ -14,7 +14,7 @@ Status: direction decided 2026-12-12 with Joe. The reply limit is removed on bra
 - *A reply has no length limit* unless the program calls `set_max_tokens`. Built: a reply
   that never ends now stops at the first of the two errors below.
 
-## Today
+## Before
 
 | Limit | Where | What happens |
 |---|---|---|
@@ -89,6 +89,30 @@ nothing.
 5. The `MemAvailable` check, then a run on the 3090 that fills VRAM, then RAM, then gets
    `OutOfMemory`, and a look at the heap's fragmentation.
 
+## As built
+
+- *The mask is gone, not shrunk.* A program's attention reads its sequence's cells in
+  order, so a token sees the cells up to its own position and the mask said nothing more.
+  `flash_attn_ext` takes the positions in its place, and the kernels stop each token's
+  loop there. On the RTX 3090 the tensor-core kernel took 1.64 ms where it took 2.05, at
+  512 tokens over 8,192 cells. `k_attn_part`, simpler now, was given more registers by
+  NVIDIA's compiler and ran 17% slower at 18,432 cells, so it asks for four blocks to a
+  multiprocessor, and runs in 0.116 ms where it took 0.120.
+- *Where the cache cannot grow, the search stays.* Apple and `--vram-only` take the
+  cache's memory when the model is added. There it is as long as fits, and the plan's
+  step says `memory` bounds it, so filling it raises `OutOfMemory`.
+- *The RAM tier gives out only pages it has memory for.* It is as long as the trained
+  length now, which can be more than the machine holds, so a page is committed as it is
+  taken, and one that cannot be makes idle conversations give up theirs.
+- *The program leaves the machine 512 MiB.*
+- *A file with no trained length* was already refused when it was opened, so only one that
+  gives 0 reaches the message asking for `--ctx`.
+- *Tested on the 3090* with Qwen3 8B in 7 GiB of VRAM: a 40,539-token conversation grew
+  into 3.4 GiB of RAM; with 1 GiB left in `/dev/shm`, and with `MemAvailable` too low, it
+  raised `OutOfMemory`; one of 45,300 tokens raised `ContextFull`, reason `"trained"`.
+  Replies match the build before, byte for byte. The plan's regions have no gaps past
+  0.004%, and the scratch is full at its peak.
+
 ## Open
 
 - *Apple.* macOS backs shared memory lazily with its compressor and swap, so an
@@ -97,3 +121,6 @@ nothing.
 - *`/dev/shm` is half of RAM by default,* so the cache can run out of room there while
   the machine still has some. `memfd_create` has no such limit, but a program would need
   the descriptor from dovata rather than a name.
+- *A container's memory limit* is not in `MemAvailable`, so a program in one can still be
+  killed before it raises.
+- *Metal's attention kernel* changed with NVIDIA's and has not run on a Mac.

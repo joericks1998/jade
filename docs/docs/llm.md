@@ -94,7 +94,7 @@ print(response)
 
 Each `?` dereference is an *independent, stateless request*. The language sends that prompt alone, with no conversation history. Carrying context between calls is your program's job, so build the earlier turns into the prompt string yourself.
 
-A prompt and its reply must fit in the model's KV cache. One that does not stops at once and raises `ContextFull`, or runs the handler the program installed with [`dovata::kv`](dovata).
+A prompt and its reply can be as long as the model was trained for, or the shorter `--ctx` it was added with. One that is longer stops at once and raises `ContextFull`, one the machine has no memory for raises `OutOfMemory`, or either runs the handler the program installed with [`dovata::kv`](dovata).
 
 ```jade
 prompt p1 = "My name is Alice. What is 2 + 2?"
@@ -140,7 +140,7 @@ print(len(raw))
 See [Operators](operators.md#pipe) for how pipes, taps and `print` as a sink work on any value.
 
 :::note
-The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply runs until the model ends it. `set_max_tokens(n)` stops replies after `n` tokens, and `set_max_tokens(0)` takes the limit away again; `max_tokens()` gives the limit, 0 for none. A reply with no limit that never ends stops when the conversation fills the model's context, which raises [`ContextFull`](dovata.md#with-no-handler-contextfull).
+The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply runs until the model ends it. `set_max_tokens(n)` stops replies after `n` tokens, and `set_max_tokens(0)` takes the limit away again; `max_tokens()` gives the limit, 0 for none. A reply with no limit that never ends stops when the conversation fills the model's context, which raises [`ContextFull`](dovata.md#with-no-handler-contextfull-and-outofmemory).
 :::
 
 ## Typed dereference
@@ -469,7 +469,8 @@ See [Async / Await](async) for the full reference.
 |-------|-------|
 | `dovata is not running` | A build of a program that dereferences a prompt, with no dovata process. Start it with `dovata start` and add a model |
 | `the model's reply holds no number` | A typed dereference whose reply holds no value of the target type, raised as a `RuntimeError`. See [Coercion Failure](#coercion-failure) |
-| `ContextFull` | A prompt and its reply do not fit in the model's KV cache. See [dovata](dovata.md#with-no-handler-contextfull) |
+| `ContextFull` | A prompt and its reply are longer than the model was trained for, or than the `--ctx` it was added with. See [dovata](dovata.md#with-no-handler-contextfull-and-outofmemory) |
+| `OutOfMemory` | The machine has no memory left for a prompt and its reply. `needed` is the bytes they take |
 | `jade cannot compile ... yet` | A dereference into a class, `City(?p)`, which the compiled backend does not run yet |
 | grammar errors | A string as a grammar, a `gbnf.compile` argument that is not a literal or does not compile, a grammar anywhere but straight after `?p`, or `Grammar.new`, which 2.0.28 removed. See [Constraining with a Grammar](#constraining-with-a-grammar) |
 | `PromptOverflow` | A grammar-constrained reply that reached `max_tokens()` before the grammar could end. `limit` is the limit and `partial` the reply so far |

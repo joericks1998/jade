@@ -15,13 +15,13 @@ The dovata library is how a program that runs a model reaches the model's memory
 
 ## `dovata::kv`
 
-A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the model's trained context length or the `--ctx` it was added with, and as far as fits the machine; `dovata status` and `dovata plan` show its capacity; `dovata plan NAME`, with the name `dovata status` gives a model dovata holds, prints the plan dovata made for it, and `--json` every tensor's place.
+A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the length the model was trained for. dovata sets no shorter limit: `dovata add --ctx N` is how you set one, and it must be below the trained length. Memory is dovata's to find, and a conversation that finds none left raises an error as the program runs. `dovata plan` shows the cache's length and `dovata status` the memory it has taken; `dovata plan NAME`, with the name `dovata status` gives a model dovata holds, prints the plan dovata made for it, and `--json` every tensor's place.
 
 When a conversation needs more cells than the cache has, inference stops at once, wherever it is: before a prompt that does not fit runs, or in the middle of a reply. What happens next is the program's decision. `dovata::kv` works the way Unix signals do in C: the cache raises a signal, and a handler the program installed, as `signal(2)` installs one, says what happens next.
 
 ### Where the cache lives
 
-On an NVIDIA GPU, weights keep VRAM first and the KV cache takes what they leave. When that is not the whole cache, the cells past it go to host memory, which the cache takes a thousand cells at a time as a conversation reaches it, and the GPU reads them over PCIe, which is slower; `dovata plan` notes where the split is. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
+On an NVIDIA GPU, weights keep VRAM first and the KV cache takes what they leave. When that is not the whole cache, the cells past it go to host memory, which the cache takes a thousand cells at a time as a conversation reaches it, leaving the machine at least 512 MiB, and the GPU reads them over PCIe, which is slower; `dovata plan` notes where the split is. On a Mac, and on an NVIDIA GPU with `--vram-only`, the cache cannot grow into other memory: when the trained length does not fit, it is as long as does, and filling it is running out of memory. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
 
 ### More than one program at once
 
@@ -39,15 +39,23 @@ Each page is in one of three tiers: VRAM, where the conversation running now is;
 
 The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins it: `kv.pinned()` says how many tokens, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs, from the start. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
 
-### With no handler: `ContextFull`
+### With no handler: `ContextFull` and `OutOfMemory`
 
-By default, as a signal's default action ends a C program, the dereference raises `ContextFull`, a class every program has, like `RuntimeError`:
+By default, as a signal's default action ends a C program, the dereference raises one of two classes every program has, like `RuntimeError`. A conversation longer than the model or the user allows raises `ContextFull`:
 
 | Field | Holds |
 |-------|-------|
 | `held` | The tokens the conversation needed |
 | `capacity` | The tokens the cache can hold |
-| `reason` | `"capacity"` |
+| `reason` | `"trained"` for the length the model was trained for, `"limit"` for the `--ctx` it was added with |
+| `partial` | The reply so far, `""` when the prompt alone did not fit |
+
+A conversation the machine has no memory left for raises `OutOfMemory`, once every idle conversation has made what room it can:
+
+| Field | Holds |
+|-------|-------|
+| `held` | The tokens the conversation needed |
+| `needed` | The bytes of cache those tokens take |
 | `partial` | The reply so far, `""` when the prompt alone did not fit |
 
 So a program that does nothing sees an exception, and one that compacts its own prompt catches it and sends again. No `use` is needed for this:
@@ -77,12 +85,12 @@ kv.handle(kv.FULL, on_full)
 answer = ?chat
 ```
 
-A handler takes a `Signal`, with the same `held`, `capacity` and `partial` as `ContextFull`, and returns what happens next:
+A handler takes a `Signal`, with `held`, `capacity`, the most tokens the cache may hold, and `partial`, and returns what happens next:
 
 | Return | Means |
 |--------|-------|
 | `kv.RESUME` | Carry on with the dereference, over the conversation as the handler left it |
-| `kv.STOP` | Stop: the dereference raises `ContextFull` |
+| `kv.STOP` | Stop: the dereference raises `ContextFull` for `kv.FULL` and `OutOfMemory` for `kv.MEMORY` |
 
 A handler that returns `kv.RESUME` without making room, such as one that calls nothing, stops as `kv.STOP` does: the conversation still does not fit.
 
@@ -91,8 +99,8 @@ A handler that returns `kv.RESUME` without making room, such as one that calls n
 | Name | Description |
 |------|-------------|
 | `kv.handle(signal, handler)` | Install `handler` for `signal`, replacing the one before |
-| `kv.FULL` | The signal raised when the cache cannot hold the conversation |
-| `kv.MEMORY` | The signal raised when the cache cannot get memory to grow: no tier can make room, or the host memory behind the RAM tier ran out, or `evict = "none"` and VRAM has no free page. With no handler, `ContextFull` with reason `"memory"` |
+| `kv.FULL` | The signal raised when the conversation is longer than the model was trained for, or than the `--ctx` it was added with |
+| `kv.MEMORY` | The signal raised when the cache cannot get memory to grow: no tier can make room, or the host memory behind the RAM tier ran out, or `evict = "none"` and VRAM has no free page. With no handler, `OutOfMemory` |
 | `kv.RESUME`, `kv.STOP` | What a handler returns |
 | `kv.slide(keep, drop)` | From a handler: drop `drop` tokens of the conversation after its first `keep`, or after the pinned tokens when there are more, so the rest fits. The cache drops whole pages, so up to a page more may go. Returns `drop` |
 | `kv.held()` | The tokens the conversation that ran last holds in the cache |
