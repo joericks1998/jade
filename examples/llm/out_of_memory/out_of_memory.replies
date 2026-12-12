@@ -1,0 +1,6 @@
+# Replies for the scripted model (src/scripts/golden.sh): pages of 16 cells, 2
+# of them in VRAM and 62 more allowed in RAM, where the machine has memory for 4.
+@kv ctx=1024 vram=32 ram=64 disk=0
+Alpha => one
+Bravo => two
+Ramble => abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij

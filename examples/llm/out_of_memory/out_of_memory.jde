@@ -1,0 +1,33 @@
+// A conversation takes memory as it grows, up to the model's trained length.
+// Idle conversations make room first; when the machine still has none left,
+// the dereference raises OutOfMemory. See design/dovata-context-limits.md.
+use dovata::kv
+
+fn drop_half(sig) {
+    // The first page stays, since the reply depends on it.
+    kv.slide(16, sig.held / 2)
+    return kv.RESUME
+}
+
+prompt a = "Alpha: a prompt that takes three whole pages."
+prompt b = "Bravo: a prompt that takes three whole pages."
+print(?a)
+// Six pages of memory hold both only because an idle one makes room.
+print(?b)
+print(?a)
+
+prompt long = "Ramble."
+try {
+    print(?long)
+} catch OutOfMemory e {
+    // The cache could be 64 pages long, but the machine has memory for 6.
+    print(f"{e.held} tokens, {e.needed} bytes, {len(e.partial)} chars so far")
+    print(kv.capacity())
+}
+
+// A handler can make room and carry on, here to the reply's limit: the scripted
+// model repeats what a slide dropped, so its reply would not end.
+set_max_tokens(200)
+kv.handle(kv.MEMORY, drop_half)
+prompt again = "Ramble on."
+print(len(toString(?again)))

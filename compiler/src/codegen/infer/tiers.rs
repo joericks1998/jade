@@ -191,6 +191,21 @@ impl<'ctx> Cx<'ctx> {
         f.if_(f.eq(s, pin), |f| f.store(self.kv_pin(), f.i64(0)));
     }
 
+    /// Purpose: This function says whether the machine has memory for page `e`
+    /// of the RAM tier, getting it when it was not had yet. The tier is as long
+    /// as a conversation may be, which can be more than the machine holds.
+    fn kv_has_memory(&self, f: &F<'_, 'ctx>, e: IntValue<'ctx>) -> IntValue<'ctx> {
+        let p = self.plan();
+        match p.gpu {
+            Gpu::Nvidia => {
+                let cells = f.mul(f.add(e, f.i64(1)), f.i64(p.page));
+                f.eq(f.call_int(self.cu_commit_fn(), &[cells.into()]), f.i64(0))
+            }
+            Gpu::Scripted => f.slt(e, f.i64(p.vram_pages + p.script_ram)),
+            Gpu::Apple => f.bool(true),
+        }
+    }
+
     /// Purpose: This function returns `jade.infer.kv.room.<t>(me, discard) ->
     /// entry`: a free page of tier `t` for sequence `me`, made as the module
     /// says, or -1. With `discard` 0 no live conversation is let go.
@@ -215,8 +230,15 @@ impl<'ctx> Cx<'ctx> {
             f.while_(
                 |f| f.bool(true),
                 |f, _| {
-                    f.for_range(f.i64(lo), f.i64(hi), |f, e, _| {
-                        f.if_(f.eq(f.load_i64(f.elem(i64t, refs, e)), f.i64(0)), |f| f.ret(e));
+                    f.for_range(f.i64(lo), f.i64(hi), |f, e, done| {
+                        f.if_(f.eq(f.load_i64(f.elem(i64t, refs, e)), f.i64(0)), |f| {
+                            if t == RAM {
+                                // Memory is had from the tier's start on, so
+                                // past a page without it there is none.
+                                f.if_(f.not(cx.kv_has_memory(f, e)), |f| f.br(done));
+                            }
+                            f.ret(e);
+                        });
                     });
                     let (ended, _) = cx.kv_pick(f, me, t, Pick::Ended);
                     f.if_else(

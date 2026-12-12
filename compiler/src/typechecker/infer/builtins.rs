@@ -21,8 +21,9 @@ use crate::frontend::error::Span;
 fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
     vec![
         ("RuntimeError", vec![("message", Ty::Str)]),
-        // Raised when a conversation no longer fits in the model's KV cache; see
-        // design/dovata-kv-cache.md.
+        // Raised when a conversation reaches the model's trained length or the
+        // `--ctx` it was added with, and when there is no memory to hold more of
+        // one; see design/dovata-context-limits.md.
         (
             "ContextFull",
             vec![
@@ -32,6 +33,7 @@ fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
                 ("partial", Ty::Str),
             ],
         ),
+        ("OutOfMemory", vec![("held", Ty::Int), ("needed", Ty::Int), ("partial", Ty::Str)]),
         // Raised when a reply reaches `max_tokens()` before its grammar can
         // end; see design/grammar-constraints.md.
         ("PromptOverflow", vec![("limit", Ty::Int), ("partial", Ty::Str)]),

@@ -483,7 +483,8 @@ fn pin_prefix() {
 // them turn back, so the next step carries on from where it stopped. Where it
 // cannot, the cache is emptied and the next step reads what is left from the
 // start. This returns the prompt's new length. Otherwise, by default, it raises
-// `ContextFull` with the reply so far. See design/dovata-kv-cache.md.
+// `ContextFull` for `kv.FULL` and `OutOfMemory` for `kv.MEMORY`, with the reply
+// so far. See design/dovata-context-limits.md.
 fn context_full(ids, prompt_len, out, signal, seq) {
     let capacity = __infer.kv(1, 0, 0, seq)
     let partial = __infer.taint(decode(out))
@@ -549,11 +550,18 @@ fn context_full(ids, prompt_len, out, signal, seq) {
             return p
         }
     }
-    let reason = "capacity"
-    if (signal == kv.MEMORY) {
-        reason = "memory"
-    }
     __infer.kv(14, 0, 0, seq)
+    if (signal == kv.MEMORY) {
+        raise OutOfMemory {
+            held: len(ids),
+            needed: __infer.kv(22, len(ids), 0, seq),
+            partial: partial,
+        }
+    }
+    let reason = "limit"
+    if (__infer.kv(23, 0, 0, seq) == 1) {
+        reason = "trained"
+    }
     raise ContextFull {
         held: len(ids),
         capacity: capacity,

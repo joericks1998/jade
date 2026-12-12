@@ -5,8 +5,8 @@
 // and works the way Unix signals do in C: a program installs a handler for a
 // signal with `kv.handle`, as `signal(2)` does, and the handler says what
 // happens next by what it returns. With no handler, a dereference whose
-// conversation no longer fits raises `ContextFull`, as a signal's default
-// action ends a C program. design/dovata-kv-cache.md has the whole design.
+// conversation no longer fits raises `ContextFull`, or `OutOfMemory` when there
+// is no memory for it, as a signal's default action ends a C program. design/dovata-kv-cache.md has the whole design.
 //
 // The inference prelude, src/infer/prelude.jde, raises the signals: it calls
 // `_raise` when `__infer.next` says the conversation does not fit, and applies
@@ -26,7 +26,8 @@ class Signal {
 
 // ── signals ─────────────────────────────────────────────────────────────────
 
-// The cache cannot hold the conversation.
+// The conversation reached the model's trained length, or the `--ctx` the model
+// was added with.
 let FULL = 0
 // The cache could not get memory to grow: every tier is full, or on an NVIDIA
 // GPU the host memory behind the RAM tier ran out, or the program said
@@ -35,7 +36,8 @@ let MEMORY = 1
 
 // ── what a handler returns ──────────────────────────────────────────────────
 
-// Stop the dereference: it raises `ContextFull`.
+// Stop the dereference: it raises `ContextFull` for `kv.FULL` and `OutOfMemory`
+// for `kv.MEMORY`.
 let STOP = 0
 // Carry on with the dereference, over the cache as the handler left it.
 let RESUME = 1

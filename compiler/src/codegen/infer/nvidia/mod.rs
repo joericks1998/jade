@@ -119,6 +119,12 @@ fn gib_text(bytes: i64) -> String {
 /// with the driver at a time.
 const SPILL_CHUNK: i64 = 1024;
 
+/// The bytes of memory the KV cache leaves the machine when it takes more.
+const RAM_KEPT: i64 = 512 << 20;
+
+/// CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED.
+const ERROR_ALREADY_REGISTERED: i64 = 712;
+
 /// The most of dovata's record a program reads back to check it.
 const RECORD_BYTES: i64 = 1 << 20;
 
@@ -129,7 +135,6 @@ struct Stage {
     positions: i64,
     k_cells: i64,
     v_cells: i64,
-    mask: i64,
     out_ids: i64,
     cells: i64,
     /// Each row's grammar state, an i64, -1 for none, which `k_pick` reads.
@@ -166,8 +171,7 @@ impl<'ctx> Cx<'ctx> {
         let positions = up(tokens + n * 4);
         let k_cells = up(positions + n * 4);
         let v_cells = up(k_cells + n * 8);
-        let mask = up(v_cells + n * 8);
-        let out_ids = up(mask + n * p.n_ctx * 2);
+        let out_ids = up(v_cells + n * 8);
         let cells = up(out_ids + n * 4);
         let states = up(cells + 8);
         let picks = up(states + 8 * self.batch_max());
@@ -184,7 +188,6 @@ impl<'ctx> Cx<'ctx> {
             positions,
             k_cells,
             v_cells,
-            mask,
             out_ids,
             cells,
             states,
@@ -205,7 +208,6 @@ impl<'ctx> Cx<'ctx> {
             (p.positions, s.positions),
             (p.k_cells, s.k_cells),
             (p.v_cells, s.v_cells),
-            (p.mask, s.mask),
             (p.out_ids, s.out_ids),
         ]
         .iter()
@@ -1115,14 +1117,47 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
+    /// Purpose: This function returns `jade.cu.mem_available() -> bytes`: the
+    /// memory Linux says new work can take without swapping, `MemAvailable` in
+    /// `/proc/meminfo`, or the largest int when it cannot be read.
+    fn cu_mem_available_fn(&self) -> FunctionValue<'ctx> {
+        const TEXT: u64 = 4096;
+        const KEY: &str = "MemAvailable:";
+        let i64t = self.i64t();
+        self.support("jade.cu.mem_available", Some(i64t.into()), &[], |f| {
+            let cx = f.cx;
+            let (ptr, i32t) = (cx.ptrt(), cx.i32t());
+            let unknown = f.i64(i64::MAX);
+            let open = cx.ext("open", i32t.fn_type(&[ptr.into(), i32t.into()], true));
+            let read = cx.ext("read", i64t.fn_type(&[i32t.into(), ptr.into(), i64t.into()], false));
+            let close = cx.ext("close", i32t.fn_type(&[i32t.into()], false));
+            let strstr = cx.ext("strstr", ptr.fn_type(&[ptr.into(), ptr.into()], false));
+            let strtoll =
+                cx.ext("strtoll", i64t.fn_type(&[ptr.into(), ptr.into(), i32t.into()], false));
+            let fd = f.call_int(open, &[cx.cstr("/proc/meminfo").into(), f.i32(0).into()]);
+            f.if_(f.slt(fd, f.i32(0)), |f| f.ret(unknown));
+            let text = f.alloca(cx.i8t().array_type(TEXT as u32));
+            let n = f.call_int(read, &[fd.into(), text.into(), f.i64(TEXT as i64 - 1).into()]);
+            f.call(close, &[fd.into()]);
+            f.if_(f.sle(n, f.i64(0)), |f| f.ret(unknown));
+            f.store(f.at(text, n), cx.i8t().const_zero());
+            let at = f.call_ptr(strstr, &[text.into(), cx.cstr(KEY).into()]);
+            f.if_(f.is_null(at), |f| f.ret(unknown));
+            let digits = f.at_c(at, KEY.len() as i64);
+            let kib = f.call_int(strtoll, &[digits.into(), f.null().into(), f.i32(10).into()]);
+            f.ret(f.mul(kib, f.i64(1024)));
+        })
+    }
+
     /// Purpose: This function returns `jade.cu.commit(cells)`: it makes sure
     /// the KV cache spilled to host memory has memory for its first `cells`
     /// cells, committing and registering the next pieces of every cache
-    /// tensor's spill, [`SPILL_CHUNK`] cells at a time, as a step needs them.
-    /// Called with the lock held, before a step that fills cells up to `cells`.
+    /// tensor's spill, [`SPILL_CHUNK`] cells at a time, as pages of them are
+    /// taken. Called with the lock held. A piece that fails part way is tried
+    /// again whole by a later call, so one the driver already has is fine.
     ///
-    /// Outputs: 0, or -3 when the system has no memory for them, which the
-    /// prelude raises as `kv.MEMORY`.
+    /// Outputs: 0, or -3 when the machine has no memory for them, which the
+    /// prelude raises as `kv.MEMORY` once no conversation can make room.
     pub(super) fn cu_commit_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
         self.support("jade.cu.commit", Some(i64t.into()), &[i64t.into()], |f| {
@@ -1135,14 +1170,8 @@ impl<'ctx> Cx<'ctx> {
             let cells = f.param_int(0);
             let committed = cx.infer_global("jade.cu.spill_cells", Slot::Word(0));
             let need = f.sub(cells, f.i64(sp.cells));
-            let have = f.load_i64(committed);
-            f.if_(f.sle(need, have), |f| f.ret(f.i64(0)));
+            f.if_(f.sle(need, f.load_i64(committed)), |f| f.ret(f.i64(0)));
             let most = plan.n_ctx - sp.cells;
-            let up = f.mul(
-                f.sdiv(f.add(need, f.i64(SPILL_CHUNK - 1)), f.i64(SPILL_CHUNK)),
-                f.i64(SPILL_CHUNK),
-            );
-            let target = f.select_int(f.slt(up, f.i64(most)), up, f.i64(most));
             cx.cu_current(f);
             let fd =
                 f.trunc(f.load_i64(cx.infer_global("jade.cu.spill_fd", Slot::Word(-1))), cx.i32t());
@@ -1152,22 +1181,37 @@ impl<'ctx> Cx<'ctx> {
                 "posix_fallocate",
                 cx.i32t().fn_type(&[cx.i32t().into(), i64t.into(), i64t.into()], false),
             );
-            for (off, row) in &sp.tensors {
-                let at = f.add(f.i64(*off), f.mul(have, f.i64(*row)));
-                let len = f.mul(f.sub(target, have), f.i64(*row));
-                let rc = f.call_int(
-                    fallocate,
-                    &[fd.into(), f.add(at, f.i64(region.offset)).into(), len.into()],
-                );
-                f.if_(f.ne(rc, f.i32(0)), |f| f.ret(f.i64(-3)));
-                let r = cx.cu_call(
-                    f,
-                    "cuMemHostRegister_v2",
-                    &[f.at(base, at).into(), len.into(), f.i32(HOST_REGISTER_DEVICEMAP).into()],
-                );
-                f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(-3)));
-            }
-            f.store(committed, target);
+            let cell_bytes: i64 = sp.tensors.iter().map(|(_, row)| row).sum();
+            f.while_(
+                |f| f.slt(f.load_i64(committed), need),
+                |f, _| {
+                    let have = f.load_i64(committed);
+                    let up = f.add(have, f.i64(SPILL_CHUNK));
+                    let next = f.select_int(f.slt(up, f.i64(most)), up, f.i64(most));
+                    let count = f.sub(next, have);
+                    // Linux grants more than it has, then kills a process.
+                    let left = f.call_int(cx.cu_mem_available_fn(), &[]);
+                    let takes = f.add(f.mul(count, f.i64(cell_bytes)), f.i64(RAM_KEPT));
+                    f.if_(f.slt(left, takes), |f| f.ret(f.i64(-3)));
+                    for (off, row) in &sp.tensors {
+                        let at = f.add(f.i64(*off), f.mul(have, f.i64(*row)));
+                        let len = f.mul(count, f.i64(*row));
+                        let at = f.add(at, f.i64(region.offset));
+                        let rc = f.call_int(fallocate, &[fd.into(), at.into(), len.into()]);
+                        f.if_(f.ne(rc, f.i32(0)), |f| f.ret(f.i64(-3)));
+                    }
+                    for (off, row) in &sp.tensors {
+                        let at = f.at(base, f.add(f.i64(*off), f.mul(have, f.i64(*row))));
+                        let len = f.mul(count, f.i64(*row));
+                        let flags = f.i32(HOST_REGISTER_DEVICEMAP);
+                        let args = [at.into(), len.into(), flags.into()];
+                        let r = cx.cu_call(f, "cuMemHostRegister_v2", &args);
+                        let had = f.eq(r, f.i32(ERROR_ALREADY_REGISTERED));
+                        f.if_(f.not(f.or(f.eq(r, f.i32(0)), had)), |f| f.ret(f.i64(-3)));
+                    }
+                    f.store(committed, next);
+                },
+            );
             f.ret(f.i64(0));
         })
     }
@@ -1602,7 +1646,6 @@ impl<'ctx> Cx<'ctx> {
             input(f, p.positions, f.mul(n, f.i64(4)));
             input(f, p.k_cells, f.mul(n, f.i64(8)));
             input(f, p.v_cells, f.mul(n, f.i64(8)));
-            input(f, p.mask, f.mul(n, f.i64(p.n_ctx * 2)));
             input(f, p.out_ids, f.mul(outs, f.i64(4)));
             for (a, n) in &p.rot {
                 input(f, *a, f.i64(n * n * 4));

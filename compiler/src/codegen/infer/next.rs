@@ -3,6 +3,7 @@
 //! the likeliest next token, greedily, with `pick`, among the tokens the
 //! reply's grammar state allows.
 
+use dovata::memplan::ContextBound;
 use inkwell::values::FunctionValue;
 
 use super::pages::{self, SeqWord};
@@ -103,7 +104,10 @@ impl<'ctx> Cx<'ctx> {
             if p.gpu == crate::infer::plan::Gpu::Scripted {
                 f.store(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)), prompt_len);
             }
-            f.if_(f.sgt(n, f.i64(p.n_ctx)), |f| f.ret(f.i64(-2)));
+            // Past the cache's length: out of memory where that is all the
+            // machine could hold, else past the model's or the user's limit.
+            let full = if p.context == ContextBound::Memory { -3 } else { -2 };
+            f.if_(f.sgt(n, f.i64(p.n_ctx)), |f| f.ret(f.i64(full)));
             let slot = f.call_int(cx.kv_slot_of_fn(), &[seq.into()]);
             f.if_(f.slt(slot, f.i64(0)), |f| {
                 f.fail(&format!(

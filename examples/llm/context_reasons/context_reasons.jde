@@ -1,0 +1,10 @@
+// ContextFull says which limit a conversation reached: here the `--ctx` the
+// model was added with.
+prompt p = "Ramble."
+try {
+    print(?p)
+} catch OutOfMemory e {
+    print("memory")
+} catch ContextFull e {
+    print(f"{e.reason} {e.capacity}")
+}
