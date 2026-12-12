@@ -140,7 +140,7 @@ print(len(raw))
 See [Operators](operators.md#pipe) for how pipes, taps and `print` as a sink work on any value.
 
 :::note
-The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply is at most `max_tokens()` tokens, 256 unless the program calls `set_max_tokens(n)`.
+The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply runs until the model ends it. `set_max_tokens(n)` stops replies after `n` tokens, and `set_max_tokens(0)` takes the limit away again; `max_tokens()` gives the limit, 0 for none. A reply with no limit that never ends stops when the conversation fills the model's context, which raises [`ContextFull`](dovata.md#with-no-handler-contextfull).
 :::
 
 ## Typed dereference

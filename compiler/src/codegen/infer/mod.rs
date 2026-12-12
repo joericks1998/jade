@@ -74,9 +74,6 @@ pub(crate) fn nvidia_kernels_object(dir: &std::path::Path) -> Result<std::path::
     nvidia::kernels::object(dir)
 }
 
-/// How many tokens a reply runs to unless `set_max_tokens` says otherwise.
-const DEFAULT_MAX_TOKENS: i64 = 256;
-
 /// The most slides one handler can ask for before the prelude applies them.
 const KV_SLIDES: i64 = 32;
 
@@ -147,15 +144,15 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Adopt => Ty::Nil,
         };
         // The reply's length is the one setting a program without a model has.
+        // 0, where it starts, is no limit.
         let limit = self.infer_global("jade.infer.max_tokens", Slot::Word(0));
         match m {
             InferFn::MaxTokens => {
-                let v = f.load_i64(limit);
-                return (f.select_int(f.eq(v, f.i64(0)), f.i64(DEFAULT_MAX_TOKENS), v).into(), t);
+                return (f.load_i64(limit).into(), t);
             }
             InferFn::SetMaxTokens => {
                 let n = args[0].into_int_value();
-                let n = f.select_int(f.slt(n, f.i64(1)), f.i64(1), n);
+                let n = f.select_int(f.slt(n, f.i64(0)), f.i64(0), n);
                 f.store(limit, n);
                 return (n.into(), t);
             }

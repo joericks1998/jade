@@ -1,0 +1,30 @@
+// A reply runs until the model ends it unless the program sets a limit, and
+// one that never ends stops when the conversation fills the model's context.
+use std::gbnf
+
+grammar Digits = gbnf.compile("[0-9]+ \".\"")
+
+print(max_tokens())
+prompt p = "Count."
+print(len(toString(?p)))
+
+let streamed = ""
+for piece in ?p {
+    streamed = streamed + piece
+}
+print(len(streamed))
+print(len(toString(?p |> Digits)))
+
+set_max_tokens(5)
+print(f"{max_tokens()} {toString(?p)}")
+set_max_tokens(0)
+print(f"{max_tokens()} {len(toString(?p))}")
+set_max_tokens(-3)
+print(max_tokens())
+
+prompt q = "Ramble."
+try {
+    print(?q)
+} catch ContextFull e {
+    print(f"{e.reason} {e.capacity} {len(e.partial) > 256}")
+}

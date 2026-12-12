@@ -670,9 +670,11 @@ pub enum InferFn {
     /// from state `a`, 0 when the grammar rules it out, and 2 whether the
     /// reply may end in state `a`, 1 or 0. See `src/infer/grammar.rs`.
     Grammar,
-    /// `() -> int`: the most tokens a reply runs to, `max_tokens()`.
+    /// `() -> int`: the most tokens a reply runs to, `max_tokens()`, 0 for no
+    /// limit, which is how a program starts.
     MaxTokens,
-    /// `(n: int) -> int`: set it, at least 1, and return what it is now.
+    /// `(n: int) -> int`: set it, 0 or less for no limit, and return what it is
+    /// now.
     SetMaxTokens,
 }
 
