@@ -985,17 +985,17 @@ kernel void k_sum_rows(device const uchar * s0 [[buffer(0)]], device uchar * d [
 }
 
 // flash_attn_ext(q [D, T, H, 1], k [D, KV, Hkv, 1], v [Dv, KV, Hkv, 1],
-// mask [KV, T]) → dst [Dv, H, T, 1], with f[0] the scale. One SIMD group per
+// pos [T]) → dst [Dv, H, T, 1], with f[0] the scale. One SIMD group per
 // query head and token computes the whole softmax over the cache, in one pass.
 // Thread `lane` holds values `lane`, `lane + 32` and so on of the query and of
 // the output, up to eight each, since a head is at most 256 wide. Only the
-// first `i[6]` cells hold tokens; the mask hides every cell past them. They
-// are the step's sequence's cells: with `i[3]` set, buffer 6 is its page
+// first `i[6]` cells hold tokens, and token `t` sees those up to its own
+// position, `pos[t]`. They are the step's sequence's cells: with `i[3]` set, buffer 6 is its page
 // table, an int per page, and `i[4]` the log2 of a page's cells, so cell `j`
 // is the cache's `table[j >> i[4]] << i[4] | j & (page - 1)`. See
 // design/dovata-paged-kv.md.
 kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const uchar * k [[buffer(1)]],
-                         device const uchar * v [[buffer(2)]], device const uchar * mask [[buffer(3)]],
+                         device const uchar * v [[buffer(2)]], device const int * pos [[buffer(3)]],
                          device uchar * d [[buffer(4)]], constant Args & a [[buffer(5)]],
                          constant int * table [[buffer(6)]],
                          uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -1007,6 +1007,7 @@ kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const ucha
     long dk = a.src[0].ne[0];
     long dv = a.src[2].ne[0];
     long n_kv = a.src[1].ne[1] < a.i[6] ? a.src[1].ne[1] : a.i[6];
+    n_kv = min(n_kv, long(pos[t]) + 1);
     long hkv = h / (a.src[0].ne[2] / a.src[1].ne[2]);
     float scale = a.f[0];
     float qv[8];
@@ -1017,27 +1018,21 @@ kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const ucha
         qv[m] = e < dk ? load(q, a.src[0], e, t, h, 0) : 0.0f;
         acc[m] = 0.0f;
     }
-    // This head's cache and this token's mask row, found once; each cell is
-    // then one stride further on.
+    // This head's cache, found once; each cell is then one stride further on.
     device const uchar * k_head = k + hkv * a.src[1].nb[2];
     device const uchar * v_head = v + hkv * a.src[2].nb[2];
-    device const uchar * m_row = mask + t * a.src[3].nb[1];
     long k_nb0 = a.src[1].nb[0];
     long k_nb1 = a.src[1].nb[1];
     long v_nb0 = a.src[2].nb[0];
     long v_nb1 = a.src[2].nb[1];
-    long m_nb0 = a.src[3].nb[0];
     int kt = int(a.src[1].type);
     int vt = int(a.src[2].type);
-    int mt = int(a.src[3].type);
     bool paged = a.i[3] != 0;
     long shift = a.i[4];
     long low = (1L << shift) - 1;
     float running_max = -INFINITY;
     float denom = 0.0f;
     for (long j = 0; j < n_kv; j++) {
-        float mk = float_at(m_row, m_nb0, mt, j);
-        if (mk == -INFINITY) continue;
         long cell = paged ? ((long(table[j >> shift]) << shift) | (j & low)) : j;
         device const uchar * k_cell = k_head + cell * k_nb1;
         float s = 0.0f;
@@ -1048,7 +1043,7 @@ kernel void k_flash_attn(device const uchar * q [[buffer(0)]], device const ucha
                 s += qv[m] * float_at(k_cell, k_nb0, kt, e);
             }
         }
-        s = simd_sum(s) * scale + mk;
+        s = simd_sum(s) * scale;
         float next_max = max(running_max, s);
         float old_scale = exp(running_max - next_max);
         float w = exp(s - next_max);

@@ -1137,6 +1137,13 @@ fn rope_turns_cached_keys_back_by_a_shift() {
     });
 }
 
+/// Purpose: This function builds an attention op's fourth source: each
+/// token's position, the last cell it sees.
+fn positions(tokens: i64, last: impl Fn(i64) -> i64) -> T {
+    let all: Vec<i32> = (0..tokens).map(|t| last(t) as i32).collect();
+    T::i32s([tokens, 1, 1, 1], &all)
+}
+
 #[test]
 fn flash_attention_matches_a_softmax_on_the_cpu() {
     with_gpu(|gpu| {
@@ -1147,24 +1154,8 @@ fn flash_attention_matches_a_softmax_on_the_cpu() {
         let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
         let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
         // Each token sees the cells up to its own position, 37 + t.
-        let mut mask = vec![f32::NEG_INFINITY; (cells * tokens) as usize];
-        for t in 0..tokens {
-            for j in 0..=(37 + t) {
-                mask[(t * cells + j) as usize] = 0.0;
-            }
-        }
-        let m = T::floats(
-            1,
-            [cells, tokens, 1, 1],
-            &mask.iter().map(|x| if x.is_finite() { *x } else { 0.0 }).collect::<Vec<_>>(),
-        );
-        // f16 minus infinity, which `floats` cannot round to.
-        let mut m = m;
-        for (i, x) in mask.iter().enumerate() {
-            if !x.is_finite() {
-                m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
-            }
-        }
+        let sees = |t: i64| 37 + t;
+        let m = positions(tokens, sees);
         let dst = T::zeros(0, [d, heads, tokens, 1]);
         let scale = 1.0 / (d as f32).sqrt();
         let floats = [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -1185,7 +1176,7 @@ fn flash_attention_matches_a_softmax_on_the_cpu() {
                 let qr = q.row(t, h, 0);
                 let mut s = Vec::new();
                 for j in 0..used {
-                    if !mask[(t * cells + j) as usize].is_finite() {
+                    if j > sees(t) {
                         continue;
                     }
                     let kr = k.row(j, hk, 0);
@@ -1224,15 +1215,7 @@ fn tiled_flash_attention_matches_a_softmax_on_the_cpu() {
             let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
             // Token t sees the cells up to 39 + t, past `used` for the last ones.
             let sees = |t: i64, j: i64| j <= 39 + t;
-            let mut m = T::zeros(1, [cells, tokens, 1, 1]);
-            for t in 0..tokens {
-                for j in 0..cells {
-                    if !sees(t, j) {
-                        let i = (t * cells + j) as usize;
-                        m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
-                    }
-                }
-            }
+            let m = positions(tokens, |t| 39 + t);
             let dst = T::zeros(0, [d, heads, tokens, 1]);
             let scale = 1.0 / (d as f32).sqrt();
             for (kernel, per_block, per, tol) in [
@@ -1328,15 +1311,7 @@ fn attention_reads_a_cache_that_spills() {
             t.bytes = bytes;
             t
         };
-        let mut m = T::zeros(1, [cells, tokens, 1, 1]);
-        for t in 0..tokens {
-            for j in 0..cells {
-                if j > 39 + t {
-                    let i = (t * cells + j) as usize;
-                    m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
-                }
-            }
-        }
+        let m = positions(tokens, |t| 39 + t);
         let dst = T::zeros(0, [d, heads, tokens, 1]);
         let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let parts = super::kernels::ATTN_PARTS;
@@ -1445,16 +1420,7 @@ fn attention_reads_cells_through_a_page_table() {
             t.bytes = bytes;
             t
         };
-        // The mask is by position, as the step builds it on NVIDIA.
-        let mut m = T::zeros(1, [cells, tokens, 1, 1]);
-        for t in 0..tokens {
-            for j in 0..cells {
-                if j > 39 + t {
-                    let i = (t * cells + j) as usize;
-                    m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
-                }
-            }
-        }
+        let m = positions(tokens, |t| 39 + t);
         let tab = page_table(&vec![(table.clone(), used); tokens as usize]);
         let dst = T::zeros(0, [d, heads, tokens, 1]);
         let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -1583,14 +1549,8 @@ fn batch_attention_reads_each_tokens_own_sequence() {
         let (pk, pv) = (pack(&kf, &all), pack(&vf, &all));
         let qf = rng.floats(d * b * heads);
         let q = T::f32s([d, b, heads, 1], &qf);
-        // Each token's mask row lets it see its own sequence's cells.
-        let mut m = T::zeros(1, [cells, b, 1, 1]);
-        for (t, &l) in lens.iter().enumerate() {
-            for j in l..cells {
-                let i = (t as i64 * cells + j) as usize;
-                m.bytes[i * 2..i * 2 + 2].copy_from_slice(&0xFC00u16.to_le_bytes());
-            }
-        }
+        // Each token is its own sequence's last.
+        let m = positions(b, |t| lens[t as usize] - 1);
         let fl = [1.0 / (d as f32).sqrt(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let parts = super::kernels::ATTN_PARTS;
         let longest = *lens.iter().max().unwrap();
@@ -1620,7 +1580,7 @@ fn batch_attention_reads_each_tokens_own_sequence() {
                     qt.extend_from_slice(&qf[at..at + d as usize]);
                 }
                 let q1 = T::f32s([d, 1, heads, 1], &qt);
-                let m1 = T::zeros(1, [*l, 1, 1, 1]);
+                let m1 = positions(1, |_| *l - 1);
                 split_then(kernel, heads, 1, d);
                 let dst1 = T::zeros(0, [d, heads, 1, 1]);
                 let alone = run(
@@ -1678,7 +1638,7 @@ fn split_then(kernel: &str, heads: i64, tokens: i64, dv: i64) {
 /// A step of one token's attention split along the cache, `k_attn_part` then
 /// `k_attn_merge`, matches a softmax on the CPU: query heads one, two and five
 /// to a KV head, the last a group past `SPLIT_GROUP`; heads 128 and 64 wide;
-/// masked cells; and caches from a few cells, most pieces empty, to thousands.
+/// cells past the token; and caches from a few cells, most pieces empty, to thousands.
 #[test]
 fn split_attention_for_one_token_matches_a_softmax_on_the_cpu() {
     with_gpu(|gpu| {
@@ -1692,15 +1652,10 @@ fn split_attention_for_one_token_matches_a_softmax_on_the_cpu() {
             let q = T::f32s([d, 1, heads, 1], &rng.floats(d * heads));
             let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
             let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
-            // Every seventh cell hidden, as a window or padding would be.
-            let sees = |j: i64| j % 7 != 3;
-            let mut m = T::zeros(1, [cells, 1, 1, 1]);
-            for j in 0..cells {
-                if !sees(j) {
-                    m.bytes[(j * 2) as usize..(j * 2 + 2) as usize]
-                        .copy_from_slice(&0xFC00u16.to_le_bytes());
-                }
-            }
+            // The cells in use past the token itself are another's.
+            let last = used - 1 - used / 9;
+            let sees = |j: i64| j <= last;
+            let m = positions(1, |_| last);
             let dst = T::zeros(0, [d, heads, 1, 1]);
             let scale = 1.0 / (d as f32).sqrt();
             let group = heads / kv_heads;
@@ -1796,7 +1751,7 @@ fn a_quantized_cache_is_written_and_attended() {
             };
             let (kq, vq) = (view(&k), view(&v));
             let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
-            let m = T::zeros(1, [cells, tokens, 1, 1]);
+            let m = positions(tokens, |_| cells - 1);
             let dst = T::zeros(0, [d, heads, tokens, 1]);
             let scale = 1.0 / (d as f32).sqrt();
             let fl = [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
@@ -2461,7 +2416,7 @@ fn bench_mul_mat() {
         let q = T::f32s([d, 1, heads, 1], &rng.floats(d * heads));
         let kc =
             T::floats(1, [d, cells, kv_heads, 1], &vec![0.01; (d * cells * kv_heads) as usize]);
-        let m = T::zeros(1, [cells, 1, 1, 1]);
+        let m = positions(1, |_| cells - 1);
         let dst = T::zeros(0, [d, heads, 1, 1]);
         for used in [100i64, 1000] {
             let us = {
@@ -2866,7 +2821,7 @@ fn time_one_token_attention() {
             let q = T::f32s([d, 1, heads, 1], &rng.floats(d * heads));
             let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
             let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
-            let m = T::zeros(1, [cells, 1, 1, 1]);
+            let m = positions(1, |_| cells - 1);
             let dst = T::zeros(0, [d, heads, 1, 1]);
             let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             let srcs = [Some(&q), Some(&k), Some(&v), Some(&m)];
@@ -2896,7 +2851,7 @@ fn time_a_long_prompt_step() {
         let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
         let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
         let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
-        let m = T::zeros(1, [cells, tokens, 1, 1]);
+        let m = positions(tokens, |_| cells - 1);
         let dst = T::zeros(0, [d, heads, tokens, 1]);
         let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         run(

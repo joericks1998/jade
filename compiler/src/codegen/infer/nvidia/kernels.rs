@@ -1072,6 +1072,13 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         });
         self.get_i(out)
     }
+    /// Purpose: This function gives how many of its sequence's cells token `t`
+    /// of an attention op sees: those up to its own position, which the op's
+    /// fourth source holds, an i32 a token.
+    fn seen(&self, t: IntValue<'ctx>) -> IntValue<'ctx> {
+        let pos = self.ld_i32(self.tp(3), self.mul(t, self.c(4)));
+        self.add(self.wide(pos), self.c(1))
+    }
     /// Purpose: This function gives int `i` of the op, a device address, as a
     /// pointer, offset by `off` bytes.
     fn iptr(&self, i: usize, off: IntValue<'ctx>) -> PointerValue<'ctx> {
@@ -3405,9 +3412,9 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let ld2 = |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, off: IntValue<'ctx>| {
         k.load(half2, k.at(base, off), 4)
     };
-    let (mt, mnb0) = (k.ty(3), k.nb(3, 0));
-    let m_a = k.at(k.tp(3), k.mul(k.sel_i(live_a, ta, k.c(0)), k.nb(3, 1)));
-    let m_b = k.at(k.tp(3), k.mul(k.sel_i(live_b, tb, k.c(0)), k.nb(3, 1)));
+    // The cells each of the thread's tokens sees, none past the last token.
+    let sees_a = k.sel_i(live_a, k.min(n_kv, k.seen(k.sel_i(live_a, ta, k.c(0)))), k.c(0));
+    let sees_b = k.sel_i(live_b, k.min(n_kv, k.seen(k.sel_i(live_b, tb, k.c(0)))), k.c(0));
     let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
     let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
     let (k_nb1, v_nb1) = (k.nb(1, 1), k.nb(2, 1));
@@ -3486,15 +3493,12 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                 let next = call_mma(k, a, b, c);
                 c = [0, 1, 2, 3].map(|x| k.sel_f(live_k, next[x], c[x]));
             }
-            // Each score's mask: token a or b, cell 2 tg or 2 tg + 1 of the tile.
-            for x in 0..4usize {
+            // A cell its token does not see scores minus infinity: token a or b,
+            // cell 2 tg or 2 tg + 1 of the tile.
+            for (x, score) in c.iter_mut().enumerate() {
                 let cell = k.add(k.add(c0, k.c(nt * 8 + (x % 2) as i64)), k.mul(tg, k.c(2)));
-                let (row, live) = if x < 2 { (m_a, live_a) } else { (m_b, live_b) };
-                let s = k.var_f(neg);
-                k.if_(k.land(live, k.lt(cell, n_kv)), |k| {
-                    k.set(s, k.fadd(c[x], k.float_at(row, mnb0, mt, cell)))
-                });
-                c[x] = k.get_f(s);
+                let sees = if x < 2 { sees_a } else { sees_b };
+                *score = k.sel_f(k.lt(cell, sees), *score, k.cf(neg));
             }
             sc.push(c);
         }
@@ -3881,16 +3885,15 @@ const ATTN_WARPS: i64 = 16;
 pub const ATTN_BLOCK: i64 = ATTN_WARPS * 32;
 
 /// Purpose: This function defines `k_flash_attn`: flash_attn_ext(q [D, T, H,
-/// 1], k [D, KV, Hkv, 1], v [Dv, KV, Hkv, 1], mask [KV, T]) → dst [Dv, H, T,
+/// 1], k [D, KV, Hkv, 1], v [Dv, KV, Hkv, 1], pos [T]) → dst [Dv, H, T,
 /// 1], with f[0] the scale. One block per query head and token. Each of its
 /// [`ATTN_WARPS`] warps keeps a softmax of its own over every 16th cell, in
 /// one pass: thread `lane` holds values `lane`, `lane + 32` and so on of the
 /// query and of the output, up to eight each, since a head is at most 256
 /// wide. Then the warps' sums meet in shared memory, each scaled by how far
 /// its largest score is below the block's. Only the first `i[6]` cells hold
-/// tokens, read from the address in `i[6]`; the mask hides every cell past
-/// them. Splitting the cells is what
-/// keeps a step of one token from leaving the GPU nearly idle: one warp per
+/// tokens, read from the address in `i[6]`, and a token sees those up to its
+/// own position. Splitting the cells is what keeps a step of one token from leaving the GPU nearly idle: one warp per
 /// head would be 16 warps for Qwen3's 16 heads, each walking the whole cache.
 fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
@@ -3922,8 +3925,9 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let cells_at =
         k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
     let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
-    // A token of a batch step reads its own sequence's cells.
-    let n_kv = k.own_cells(t, k.min(k.ne(1, 1), cells));
+    // A token of a batch step reads its own sequence's cells, and any token
+    // only those up to itself.
+    let n_kv = k.min(k.own_cells(t, k.min(k.ne(1, 1), cells)), k.seen(t));
     let hkv = k.udiv(h, k.udiv(k.ne(0, 2), k.ne(1, 2)));
     let scale = k.fparam(0);
     let elem = |m: i64| k.add(lane, k.c(m * 32));
@@ -3934,18 +3938,15 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.if_(k.lt(e, dk), |k| k.set(*q, k.load_t(0, [e, t, h, k.c(0)])));
     }
     let qv: Vec<FloatValue> = qv.iter().map(|q| k.get_f(*q)).collect();
-    // This head's cache and this token's mask row, found once; each cell is
-    // then one stride further on.
+    // This head's cache, found once; each cell is then one stride further on.
     let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
     let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
     // A cache that spills: cells from int 0 on are in host memory.
     let split = k.iparam(0);
     let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
     let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
-    let m_row = k.at(k.tp(3), k.mul(t, k.nb(3, 1)));
-    let (k_nb0, k_nb1, v_nb0, v_nb1, m_nb0) =
-        (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1), k.nb(3, 0));
-    let (kt, vt, mt) = (k.ty(1), k.ty(2), k.ty(3));
+    let (k_nb0, k_nb1, v_nb0, v_nb1) = (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1));
+    let (kt, vt) = (k.ty(1), k.ty(2));
     let running_max = k.var_f(f64::NEG_INFINITY);
     let denom = k.var_f(0.0);
     // One cell: its score, and the running softmax moved on by it. `read`
@@ -3958,33 +3959,27 @@ fn k_flash_attn<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         PointerValue<'ctx>,
         IntValue<'ctx>,
     ) -> FloatValue<'ctx>| {
-        let mk = k.float_at(m_row, m_nb0, mt, j);
-        k.if_(k.fcmp(FloatPredicate::OGT, mk, k.cf(f64::NEG_INFINITY)), |k| {
-            let pj = k.paged(j, t);
-            let k_cell = k.cell_at(k_head, k_spill, split, pj, k_nb1);
-            let s = k.var_f(0.0);
-            for (m, q) in qv.iter().enumerate() {
-                let e = elem(m as i64);
-                k.if_(k.lt(e, dk), |k| k.set(s, k.fma(*q, read(k, true, k_cell, e), k.get_f(s))));
-            }
-            let s = k.fadd(k.fmul(k.warp_sum(k.get_f(s)), scale), mk);
-            let old = k.get_f(running_max);
-            let next = k.fmax(old, s);
-            let old_scale = k.exp(k.fsub(old, next));
-            let wgt = k.exp(k.fsub(s, next));
-            k.set(denom, k.fma(k.get_f(denom), old_scale, wgt));
-            let v_cell = k.cell_at(v_head, v_spill, split, pj, v_nb1);
-            for (m, a) in acc.iter().enumerate() {
-                let e = elem(m as i64);
-                k.if_(k.lt(e, dv), |k| {
-                    k.set(
-                        *a,
-                        k.fma(k.get_f(*a), old_scale, k.fmul(wgt, read(k, false, v_cell, e))),
-                    );
-                });
-            }
-            k.set(running_max, next);
-        });
+        let pj = k.paged(j, t);
+        let k_cell = k.cell_at(k_head, k_spill, split, pj, k_nb1);
+        let s = k.var_f(0.0);
+        for (m, q) in qv.iter().enumerate() {
+            let e = elem(m as i64);
+            k.if_(k.lt(e, dk), |k| k.set(s, k.fma(*q, read(k, true, k_cell, e), k.get_f(s))));
+        }
+        let s = k.fmul(k.warp_sum(k.get_f(s)), scale);
+        let old = k.get_f(running_max);
+        let next = k.fmax(old, s);
+        let old_scale = k.exp(k.fsub(old, next));
+        let wgt = k.exp(k.fsub(s, next));
+        k.set(denom, k.fma(k.get_f(denom), old_scale, wgt));
+        let v_cell = k.cell_at(v_head, v_spill, split, pj, v_nb1);
+        for (m, a) in acc.iter().enumerate() {
+            let e = elem(m as i64);
+            k.if_(k.lt(e, dv), |k| {
+                k.set(*a, k.fma(k.get_f(*a), old_scale, k.fmul(wgt, read(k, false, v_cell, e))));
+            });
+        }
+        k.set(running_max, next);
     };
     // An f16 cache packed along each cell, the usual one, reads its values
     // straight; any other goes through the type check for each value.
@@ -4090,6 +4085,11 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let s_acc =
         shared_array(m, ctx.f32_type(), SPLIT_SLOTS * SPLIT_GROUP * SPLIT_MAX_HEAD, "ap_acc");
     let k = K::kernel(ctx, m, "k_attn_part");
+    // Left to itself, NVIDIA's compiler takes 157 registers, which fit three
+    // blocks and run a long conversation's step 20% slower; asking for
+    // five blocks is slower still.
+    max_threads(ctx, m, k.func, SPLIT_THREADS);
+    min_blocks(ctx, m, k.func, 4);
     let item = k.block_id();
     k.if_(k.ge(item, k.count()), |k| k.ret());
     let tid = k.tid();
@@ -4109,8 +4109,9 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let cells_at =
         k.b.build_int_to_ptr(k.iparam(6), k.ctx.ptr_type(AddressSpace::from(GLOBAL)), "").unwrap();
     let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
-    // A token of a batch step reads its own sequence's cells.
-    let n_kv = k.own_cells(t, k.min(k.ne(1, 1), cells));
+    // A token of a batch step reads its own sequence's cells, and any token
+    // only those up to itself.
+    let n_kv = k.min(k.own_cells(t, k.min(k.ne(1, 1), cells)), k.seen(t));
     // This piece's cells, [c0, c1).
     let per = k.udiv(k.add(n_kv, k.c(ATTN_PARTS - 1)), k.c(ATTN_PARTS));
     let per = k.sel_i(k.lt(per, k.c(SPLIT_MIN_CELLS)), k.c(SPLIT_MIN_CELLS), per);
@@ -4160,8 +4161,7 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let split = k.iparam(0);
     let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
     let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
-    let m_row = k.at(k.tp(3), k.mul(t, k.nb(3, 1)));
-    let (k_nb1, v_nb1, m_nb0, mt) = (k.nb(1, 1), k.nb(2, 1), k.nb(3, 0), k.ty(3));
+    let (k_nb1, v_nb1) = (k.nb(1, 1), k.nb(2, 1));
     let maxes: Vec<PointerValue> = (0..g_n).map(|_| k.var_f(f64::NEG_INFINITY)).collect();
     let dens: Vec<PointerValue> = (0..g_n).map(|_| k.var_f(0.0)).collect();
     let accs: Vec<Vec<PointerValue>> =
@@ -4189,8 +4189,7 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let j = k.add(j0, slot);
         let ok = k.lt(j, c1);
         let j = k.sel_i(ok, j, c0);
-        let mk = k.float_at(m_row, m_nb0, mt, j);
-        let mk = k.sel_f(ok, mk, k.cf(f64::NEG_INFINITY));
+        let hidden = k.sel_f(ok, k.cf(0.0), k.cf(f64::NEG_INFINITY));
         let pj = k.paged(j, t);
         let kr = eight(k, k.cell_at(k_head, k_spill, split, pj, k_nb1));
         let vr = eight(k, k.cell_at(v_head, v_spill, split, pj, v_nb1));
@@ -4204,7 +4203,7 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                     k.callf(shfl, &[k.c32(-1).into(), s.into(), k.c32(w).into(), k.c32(31).into()]);
                 s = k.fadd(s, o);
             }
-            let s = k.fadd(s, mk);
+            let s = k.fadd(s, hidden);
             let old = k.get_f(maxes[g]);
             let next = k.fmax(old, s);
             // Minus infinity on both sides gives zeros, never a NaN.
@@ -4381,15 +4380,15 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.if_(k.lt(tt, tokens), |k| k.set(v, k.fmul(k.load_t(0, [e, tt, h, k.c(0)]), scale)));
         k.st_f(sq, k.add(k.mul(rr, row_bytes), k.mul(e, four)), k.get_f(v));
     });
-    let (kt, vt, mt) = (k.ty(1), k.ty(2), k.ty(3));
+    let (kt, vt) = (k.ty(1), k.ty(2));
     let k_head = k.at(k.tp(1), k.mul(hkv, k.nb(1, 2)));
     let v_head = k.at(k.tp(2), k.mul(hkv, k.nb(2, 2)));
     let split = k.iparam(0);
     let k_spill = k.iptr(1, k.mul(hkv, k.nb(1, 2)));
     let v_spill = k.iptr(2, k.mul(hkv, k.nb(2, 2)));
-    let m_row = k.at(k.tp(3), k.mul(k.sel_i(live, t, k.c(0)), k.nb(3, 1)));
-    let (k_nb0, k_nb1, v_nb0, v_nb1, m_nb0) =
-        (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1), k.nb(3, 0));
+    // The cells this thread's token sees, none past the last token.
+    let sees = k.sel_i(live, k.min(n_kv, k.seen(k.sel_i(live, t, k.c(0)))), k.c(0));
+    let (k_nb0, k_nb1, v_nb0, v_nb1) = (k.nb(1, 0), k.nb(1, 1), k.nb(2, 0), k.nb(2, 1));
     // An f16 cache packed along each cell, its rows on 16 bytes, as dovata
     // lays the usual one out, loads eight values at a time.
     let half8 = ctx.f16_type().vec_type(8);
@@ -4505,11 +4504,7 @@ fn k_flash_attn_tile<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let mut sc = Vec::new();
         for (col, acc) in cols.iter().zip(&accs) {
             let cell = k.add(c0, *col);
-            let s = k.var_f(neg);
-            k.if_(k.land(live, k.lt(cell, n_kv)), |k| {
-                k.set(s, k.fadd(k.get_f(*acc), k.float_at(m_row, m_nb0, mt, cell)));
-            });
-            sc.push(k.get_f(s));
+            sc.push(k.sel_f(k.lt(cell, sees), k.get_f(*acc), k.cf(neg)));
         }
         let mut top = sc[0];
         for x in &sc[1..] {
