@@ -1,0 +1,36 @@
+// dovata::grammarkit's grammars constrain a reply the way a program's own do,
+// with nothing to write in GBNF. The scripted model's replies break some of
+// them: "8 legs" can only go on in digits, "yes" is not a bool, and "xyz" is
+// more than one char. Its masked picks take the lowest id the grammar allows.
+//
+// `grammarkit.json(City)` is the grammar for a JSON object with City's fields
+// in order, each value the JSON its type takes, as a stage or a declaration.
+use dovata::grammarkit
+
+class City {
+    @public name,
+    @public @int population,
+    @public let coastal = false
+}
+
+grammar CityJson = grammarkit.json(City)
+
+set_max_tokens(200)
+
+prompt legs = "How many legs?"
+prompt sure = "Is it so?"
+prompt part = "What fraction?"
+prompt letter = "Which letter?"
+prompt count = "How many sides?"
+prompt tokyo = "Describe Tokyo."
+prompt oslo = "Describe Oslo."
+
+?count |> grammarkit.int |> print
+print("")
+print(toInt(?legs |> grammarkit.int) + 1)
+print(toBool(?sure |> grammarkit.bool))
+print(toFloat(?part |> grammarkit.float) * 4.0)
+print(toChar(?letter |> grammarkit.char))
+?tokyo |> grammarkit.json(City) |> print
+print("")
+print(toString(?oslo |> CityJson))

@@ -30,7 +30,9 @@
 
 use std::collections::HashSet;
 
-use crate::frontend::ast::{CatchArm, Expr, ExprKind, FStrPart, FnKind, Stmt, StructFieldDef};
+use crate::frontend::ast::{
+    CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef,
+};
 use crate::frontend::error::Span;
 
 /// The namespace id the prelude's names are mangled with, as `reply$<id>`.
@@ -62,22 +64,39 @@ fn prelude_source() -> String {
 /// Outputs: the program, unchanged when it dereferences no prompt, or a message
 /// when the prelude does not compile, which is a compiler bug.
 pub fn inject(stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
-    inject_routed(stmts).map(|(s, _)| s)
+    inject_routed(stmts).map(|i| i.stmts)
+}
+
+/// Purpose: This struct holds what [`inject_routed`] gives the build.
+pub struct Injected {
+    /// The program, with the prelude added when it dereferences a prompt, and
+    /// with no grammar declarations left.
+    pub stmts: Vec<Stmt>,
+    /// The start each promptkit model's prompts share, as Jade, which
+    /// [`route`] pins in that model's copy of the prelude.
+    pub pinned: std::collections::HashMap<String, String>,
+    /// Each grammar the program declares, by the id `?p |> G` passes the
+    /// prelude, which the build turns into token tables for each model.
+    pub grammars: Vec<crate::gbnf::Dfa>,
 }
 
 /// Purpose: This function is [`inject`], also giving the start each
-/// promptkit model's prompts share, as Jade, which [`route`] pins in that
-/// model's copy of the prelude.
-pub fn inject_routed(
-    mut stmts: Vec<Stmt>,
-) -> Result<(Vec<Stmt>, std::collections::HashMap<String, String>), String> {
+/// promptkit model's prompts share and the program's grammars.
+pub fn inject_routed(mut stmts: Vec<Stmt>) -> Result<Injected, String> {
     note_model_vars(&stmts);
     let mut found = Seen::for_program(&stmts);
+    let classes = class_json_fields(&stmts);
+    let mut staged = std::collections::HashSet::new();
+    each_expr_mut(&mut stmts, &mut |e| note_stage_names(e, &mut staged));
+    let mut grammars = found.collect_grammars(&stmts, &classes, &staged)?;
+    found.collect_json_stages(&mut stmts, &classes, &mut grammars)?;
     for s in &mut stmts {
         stmt(s, &mut found)?;
     }
+    // A grammar is not a value: its declaration has done its work.
+    stmts.retain(|s| !matches!(s, Stmt::GrammarDecl { .. }));
     if !found.any {
-        return Ok((stmts, Default::default()));
+        return Ok(Injected { stmts, pinned: Default::default(), grammars });
     }
     let mut per_model = std::collections::HashMap::new();
     for (m, _) in &found.starts {
@@ -98,7 +117,7 @@ pub fn inject_routed(
         crate::mir::imports::namespace_source(&source, "the inference prelude", PRELUDE_ID)
             .map_err(|e| format!("internal compiler error in the inference prelude: {e}"))?;
     prelude.extend(stmts);
-    Ok((prelude, per_model))
+    Ok(Injected { stmts: prelude, pinned: per_model, grammars })
 }
 
 /// Purpose: This function says whether a program dereferences a prompt.
@@ -140,9 +159,150 @@ struct Seen {
     /// The names bound to a pipe's output where the walk is: the program's
     /// globals, then the function being walked's own.
     pipe_vars: Vec<HashSet<String>>,
+    /// Each declared grammar's id, by its name after imports are merged.
+    grammars: std::collections::HashMap<String, i64>,
 }
 
 impl Seen {
+    /// Purpose: This function numbers the program's grammar declarations and
+    /// compiles each one's GBNF, which the per-file pass already checked: a
+    /// `gbnf.compile` literal's, or the JSON of a `grammarkit.json(C)` class.
+    ///
+    /// Inputs:
+    /// - `stmts`: the merged program.
+    /// - `classes`: each class's fields as JSON, from [`class_json_fields`].
+    ///
+    /// Outputs: each grammar's DFA, by id, or an internal error.
+    fn collect_grammars(
+        &mut self,
+        stmts: &[Stmt],
+        classes: &ClassJson,
+        staged: &std::collections::HashSet<String>,
+    ) -> Result<Vec<crate::gbnf::Dfa>, String> {
+        let json = json_fn_name();
+        let mut dfas = Vec::new();
+        for s in stmts {
+            let Stmt::GrammarDecl { name, body, span } = s else { continue };
+            // A grammar no stage names gets no id and no tables, so a
+            // library's unused grammars cost nothing; the name stays known so
+            // using it as a value is still the misplaced-grammar error.
+            if !staged.contains(name) {
+                self.grammars.insert(name.clone(), -1);
+                continue;
+            }
+            let source = match (&body.kind, json_class(body, &json)) {
+                (_, Some(class)) => classes.get(&class).map(|f| crate::gbnf::json_object(f)),
+                (ExprKind::Call { args, .. }, None) => match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Str(text)) => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let compiled = source.map(|text| crate::gbnf::compile(&text));
+            let Some(Ok(dfa)) = compiled else {
+                return Err(format!(
+                    "[{}:{}] internal compiler error: the grammar '{name}' was not checked",
+                    span.line, span.col
+                ));
+            };
+            self.grammars.insert(name.clone(), dfas.len() as i64);
+            dfas.push(dfa);
+        }
+        Ok(dfas)
+    }
+
+    /// Purpose: This function gives each `grammarkit.json(C)` stage the name
+    /// of C's JSON grammar, which no identifier can be, numbering and
+    /// compiling the grammar the first time; a call of `grammarkit.json`
+    /// anywhere but a stage is the misplaced-grammar error.
+    ///
+    /// Inputs:
+    /// - `stmts`: the merged program, whose stages this renames.
+    /// - `classes`: each class's fields as JSON.
+    /// - `dfas`: the grammars so far, which this adds to.
+    ///
+    /// Outputs: `Ok(())`, or the first error.
+    fn collect_json_stages(
+        &mut self,
+        stmts: &mut [Stmt],
+        classes: &ClassJson,
+        dfas: &mut Vec<crate::gbnf::Dfa>,
+    ) -> Result<(), String> {
+        let json = json_fn_name();
+        let mut err = None;
+        each_expr_mut(stmts, &mut |e| self.json_stage(e, &json, classes, dfas, &mut err));
+        if let Some(e) = err {
+            return Err(e);
+        }
+        each_expr_mut(stmts, &mut |e| json_misplaced(e, &json, &mut err));
+        err.map_or(Ok(()), Err)
+    }
+
+    /// Purpose: This function renames the `grammarkit.json(C)` stages of one
+    /// pipe, for [`Seen::collect_json_stages`], keeping its first error.
+    fn json_stage(
+        &mut self,
+        e: &mut Expr,
+        json: &str,
+        classes: &ClassJson,
+        dfas: &mut Vec<crate::gbnf::Dfa>,
+        err: &mut Option<String>,
+    ) {
+        let ExprKind::Pipe { stages, .. } = &mut e.kind else { return };
+        for stage in stages {
+            let Some(class) = json_class(&stage.callee, json) else { continue };
+            let name = format!("grammarkit.json({class})");
+            if !self.grammars.contains_key(&name) {
+                let source = classes.get(&class).map(|f| crate::gbnf::json_object(f));
+                match source.map(|text| crate::gbnf::compile(&text)) {
+                    Some(Ok(dfa)) => {
+                        self.grammars.insert(name.clone(), dfas.len() as i64);
+                        dfas.push(dfa);
+                    }
+                    Some(Err(e)) => {
+                        let at = stage.span;
+                        err.get_or_insert(format!(
+                            "[{}:{}] grammarkit.json: the JSON for this class is too large to \
+                             constrain a reply with: {}",
+                            at.line, at.col, e.message
+                        ));
+                    }
+                    None => {
+                        let at = stage.span;
+                        err.get_or_insert(format!(
+                            "[{}:{}] internal compiler error: grammarkit.json names a class \
+                             the program does not define",
+                            at.line, at.col
+                        ));
+                    }
+                }
+            }
+            stage.callee = node(ExprKind::Identifier(name), stage.span);
+        }
+    }
+
+    /// Purpose: This function says whether an expression is `?p |> G` and
+    /// nothing more, a prompt's reply shaped by a grammar, and which grammar.
+    fn grammar_reply(&self, e: &Expr) -> Option<i64> {
+        let ExprKind::Pipe { source, stages } = &e.kind else { return None };
+        let ExprKind::PromptDeref { expr: inner, output_type: None, .. } = &source.kind else {
+            return None;
+        };
+        if stages.len() != 1 || self.derefs_pipe(inner) {
+            return None;
+        }
+        self.grammar_of(&stages[0])
+    }
+
+    /// Purpose: This function says which grammar a pipe stage names, if it is
+    /// one, by id.
+    fn grammar_of(&self, stage: &PipeStage) -> Option<i64> {
+        match &stage.callee.kind {
+            ExprKind::Identifier(n) => self.grammars.get(n).copied(),
+            _ => None,
+        }
+    }
+
     /// Purpose: This function starts a walk of a program: its pipe functions,
     /// and the globals bound to a pipe's output.
     fn for_program(stmts: &[Stmt]) -> Seen {
@@ -573,23 +733,17 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
     match &mut e.kind {
         // `?s` on a pipe's output with no stages: a pipe of none, which runs it
         // and gives what it made.
-        ExprKind::PromptDeref { expr: inner, output_type: None, grammar_expr: None, .. }
+        ExprKind::PromptDeref { expr: inner, output_type: None, .. }
             if found.derefs_pipe(inner) =>
         {
             expr(inner, found)?;
             let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
             e.kind = ExprKind::Pipe { source: Box::new(inner), stages: Vec::new() };
         }
-        ExprKind::PromptDeref { expr: inner, output_type, grammar_expr, .. } => {
+        ExprKind::PromptDeref { expr: inner, output_type, .. } => {
             found.deref(inner);
             expr(inner, found)?;
-            if let Some(g) = grammar_expr {
-                expr(g, found)?;
-            }
             found.any = true;
-            if grammar_expr.is_some() {
-                return Ok(());
-            }
             let Some(f) = target(output_type.as_deref()) else { return Ok(()) };
             let span = e.span;
             let kit = kit_of(inner, span);
@@ -602,9 +756,16 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         }
         ExprKind::Is { value, .. } => expr(value, found)?,
         ExprKind::Call { callee, args, kwargs } => {
-            expr(callee, found)?;
-            for a in args {
-                expr(a, found)?;
+            // `toInt(?p |> G)`: a converter reads the grammar's whole reply as
+            // one string, which the prelude's `reply_text` collects.
+            match converter_of_grammar(callee, args, found) {
+                Some(id) => whole_grammar_reply(&mut args[0], id, found)?,
+                None => {
+                    expr(callee, found)?;
+                    for a in args {
+                        expr(a, found)?;
+                    }
+                }
             }
             for (_, v) in kwargs {
                 expr(v, found)?;
@@ -668,6 +829,9 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 ));
             }
             let mut first = stages.remove(0);
+            if found.grammar_of(&first).is_some() {
+                return Err(grammar_misplaced(first.span));
+            }
             if let ExprKind::Identifier(n) = &first.callee.kind {
                 match found.async_pipes.get(n) {
                     Some(&k) if k == items.len() => {}
@@ -697,13 +861,7 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
             let mut args = Vec::with_capacity(items.len());
             for item in items {
                 let ispan = item.span;
-                let ExprKind::PromptDeref {
-                    expr: inner,
-                    output_type: None,
-                    grammar_expr: None,
-                    ..
-                } = item.kind
-                else {
+                let ExprKind::PromptDeref { expr: inner, output_type: None, .. } = item.kind else {
                     return Err(format!(
                         "[{}:{}] each source of a pipe with several is `?x`: a prompt, or a pipe \
                          handle; a typed dereference gives one whole reply, not a stream",
@@ -758,23 +916,20 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         ExprKind::Pipe { source, stages } => {
             match &mut source.kind {
                 // `?s |> f` on a pipe's output: `s` is the source.
-                ExprKind::PromptDeref {
-                    expr: inner,
-                    output_type: None,
-                    grammar_expr: None,
-                    ..
-                } if found.derefs_pipe(inner) => {
+                ExprKind::PromptDeref { expr: inner, output_type: None, .. }
+                    if found.derefs_pipe(inner) =>
+                {
+                    if let Some(first) = stages.first()
+                        && found.grammar_of(first).is_some()
+                    {
+                        return Err(grammar_misplaced(first.span));
+                    }
                     expr(inner, found)?;
                     let inner =
                         std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), e.span));
                     *source = Box::new(inner);
                 }
-                ExprKind::PromptDeref {
-                    expr: inner,
-                    output_type: None,
-                    grammar_expr: None,
-                    ..
-                } => {
+                ExprKind::PromptDeref { expr: inner, output_type: None, .. } => {
                     found.deref(inner);
                     expr(inner, found)?;
                     found.any = true;
@@ -782,13 +937,25 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                     let kit = kit_of(inner, span);
                     let inner =
                         std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), span));
+                    let mut kwargs = vec![("kit".to_string(), kit)];
+                    // `?p |> G`: the grammar is no stage of its own; the
+                    // prelude constrains the reply's tokens with it.
+                    let grammar = stages.first().and_then(|s| found.grammar_of(s));
+                    if let Some(id) = grammar {
+                        let g = stages.remove(0);
+                        if g.tap || !g.kwargs.is_empty() {
+                            return Err(grammar_misplaced(g.span));
+                        }
+                        kwargs
+                            .push(("grammar_id".to_string(), node(ExprKind::Integer(id), g.span)));
+                    }
                     source.kind = ExprKind::Call {
                         callee: Box::new(node(
                             ExprKind::Identifier(format!("reply_pieces${PRELUDE_ID}")),
                             span,
                         )),
                         args: vec![text_of(inner, span)],
-                        kwargs: vec![("kit".to_string(), kit)],
+                        kwargs,
                     };
                 }
                 _ => expr(source, found)?,
@@ -807,6 +974,9 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 e.span.line, e.span.col
             ));
         }
+        ExprKind::Identifier(n) if found.grammars.contains_key(n.as_str()) => {
+            return Err(grammar_misplaced(e.span));
+        }
         ExprKind::Integer(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
@@ -814,6 +984,139 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
         | ExprKind::Identifier(_) => {}
     }
     Ok(())
+}
+
+/// Purpose: This function says whether a call is a converter, `toInt` or one
+/// of its kin, around `?p |> G` alone, and which grammar.
+fn converter_of_grammar(callee: &Expr, args: &[Expr], found: &Seen) -> Option<i64> {
+    let ExprKind::Identifier(name) = &callee.kind else { return None };
+    if !name.starts_with("to") || !crate::core::GLOBAL_NAMES.contains(&name.as_str()) {
+        return None;
+    }
+    match args {
+        [arg] => found.grammar_reply(arg),
+        _ => None,
+    }
+}
+
+/// Purpose: This function turns `?p |> G` into `reply_text$N(text, kit, id)`,
+/// the grammar's whole reply as one string.
+///
+/// Inputs:
+/// - `arg`: the pipe, which [`converter_of_grammar`] matched.
+/// - `id`: its grammar.
+/// - `found`: what the walk has seen.
+fn whole_grammar_reply(arg: &mut Expr, id: i64, found: &mut Seen) -> Result<(), String> {
+    let span = arg.span;
+    let ExprKind::Pipe { source, .. } = &mut arg.kind else { return Ok(()) };
+    let ExprKind::PromptDeref { expr: inner, .. } = &mut source.kind else { return Ok(()) };
+    found.deref(inner);
+    expr(inner, found)?;
+    found.any = true;
+    let kit = kit_of(inner, span);
+    let inner = std::mem::replace(inner.as_mut(), node(ExprKind::Bool(false), span));
+    let text = text_of(inner, span);
+    let reply_text = node(ExprKind::Identifier(format!("reply_text${PRELUDE_ID}")), span);
+    *arg = node(
+        ExprKind::Call {
+            callee: Box::new(reply_text),
+            args: vec![text, kit, node(ExprKind::Integer(id), span)],
+            kwargs: Vec::new(),
+        },
+        span,
+    );
+    Ok(())
+}
+
+/// Each class's fields, in order, with the JSON each takes, by the class's
+/// name as the merged program spells it.
+type ClassJson = std::collections::HashMap<String, Vec<(String, crate::gbnf::JsonValue)>>;
+
+/// Purpose: This function gives the name `grammarkit.json` has once the
+/// import pass has namespaced it.
+fn json_fn_name() -> String {
+    let kit = crate::stdlib::by_name("grammarkit").expect("dovata::grammarkit is a library");
+    format!("json${}", kit.id())
+}
+
+/// Purpose: This function gives the class `e` names when it is a call of
+/// `grammarkit.json`, whose name is `json`.
+fn json_class(e: &Expr, json: &str) -> Option<String> {
+    let ExprKind::Call { callee, args, .. } = &e.kind else { return None };
+    let ExprKind::Identifier(name) = &callee.kind else { return None };
+    if name != json {
+        return None;
+    }
+    match args.as_slice() {
+        [arg] => match &arg.kind {
+            ExprKind::Identifier(class) => Some(class.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Purpose: This function keeps the misplaced-grammar error for a call of
+/// `grammarkit.json` outside a stage, which [`Seen::json_stage`] left.
+fn json_misplaced(e: &mut Expr, json: &str, err: &mut Option<String>) {
+    if json_class(e, json).is_some() {
+        err.get_or_insert(grammar_misplaced(e.span));
+    }
+}
+
+/// Purpose: This function gives every class's fields as JSON, for
+/// `grammarkit.json`. A field's type decorator says what JSON it takes, else
+/// its default's literal does, else it takes a string; a prompt field is an
+/// instruction to the model, not data, and is left out.
+fn class_json_fields(stmts: &[Stmt]) -> ClassJson {
+    use crate::gbnf::JsonValue;
+    let mut classes = ClassJson::new();
+    for s in stmts {
+        let Stmt::StructDef { name, fields, members, .. } = s else { continue };
+        let mut out = Vec::new();
+        for field in fields {
+            let typed = members.decorators.iter().find(|(m, _)| m == field.name());
+            let mut value = None;
+            for d in typed.map(|(_, ds)| ds.as_slice()).unwrap_or(&[]) {
+                let v = match d.as_str() {
+                    "int" | "byte" | "short" | "ushort" | "int32" | "uint32" | "long" | "ulong" => {
+                        Some(JsonValue::Int)
+                    }
+                    "float" | "float32" | "double" => Some(JsonValue::Float),
+                    "bool" => Some(JsonValue::Bool),
+                    "char" => Some(JsonValue::Char),
+                    "str" => Some(JsonValue::Str),
+                    _ => None,
+                };
+                value = value.or(v);
+            }
+            let default = match field {
+                StructFieldDef::Prompt { .. } => continue,
+                StructFieldDef::Required(_) => JsonValue::Str,
+                StructFieldDef::Let { default, .. } => match &default.kind {
+                    ExprKind::Integer(_) => JsonValue::Int,
+                    ExprKind::Float(_) => JsonValue::Float,
+                    ExprKind::Bool(_) => JsonValue::Bool,
+                    _ => JsonValue::Str,
+                },
+            };
+            out.push((field.name().to_string(), value.unwrap_or(default)));
+        }
+        classes.insert(name.clone(), out);
+    }
+    classes
+}
+
+/// Purpose: This function gives the error for a grammar used anywhere but
+/// as the first stage after a prompt's `?p`.
+fn grammar_misplaced(span: Span) -> String {
+    crate::frontend::error::JadeError::GrammarRule {
+        reason: "a grammar shapes how the model writes a reply, so it goes straight after a \
+                 prompt's '?', as `?p |> G`, and nowhere else"
+            .to_string(),
+        span,
+    }
+    .to_string()
 }
 
 /// Purpose: This function builds `__infer.text(p)`, a prompt's text.
@@ -912,6 +1215,8 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
             found.prompt(body);
             expr(body, found)
         }
+        // Collected before the walk, and removed after it.
+        Stmt::GrammarDecl { .. } => Ok(()),
         Stmt::Return { value, .. } => match value {
             Some(v) => expr(v, found),
             None => Ok(()),
@@ -974,6 +1279,17 @@ fn stmt(s: &mut Stmt, found: &mut Seen) -> Result<(), String> {
         }
         Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Use { .. } | Stmt::FromUse { .. } => {
             Ok(())
+        }
+    }
+}
+
+/// Purpose: This function adds the names a pipe's stages call by a bare
+/// identifier to `staged`.
+fn note_stage_names(e: &mut Expr, staged: &mut std::collections::HashSet<String>) {
+    let ExprKind::Pipe { stages, .. } = &e.kind else { return };
+    for stage in stages {
+        if let ExprKind::Identifier(n) = &stage.callee.kind {
+            staged.insert(n.clone());
         }
     }
 }
@@ -1098,12 +1414,7 @@ fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
                 each_in_expr(v, f);
             }
         }
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            each_in_expr(expr, f);
-            if let Some(g) = grammar_expr {
-                each_in_expr(g, f);
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => each_in_expr(expr, f),
         ExprKind::Pipe { source, stages } => {
             each_in_expr(source, f);
             for st in stages {
@@ -1130,6 +1441,7 @@ const ENTRIES: &[&str] = &[
     "reply_char",
     "reply_pieces",
     "reply_stream",
+    "reply_text",
 ];
 
 /// Purpose: This function sends each dereference of a promptkit prompt to

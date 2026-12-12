@@ -35,6 +35,7 @@
 //! before this directory is reached.
 
 mod batch;
+mod grammar;
 mod instance;
 mod map;
 mod metal;
@@ -142,6 +143,7 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Ready => Ty::Bool,
             InferFn::Map | InferFn::Setup => Ty::Nil,
             InferFn::Next | InferFn::Conversation | InferFn::Kv | InferFn::SeqOf => Ty::Int,
+            InferFn::Grammar => Ty::Int,
             InferFn::Adopt => Ty::Nil,
         };
         // The reply's length is the one setting a program without a model has.
@@ -223,9 +225,11 @@ impl<'ctx> Cx<'ctx> {
                 f.i8(0).into()
             }
             InferFn::MaxTokens | InferFn::SetMaxTokens => unreachable!("answered above"),
+            InferFn::Grammar => f.callv(self.infer_grammar_fn(), args),
             InferFn::Next => {
                 let (ptr, i64t) = (self.ptrt().into(), self.i64t().into());
-                let fun = self.infer_locked_fn("next", Some(i64t), &[ptr, i64t, i64t], |f, ps| {
+                let params = [ptr, i64t, i64t, i64t];
+                let fun = self.infer_locked_fn("next", Some(i64t), &params, |f, ps| {
                     // A decode joins a batch with other tasks' (batch.rs); a
                     // prompt to read, or a decode its batch could not take,
                     // runs its own step.
@@ -449,7 +453,9 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` for
     /// the plan's GPU: one forward step over `n` tokens at positions `pos`
-    /// onward, which leaves the logits where [`Cx::gpu_logits`] reads them.
+    /// onward. A GPU's step ends in `k_pick`, which leaves each row's token;
+    /// the scripted model's leaves the logits where [`Cx::gpu_logits`] reads
+    /// them.
     fn gpu_step_fn(&self) -> FunctionValue<'ctx> {
         match self.plan().gpu {
             Gpu::Apple => self.infer_step_fn(),
@@ -469,12 +475,12 @@ impl<'ctx> Cx<'ctx> {
         }
     }
 
-    /// Purpose: This function returns where the host reads the last step's
-    /// logits: row 0, and after a batch step each member's row after it.
+    /// Purpose: This function returns where the host reads the scripted
+    /// model's last step's logits: row 0, and after a batch step each member's
+    /// row after it.
     fn gpu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
         match self.plan().gpu {
-            Gpu::Apple => self.host_addr(f, self.plan().logits),
-            Gpu::Nvidia => self.cu_logits(f),
+            Gpu::Apple | Gpu::Nvidia => unreachable!("a GPU picks its tokens itself, in k_pick"),
             Gpu::Scripted => self.scripted_addr(f, self.plan().logits),
         }
     }

@@ -49,6 +49,7 @@ static PACKAGES: &[&Package] = &[
     &dict::DICT_PKG,
     &bytes::BYTES_PKG,
     &crate::infer::INFER_PKG,
+    &crate::gbnf::GBNF_PKG,
 ];
 
 // ── Primitive method tables ───────────────────────────────────────────────────

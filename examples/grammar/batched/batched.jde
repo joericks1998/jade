@@ -1,0 +1,28 @@
+// Replies running at once share the model's steps, each with its own grammar
+// (design/dovata-batching.md, design/grammar-constraints.md).
+use std::gbnf
+use dovata::kv
+
+grammar Words = gbnf.compile("[a-z]+ ( \" \" [a-z]+ )*")
+grammar Numbers = gbnf.compile("[0-9]+ ( \" \" [0-9]+ )*")
+
+set_max_tokens(1000)
+
+async fn words(topic) {
+    prompt p = "Repeat the word " + topic + "."
+    return toString(?p |> Words)
+}
+
+async fn numbers(topic) {
+    prompt p = "Count " + topic + "."
+    return toString(?p |> Numbers)
+}
+
+let replies = join(words("amber"), numbers("up"), words("birch"), numbers("down"))
+for r in replies {
+    let parts = r.split(" ")
+    print(f"{parts[0]} ... {parts[len(parts) - 1]}, {len(parts)} in all")
+}
+
+// Tokens generated in steps shared by more than one reply.
+print(kv.batched() > 0)

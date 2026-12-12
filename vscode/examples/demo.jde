@@ -1,6 +1,7 @@
 // A tour of Jade 2.0.2's syntax, for checking the grammar by eye.
 // Open it in the window F5 starts. `jade check vscode/examples/demo.jde` passes.
 
+use std::gbnf
 use std::math
 use std::string
 use std::time
@@ -102,7 +103,9 @@ try {
     print("something else")
 }
 
-// --- Prompts: declarations, ?p, typed reads, prompt fields ---
+// --- Prompts: declarations, ?p, typed reads, prompt fields, grammars ---
+
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
 
 class Critic {
     @public name
@@ -118,6 +121,7 @@ let rating = ?score |> int
 let short = critic~>verdict
 let long = critic.(?verdict)
 let inline = ?prompt "Name a color."
+let agreed = toString(?summary |> YesNo)
 set_max_tokens(64)
 
 // --- Decorators on let, fn and prompt ---

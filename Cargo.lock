@@ -969,6 +969,7 @@ dependencies = [
  "inkwell",
  "libloading",
  "object",
+ "regex-automata",
  "reqwest",
  "serde",
  "serde_json",

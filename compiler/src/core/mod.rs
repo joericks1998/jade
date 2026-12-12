@@ -1,6 +1,5 @@
 //! The globals every program has without an import: `print`, `len`,
-//! `input`, the task controls, the type functions and their converters, and
-//! `Grammar`.
+//! `input`, the task controls, and the type functions and their converters.
 
 use crate::typechecker::resolve::{NameKind, Names};
 
@@ -51,7 +50,6 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "toFloat32",
     "toDouble",
     "func",
-    "Grammar",
 ];
 
 // ── Name registration ─────────────────────────────────────────────────────────
@@ -66,9 +64,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
 pub fn register_names(names: &mut Names) {
     // `join` is a builtin the checker types, though not one a program lists.
     for name in GLOBAL_NAMES.iter().chain(&["join"]) {
-        // `Grammar` is a namespace, `Grammar.new(…)`, not a function to call.
-        let kind = if *name == "Grammar" { NameKind::Value } else { NameKind::Function };
-        names.define(name.to_string(), kind);
+        names.define(name.to_string(), NameKind::Function);
     }
     // nil / None / null literals — all three spellings are valid
     for name in ["nil", "None", "null"] {

@@ -61,4 +61,5 @@ pub mod bytes;
 pub mod core;
 pub mod dict;
 pub mod future;
+pub mod gbnf;
 pub mod string;

@@ -1,0 +1,6 @@
+// The fuzzer's: a class that takes the list's own brackets and comma, [0-f],
+// in a rule that refers to itself, so the DFA of its eight unrolled levels
+// blows up. Building stopped at 64 MiB after a minute; now at 4 MiB, in
+// under a second in a release build, with the usual "too large" error.
+use std::gbnf
+grammar L = gbnf.compile("root ::= \"[\" ( item ( \", \" item )* )? \"]\"\nitem ::= [0-f]+ | root")

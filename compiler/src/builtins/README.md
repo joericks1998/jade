@@ -2,7 +2,7 @@
 
 ## Purpose
 
-builtins is the registry of what a Jade program can call without writing it: the `Package` struct, the `PACKAGES` table, the primitive method tables and arities, and the lookups the per-file pass, the type checker and MIR use to ask what exists. `PACKAGES` holds only the value types' own packages, `string`, `array`, `dict` and `bytes`, each a flat top-level module beside this one, and `__infer`, the inference prelude's; every other std package is a `.jde` module in [`src/lib/`](../lib/README.md), and `is_std_package`, `std_global_name` and `std_functions` answer for both kinds. Nothing here runs: `typechecker/infer/builtins.rs` types each call, `src/mir/` lowers it, and [`src/codegen/support/`](../codegen/support/README.md) emits the code.
+builtins is the registry of what a Jade program can call without writing it: the `Package` struct, the `PACKAGES` table, the primitive method tables and arities, and the lookups the per-file pass, the type checker and MIR use to ask what exists. `PACKAGES` holds only the value types' own packages, `string`, `array`, `dict` and `bytes`, each a flat top-level module beside this one, `__infer`, the inference prelude's, and `std::gbnf`, whose `compile` is only ever checked, never run (see [`src/gbnf/`](../gbnf/README.md)); every other std package is a `.jde` module in [`src/lib/`](../lib/README.md), and `is_std_package`, `std_global_name` and `std_functions` answer for both kinds. Nothing here runs: `typechecker/infer/builtins.rs` types each call, `src/mir/` lowers it, and [`src/codegen/support/`](../codegen/support/README.md) emits the code.
 
 ## Dependencies
 

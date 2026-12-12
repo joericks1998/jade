@@ -50,7 +50,7 @@ pub enum NameKind {
     Generator,
     /// A class, which a value can be viewed as: `Animal(x)`.
     Class,
-    /// A value made by `Grammar.new(…)`.
+    /// A grammar declaration: `grammar Name = gbnf.compile(…)`.
     Grammar,
     /// A `prompt` declaration or a `prompt …` expression.
     Prompt,
@@ -155,6 +155,10 @@ impl Names {
                 .map(|f| StructFieldDef::Required((*f).into()))
                 .collect(),
         );
+        names.struct_defs.insert(
+            "PromptOverflow".into(),
+            ["limit", "partial"].iter().map(|f| StructFieldDef::Required((*f).into())).collect(),
+        );
         names
     }
 
@@ -227,12 +231,10 @@ impl Names {
     /// Inputs:
     /// - `value`: the rewritten value.
     ///
-    /// Outputs: `Grammar` for `Grammar.new(…)`, `Prompt` for `prompt …`, what
-    /// another name is for a bare name of a function, class, grammar or
-    /// prompt, and `Value` for anything else.
+    /// Outputs: `Prompt` for `prompt …`, what another name is for a bare name
+    /// of a function, class, grammar or prompt, and `Value` for anything else.
     fn kind_of(&self, value: &Expr) -> NameKind {
         match &value.kind {
-            ExprKind::Call { callee, .. } if is_grammar_new(callee) => NameKind::Grammar,
             ExprKind::PromptLiteral { .. } => NameKind::Prompt,
             ExprKind::Identifier(n) => match self.get(n) {
                 Some(NameKind::Package | NameKind::Value) | None => NameKind::Value,
@@ -243,10 +245,128 @@ impl Names {
     }
 }
 
-/// Purpose: This function says whether a callee is `Grammar.new`.
+/// Purpose: This function says whether a callee is `Grammar.new`, which
+/// 2.0.28 removed.
 fn is_grammar_new(callee: &Expr) -> bool {
     matches!(&callee.kind, ExprKind::FieldAccess { object, field }
         if field == "new" && matches!(&object.kind, ExprKind::Identifier(n) if n == "Grammar"))
+}
+
+/// Purpose: This function checks the right side of a grammar declaration: a
+/// compiled grammar, which for now only `gbnf.compile` makes, from a string
+/// literal whose GBNF compiles.
+///
+/// Inputs:
+/// - `body`: the right side.
+/// - `ctx`: the name table, which says whether `gbnf` is `use std::gbnf`.
+///
+/// Outputs: `Ok(())`, or a `GrammarRule` error that says what to write.
+fn check_grammar_body(body: &Expr, ctx: &Names) -> Result<()> {
+    if let Some(checked) = check_json_grammar(body, ctx) {
+        return checked;
+    }
+    let rule = |reason: String, span: Span| Err(JadeError::GrammarRule { reason, span });
+    let ExprKind::Call { callee, args, kwargs } = &body.kind else {
+        let what = match &body.kind {
+            ExprKind::Str(_) | ExprKind::FStr { .. } => "a string is never a grammar",
+            _ => "a grammar is made by compiling one",
+        };
+        return rule(
+            format!("{what}: write `grammar Name = gbnf.compile(\"...\")`, after `use std::gbnf`"),
+            body.span,
+        );
+    };
+    let compiles = matches!(&callee.kind, ExprKind::FieldAccess { object, field }
+        if field == "compile" && matches!(&object.kind, ExprKind::Identifier(n) if n == "gbnf"));
+    if !compiles {
+        return rule(
+            "a grammar is made by compiling one: write `gbnf.compile(\"...\")`, after \
+             `use std::gbnf`"
+                .to_string(),
+            body.span,
+        );
+    }
+    if ctx.get("gbnf") != Some(NameKind::Package) {
+        return rule("`gbnf.compile` needs `use std::gbnf`".to_string(), body.span);
+    }
+    let literal = match (args.as_slice(), kwargs.is_empty()) {
+        ([arg], true) => match &arg.kind {
+            ExprKind::Str(s) => Some((s, arg.span)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((source, at)) = literal else {
+        return rule(
+            "`gbnf.compile` takes one string literal, the grammar's GBNF".to_string(),
+            body.span,
+        );
+    };
+    match crate::gbnf::compile(source) {
+        Ok(_) => Ok(()),
+        Err(e) => rule(
+            format!("the grammar does not compile: {}", e.message),
+            span_in(source, at, e.offset),
+        ),
+    }
+}
+
+/// Purpose: This function checks `grammarkit.json(City)`, the grammar for a
+/// JSON object with a class's fields, which the inference rewrite builds once
+/// it sees the class (`infer/rewrite.rs`).
+///
+/// Inputs:
+/// - `e`: an expression, a declaration's right side or a pipe stage.
+/// - `ctx`: the name table, which says whether `grammarkit` is
+///   `use dovata::grammarkit` and whether the argument is a class.
+///
+/// Outputs: `None` when `e` is not a call of `grammarkit.json`; else `Ok(())`,
+/// or a `GrammarRule` error that says what to write.
+fn check_json_grammar(e: &Expr, ctx: &Names) -> Option<Result<()>> {
+    let ExprKind::Call { callee, args, kwargs } = &e.kind else { return None };
+    let ExprKind::FieldAccess { object, field } = &callee.kind else { return None };
+    let ExprKind::Identifier(pkg) = &object.kind else { return None };
+    if pkg != "grammarkit" || field != "json" {
+        return None;
+    }
+    if ctx.get(pkg) != Some(NameKind::Package) {
+        return None;
+    }
+    let class = match (args.as_slice(), kwargs.is_empty()) {
+        ([arg], true) => match &arg.kind {
+            ExprKind::Identifier(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    };
+    let is_class = match class {
+        Some(name) => ctx.get(name) == Some(NameKind::Class),
+        None => false,
+    };
+    if is_class {
+        return Some(Ok(()));
+    }
+    Some(Err(JadeError::GrammarRule {
+        reason: "`grammarkit.json` takes one class of this file, whose fields the JSON has: \
+                 write `grammarkit.json(City)`"
+            .to_string(),
+        span: e.span,
+    }))
+}
+
+/// Purpose: This function finds where a char of a string literal is, from the
+/// literal's opening quote, counting each char of its text as one column.
+fn span_in(text: &str, quote: Span, offset: usize) -> Span {
+    let mut span = Span { line: quote.line, col: quote.col + 1 };
+    for c in text.chars().take(offset) {
+        if c == '\n' {
+            span.line += 1;
+            span.col = 1;
+        } else {
+            span.col += 1;
+        }
+    }
+    span
 }
 
 // ── Public entry points ──────────────────────────────────────────────────────
@@ -529,12 +649,7 @@ fn fill_in_expr(
                 fill_in_expr(v, defs, filling)?;
             }
         }
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            fill_in_expr(expr, defs, filling)?;
-            if let Some(g) = grammar_expr {
-                fill_in_expr(g, defs, filling)?;
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => fill_in_expr(expr, defs, filling)?,
         ExprKind::PromptLiteral { body } => fill_in_expr(body, defs, filling)?,
         ExprKind::Pipe { source, stages } => {
             fill_in_expr(source, defs, filling)?;
@@ -987,6 +1102,14 @@ fn resolve_function(
 
 fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
     Ok(match stmt {
+        // A grammar declaration is checked here and compiled again when the
+        // program is merged, which removes it (`src/infer/rewrite.rs`).
+        Stmt::GrammarDecl { name, body, span } => {
+            check_grammar_body(&body, ctx)?;
+            ctx.define(name.clone(), NameKind::Grammar);
+            Stmt::GrammarDecl { name, body, span }
+        }
+
         // ── Variable bindings ─────────────────────────────────────────────────
         Stmt::Let { name, value, span } => {
             let value = resolve_expr(value, ctx)?;
@@ -1433,12 +1556,7 @@ pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             }
         }
         ExprKind::PromptLiteral { body } => visit_expr(body, f),
-        ExprKind::PromptDeref { expr, grammar_expr, .. } => {
-            visit_expr(expr, f);
-            if let Some(g) = grammar_expr {
-                visit_expr(g, f);
-            }
-        }
+        ExprKind::PromptDeref { expr, .. } => visit_expr(expr, f),
         ExprKind::Dict { entries } => {
             for (k, v) in entries {
                 visit_expr(k, f);
@@ -1639,12 +1757,9 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
         ExprKind::PromptLiteral { body } => ExprKind::PromptLiteral { body: boxed(*body, ctx)? },
 
         // ── Prompt dereference ────────────────────────────────────────────────
-        ExprKind::PromptDeref { expr, output_type, grammar_expr, style } => ExprKind::PromptDeref {
-            expr: boxed(*expr, ctx)?,
-            output_type,
-            grammar_expr: grammar_expr.map(|g| boxed(*g, ctx)).transpose()?,
-            style,
-        },
+        ExprKind::PromptDeref { expr, output_type, style } => {
+            ExprKind::PromptDeref { expr: boxed(*expr, ctx)?, output_type, style }
+        }
 
         // ── Pipes ─────────────────────────────────────────────────────────────
         ExprKind::RawPipe { value, stage } => return resolve_pipe(*value, *stage, span, ctx),
@@ -1695,6 +1810,14 @@ fn resolve_call(
     span: Span,
     ctx: &mut Names,
 ) -> Result<Expr> {
+    if is_grammar_new(&callee) {
+        return Err(JadeError::GrammarRule {
+            reason: "`Grammar.new` was removed in 2.0.28: declare a grammar with `grammar Name = \
+                     gbnf.compile(\"...\")`, after `use std::gbnf`, and use it as `?p |> Name`"
+                .to_string(),
+            span: callee.span,
+        });
+    }
     // A converter, class or grammar called on a whole dereference asks the
     // model for that shape: `toInt(?p)` asks for an int, and `City(?p)` for a
     // City. Piped, `?p |> f` runs per piece instead.
@@ -1705,12 +1828,10 @@ fn resolve_call(
         && let Some(arg) = args.pop()
         && let ExprKind::PromptDeref { expr: inner, style, .. } = arg.kind
     {
-        let (output_type, grammar_expr) = match c {
-            DerefStage::Type(name) => (Some(name), None),
-            DerefStage::Grammar(g) => (None, Some(g)),
-        };
+        let DerefStage::Type(name) = c;
+        let output_type = Some(name);
         return Ok(Expr::new(
-            ExprKind::PromptDeref { expr: boxed(*inner, ctx)?, output_type, grammar_expr, style },
+            ExprKind::PromptDeref { expr: boxed(*inner, ctx)?, output_type, style },
             span,
         ));
     }
@@ -1908,8 +2029,6 @@ fn resolve_struct_literal(
 enum DerefStage {
     /// A type name: ask for that type and read the reply as one.
     Type(String),
-    /// A Grammar value: constrain sampling with it directly.
-    Grammar(Box<Expr>),
 }
 
 /// Purpose: This function decides whether a call around a whole prompt
@@ -1946,7 +2065,12 @@ fn deref_constraint(callee: &Expr, ctx: &mut Names) -> Result<Option<DerefStage>
     match ctx.get(&name) {
         Some(k) if k.is_function() => return Ok(None),
         Some(NameKind::Grammar) => {
-            return Ok(Some(DerefStage::Grammar(boxed(callee.clone(), ctx)?)));
+            return Err(JadeError::GrammarRule {
+                reason: format!(
+                    "a grammar shapes the reply as the model writes it: write `?p |> {name}`"
+                ),
+                span: callee.span,
+            });
         }
         _ => {}
     }
@@ -2001,6 +2125,10 @@ fn converter_type(name: &str) -> Option<&'static str> {
 fn whole_reply_stage(stage: &Expr, ctx: &Names) -> Option<(String, String)> {
     use super::infer::SizedNum;
     let name = extract_type_name(stage)?;
+    // A grammar belongs straight after `?p`.
+    if ctx.get(&name) == Some(NameKind::Grammar) {
+        return None;
+    }
     // A function the program defines shadows a type of the same name, such as
     // a `pipe fn double`.
     // A builtin of a type's name is a converter, unless the program's own
@@ -2027,7 +2155,6 @@ fn whole_reply_stage(stage: &Expr, ctx: &Names) -> Option<(String, String)> {
         || SizedNum::from_converter(canon).is_some()
         || is_collection_type(&name)
         || ctx.struct_defs.contains_key(&name)
-        || ctx.get(&name) == Some(NameKind::Grammar)
     {
         name.clone()
     } else if ctx.get(&name).is_some_and(NameKind::is_function) {
@@ -2110,7 +2237,7 @@ fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result
         let sspan = s.span;
         let (callee, kwargs) = match s.kind {
             // A tap: `|> ?x` appends each piece to `x` and passes it on.
-            ExprKind::PromptDeref { expr, output_type: None, grammar_expr: None, .. } => {
+            ExprKind::PromptDeref { expr, output_type: None, .. } => {
                 if !matches!(expr.kind, ExprKind::Identifier(_)) {
                     return Err(JadeError::FnKindRule {
                         reason: "a tap after '|>' names a variable, `|> ?x`, which each piece \
@@ -2142,6 +2269,17 @@ fn resolve_pipe(value: Expr, stage: Expr, span: Span, ctx: &mut Names) -> Result
                         .to_string(),
                     span: sspan,
                 });
+            }
+            // A grammar made from a class is a stage with its one argument.
+            ExprKind::Call { .. } if check_json_grammar(&s, ctx).is_some() => {
+                check_json_grammar(&s, ctx).expect("matched")?;
+                stages.push(PipeStage {
+                    callee: resolve_expr(s, ctx)?,
+                    kwargs: Vec::new(),
+                    span: sspan,
+                    tap: false,
+                });
+                continue;
             }
             ExprKind::Call { callee, args, kwargs } => {
                 if let Some(a) = args.first() {
@@ -2194,7 +2332,7 @@ fn is_builtin_type_name(name: &str) -> bool {
 
 /// Describe a pipe stage that is certainly not a function, or `None` if it
 /// might be. A literal is never one; a name is refused only when this file
-/// knows it holds a prompt or a grammar. Any other value may hold a function,
+/// knows it holds a prompt. A grammar is a stage of its own. Any other value may hold a function,
 /// so the whole-program checker decides, once it knows the value's type.
 fn uncallable_stage(stage: &Expr, ctx: &Names) -> Option<String> {
     match &stage.kind {
@@ -2206,7 +2344,6 @@ fn uncallable_stage(stage: &Expr, ctx: &Names) -> Option<String> {
         ExprKind::Dict { .. } => Some("dict".to_string()),
         ExprKind::Identifier(name) if !is_builtin_type_name(name) => match ctx.get(name) {
             Some(NameKind::Prompt) => Some("prompt".to_string()),
-            Some(NameKind::Grammar) => Some("grammar".to_string()),
             _ => None,
         },
         _ => None,

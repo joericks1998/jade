@@ -2,7 +2,7 @@
 
 ## Purpose
 
-core is the short list of built-in names a program can use without a `use` line: `print`, `len`, `input`, `wait`, `route`, the task controls, `max_tokens` and `set_max_tokens`, the type functions and their converters, the sized number types and theirs, `toDict`, `func` and `Grammar`. `GLOBAL_NAMES` lists them and `register_names` binds each, with `join` and the nil literals `nil`, `None` and `null`, in the per-file pass's name table, so a call to one is not an undefined name. Nothing here runs: `typechecker/infer/builtins.rs` types each one, `mir/lower/ops.rs` lowers each call, and [`src/codegen/`](../codegen/README.md) emits the code.
+core is the short list of built-in names a program can use without a `use` line: `print`, `len`, `input`, `wait`, `route`, the task controls, `max_tokens` and `set_max_tokens`, the type functions and their converters, the sized number types and theirs, `toDict` and `func`. `GLOBAL_NAMES` lists them and `register_names` binds each, with `join` and the nil literals `nil`, `None` and `null`, in the per-file pass's name table, so a call to one is not an undefined name. Nothing here runs: `typechecker/infer/builtins.rs` types each one, `mir/lower/ops.rs` lowers each call, and [`src/codegen/`](../codegen/README.md) emits the code.
 
 ## Dependencies
 

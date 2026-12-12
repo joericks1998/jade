@@ -1,0 +1,8 @@
+// `grammarkit.json` builds its grammar from a class's fields, so it takes one
+// class of the file, not a value.
+//
+// This file is a fixture: `jade check` must REJECT it.
+use dovata::grammarkit
+
+prompt p = "Describe a city as JSON."
+?p |> grammarkit.json("City") |> print

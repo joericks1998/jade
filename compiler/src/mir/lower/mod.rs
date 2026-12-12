@@ -830,6 +830,7 @@ fn stmt_span(s: &ast::Stmt) -> Option<Span> {
         | ast::Stmt::FieldAssign { span, .. }
         | ast::Stmt::IndexAssign { span, .. }
         | ast::Stmt::PromptDecl { span, .. }
+        | ast::Stmt::GrammarDecl { span, .. }
         | ast::Stmt::Use { span, .. }
         | ast::Stmt::FromUse { span, .. }
         | ast::Stmt::Raise { span, .. }
@@ -1389,6 +1390,10 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Outputs: `Ok(())` or the first error.
     fn stmt_inner(&mut self, s: &'a ast::Stmt) -> Result<()> {
         match s {
+            // The merge step removes every grammar declaration.
+            ast::Stmt::GrammarDecl { span, .. } => {
+                Err(internal("a grammar declaration reached MIR", *span))
+            }
             // A deferred pipe runs where its name is used.
             ast::Stmt::Let { name, value, .. }
                 if self.deferred.get(name.as_str()).is_some_and(|d| std::ptr::eq(*d, value)) =>
@@ -2131,9 +2136,6 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             // `src/infer/rewrite.rs` turns every dereference it can into a call
             // into the inference prelude; what is left is a kind it cannot.
-            ExprKind::PromptDeref { grammar_expr: Some(_), .. } => {
-                return Err(not_yet("a prompt constrained by a grammar", span));
-            }
             ExprKind::PromptDeref { output_type: Some(t), .. } => {
                 return Err(not_yet(format!("a prompt decoded into {t}"), span));
             }

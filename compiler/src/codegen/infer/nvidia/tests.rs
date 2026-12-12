@@ -2994,3 +2994,82 @@ fn time_batch_matmul() {
         }
     });
 }
+
+/// Purpose: This function picks as `k_pick` should, on the CPU: the largest
+/// allowed logit of `row`, ties to the lower id, 0 when nothing is allowed.
+fn pick_ref(row: &[f32], allowed: impl Fn(usize) -> bool) -> i32 {
+    let mut best: Option<(f32, usize)> = None;
+    for (t, &x) in row.iter().enumerate() {
+        if !allowed(t) {
+            continue;
+        }
+        match best {
+            Some((v, _)) if x <= v => {}
+            _ => best = Some((x, t)),
+        }
+    }
+    best.map_or(0, |(_, t)| t as i32)
+}
+
+#[test]
+fn the_token_pick_matches_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(41);
+        // Qwen3's vocabulary, so a row is longer than any block.
+        let n = 151_936i64;
+        let words = (n + 31) / 32;
+        let rows = 5i64;
+        let mut vals: Vec<f32> = rng.floats(n * rows);
+        // A tie at the row's top: the lower id must win.
+        let top = vals[..n as usize].iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        vals[700] = top + 1.0;
+        vals[90_000] = top + 1.0;
+        // Mask 0 allows every token, mask 1 a sparse few, mask 2 none, and
+        // mask 3, the open row a free state uses, every token.
+        let mut masks = vec![-1i32; words as usize];
+        let sparse = [5usize, 31, 32, 4_097, 90_000, 151_935];
+        let mut few = vec![0i32; words as usize];
+        for t in sparse {
+            few[t / 32] |= 1 << (t % 32);
+        }
+        masks.extend(&few);
+        masks.extend(vec![0i32; words as usize]);
+        masks.extend(vec![-1i32; words as usize]);
+        // States 0 to 3 use masks 0, 1, 2, 1; rows run free, then each state.
+        let mask_of = [0i32, 1, 2, 1];
+        let states = [-1i64, 0, 1, 2, 3];
+        let logits = T::f32s([n, rows, 1, 1], &vals);
+        let dst = T::i32s([rows, 1, 1, 1], &vec![-7; rows as usize]);
+        let out = run(
+            gpu,
+            "k_pick",
+            [
+                Some(&logits),
+                Some(&T::i64s([rows, 1, 1, 1], &states)),
+                Some(&T::i32s([words, 4, 1, 1], &masks)),
+                Some(&T::i32s([4, 1, 1, 1], &mask_of)),
+            ],
+            &dst,
+            [0.0; 8],
+            [n, words, 3, 0, 0, 0],
+            rows,
+            -2000 - BLOCK,
+            0,
+        );
+        for r in 0..rows as usize {
+            let row = &vals[r * n as usize..(r + 1) * n as usize];
+            let want = match states[r] {
+                s if s < 0 => pick_ref(row, |_| true),
+                s => {
+                    let m = mask_of[s as usize] as usize;
+                    let mask = &masks[m * words as usize..(m + 1) * words as usize];
+                    pick_ref(row, |t| (mask[t / 32] >> (t % 32)) & 1 == 1)
+                }
+            };
+            let got = i32::from_le_bytes(out.bytes[r * 4..r * 4 + 4].try_into().unwrap());
+            assert_eq!(got, want, "row {r}, state {}", states[r]);
+        }
+        let first = i32::from_le_bytes(out.bytes[0..4].try_into().unwrap());
+        assert_eq!(first, 700, "a tie goes to the lower id");
+    });
+}

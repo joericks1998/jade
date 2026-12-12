@@ -299,6 +299,10 @@ pub struct InferPlan {
     /// The part of the KV cache spilled to host memory, or `None` when VRAM
     /// holds it all.
     pub spill: Option<KvSpill>,
+    /// The program's grammars as token tables for this model, which `?p |> G`
+    /// constrains the reply with; empty when it declares none. The build
+    /// fills them once the plan is read (`grammar.rs`).
+    pub grammar: super::grammar::GrammarTables,
     /// Every tensor of the KV cache, which a page moves between tiers with,
     /// empty when they cannot be moved: the cache's cells are not its tensors'
     /// rows. See design/dovata-paged-kv.md.
@@ -1179,6 +1183,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         instances.push(i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect());
     }
     Ok(InferPlan {
+        grammar: Default::default(),
         model: model.to_string(),
         gpu,
         record,

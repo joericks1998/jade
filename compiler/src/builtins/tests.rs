@@ -5,10 +5,12 @@ use super::*;
 
 #[test]
 fn global_names_cover_the_core_builtins() {
-    for name in ["print", "len", "write", "input", "wait", "int", "str", "toDict", "Grammar"] {
+    for name in ["print", "len", "write", "input", "wait", "int", "str", "toDict"] {
         assert!(global_names().contains(&name), "{name} missing from the global names");
     }
     assert!(!global_names().contains(&"definitely_not_a_builtin"));
+    // A grammar is declared, `grammar G = gbnf.compile(...)`, since 2.0.28.
+    assert!(!global_names().contains(&"Grammar"));
 }
 
 #[test]

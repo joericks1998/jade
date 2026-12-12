@@ -277,7 +277,9 @@ let high = count(3)
 
 Anything after `|>` other than a `pipe fn` stage, `print` or a tap is refused when the program is checked, and the error names the fix. A plain `fn` is refused with `declare it pipe fn double(src)`, and `5 |> 3` names what it found.
 
-To shape a whole reply, call the converter, class or grammar around the dereference instead of piping it: `toInt(?p)`, `City(?p)`, `g(?p)`. Piping one straight after `?p`, as in `?p |> toInt`, would run it on each piece of the reply, so the build refuses it and names the call to write. See [LLM Integration](llm.md#typed-dereference).
+To shape a whole reply, call the converter or class around the dereference instead of piping it: `toInt(?p)`, `City(?p)`. Piping one straight after `?p`, as in `?p |> toInt`, would run it on each piece of the reply, so the build refuses it and names the call to write. See [LLM Integration](llm.md#typed-dereference).
+
+A grammar is the other way round: it shapes how the model writes, so it is a stage, straight after `?p`, as in `?p |> YesNo |> print`, and never a call. See [Constraining with a Grammar](llm.md#constraining-with-a-grammar).
 
 ```jade
 prompt p = "What is 21 + 21? Respond with only the number."

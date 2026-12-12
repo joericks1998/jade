@@ -1,0 +1,9 @@
+// A grammar shapes the reply as the model writes it, so it is a pipe stage,
+// `?p |> YesNo`, never a call around the reply.
+//
+// This file is a fixture: `jade check` must REJECT it.
+use std::gbnf
+
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
+prompt p = "Is the sky blue?"
+print(YesNo(?p))

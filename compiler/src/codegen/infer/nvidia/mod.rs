@@ -67,6 +67,7 @@ const DRIVER: &[&str] = &[
     "cuMemHostGetDevicePointer_v2",
     "cuMemcpyDtoDAsync_v2",
     "cuMemsetD32_v2",
+    "cuMemsetD32Async",
     "cuEventCreate",
     "cuEventRecord",
     "cuStreamWaitEvent",
@@ -121,8 +122,8 @@ const SPILL_CHUNK: i64 = 1024;
 /// The most of dovata's record a program reads back to check it.
 const RECORD_BYTES: i64 = 1 << 20;
 
-/// Purpose: This struct holds where each input and the logits sit in the
-/// staging buffer, in bytes.
+/// Purpose: This struct holds where each input and the picked tokens sit in
+/// the staging buffer, in bytes.
 struct Stage {
     tokens: i64,
     positions: i64,
@@ -131,8 +132,11 @@ struct Stage {
     mask: i64,
     out_ids: i64,
     cells: i64,
-    logits: i64,
-    /// A quantized cache's rotations, after the logits.
+    /// Each row's grammar state, an i64, -1 for none, which `k_pick` reads.
+    states: i64,
+    /// The token `k_pick` picked for each row, an i32.
+    picks: i64,
+    /// A quantized cache's rotations, after the picks.
     rot: Vec<i64>,
     /// The step's page tables, which attention reads its cells through:
     /// two i32s a token, then each sequence's pages (see
@@ -152,7 +156,8 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function lays out the staging buffer: room for a step of
-    /// the plan's most tokens, then the logits.
+    /// the plan's most tokens, then a row's grammar state and picked token for
+    /// each member of the largest batch.
     fn cu_stage_layout(&self) -> Stage {
         let p = self.plan();
         let n = p.n_tokens;
@@ -164,8 +169,9 @@ impl<'ctx> Cx<'ctx> {
         let mask = up(v_cells + n * 8);
         let out_ids = up(mask + n * p.n_ctx * 2);
         let cells = up(out_ids + n * 4);
-        let logits = up(cells + 8);
-        let mut at = up(logits + p.n_vocab * 4 * self.batch_max());
+        let states = up(cells + 8);
+        let picks = up(states + 8 * self.batch_max());
+        let mut at = up(picks + 4 * self.batch_max());
         let mut rot = Vec::new();
         for (_, n) in &p.rot {
             rot.push(at);
@@ -181,7 +187,8 @@ impl<'ctx> Cx<'ctx> {
             mask,
             out_ids,
             cells,
-            logits,
+            states,
+            picks,
             rot,
             pages,
             bytes: at,
@@ -210,11 +217,24 @@ impl<'ctx> Cx<'ctx> {
         f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), off)
     }
 
-    /// Purpose: This function returns where the host reads the logits once a
-    /// step is done.
-    pub(super) fn cu_logits(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+    /// Purpose: This function gives the words of one of `k_pick`'s mask rows:
+    /// `n_vocab` bits rounded up to 32, as the grammars' tables have.
+    fn pick_words(&self) -> i64 {
+        (self.plan().n_vocab + 31) / 32
+    }
+
+    /// Purpose: This function returns where the host writes each row's
+    /// grammar state, i64s, before a step.
+    pub(super) fn cu_states(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
         let s = self.cu_stage_layout();
-        f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), s.logits)
+        f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), s.states)
+    }
+
+    /// Purpose: This function returns where the host reads each row's picked
+    /// token, i32s, once a step is done.
+    pub(super) fn cu_picks(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        let s = self.cu_stage_layout();
+        f.at_c(f.load_ptr(self.infer_global("jade.cu.stage", Slot::Ptr)), s.picks)
     }
 
     /// Purpose: This function gives a driver function's C signature, from
@@ -243,6 +263,7 @@ impl<'ctx> Cx<'ctx> {
             "cuGetErrorString" => vec![i32t.into(), ptr.into()],
             "cuMemAlloc_v2" => vec![ptr.into(), i64t.into()],
             "cuMemsetD32_v2" => vec![i64t.into(), i32t.into(), i64t.into()],
+            "cuMemsetD32Async" => vec![i64t.into(), i32t.into(), i64t.into(), ptr.into()],
             "cuEventCreate" => vec![ptr.into(), i32t.into()],
             "cuEventRecord" => vec![ptr.into(), ptr.into()],
             "cuStreamWaitEvent" => vec![ptr.into(), ptr.into(), i32t.into()],
@@ -822,6 +843,60 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's page table could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.pages", Slot::Word(0)), f.load_i64(table));
+            // The token pick: its kernel, each row's state and picked token,
+            // and the grammars' masks, uploaded once.
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_pick").into()],
+                "the GPU kernel k_pick is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.pick", Slot::Ptr), f.load_ptr(func));
+            // The masks are the grammars' rows, then one that allows every
+            // token, for a row with no grammar state.
+            let g = cx.plan().grammar.clone();
+            let (masks, mask_of) = cx.grammar_masks();
+            let words = cx.pick_words();
+            let rows = cx.batch_max().max(1);
+            let mask_bytes = 4 * g.masks.len() as i64;
+            for (global, bytes, from) in [
+                ("jade.cu.g.states", 8 * rows, None),
+                ("jade.cu.g.picks", 4 * rows, None),
+                ("jade.cu.g.masks", mask_bytes + 4 * words, Some((masks, mask_bytes))),
+                ("jade.cu.g.mask_of", 4 * g.mask_of.len().max(1) as i64, Some((mask_of, 0))),
+            ] {
+                let dev = f.var(f.i64(0));
+                cx.cu_check(
+                    f,
+                    "cuMemAlloc_v2",
+                    &[dev.into(), f.i64(bytes.max(256)).into()],
+                    "VRAM for the token pick could not be allocated: ",
+                );
+                f.store(cx.infer_global(global, Slot::Word(0)), f.load_i64(dev));
+                let Some((host, len)) = from else { continue };
+                let len = if len == 0 { bytes } else { len };
+                // On the steps' stream, so every step's k_pick runs after the
+                // copy lands: a plain copy from pageable memory may return
+                // before it does, and that stream does not wait for it.
+                let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+                if len > 0 {
+                    cx.cu_check(
+                        f,
+                        "cuMemcpyHtoDAsync_v2",
+                        &[f.load_i64(dev).into(), host.into(), f.i64(len).into(), stream.into()],
+                        "the grammars' masks could not be copied to the GPU: ",
+                    );
+                }
+                if global == "jade.cu.g.masks" {
+                    let ones = f.add(f.load_i64(dev), f.i64(mask_bytes));
+                    cx.cu_check(
+                        f,
+                        "cuMemsetD32Async",
+                        &[ones.into(), f.i32(-1).into(), f.i64(words).into(), stream.into()],
+                        "the token pick's open mask could not be written: ",
+                    );
+                }
+            }
             // A mixture of experts' pick counts, from zero.
             let (layers, experts) = cx.plan().expert_picks;
             let n = (layers * experts).max(1);
@@ -1536,6 +1611,8 @@ impl<'ctx> Cx<'ctx> {
             up(f, cells, f.at_c(stage, s.cells), f.i64(8));
             let table_dev = f.load_i64(cx.infer_global("jade.cu.pages", Slot::Word(0)));
             up(f, table_dev, f.at_c(stage, s.pages), table_bytes);
+            let states = f.load_i64(cx.infer_global("jade.cu.g.states", Slot::Word(0)));
+            up(f, states, f.at_c(stage, s.states), f.mul(outs, f.i64(8)));
 
             // One launch per op, in order, each with its parameters packed
             // into one buffer.
@@ -2091,18 +2168,44 @@ impl<'ctx> Cx<'ctx> {
                     );
                 });
             });
-            // The logits, down.
-            let src = cx.cu_dev(f, p.logits);
+            // Each row's token, picked from its logits under its grammar
+            // state, a block a row; then only the tokens come down.
+            let word = |i: usize, v: IntValue<'ctx>| f.store(f.at_c(params, word_at(i)), v);
+            let picks = f.load_i64(cx.infer_global("jade.cu.g.picks", Slot::Word(0)));
+            word(0, cx.cu_dev(f, p.logits));
+            word(1, states);
+            word(2, f.load_i64(cx.infer_global("jade.cu.g.masks", Slot::Word(0))));
+            word(3, f.load_i64(cx.infer_global("jade.cu.g.mask_of", Slot::Word(0))));
+            word(4, picks);
+            word(abi::tensor(0) + 5, f.i64(p.n_vocab * 4));
+            word(abi::INTS, f.i64(p.n_vocab));
+            word(abi::INTS + 1, f.i64(cx.pick_words()));
+            word(abi::INTS + 2, f.i64(p.grammar.masks.len() as i64 / cx.pick_words()));
+            word(abi::INTS + 7, outs);
+            let one = f.i32(1);
+            checked(
+                f,
+                "cuLaunchKernel",
+                &[
+                    f.load_ptr(cx.infer_global("jade.cu.pick", Slot::Ptr)).into(),
+                    f.trunc(outs, i32t).into(),
+                    one.into(),
+                    one.into(),
+                    f.i32(kernels::BLOCK).into(),
+                    one.into(),
+                    one.into(),
+                    f.i32(0).into(),
+                    stream.into(),
+                    f.null().into(),
+                    extra.into(),
+                ],
+                "the GPU would not pick the step's tokens: ",
+            );
             checked(
                 f,
                 "cuMemcpyDtoHAsync_v2",
-                &[
-                    cx.cu_logits(f).into(),
-                    src.into(),
-                    f.mul(outs, f.i64(p.n_vocab * 4)).into(),
-                    stream.into(),
-                ],
-                "the model's logits could not be copied from the GPU: ",
+                &[cx.cu_picks(f).into(), picks.into(), f.mul(outs, f.i64(4)).into(), stream.into()],
+                "the step's tokens could not be copied from the GPU: ",
             );
             // A captured step becomes the graph every later one replays, and
             // runs now as that graph: capturing ran nothing.

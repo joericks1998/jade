@@ -12,6 +12,7 @@ dovata holds the dovata library, the Jade packages a program imports as `use dov
 ## Files
 
 - `kv.jde`: `dovata::kv` and its `Signal` class: the KV cache's tokens and capacity, `kv.handle` to install a handler for a signal such as `kv.FULL`, `kv.slide` and `kv.clear`, a prompt's tier, `VRAM`, `RAM` or `DISK`, through `resident`, `release` and `demote`, and the private `_raise` and `_take_slides` the inference prelude calls when a conversation no longer fits; with no handler, the dereference raises `ContextFull`.
+- `grammarkit.jde`: `dovata::grammarkit`, the grammars `int`, `float`, `bool` and `char`, declared as a program declares its own, and `json`, which only names the grammar `src/infer/rewrite.rs` builds from a class's fields for `grammarkit.json(City)`.
 - `experts.jde`: `dovata::experts`, which reads the counts of the experts each layer's tokens picked, counted in VRAM on an NVIDIA GPU, and ranks each layer's experts by them; a dense model, or one on Apple's GPU, gives zeros and empty lists.
 - `promptkit.jde`: `dovata::promptkit`, prompts in a model's own chat format: `model`, the `@promptkit.system_prompt` and `@promptkit.user` decorators, `turn`, and the pipe fn `mask`, built from the turn format dovata keeps in the model's plan.
 

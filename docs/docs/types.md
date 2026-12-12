@@ -22,7 +22,7 @@ These are Jade's value types.
 | class | User-defined type with named fields and methods; see [Classes](structs) |
 | `fn` | First-class function value |
 | `prompt` | Text to send to a model; `?p` dereferences one |
-| `grammar` | A sampling constraint built by `Grammar.new(pattern)`; not compiled yet, see [Constraining with a Grammar](llm#constraining-with-a-grammar) |
+| `grammar` | A sampling constraint, declared as `grammar Name = gbnf.compile("...")` and used as `?p \|> Name`; not a value. See [Constraining with a Grammar](llm#constraining-with-a-grammar) |
 | `nil` | Absence of value |
 
 An `async fn` and the `future` its call produces are covered in [Async](async).

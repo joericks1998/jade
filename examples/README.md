@@ -31,10 +31,11 @@ One folder per language area, with one subfolder per case, each holding the `.jd
 - `for_loop/`: `for` over a collection.
 - [`fs/`](fs/README.md): `std::fs` and the standard streams.
 - `functions/`: calls, defaults, function values, recursion, scope and return paths.
+- [`grammar/`](grammar/README.md): grammars, `grammar G = gbnf.compile("...")` and `?p |> G`, `dovata::grammarkit`, and their refusals.
 - [`http/`](http/README.md): `std::http`.
 - [`imports/`](imports/README.md): `use`, project libraries and source packages.
 - `llm/`: prompt dereferences: typed replies, streaming, several prompts, KV cache behavior and batched replies.
-- `llvm/`: cases first written for the LLVM backend: `in` on a dict, keyword arguments, `std::math`, and `Grammar.new`.
+- `llvm/`: cases first written for the LLVM backend: `in` on a dict, keyword arguments and `std::math`.
 - [`numbers/`](numbers/README.md): ints, floats, hex, the sized number types and `std::math` edge cases.
 - [`path/`](path/README.md): `std::path`.
 - [`pipe/`](pipe/README.md): `|>`, pipe stages and handles.

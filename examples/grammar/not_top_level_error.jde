@@ -1,0 +1,8 @@
+// A grammar is declared at the top level of a file.
+//
+// This file is a fixture: `jade check` must REJECT it.
+use std::gbnf
+
+fn ask() {
+    grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
+}

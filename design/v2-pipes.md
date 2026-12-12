@@ -135,7 +135,9 @@ text growing; `?p |> print` would put each piece on a line of its own.
 3. The old typed spellings, `?p |> toInt` and friends, are build errors naming the
    fix, rather than legal calls on each piece.
 4. A grammar applies as `g(?p)`, to match `toInt(?p)` and `City(?p)`. Grammars are
-   not compiled in v2 yet, so this only decides the spelling.
+   not compiled in v2 yet, so this only decides the spelling. *Reversed in 2.0.28:*
+   a grammar shapes how the model writes, so it is the stage straight after `?p`,
+   `?p |> G`, and `G(?p)` is the build error. See `grammar-constraints.md`.
 5. A pipe over a stream whose last stage gives nothing, such as `print`, still gives
    a stream, of nils. Written as a statement, which is the usual case, nothing sees
    it.

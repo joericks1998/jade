@@ -1,0 +1,5 @@
+// A string is never a grammar: compile it first, as you would a regex.
+//
+// This file is a fixture: `jade check` must REJECT it.
+
+grammar YesNo = "\"yes\" | \"no\""

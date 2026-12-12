@@ -79,7 +79,8 @@ module.exports = [
   ['if (cancelled()) { }', [['cancelled', 'support.function.builtin.jade']]],
   ['set_max_tasks(max_tasks() * 2)', [['set_max_tasks', 'support.function.builtin.jade'], ['max_tasks', 'support.function.builtin.jade']]],
   ['set_max_tokens(max_tokens())', [['set_max_tokens', 'support.function.builtin.jade'], ['max_tokens', 'support.function.builtin.jade']]],
-  ['let g = Grammar.new("[0-9]+")', [['Grammar', 'support.class.builtin.jade']]],
+  ['let g = Grammar.new("[0-9]+")', [['Grammar', 'invalid.deprecated.removed.jade']]],
+  ['grammar YesNo = gbnf.compile("\\"yes\\" | \\"no\\"")', [['grammar', 'keyword.declaration.jade']]],
 
   // Primitive types: conversions, pipe targets and decorators
   ['let n = int("4")', [['int', 'storage.type.jade']]],

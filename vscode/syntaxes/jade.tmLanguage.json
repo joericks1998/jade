@@ -91,7 +91,7 @@
           "include": "#support-functions"
         },
         {
-          "include": "#support-classes"
+          "include": "#removed-grammar-new"
         },
         {
           "include": "#type-reference"
@@ -531,7 +531,7 @@
         },
         {
           "name": "keyword.declaration.jade",
-          "match": "\\b(let|fn|class|use|from|async)\\b"
+          "match": "\\b(let|fn|class|use|from|async|grammar)\\b"
         },
         {
           "comment": "The same jade green as ? and ~>.",
@@ -581,10 +581,10 @@
       "name": "support.function.builtin.jade",
       "match": "(?<!\\.)\\b(print|len|write|input|wait|route|join|cancelled|max_tasks|set_max_tasks|max_tokens|set_max_tokens)\\b(?=\\s*\\()"
     },
-    "support-classes": {
-      "comment": "Grammar, the one built-in class: Grammar.new(pattern).",
-      "name": "support.class.builtin.jade",
-      "match": "\\bGrammar\\b"
+    "removed-grammar-new": {
+      "comment": "Grammar.new(pattern) was removed in 2.0.28 for grammar Name = gbnf.compile(\"...\"). The compiler still names the replacement, so Grammar.new is marked removed rather than colored as working code.",
+      "name": "invalid.deprecated.removed.jade",
+      "match": "\\bGrammar(?=\\s*\\.\\s*new\\b)"
     },
     "type-reference": {
       "comment": "A capitalized name before {, ( or :: is a class: a literal Point { x: 1 }, a view Animal(d), or a member Account::new and Parent::m().",

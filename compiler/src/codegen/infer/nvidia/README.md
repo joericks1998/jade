@@ -15,8 +15,8 @@ nvidia is the NVIDIA half of [`../`](../README.md): the kernels a program runs a
 
 ## Files
 
-- `kernels.rs`: every kernel, one per op in `infer::plan::KERNELS` plus the NVIDIA-only tensor-core and attention kernels, all taking the same `abi` parameters; `ptx`, and `object`, which keeps the PTX's object in the library cache under the SHA-256 of the kernels' IR.
-- `mod.rs`: `map`, which opens the driver, writes the lease, opens each VRAM region by IPC handle and registers host-memory weights with `cuMemHostRegister`; `setup`, which loads the PTX and allocates the page-locked staging buffer; and `step`, which copies the inputs up, launches a kernel per op or replays a CUDA graph for a step of one token, and copies the logits down.
+- `kernels.rs`: every kernel, one per op in `infer::plan::KERNELS` plus the NVIDIA-only tensor-core and attention kernels and `k_pick`, the token pick, which takes each row's largest logit among the tokens its grammar state's mask allows, all taking the same `abi` parameters; `ptx`, and `object`, which keeps the PTX's object in the library cache under the SHA-256 of the kernels' IR.
+- `mod.rs`: `map`, which opens the driver, writes the lease, opens each VRAM region by IPC handle and registers host-memory weights with `cuMemHostRegister`; `setup`, which loads the PTX and allocates the page-locked staging buffer; and `step`, which copies the inputs and each row's grammar state up, launches a kernel per op and then `k_pick`, or replays a CUDA graph of them for a step of one token, and copies only the picked tokens down. `setup` also puts the grammars' masks in VRAM, with a row after them that allows every token.
 - `experts.rs`: a mixture of experts' VRAM slots when dovata offloads experts to host memory, re-ranked by how often tokens pick each expert, and the staging buffers a step of many tokens reads offloaded experts through.
 - `tests.rs`: runs each kernel on this machine's GPU and checks it against a CPU reference in f64 that decodes ggml's blocks on its own; every test skips, saying why, without NVIDIA's driver.
 

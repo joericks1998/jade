@@ -15,7 +15,7 @@ lib is the std library written in Jade: each `.jde` file is a std package, embed
 
 ## Files
 
-- `mod.rs`: `Library` and the `LIBRARIES` table, whose order gives each package its namespace id, and the lookups `find`, `by_name`, `by_id`, `owner`, `display`, `folds`, `public_fns`, `statements` and `dedupe`.
+- `mod.rs`: `Library` and the `LIBRARIES` table, whose order gives each package its namespace id, and the lookups `find`, `by_name`, `by_id`, `owner`, `display`, `folds`, `public_fns`, `public_names` (the functions, top-level values and grammars a program reaches, such as `dovata::grammarkit`'s `int`), `statements` and `dedupe`.
 - `path.jde`: `std::path`, a path as text, following Rust's `std::path::Path` on Unix; only `abs` asks the system for the working directory.
 - `time.jde`: `std::time` and its `TimeParts` class: the two clocks, `sleep`, `after`, `local`, and calendar arithmetic with `days_from_civil` and `civil_from_days`.
 - `math.jde`: `std::math`; a one-instruction function calls its hook, and `pow` of two ints, `clamp`, `sign`, `min`, `max`, `abs` and the rounding functions are written out.
@@ -26,7 +26,7 @@ lib is the std library written in Jade: each `.jde` file is a std package, embed
 - `random.jde`: `std::random` over the `rand_below` and `rand_seed` hooks; `int`, `float`, `choice` and `shuffle` are Jade.
 - `http.jde`: `std::http`, its `HttpResponse` and `HttpBytesResponse` classes, and `_fetch`, the curl transport `uhttp.jde` shares.
 - `uhttp.jde`: `std::uhttp`, requests over a Unix socket through `http.jde`, and `stream`, which calls a handler once per line of curl's output.
-- `tests.rs`: checks that each module compiles alone, the public functions and their order, that only library code reaches private functions, the namespace ids, `dedupe`, and that every hook's name maps back to it.
+- `tests.rs`: checks that each module compiles alone, the public functions and their order, what each `dovata::grammarkit` grammar takes, that only library code reaches private functions, the namespace ids, `dedupe`, and that every hook's name maps back to it.
 
 ## Build and test
 

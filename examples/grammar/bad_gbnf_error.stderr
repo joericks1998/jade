@@ -1,0 +1,1 @@
+examples/grammar/bad_gbnf_error.jde: [7:41] the grammar does not compile: no rule is named 'yes'
