@@ -18,7 +18,7 @@ use crate::window;
 
 /// The version of the plan's JSON form. Bumped on any change the compiler must notice.
 /// Version 2 added the tokenizer.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Purpose: This struct holds one non-weight tensor from the layout for the planner to
 /// place.
@@ -401,6 +401,10 @@ pub enum PlanError {
     /// On CUDA, what must be in VRAM does not fit there: the KV cache, scratch and,
     /// when the target gives no host memory (`ram` 0), every weight.
     DoesNotFitVram { need: u64, have: u64, ram: u64 },
+    /// The user's `--ctx` is longer than the model was trained for.
+    PastTrainedLength { asked: u32, trained: u32 },
+    /// The model does not say how long it was trained for, and the user gave no `--ctx`.
+    NoTrainedLength,
     /// One tensor is larger than a GPU buffer can be.
     TooLargeForBuffer { tensor: String, bytes: u64, limit: u64 },
     /// A weight's size cannot be computed, because its `ggml_type` is unknown or its
@@ -446,6 +450,16 @@ impl fmt::Display for PlanError {
                  tokens a step, or a GPU with more memory.",
                 gib(*need),
                 gib(*have)
+            ),
+            PlanError::PastTrainedLength { asked, trained } => write!(
+                f,
+                "--ctx {asked} is longer than the {trained} tokens the model was trained for; leave --ctx out \
+                 to use all of them"
+            ),
+            PlanError::NoTrainedLength => write!(
+                f,
+                "the model file does not say how many tokens the model was trained for (its context_length); \
+                 give the most a conversation may hold with --ctx"
             ),
             PlanError::TooLargeForBuffer { tensor, bytes, limit } => write!(
                 f,
@@ -900,7 +914,9 @@ pub fn place_with(
         }
         Target::Cuda { vram_bytes, ram_bytes } => {
             let vram = totals.allocated.get(kind_name(RegionKind::Vram)).copied().unwrap_or(0) + reserved;
-            let host = totals.allocated.get(kind_name(RegionKind::Host)).copied().unwrap_or(0);
+            // The cache's cells past VRAM take memory only as a conversation reaches them.
+            let holds_weights = |r: &Region| entries.iter().any(|e| e.role == Role::Weight && e.region == r.id);
+            let host: u64 = regions.iter().filter(|r| r.kind == RegionKind::Host && holds_weights(r)).map(|r| r.bytes).sum();
             if vram > vram_bytes {
                 return Err(PlanError::DoesNotFitVram { need: vram, have: vram_bytes, ram: ram_bytes });
             }
@@ -1315,6 +1331,23 @@ impl Plan {
         Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Purpose: This function says whether a region takes memory only as a conversation
+    /// fills it: on CUDA, the KV cache's cells past VRAM.
+    ///
+    /// Inputs:
+    /// - `r`: one of the plan's regions.
+    ///
+    /// Outputs: `true` when its bytes are reserved, not taken when the model is added.
+    pub fn grows(
+        &self,
+        r: &Region,
+    ) -> bool
+    {
+        let host = r.kind == RegionKind::Host && r.backing == Backing::Alloc;
+        let weights = self.entries.iter().any(|e| e.role == Role::Weight && e.region == r.id);
+        matches!(self.target, Target::Cuda { .. }) && host && !weights
+    }
+
     /// Purpose: This function finds one tensor's entry in the plan by name.
     ///
     /// Inputs:
@@ -1648,7 +1681,10 @@ mod tests {
         assert!(p.entry("cache_k_l0").unwrap().spill.unwrap().cells <= 1);
         p.check(&m).unwrap();
 
-        let short = place(&m, &others(), &Target::cuda(vram, 4096)).unwrap_err();
+        // The host memory must hold those weights; the cache's cells past VRAM are only
+        // reserved, so less memory than they could take changes nothing.
+        place(&m, &others(), &Target::cuda(vram, 1)).unwrap();
+        let short = place(&m, &others(), &Target::cuda(tight, 4096)).unwrap_err();
         assert!(matches!(short, PlanError::DoesNotFit { .. }), "{short:?}");
     }
 

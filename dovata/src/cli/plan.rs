@@ -77,8 +77,8 @@ running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
                        directory; 0 turns it off. Default as much as the cache
 
 step:
-  --ctx N              the most tokens the KV cache may hold. By default the model's
-                       trained context length; either way the cache is as long as fits
+  --ctx N              the most tokens one conversation may hold, up to the length the
+                       model was trained for, which is the default
   --tokens N           tokens in one step, default 512
   --outputs N          tokens whose logits a step returns, so the replies a program
                        batches into one step; default 32, at most half of --tokens
@@ -725,10 +725,12 @@ fn summary(
     }
     s += "  memory\n";
     for r in &plan.regions {
-        s += &format!("    {:>10}  {}, {}\n", size(r.bytes), super::host::place(r.kind), holds(plan, r));
+        let when = if plan.grows(r) { ", at most, as conversations reach it" } else { "" };
+        s += &format!("    {:>10}  {}, {}{when}\n", size(r.bytes), super::host::place(r.kind), holds(plan, r));
     }
     let allocated: u64 = plan.totals.allocated.values().sum();
-    s += &format!("  total      {}\n", size(plan.totals.mapped + allocated));
+    let later: u64 = plan.regions.iter().filter(|r| plan.grows(r)).map(|r| r.bytes).sum();
+    s += &format!("  total      {}\n", size(plan.totals.mapped + allocated - later));
     for note in &plan.notes {
         s += &format!("  note       {note}\n");
     }
