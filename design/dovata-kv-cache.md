@@ -41,6 +41,9 @@ Joe set the direction:
 - The host fills the mask, `[n_ctx, n_tokens]` of f16, for every cell of the cache on
   every step: 80 KB a token at 40k cells, and 40 MB for a 512-token prompt step.
 
+Since 2026-12-12 the limits and the errors are as
+[`dovata-context-limits.md`](dovata-context-limits.md) says.
+
 ## The limit
 
 Exact attention reads every cell it holds, in every layer and KV head, on every step:

@@ -1,0 +1,10 @@
+// On a machine whose cache takes its memory when the model is added, the cache
+// is the part that fits, and filling it is running out of memory.
+prompt p = "Ramble."
+try {
+    print(?p)
+} catch ContextFull e {
+    print(e.reason)
+} catch OutOfMemory e {
+    print(f"out of memory at {e.held} tokens")
+}

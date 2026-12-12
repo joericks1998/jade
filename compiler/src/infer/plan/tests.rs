@@ -30,7 +30,6 @@ fn plan(ops: serde_json::Value, extra_entries: Vec<serde_json::Value>) -> Plan {
         entry("inp_pos", "input", 26, json!([8]), 1, 64),
         entry("inp_k_idxs", "input", 27, json!([8]), 1, 128),
         entry("inp_v_idxs", "input", 27, json!([8]), 1, 256),
-        entry("attn_inp_kq_mask", "input", 1, json!([16, 8]), 1, 512),
         entry("inp_out_ids", "input", 26, json!([1]), 1, 1024),
         entry("inpL", "scratch", 0, json!([4, 8]), 1, 2048),
         entry("result_output", "output", 0, json!([3]), 1, 4096),
@@ -46,7 +45,7 @@ fn plan(ops: serde_json::Value, extra_entries: Vec<serde_json::Value>) -> Plan {
         "added_tokens": [{"id": 3, "content": "<|endoftext|>"}],
     });
     let v = json!({
-        "schema_version": 2,
+        "schema_version": 3,
         "target": {"kind": "apple", "unified_bytes": 1 << 30, "max_buffer_bytes": 1 << 29, "page_bytes": 16384},
         "site": "metal",
         "model": {"architecture": "llama", "parts": []},
@@ -256,12 +255,43 @@ fn attention_over_a_quantized_cache_is_refused() {
         tensor("v", 1, json!([64, 16, 2]), 24576),
     ];
     let p = plan(
-        json!([{"op": "flash_attn_ext", "inputs": ["q", "k", "v", "attn_inp_kq_mask"],
-                "outputs": ["inpL"], "params": {"scale": 0.125}}]),
+        json!([{"op": "flash_attn_ext", "inputs": ["q", "k", "v", "inp_pos"],
+                "outputs": ["inpL"], "params": {"scale": 0.125, "chunk": 0}}]),
         entries,
     );
     let e = read_test(&p).unwrap_err();
     assert!(e.contains("KV cache of ggml type 8") && e.contains("f16 cache"), "{e}");
+}
+
+/// Attention that sees only part of the cells before a token, as llama4's
+/// chunked layers do, is not what the kernels compute.
+#[test]
+fn attention_in_chunks_is_refused() {
+    let tensor = |name: &str, ty: i64, dims: serde_json::Value, offset: i64| {
+        json!({"tensor": name, "role": {"kind": "kv"}, "ggml_type": ty, "dims": dims,
+               "region": 1, "offset": offset})
+    };
+    let entries = vec![
+        tensor("q", 0, json!([64, 8, 2]), 8192),
+        tensor("k", 1, json!([64, 16, 2]), 16384),
+        tensor("v", 1, json!([64, 16, 2]), 24576),
+    ];
+    let p = plan(
+        json!([{"op": "flash_attn_ext", "inputs": ["q", "k", "v", "inp_pos"],
+                "outputs": ["inpL"], "params": {"scale": 0.125, "chunk": 8192}}]),
+        entries,
+    );
+    let e = read_test(&p).unwrap_err();
+    assert!(e.contains("does not see every cell"), "{e}");
+}
+
+/// A plan an earlier dovata made is refused before anything in it is read.
+#[test]
+fn a_plan_of_another_version_is_refused() {
+    let mut p = plan(json!([]), Vec::new());
+    p.schema_version = 2;
+    let e = read_test(&p).unwrap_err();
+    assert!(e.contains("plan version 2") && e.contains("add it again"), "{e}");
 }
 
 /// A prompt piped through stages compiles end to end against a plan: the
@@ -346,7 +376,7 @@ fn expert_ops_the_kernels_cannot_run_are_refused() {
         t("up", 0, json!([2, 2, 8]), 2048),
     ];
     let e = read_test(&plan(
-        json!([{"op": "soft_max", "inputs": ["probs", "attn_inp_kq_mask"], "outputs": ["probs"], "params": {}}]),
+        json!([{"op": "soft_max", "inputs": ["probs", "inp_pos"], "outputs": ["probs"], "params": {}}]),
         base.clone(),
     ))
     .unwrap_err();

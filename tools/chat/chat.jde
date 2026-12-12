@@ -121,8 +121,20 @@ fn ask() {
             compactions = compactions + 1
             tries = tries + 1
             print(f"[dropped the oldest exchange; asking again with {len(texts)} turns]")
+        } catch OutOfMemory e {
+            print("")
+            print(f"[out of memory: {e.held} tokens need {e.needed} bytes of cache; /clear to start again]")
+            return nil
         }
     }
+}
+
+// Purpose: This function words the reply limit, which 0 turns off.
+fn limit_text() {
+    if (max_tokens() == 0) {
+        return "no limit"
+    }
+    return toString(max_tokens())
 }
 
 fn help() {
@@ -132,7 +144,7 @@ fn help() {
     print("  /clear             forget the conversation and empty the KV cache")
     print("  /mode M            what a full cache does: compact, slide or stop (now: " + mode + ")")
     print("  /think on|off      let Qwen3 think before answering (now: " + toString(think) + ")")
-    print("  /max N             the most tokens a reply runs to (now: " + toString(max_tokens()) + ")")
+    print("  /max N             the most tokens a reply runs to, 0 for no limit (now: " + limit_text() + ")")
     print("  /system TEXT       set the system prompt, empty to clear it")
     print("  /history           show the conversation")
     print("  /stats             the KV cache and the last reply")
@@ -183,7 +195,7 @@ while (running) {
         if (len(words) > 1) {
             set_max_tokens(toInt(words[1]))
         }
-        print("[max tokens: " + toString(max_tokens()) + "]")
+        print("[max tokens: " + limit_text() + "]")
     } elif (cmd == "/system") {
         system = line.trim().replace("/system", "").trim()
         print("[system: " + system + "]")

@@ -125,7 +125,7 @@ pub struct AddOptions {
     /// tokenizer, in its Hub repo, or in its base model's repo.
     pub tokenizer: Option<PathBuf>,
     /// The step to plan for. The default is `dovata plan`'s: a KV cache as long as the
-    /// model was trained for, or as fits (`n_ctx` 0), in f16, 512 tokens per step, and
+    /// model was trained for (`n_ctx` 0), in f16, 512 tokens per step, and
     /// logits for one of them.
     pub step: BindOptions,
     /// Plan for the CPU even when the machine has a GPU.
@@ -484,15 +484,31 @@ impl Status {
 }
 
 impl ModelStatus {
+    /// Purpose: This function says whether a region takes memory only as conversations
+    /// fill it: on CUDA, the KV cache's cells past VRAM.
+    ///
+    /// Inputs:
+    /// - `r`: one of the model's regions.
+    ///
+    /// Outputs: `true` when `bytes` is the most it may take.
+    pub fn grows(
+        &self,
+        r: &RegionUse,
+    ) -> bool
+    {
+        let cache = r.holds.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
+        matches!(self.target, Target::Cuda { .. }) && r.kind == RegionKind::Host && cache
+    }
+
     /// Purpose: This function adds up the memory the model holds: every part file it
-    /// maps once, and every allocated region.
+    /// maps once, and every allocated region, one that grows at what it has taken so far.
     ///
     /// Inputs: none.
     ///
     /// Outputs: the total in bytes.
     pub fn bytes(&self) -> u64
     {
-        self.mapped_files().map(|f| f.bytes).sum::<u64>() + self.allocated().map(|r| r.bytes).sum::<u64>()
+        self.mapped_files().map(|f| f.bytes).sum::<u64>() + self.allocated().map(|r| if self.grows(r) { r.resident_bytes } else { r.bytes }).sum::<u64>()
     }
 
     /// Purpose: This function adds up the memory the model holds that is in physical
@@ -1414,6 +1430,8 @@ mod pure_tests {
         };
         // The two windows overlap in the file, so the file counts once.
         assert_eq!((model.bytes(), model.resident_bytes()), (110, 98));
+        let spilled = ModelStatus { target: Target::cuda(1 << 30, 1 << 30), ..model.clone() };
+        assert_eq!(spilled.bytes(), 108, "a KV cache past VRAM counts what it has taken");
         let other = ModelStatus { name: "n".into(), ..model.clone() };
         let status = Status { pid: 7, version: "3.1.0".into(), started_unix: 3, models: vec![model, other] };
         assert_eq!((status.bytes(), status.resident_bytes()), (220, 196));

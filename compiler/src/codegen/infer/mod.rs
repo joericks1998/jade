@@ -48,6 +48,7 @@ mod slide;
 mod tables;
 mod tiers;
 
+use dovata::memplan::ContextBound;
 use inkwell::module::Linkage;
 use inkwell::types::{BasicTypeEnum, FunctionType};
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
@@ -73,9 +74,6 @@ pub(super) fn kernels_text(gpu: Gpu) -> Result<String, String> {
 pub(crate) fn nvidia_kernels_object(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
     nvidia::kernels::object(dir)
 }
-
-/// How many tokens a reply runs to unless `set_max_tokens` says otherwise.
-const DEFAULT_MAX_TOKENS: i64 = 256;
 
 /// The most slides one handler can ask for before the prelude applies them.
 const KV_SLIDES: i64 = 32;
@@ -147,15 +145,15 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Adopt => Ty::Nil,
         };
         // The reply's length is the one setting a program without a model has.
+        // 0, where it starts, is no limit.
         let limit = self.infer_global("jade.infer.max_tokens", Slot::Word(0));
         match m {
             InferFn::MaxTokens => {
-                let v = f.load_i64(limit);
-                return (f.select_int(f.eq(v, f.i64(0)), f.i64(DEFAULT_MAX_TOKENS), v).into(), t);
+                return (f.load_i64(limit).into(), t);
             }
             InferFn::SetMaxTokens => {
                 let n = args[0].into_int_value();
-                let n = f.select_int(f.slt(n, f.i64(1)), f.i64(1), n);
+                let n = f.select_int(f.slt(n, f.i64(0)), f.i64(0), n);
                 f.store(limit, n);
                 return (n.into(), t);
             }
@@ -290,6 +288,22 @@ impl<'ctx> Cx<'ctx> {
                             f.ret(f.i64(0));
                         });
                         f.if_(f.eq(op, f.i64(1)), |f| f.ret(f.i64(n_ctx)));
+                        // 22: the bytes of cache `a` tokens take, in whole pages. 23:
+                        // whether the model's trained length is what bounds a
+                        // conversation, rather than the `--ctx` it was added with.
+                        f.if_(f.eq(op, f.i64(22)), |f| {
+                            let pages = f.udiv(f.add(a, f.i64(page - 1)), f.i64(page));
+                            // The scripted model's cache has no tensors: a byte a cell.
+                            let bytes = match cx.plan().gpu {
+                                Gpu::Scripted => page,
+                                Gpu::Apple | Gpu::Nvidia => cx.kv_page_bytes(),
+                            };
+                            f.ret(f.mul(pages, f.i64(bytes)));
+                        });
+                        f.if_(f.eq(op, f.i64(23)), |f| {
+                            let trained = cx.plan().context == ContextBound::Trained;
+                            f.ret(f.i64(i64::from(trained)));
+                        });
                         // A mixture of experts' pick counts, for dovata::experts:
                         // 10 the layers counted and 11 each one's experts, 0 for a
                         // dense model or Apple's GPU, which counts none; 12 reads
@@ -486,9 +500,8 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function fills a step's inputs, on every GPU: the ids,
-    /// the positions, the cache cell each token writes, a mask that lets each
-    /// token see itself and what came before it, and the row whose logits come
-    /// back.
+    /// the positions, the cache cell each token writes, and the row whose
+    /// logits come back.
     ///
     /// Inputs:
     /// - `f`: the step being written.
@@ -496,9 +509,8 @@ impl<'ctx> Cx<'ctx> {
     /// - `n`: how many.
     /// - `pos`: the first one's position, in the sequence `jade.infer.kv.slot`.
     ///
-    /// Outputs: how many cells attention reads: on a GPU the sequence's own,
-    /// through its page table; for the scripted model the cache's, up to one
-    /// past the highest the sequence uses.
+    /// Outputs: how many cells attention reads: the sequence's own, through its
+    /// page table.
     fn infer_fill_inputs(
         &self,
         f: &F<'_, 'ctx>,
@@ -507,25 +519,17 @@ impl<'ctx> Cx<'ctx> {
         pos: IntValue<'ctx>,
     ) -> IntValue<'ctx> {
         let p = self.plan().clone();
-        let (i64t, i32t, i16t) = (self.i64t(), self.i32t(), self.ctx.i16_type());
+        let (i64t, i32t) = (self.i64t(), self.i32t());
         let (tp, pp, kp, vp) = (
             self.gpu_input(f, p.tokens),
             self.gpu_input(f, p.positions),
             self.gpu_input(f, p.k_cells),
             self.gpu_input(f, p.v_cells),
         );
-        let mp = self.gpu_input(f, p.mask);
         // The sequence the step runs on: its cells are where its table puts
         // them. A GPU's attention reads them through the table, so it reads
-        // the sequence's cells in order and the mask is by position. The
-        // scripted model reads no cache; its mask is by cell, as a GPU's was
-        // before attention read through the table.
+        // the sequence's cells in order, each token up to its own position.
         let slot = f.load_i64(self.kv_slot());
-        let through_table = matches!(p.gpu, Gpu::Nvidia | Gpu::Apple);
-        let hi = if through_table { f.add(pos, n) } else { self.kv_hi(f, slot, f.add(pos, n)) };
-        let col = |f: &F<'_, 'ctx>, l: IntValue<'ctx>| {
-            if through_table { l } else { self.kv_phys(f, slot, l) }
-        };
         f.for_range(f.i64(0), n, |f, k, _| {
             let id = f.load_i64(f.elem(i64t, tokens, k));
             f.store(f.elem(i32t, tp, k), f.trunc(id, i32t));
@@ -534,26 +538,6 @@ impl<'ctx> Cx<'ctx> {
             let cell = self.kv_phys(f, slot, at);
             f.store(f.elem(i64t, kp, k), cell);
             f.store(f.elem(i64t, vp, k), cell);
-        });
-        // Each row of the mask lets its token see its own sequence's cells up
-        // to itself: f16 zero there, f16 minus infinity at every other cell
-        // attention reads, another sequence's included. The first row is
-        // built cell by cell; each next one is the row before it with one
-        // more cell seen.
-        let row = |k: IntValue<'ctx>| f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
-        let first = row(f.i64(0));
-        f.for_range(f.i64(0), hi, |f, j, _| {
-            f.store(f.elem(i16t, first, j), i16t.const_int(0xFC00, false));
-        });
-        f.for_range(f.i64(0), f.add(pos, f.i64(1)), |f, l, _| {
-            f.store(f.elem(i16t, first, col(f, l)), i16t.const_zero());
-        });
-        f.for_range(f.i64(1), n, |f, k, _| {
-            let this = f.at(mp, f.mul(k, f.i64(p.n_ctx * 2)));
-            let prev = f.at(mp, f.mul(f.sub(k, f.i64(1)), f.i64(p.n_ctx * 2)));
-            f.b.build_memcpy(this, 2, prev, 2, f.mul(hi, f.i64(2))).expect("positioned");
-            let cell = col(f, f.add(pos, k));
-            f.store(f.elem(i16t, this, cell), i16t.const_zero());
         });
         let oi = self.gpu_input(f, p.out_ids);
         f.store(oi, f.trunc(f.sub(n, f.i64(1)), i32t));
@@ -584,26 +568,25 @@ impl<'ctx> Cx<'ctx> {
             f.b.build_memcpy(dst, 4, g.as_pointer_value(), 4, f.i64(size * size * 4))
                 .expect("positioned");
         }
-        hi
+        f.add(pos, n)
     }
 
     /// Purpose: This function fills a batch step's inputs: for each of the
     /// `m` members `jade.infer.batch.*` name (batch.rs), its token's id,
-    /// position and cache cell, a mask row that lets it see its own
-    /// sequence's cells up to itself, and its row of logits.
+    /// position and cache cell, and its row of logits.
     ///
     /// Outputs: how many cells attention reads: the longest member's. Each
     /// token reads its own sequence through its page table.
     fn infer_fill_batch(&self, f: &F<'_, 'ctx>, m: IntValue<'ctx>) -> IntValue<'ctx> {
         let p = self.plan().clone();
-        let (i64t, i32t, i16t) = (self.i64t(), self.i32t(), self.ctx.i16_type());
+        let (i64t, i32t) = (self.i64t(), self.i32t());
         let (tp, pp, kp, vp) = (
             self.gpu_input(f, p.tokens),
             self.gpu_input(f, p.positions),
             self.gpu_input(f, p.k_cells),
             self.gpu_input(f, p.v_cells),
         );
-        let (mp, oi) = (self.gpu_input(f, p.mask), self.gpu_input(f, p.out_ids));
+        let oi = self.gpu_input(f, p.out_ids);
         let [b_ids, b_slots, b_pos] = self.batch_inputs();
         let hi = f.var(f.i64(0));
         f.for_range(f.i64(0), m, |f, j, _| {
@@ -622,13 +605,6 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.elem(i64t, kp, j), cell);
             f.store(f.elem(i64t, vp, j), cell);
             f.store(f.elem(i32t, oi, j), f.trunc(j, i32t));
-            // Zero up to the token itself, minus infinity past it.
-            let row = f.at(mp, f.mul(j, f.i64(p.n_ctx * 2)));
-            f.for_range(f.i64(0), hi, |f, c, _| {
-                let seen = f.sle(c, at);
-                let v = f.select_int(seen, i16t.const_zero(), i16t.const_int(0xFC00, false));
-                f.store(f.elem(i16t, row, c), v);
-            });
         });
         hi
     }

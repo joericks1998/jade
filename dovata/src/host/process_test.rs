@@ -82,7 +82,7 @@ fn a_program_starts_dovata_adds_a_model_maps_it_and_kills_dovata()
     assert_eq!(got, &file[off..off + bytes]);
 
     // The tokenizer comes with the plan, from the process the program reads it from.
-    assert_eq!(plan.schema_version, 2);
+    assert_eq!(plan.schema_version, 3);
     let tok = p.tokenizer("host-fixture", &m.table_hash).unwrap();
     assert_eq!(tok.encode("t7 t0 t31", false).unwrap(), [7, 0, 31]);
 

@@ -683,7 +683,8 @@ pub(crate) fn model_text(
     t += &format!("  model      {} ({}{ftype})\n", m.model.name.as_deref().unwrap_or("unnamed model"), m.model.architecture);
     for r in &m.regions {
         let out = if r.kind == RegionKind::Mmap { r.bytes.saturating_sub(r.resident_bytes) } else { 0 };
-        t += &format!("  {:<10} {} {}{}\n", holds_text(&r.holds), size(r.bytes), place(r.kind), paged_out(out));
+        let bytes = if m.grows(r) { format!("{} of at most {}", size(r.resident_bytes), size(r.bytes)) } else { size(r.bytes) };
+        t += &format!("  {:<10} {bytes} {}{}\n", holds_text(&r.holds), place(r.kind), paged_out(out));
     }
     for f in &m.files {
         t += &format!("  file       {}\n", home_path(&f.path));
@@ -871,6 +872,11 @@ mod tests {
         let u = usage_lines(&s);
         assert_eq!(u.lines().next(), Some("  dovata     pid 4121, 2 models in 11.7 GiB, 2.0 GiB paged out to the file"));
         assert!(u.contains("  model      a, 5.9 GiB, 1.0 GiB paged out to the file\n"), "{u}");
+        let mut spilled = s.clone();
+        spilled.models[0].target = Target::cuda(8 << 30, 32 << 30);
+        spilled.models[0].regions[1] = RegionUse { id: 1, kind: RegionKind::Host, holds: vec![Holds::KvCache], bytes: 576 << 20, resident_bytes: 64 << 20 };
+        let t = status_text(&spilled, 1000 + 60);
+        assert!(t.contains("  KV cache   64.0 MiB of at most 576.0 MiB in RAM\n"), "{t}");
         let empty = Status { models: vec![], ..s };
         assert!(status_text(&empty, 1000).contains("No models. Add one with `dovata add <model>`."));
         assert!(usage_lines(&empty).contains("no models"));

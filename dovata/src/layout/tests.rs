@@ -289,6 +289,20 @@ fn producer<'a>(
     g.ops.iter().find(|o| o.outputs.contains(&id)).unwrap_or_else(|| panic!("no op produces {name}"))
 }
 
+/// Purpose: This function gives each layer's attention chunk, 0 for a layer that attends
+/// over the whole context.
+fn chunks(
+    g: &BoundGraph,
+) -> Vec<i64>
+{
+    ops_named(g, "flash_attn_ext")
+        .map(|o| match o.params["chunk"] {
+            Param::Int(c) => c,
+            _ => panic!("chunk is an int"),
+        })
+        .collect()
+}
+
 #[test]
 fn builtin_llama4_binds_scout_like()
 {
@@ -302,8 +316,7 @@ fn builtin_llama4_binds_scout_like()
     let ropes: Vec<usize> = (0..4).map(|l| layer_count(&g, l, "rope")).collect();
     assert_eq!(ropes, vec![2, 2, 2, 0]);
     assert_eq!(layers_reading(&g, "inp_attn_scale"), vec![3]);
-    assert_eq!(layers_reading(&g, "attn_inp_kq_mask_swa"), vec![0, 1, 2]);
-    assert_eq!(layers_reading(&g, "attn_inp_kq_mask"), vec![3]);
+    assert_eq!(chunks(&g), vec![8192, 8192, 8192, 0]);
     assert_eq!(layers_reading(&g, "inp_k_idxs_swa"), vec![0, 1, 2]);
     assert_eq!(layers_reading(&g, "inp_v_idxs"), vec![3]);
     assert_eq!(layers_reading(&g, "rope_freqs.weight"), vec![0, 1, 2]);
@@ -354,13 +367,13 @@ fn llama4_without_chunked_attention_has_one_cache()
     h.u32("attention.sliding_window", 0);
     let g = bind("llama4", &h, KvType::F16);
     check_invariants(&g);
-    assert!(g.find("attn_inp_kq_mask_swa").is_none() && g.find("inp_k_idxs_swa").is_none());
-    assert_eq!(layers_reading(&g, "attn_inp_kq_mask"), (0..6).collect::<Vec<_>>());
+    assert!(g.find("inp_k_idxs_swa").is_none());
+    assert_eq!(chunks(&g), vec![0; 6]);
     let ropes: Vec<usize> = (0..6).map(|l| layer_count(&g, l, "rope")).collect();
     assert_eq!(ropes, vec![2, 2, 2, 2, 2, 0]);
     // With the default pattern, the same six layers would be chunked except 3.
     let g = bind("llama4", &testutil::llama4(&s, F16, 1, false), KvType::F16);
-    assert_eq!(layers_reading(&g, "attn_inp_kq_mask"), vec![3]);
+    assert_eq!(chunks(&g), vec![8192, 8192, 8192, 0, 8192, 8192]);
 }
 
 #[test]
@@ -373,7 +386,7 @@ fn llama4_chunking_and_rope_follow_their_own_patterns()
     h.u32("attention.sliding_window_pattern", 2).f32("rope.freq_base_swa", 250_000.0);
     let g = bind("llama4", &h, KvType::F16);
     check_invariants(&g);
-    assert_eq!(layers_reading(&g, "attn_inp_kq_mask_swa"), vec![0, 2]);
+    assert_eq!(chunks(&g), vec![8192, 0, 8192, 0]);
     let bases: Vec<(u32, Param)> = ops_named(&g, "rope").map(|o| (o.layer.unwrap(), o.params["freq_base"].clone())).collect();
     let want = |l: u32, b: f64| [(l, Param::Float(b)), (l, Param::Float(b))];
     assert_eq!(bases, [want(0, 250_000.0), want(1, 1_000_000.0), want(2, 250_000.0)].concat());
@@ -972,7 +985,7 @@ fn a_real_header_binds_its_builtin_layout()
     if model.architecture() == "llama4" && model.meta().u64("llama4.attention.sliding_window").is_none() {
         // Llama 4 Scout and Maverick: three of every four layers attend in chunks, and
         // every interleave_moe_layer_step-th layer (Scout 1, Maverick 2) has experts.
-        assert_eq!(ops_reading(&g, "attn_inp_kq_mask_swa"), g.n_layer as usize / 4 * 3);
+        assert_eq!(chunks(&g).iter().filter(|c| **c > 0).count(), g.n_layer as usize / 4 * 3);
         let step = model.meta().u64("llama4.interleave_moe_layer_step").unwrap();
         assert_eq!(ops_named(&g, "sigmoid").count() as u64, u64::from(g.n_layer) / step);
     }
@@ -1072,22 +1085,6 @@ fn producer_position(
 ) -> usize
 {
     g.ops.iter().position(|o| o.outputs.contains(&id)).unwrap()
-}
-
-/// Purpose: This function counts the ops that read a tensor.
-///
-/// Inputs:
-/// - `g`: the bound graph.
-/// - `name`: the tensor's bound name.
-///
-/// Outputs: the count; 0 when the graph has no such tensor.
-fn ops_reading(
-    g: &BoundGraph,
-    name: &str,
-) -> usize
-{
-    let Some(id) = g.find(name) else { return 0 };
-    g.ops.iter().filter(|o| o.inputs.contains(&id)).count()
 }
 
 /// Purpose: This function lists the Q weights layer 0's ops read, in order.

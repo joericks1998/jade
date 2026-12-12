@@ -22,11 +22,17 @@
 //! are skipped. A line `@kv ctx=C vram=V disk=D` sizes the KV cache, in cells:
 //! C in all (default 4096), its first V in the VRAM tier and the rest in RAM
 //! (default all VRAM), and D more in the swap file (default C), so a test
-//! reaches every tier with a few prompts. See design/dovata-paged-kv.md. A prompt no line matches gets its own text back, without its
-//! special tokens: the echo shows what the program sent the model.
+//! reaches every tier with a few prompts. `ram=R` is how many of the RAM
+//! tier's cells the machine has memory for (default all), and `bound=B` what C
+//! comes from: `trained` (the default), `user` or `memory`. See
+//! design/dovata-context-limits.md. A prompt no line matches gets its own text
+//! back, without its special tokens: the echo shows what the program sent the
+//! model.
 //!
 //! It is for tests: the golden examples that dereference prompts build with it
 //! (`src/scripts/golden.sh`), and nothing outside a test should set it.
+
+use dovata::memplan::ContextBound;
 
 use super::plan::{Addr, Gpu, InferPlan};
 
@@ -158,11 +164,13 @@ struct KvSizes {
     ctx: i64,
     vram: i64,
     disk: i64,
+    ram: i64,
+    bound: ContextBound,
 }
 
 impl Default for KvSizes {
     fn default() -> KvSizes {
-        KvSizes { ctx: N_CTX, vram: N_CTX, disk: N_CTX }
+        KvSizes { ctx: N_CTX, vram: N_CTX, disk: N_CTX, ram: N_CTX, bound: ContextBound::Trained }
     }
 }
 
@@ -175,11 +183,22 @@ fn kv_sizes(text: &str) -> Result<KvSizes, String> {
     let Some(line) = text.lines().map(str::trim).find(|l| l.starts_with("@kv")) else {
         return Ok(k);
     };
-    let (mut vram, mut disk) = (None, None);
+    let (mut vram, mut disk, mut ram) = (None, None, None);
     for word in line["@kv".len()..].split_whitespace() {
         let (key, v) = word
             .split_once('=')
             .ok_or_else(|| format!("{ENV}: @kv takes key=cells, not {word}"))?;
+        if key == "bound" {
+            k.bound = match v {
+                "trained" => ContextBound::Trained,
+                "user" => ContextBound::User,
+                "memory" => ContextBound::Memory,
+                _ => {
+                    return Err(format!("{ENV}: @kv bound takes trained, user or memory, not {v}"));
+                }
+            };
+            continue;
+        }
         let n: i64 = v
             .parse()
             .ok()
@@ -189,15 +208,17 @@ fn kv_sizes(text: &str) -> Result<KvSizes, String> {
             "ctx" if n >= 64 => k.ctx = n,
             "vram" => vram = Some(n),
             "disk" => disk = Some(n),
+            "ram" => ram = Some(n),
             _ => {
                 return Err(format!(
-                    "{ENV}: @kv takes ctx (64 or more), vram and disk, not {word}"
+                    "{ENV}: @kv takes ctx (64 or more), vram, ram, disk and bound, not {word}"
                 ));
             }
         }
     }
     k.vram = vram.unwrap_or(k.ctx).clamp(16, k.ctx);
     k.disk = disk.unwrap_or(k.ctx);
+    k.ram = ram.unwrap_or(k.ctx);
     Ok(k)
 }
 
@@ -231,7 +252,6 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
     let positions = take(N_TOKENS * 4);
     let k_cells = take(N_TOKENS * 8);
     let v_cells = take(N_TOKENS * 8);
-    let mask = take(N_TOKENS * n_ctx * 2);
     let out_ids = take(4);
     let logits = take(n_vocab * 4);
     let turns = [
@@ -263,6 +283,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         // so tests reach the queue and the gather.
         n_outputs: 8,
         n_ctx,
+        context: sizes.bound,
         // Small pages, so a test's few prompts hold several each.
         page,
         ops: Vec::new(),
@@ -270,7 +291,6 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         positions,
         k_cells,
         v_cells,
-        mask,
         out_ids,
         logits,
         n_vocab,
@@ -294,6 +314,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         instances: Vec::new(),
         lock_dir: String::new(),
         script,
+        script_ram: sizes.ram / page,
         scratch: at,
     })
 }

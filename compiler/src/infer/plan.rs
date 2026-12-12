@@ -25,7 +25,8 @@ use std::path::Path;
 
 use dovata::host::{HeldModel, HostError, Open};
 use dovata::layout::Param;
-use dovata::memplan::{AddressEntry, Plan, Role};
+use dovata::memplan::address::SCHEMA_VERSION;
+use dovata::memplan::{AddressEntry, ContextBound, Plan, Role};
 
 /// The words in one op record. See [`InferPlan::ops`].
 pub const OP_WORDS: usize = 80;
@@ -250,6 +251,9 @@ pub struct InferPlan {
     pub n_outputs: i64,
     /// The KV cache's length: the most tokens a prompt and its reply hold.
     pub n_ctx: i64,
+    /// What `n_ctx` comes from, which says the error a conversation past it
+    /// raises.
+    pub context: ContextBound,
     /// The cells in one page of the KV cache, which sequences take whole
     /// (codegen/infer/pages.rs): see [`page_cells`].
     pub page: i64,
@@ -265,14 +269,13 @@ pub struct InferPlan {
     /// how many threads share each one.
     pub ops: Vec<[i64; OP_WORDS]>,
     /// The step's inputs: token ids (i32), positions (i32), the KV cells each
-    /// token is written to (i64, for K and for V), the attention mask (f16,
-    /// `[n_ctx, n_tokens]`), and which rows' logits come back (i32, up to
-    /// `n_outputs`).
+    /// token is written to (i64, for K and for V), and which rows' logits come
+    /// back (i32, up to `n_outputs`). Attention reads the positions too: a
+    /// token sees its sequence's cells up to its own.
     pub tokens: Addr,
     pub positions: Addr,
     pub k_cells: Addr,
     pub v_cells: Addr,
-    pub mask: Addr,
     pub out_ids: Addr,
     /// The logits of the last token, `n_vocab` f32 values.
     pub logits: Addr,
@@ -339,6 +342,9 @@ pub struct InferPlan {
     /// The scripted model's replies, each a needle and a reply as tokens, for
     /// [`Gpu::Scripted`] only.
     pub script: Vec<(Vec<i64>, Vec<i64>)>,
+    /// The pages of the RAM tier the scripted machine has memory for, so a
+    /// test can run out of it.
+    pub script_ram: i64,
     /// The bytes of host memory the scripted model's step inputs and logits
     /// take, 0 on a GPU.
     pub scratch: i64,
@@ -755,6 +761,13 @@ fn carried_path(p: &Path) -> Option<String> {
 pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, String> {
     let model = held.name.as_str();
     let fail = |m: String| format!("model {model}: {m}");
+    if plan.schema_version != SCHEMA_VERSION {
+        return Err(fail(format!(
+            "another version of dovata planned it (plan version {}, and this jade reads {SCHEMA_VERSION}); \
+             install the dovata that goes with this jade, then remove the model and add it again",
+            plan.schema_version
+        )));
+    }
     let step = plan.step.as_ref().ok_or_else(|| fail("the plan has no step".into()))?;
     let opts = step.options;
     let n_tokens = i64::from(opts.n_tokens);
@@ -927,6 +940,13 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                 if p("max_bias") != 0.0 || p("logit_softcap") != 0.0 {
                     return Err(fail(
                         "its attention uses ALiBi or a soft cap, which the kernels do not run yet"
+                            .into(),
+                    ));
+                }
+                if int(params, "chunk") != 0 || inputs.get(3) != Some(&"inp_pos") {
+                    return Err(fail(
+                        "its attention does not see every cell up to each token's position, which \
+                         is all the kernels run"
                             .into(),
                     ));
                 }
@@ -1109,8 +1129,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     // The inputs a step fills. Anything else the layout names as an input,
     // such as the rotation a quantized cache takes, is not one this program
     // knows how to fill.
-    let known =
-        ["inp_tokens", "inp_pos", "inp_k_idxs", "inp_v_idxs", "attn_inp_kq_mask", "inp_out_ids"];
+    let known = ["inp_tokens", "inp_pos", "inp_k_idxs", "inp_v_idxs", "inp_out_ids"];
     // A quantized cache's rotations, which NVIDIA's step fills: Hadamard
     // matrices llama.cpp turns Q, K and V by before the cache, so a few large
     // values do not take a whole block's range.
@@ -1146,15 +1165,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let positions = at("inp_pos", 26)?;
     let k_cells = at("inp_k_idxs", 27)?;
     let v_cells = at("inp_v_idxs", 27)?;
-    let mask = at("attn_inp_kq_mask", 1)?;
     let out_ids = at("inp_out_ids", 26)?;
-    let mask_t = tensor("attn_inp_kq_mask")?;
-    if mask_t.ne[0] != n_ctx {
-        return Err(fail(format!(
-            "the attention mask spans {} cells, not the cache's {n_ctx}",
-            mask_t.ne[0]
-        )));
-    }
     let out_name = step.outputs.first().map_or("result_output", String::as_str);
     let out = tensor(out_name)?;
     if out.ty != 0 {
@@ -1192,13 +1203,13 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         n_tokens,
         n_outputs,
         n_ctx,
+        context: step.context,
         page,
         ops,
         tokens,
         positions,
         k_cells,
         v_cells,
-        mask,
         out_ids,
         logits: out.addr,
         n_vocab: out.ne[0],
@@ -1221,6 +1232,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         instances,
         lock_dir,
         script: Vec::new(),
+        script_ram: 0,
         scratch: 0,
     })
 }

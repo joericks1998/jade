@@ -27,6 +27,24 @@ pub struct Step {
     pub outputs: Vec<String>,
     /// Every op, in run order.
     pub ops: Vec<StepOp>,
+    /// What the cache's length, `options.n_ctx`, comes from.
+    #[serde(default)]
+    pub context: ContextBound,
+}
+
+/// Purpose: This enum says what stops a conversation that fills the KV cache, so a program
+/// can say which it was (design/dovata-context-limits.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBound {
+    /// The length the model was trained for.
+    #[default]
+    Trained,
+    /// The user's `--ctx`, below the trained length.
+    User,
+    /// The machine's memory, on a target whose cache takes all of its memory when the
+    /// model is added.
+    Memory,
 }
 
 /// Purpose: This struct holds one ggml op of a planned step, with its tensors named as in
@@ -82,53 +100,70 @@ pub fn plan_with(
     placement: &Placement,
 ) -> Result<Plan, PlanError>
 {
-    let opts = BindOptions { n_ctx: if opts.n_ctx == 0 { trained_ctx(model) } else { opts.n_ctx }, ..*opts };
+    let opts = BindOptions { n_ctx: context(model, opts.n_ctx)?, ..*opts };
     let graph = layout.bind(model, &opts).map_err(PlanError::Layout)?;
     plan_graph_with(model, &graph, target, tokenizer, placement)
 }
 
-/// The cache length a plan falls back to for a model whose GGUF does not give
-/// `<arch>.context_length`.
-pub const FALLBACK_CTX: u32 = 4096;
-
 /// Cache lengths [`plan_to_fit`] tries are multiples of this many cells.
 const CTX_STEP: u32 = 256;
 
-/// Purpose: This function gives the longest cache a model was trained for.
+/// Purpose: This function gives the length a model was trained for.
 ///
 /// Inputs:
 /// - `model`: the model.
 ///
-/// Outputs: `<arch>.context_length`, or [`FALLBACK_CTX`] when the model does not give it.
+/// Outputs: `<arch>.context_length`, or `None` when the model does not give it.
 pub fn trained_ctx(
     model: &Model,
-) -> u32
+) -> Option<u32>
 {
     model
         .meta()
         .u64(&format!("{}.context_length", model.architecture()))
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| *n > 0)
-        .unwrap_or(FALLBACK_CTX)
 }
 
-/// Purpose: This function plans a model with the longest KV cache that fits the target, up
-/// to a cap. The cache's capacity is the model's trained length, or `opts.n_ctx` when that
-/// is not 0; when that does not fit, it is the longest multiple of 256 cells that does,
-/// and the plan's notes say so. On CUDA, a cache that fits only by pushing weights out of
-/// VRAM does not fit: the KV cache gets the VRAM the weights leave, and with host memory
-/// its cells past that go there.
+/// Purpose: This function gives the most tokens a conversation may hold: the user's limit,
+/// or the model's trained length.
+///
+/// Inputs:
+/// - `model`: the model.
+/// - `asked`: the user's limit, 0 for none.
+///
+/// Outputs: the length, or the error for a limit past the trained length, or for no limit
+/// when the model does not give its trained length.
+fn context(
+    model: &Model,
+    asked: u32,
+) -> Result<u32, PlanError>
+{
+    match trained_ctx(model) {
+        Some(trained) if asked > trained => Err(PlanError::PastTrainedLength { asked, trained }),
+        Some(trained) if asked == 0 => Ok(trained),
+        None if asked == 0 => Err(PlanError::NoTrainedLength),
+        _ => Ok(asked),
+    }
+}
+
+/// Purpose: This function plans a model with a KV cache as long as the user's limit,
+/// `opts.n_ctx`, or the model's trained length when that is 0. On CUDA with host memory
+/// the cache's cells past VRAM take memory only as a conversation reaches them, so the
+/// cache is that long whatever the machine has. Elsewhere the cache takes its memory when
+/// the model is added, so one that does not fit is the longest multiple of 256 cells that
+/// does, the plan's notes say so, and [`ContextBound::Memory`] says filling it is running
+/// out of memory.
 ///
 /// Inputs:
 /// - `model`: the opened GGUF model.
 /// - `layout`: the model's layout.
-/// - `opts`: the step's sizes and KV cache types; `n_ctx` is the cap, 0 for the model's
-///   trained length.
+/// - `opts`: the step's sizes and KV cache types; `n_ctx` is the user's limit, 0 for none.
 /// - `target`: the machine to plan for.
 /// - `tokenizer`: the model's tokenizer, or `None`.
 ///
-/// Outputs: the [`Plan`], or the [`PlanError`] of the shortest cache a step allows,
-/// `n_tokens` cells, when even that does not fit.
+/// Outputs: the [`Plan`], or a [`PlanError`] when not even a cache of one step's
+/// `n_tokens` cells fits.
 pub fn plan_to_fit(
     model: &Model,
     layout: &Layout,
@@ -151,31 +186,26 @@ pub fn plan_to_fit_with(
     placement: &Placement,
 ) -> Result<Plan, PlanError>
 {
-    let trained = trained_ctx(model);
-    let cap = if opts.n_ctx == 0 { trained } else { opts.n_ctx };
+    let cap = context(model, opts.n_ctx)?;
     // A cache shorter than a step shortens the step: a step writes at most a cache's
     // worth of tokens.
     let n_tokens = opts.n_tokens.min(cap);
     let opts = &BindOptions { n_tokens, n_outputs: opts.n_outputs.min(n_tokens), ..*opts };
     let at = |n: u32| plan_with(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer, placement);
-    // Weights in host memory: a longer cache may not push more of them there. Its own
-    // cells past the VRAM it is given go to host memory instead.
+    let whole = at(cap);
+    let grows = matches!(target, Target::Cuda { ram_bytes, .. } if *ram_bytes > 0);
+    if grows || whole.is_ok() {
+        return whole;
+    }
     let floor = opts.n_tokens.max(1).min(cap);
     let shortest = at(floor)?;
-    let spilled = host_weight_bytes(&shortest);
-    let fits = |p: &Plan| !matches!(target, Target::Cuda { .. }) || host_weight_bytes(p) <= spilled;
-    if let Ok(p) = at(cap) {
-        if fits(&p) {
-            return Ok(p);
-        }
-    }
     // The longest multiple of CTX_STEP in (floor, cap) that fits, or the floor.
     let (mut lo, mut hi) = (floor.div_ceil(CTX_STEP), cap.div_ceil(CTX_STEP));
     let mut best = shortest;
     while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2;
         match at(mid * CTX_STEP) {
-            Ok(p) if fits(&p) => {
+            Ok(p) => {
                 best = p;
                 lo = mid;
             }
@@ -184,28 +214,14 @@ pub fn plan_to_fit_with(
     }
     let held = best.step.as_ref().map_or(floor, |s| s.options.n_ctx);
     best.notes.push(format!(
-        "the KV cache holds {held} tokens, not the {cap} asked for, because a longer one does not fit{}",
-        if matches!(target, Target::Cuda { .. }) { " in the VRAM the weights leave" } else { "" }
+        "the KV cache holds {held} tokens, not {cap}, because a longer one does not fit in memory; a conversation \
+         that fills it raises OutOfMemory"
     ));
+    if let Some(step) = best.step.as_mut() {
+        step.context = ContextBound::Memory;
+    }
     best.seal(model)?;
     Ok(best)
-}
-
-/// Purpose: This function gives the bytes of weights a plan keeps in host memory.
-///
-/// Inputs:
-/// - `p`: the plan.
-///
-/// Outputs: the bytes.
-fn host_weight_bytes(
-    p: &Plan,
-) -> u64
-{
-    p.entries
-        .iter()
-        .filter(|e| e.role == super::address::Role::Weight && p.regions[usize::from(e.region)].kind == crate::target::RegionKind::Host)
-        .map(|e| e.bytes)
-        .sum()
 }
 
 /// Purpose: This function plans an already bound layout on one target.
@@ -257,6 +273,10 @@ pub fn plan_graph_with(
                 params: op.params.clone(),
             })
             .collect(),
+        context: match trained_ctx(model) {
+            Some(trained) if graph.options.n_ctx < trained => ContextBound::User,
+            _ => ContextBound::Trained,
+        },
     });
     plan.tokenizer = tokenizer.cloned();
     plan.seal(model)?;
@@ -507,7 +527,12 @@ mod tests {
         let tight = Target::cpu(kv(1024) + (kv(1280) - kv(1024)) / 2);
         let p = plan_to_fit(&model, &layout, &o, &tight, None).unwrap();
         assert_eq!(n_ctx(&p), 1024);
-        assert!(p.notes.iter().any(|n| n.contains("holds 1024 tokens, not the 4096")), "{:?}", p.notes);
+        assert!(p.notes.iter().any(|n| n.contains("holds 1024 tokens, not 4096")), "{:?}", p.notes);
+        let bound = |p: &Plan| p.step.as_ref().unwrap().context;
+        assert_eq!(bound(&p), ContextBound::Memory);
+        assert_eq!((bound(&roomy), bound(&capped)), (ContextBound::Trained, ContextBound::User));
+        let full = plan_to_fit(&model, &layout, &BindOptions { n_ctx: 4096, ..o }, &Target::cpu(1 << 40), None).unwrap();
+        assert_eq!(bound(&full), ContextBound::Trained, "--ctx at the trained length limits nothing");
         p.check(&model).unwrap();
 
         // On CUDA the cache takes only the VRAM the weights leave.
@@ -524,16 +549,57 @@ mod tests {
 
         // With room for the scratch but not the whole cache, it keeps its length and
         // its cells past what VRAM holds go to host memory.
-        let full = plan(&model, &layout, &BindOptions { n_ctx: 4096, ..o }, &Target::cuda(1 << 40, 0), None).unwrap();
+        let full_vram = plan(&model, &layout, &BindOptions { n_ctx: 4096, ..o }, &Target::cuda(1 << 40, 0), None).unwrap().totals.allocated["vram"];
         let half_cache = (kv(4096) - kv(8)) / 2;
-        let spilled = plan_to_fit(&model, &layout, &o, &Target::cuda(full.totals.allocated["vram"] - half_cache, 1 << 40), None).unwrap();
+        let spilled = plan_to_fit(&model, &layout, &o, &Target::cuda(full_vram - half_cache, 1 << 40), None).unwrap();
         assert_eq!(n_ctx(&spilled), 4096);
         let sp = spilled.entries.iter().find_map(|e| e.spill).expect("the cache spills");
         assert!(sp.cells > 0 && sp.cells < 4096, "{sp:?}");
         spilled.check(&model).unwrap();
 
+        // Those cells take memory as a conversation reaches them, so a machine with less
+        // RAM than the cache could take gets the same plan.
+        let little = plan_to_fit(&model, &layout, &o, &Target::cuda(full_vram - half_cache, 4096), None).unwrap();
+        assert_eq!((n_ctx(&little), bound(&little)), (4096, ContextBound::Trained));
+        assert_eq!(little.entries, spilled.entries);
+        let reserved = little.regions.iter().filter(|r| little.grows(r)).map(|r| r.bytes).sum::<u64>();
+        assert!(reserved > 4096, "{reserved}");
+        little.check(&model).unwrap();
+
         let none = plan_to_fit(&model, &layout, &o, &Target::cpu(1024), None);
         assert!(none.is_err(), "too small for even one step's cache");
+    }
+
+    #[test]
+    fn a_limit_past_the_trained_length_is_refused_and_a_model_without_one_needs_a_limit()
+    {
+        let layout = builtin("qwen3moe").unwrap();
+        let o = BindOptions { n_ctx: 0, ..opts(KvType::F16) };
+        let roomy = Target::cpu(1 << 40);
+        let model = qwen3moe(&SMALL, F16, false).model();
+        let past = plan_to_fit(&model, &layout, &BindOptions { n_ctx: 4097, ..o }, &roomy, None).unwrap_err();
+        assert_eq!(past, PlanError::PastTrainedLength { asked: 4097, trained: 4096 });
+        let mut h = qwen3moe(&SMALL, F16, false);
+        h.remove("context_length").u32("context_length", 0);
+        let unsaid = h.model();
+        let e = plan_to_fit(&unsaid, &layout, &o, &roomy, None).unwrap_err();
+        assert!(e.to_string().contains("--ctx"), "{e}");
+        let p = plan_to_fit(&unsaid, &layout, &BindOptions { n_ctx: 512, ..o }, &roomy, None).unwrap();
+        assert_eq!(p.step.unwrap().options.n_ctx, 512);
+    }
+
+    #[test]
+    fn a_step_takes_no_more_scratch_for_a_longer_context()
+    {
+        let model = qwen3moe(&SMALL, F16, false).model();
+        let layout = builtin("qwen3moe").unwrap();
+        let scratch = |n_ctx: u32| {
+            let o = BindOptions { n_ctx, ..opts(KvType::F16) };
+            let p = plan(&model, &layout, &o, &Target::cpu(1 << 40), None).unwrap();
+            let last = |e: &crate::memplan::AddressEntry| if e.live.is_some() { e.offset + e.bytes } else { 0 };
+            p.entries.iter().map(last).max().unwrap()
+        };
+        assert_eq!(scratch(256), scratch(4096));
     }
 
     /// Plans a real model on all three targets when `DOVATA_TEST_HEADER` names a GGUF

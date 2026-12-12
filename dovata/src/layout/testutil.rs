@@ -77,6 +77,23 @@ impl Header {
         self
     }
 
+    /// Purpose: This function takes an `<arch>.<suffix>` key out of the header, for a file
+    /// that lacks it.
+    ///
+    /// Inputs:
+    /// - `suffix`: the key after the architecture name.
+    ///
+    /// Outputs: the header, for chaining.
+    pub(crate) fn remove(
+        &mut self,
+        suffix: &str,
+    ) -> &mut Self
+    {
+        let key = format!("{}.{suffix}", self.arch);
+        self.kvs.retain(|(k, _, _)| *k != key);
+        self
+    }
+
     /// Purpose: This function adds an `<arch>.<suffix>` float key to the header.
     ///
     /// Inputs:

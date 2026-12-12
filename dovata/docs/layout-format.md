@@ -80,7 +80,7 @@ address.
 ```toml
 tensors = [
   { name = "inp_tokens", kind = "input", dtype = "i32", dims = ["n_tokens"] },
-  { name = "attn_inp_kq_mask", kind = "input", dtype = "f16", dims = ["n_kv", "n_tokens", 1, 1] },
+  { name = "inp_pos", kind = "input", dtype = "i32", dims = ["n_tokens"] },
   { name = "attn_inp_k_rot", kind = "input", dtype = "f32", dims = ["n_attn_rot_k", "n_attn_rot_k"], when = "attn_rot_k" },
   { name = "cache_k_l{L}", kind = "kv", dtype = "kv_k", dims = ["n_embd_k_gqa", "n_ctx"] },
 ]
@@ -88,7 +88,7 @@ tensors = [
 
 | `kind` | What it is |
 |---|---|
-| `input` | Filled by the program before each step: token ids, positions, the KQ mask, KV write indices, output row ids, the KV rotation matrices. These are what llama.cpp's `build_inp_*` functions make. Counted as produced when the step starts. |
+| `input` | Filled by the program before each step: token ids, positions, KV write indices, output row ids, the KV rotation matrices. These are what llama.cpp's `build_inp_*` functions make. Counted as produced when the step starts. |
 | `kv` | The KV cache, persistent across steps. `dtype = "kv_k"` or `"kv_v"` takes the type from the bind options. |
 | `state` | Recurrent state, persistent across steps. Reserved for the hybrid architectures; it binds, but no built-in uses it yet. |
 
@@ -344,7 +344,7 @@ hide nodes the kernels must still implement.
 | `set_rows` | destination, rows, ids | |
 | `soft_max` | a, mask optional | `scale` (1), `max_bias` (0) |
 | `rope` | a, positions, frequency factors optional | `n_dims`, `mode` (`norm`, `neox`, `mrope`, `vision`, `imrope`), `n_ctx_orig`, `freq_base`, `freq_scale`, `ext_factor`, `attn_factor`, `beta_fast`, `beta_slow` |
-| `flash_attn_ext` | q, k, v, mask optional | `scale`, `max_bias` (0), `logit_softcap` (0), `prec` |
+| `flash_attn_ext` | q, k, v, positions | `scale`, `max_bias` (0), `logit_softcap` (0), `prec`, `chunk` (0) |
 | `argsort` | a | `order` (`asc`, `desc`) |
 | `top_k` | a | `k` |
 | `silu`, `gelu`, `relu`, `sigmoid`, `tanh`, `exp`, `softplus` | a | |
@@ -352,6 +352,11 @@ hide nodes the kernels must still implement.
 | `concat` | a, b (same type; every dim but `dim` equal) | `dim` |
 | `fill` | a (f32 or f16, contiguous) | `c`, the value of every element of a new tensor shaped like a |
 | `repeat` | a | `ne`, the result's shape: a whole number of copies of a in every dim |
+
+`flash_attn_ext` differs from ggml in one way: where ggml takes a mask, it takes each
+token's position. A token at position p sees the cells from 0 to p or, with `chunk` set,
+from `floor(p / chunk) * chunk` to p. A mask says the same thing in `n_ctx * n_tokens`
+values, which is 1 GiB a step for a model trained to a million tokens.
 
 Each op carries the shape rule from its constructor in `ggml/src/ggml.c`, asserts
 included. A rule sees each input's shape, byte strides and type, the same three things
@@ -531,7 +536,7 @@ tensor no op reads that `unused` does not list.
 
 llama4's rope layers attend in chunks of `n_swa` tokens, and llama.cpp keeps their KV in
 a second cache, the SWA half of `llama_kv_cache_iswa`. That cache has its own cells, so
-it has its own write indices, its own mask and its own rotation matrices. The layout
+it has its own write indices and its own rotation matrices. The layout
 writes this with what the format already has.
 
 - The second cache's inputs are declared again with a `_swa` suffix, under
@@ -560,10 +565,9 @@ from it would change size between a prefill step and a decode step. When the bin
 options carry the batch size llama.cpp sizes the cache with, only `n_ctx_swa` in
 `symbols.rs` needs to change.
 
-What the program writes into the inputs is not part of a layout. For llama4 that is the
-chunked mask, where a token at position p sees the cells from `floor(p / n_swa) * n_swa`
-to p, and `inp_attn_scale`, the NoPE layers' temperature, `log(floor((p + 1) / 8192) +
-1) * 0.1 + 1`. Both use constants that llama4's `load_arch_hparams` sets in code rather
+A chunked layer's attention has `chunk = "n_swa"`. What the program writes into the
+inputs is not part of a layout. For llama4 that is `inp_attn_scale`, the NoPE layers'
+temperature, `log(floor((p + 1) / 8192) + 1) * 0.1 + 1`. Both use constants that llama4's `load_arch_hparams` sets in code rather
 than reads from the file. The layout's header comment records them.
 
 ## deepseek2: MLA attention and a K-only cache

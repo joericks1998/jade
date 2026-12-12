@@ -483,7 +483,8 @@ fn pin_prefix() {
 // them turn back, so the next step carries on from where it stopped. Where it
 // cannot, the cache is emptied and the next step reads what is left from the
 // start. This returns the prompt's new length. Otherwise, by default, it raises
-// `ContextFull` with the reply so far. See design/dovata-kv-cache.md.
+// `ContextFull` for `kv.FULL` and `OutOfMemory` for `kv.MEMORY`, with the reply
+// so far. See design/dovata-context-limits.md.
 fn context_full(ids, prompt_len, out, signal, seq) {
     let capacity = __infer.kv(1, 0, 0, seq)
     let partial = __infer.taint(decode(out))
@@ -549,11 +550,18 @@ fn context_full(ids, prompt_len, out, signal, seq) {
             return p
         }
     }
-    let reason = "capacity"
-    if (signal == kv.MEMORY) {
-        reason = "memory"
-    }
     __infer.kv(14, 0, 0, seq)
+    if (signal == kv.MEMORY) {
+        raise OutOfMemory {
+            held: len(ids),
+            needed: __infer.kv(22, len(ids), 0, seq),
+            partial: partial,
+        }
+    }
+    let reason = "limit"
+    if (__infer.kv(23, 0, 0, seq) == 1) {
+        reason = "trained"
+    }
     raise ContextFull {
         held: len(ids),
         capacity: capacity,
@@ -594,9 +602,11 @@ fn reply(text, kit) {
     // The sequence the prompt's text owns, so its conversation stays in its
     // pages between replies (codegen/infer/owners.rs).
     let seq = __infer.seq(text)
+    // 0 is no limit: the reply runs until the model ends it.
     let limit = max_tokens()
+    let ended = false
     let out = []
-    while (len(out) < limit) {
+    while (limit == 0 or len(out) < limit) {
         let next = __infer.next(ids, seq, prompt_len, -1)
         if (next == -2) {
             prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
@@ -607,6 +617,7 @@ fn reply(text, kit) {
             continue
         }
         if (next < 0) {
+            ended = true
             break
         }
         ids.push(next)
@@ -616,7 +627,7 @@ fn reply(text, kit) {
     // that starts the same way; a prompt's lives until its text is freed.
     __infer.kv(14, 0, 0, seq)
     let r = decode(out)
-    if (kit > 0 and len(out) < limit) {
+    if (kit > 0 and ended) {
         r = r + __infer.data(13)
     }
     return __infer.taint(r)
@@ -641,6 +652,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     let seq = __infer.seq(text)
     let limit = max_tokens()
     let made = 0
+    let ended = false
     let pending = []
     let out = []
     // The grammar state, -1 while nothing constrains the reply.
@@ -655,7 +667,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     if (thinking) {
         close = __infer.data(15)
     }
-    while (made < limit) {
+    while (limit == 0 or made < limit) {
         let next = __infer.next(ids, seq, prompt_len, state)
         if (next == -2) {
             prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
@@ -666,6 +678,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
             continue
         }
         if (next < 0) {
+            ended = true
             break
         }
         ids.push(next)
@@ -715,7 +728,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     if (unfinished) {
         raise PromptOverflow { limit: limit, partial: __infer.taint(decode(out)) }
     }
-    if (kit > 0 and made < limit) {
+    if (kit > 0 and ended) {
         yield __infer.taint(__infer.data(13))
     }
 }
