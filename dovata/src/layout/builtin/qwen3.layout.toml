@@ -80,11 +80,10 @@ tensors = [
   # build_inp_pos: one position per token.
   { name = "inp_pos", kind = "input", dtype = "i32", dims = ["n_tokens"] },
   # build_attn_inp_kv: the cache rows this step writes (build_input_k_idxs and
-  # build_input_v_idxs; one index per token, since V is not transposed) and the mask,
-  # which is f16 because flash attention needs it.
+  # build_input_v_idxs; one index per token, since V is not transposed).
+  # It builds a mask too; attention here reads inp_pos instead.
   { name = "inp_k_idxs", kind = "input", dtype = "i64", dims = ["n_tokens"] },
   { name = "inp_v_idxs", kind = "input", dtype = "i64", dims = ["n_tokens"] },
-  { name = "attn_inp_kq_mask", kind = "input", dtype = "f16", dims = ["n_kv", "n_tokens", 1, 1] },
   # build_input_k_rot and build_input_v_rot: Hadamard matrices, present only when the
   # cache is quantized and the head width divides by 64.
   { name = "attn_inp_k_rot", kind = "input", dtype = "f32", dims = ["n_attn_rot_k", "n_attn_rot_k"], when = "attn_rot_k" },
@@ -174,7 +173,7 @@ block = [
   { op = "cpy", when = "kv_v_f32", in = ["v"], out = "v", type = "f16" },
   # qwen3.cpp passes kq_scale = 1/sqrt(n_embd_head). max_bias and logit_softcap stay
   # 0: qwen3 reads neither hparam. build_attn_mha sets F32 precision.
-  { op = "flash_attn_ext", in = ["q", "k", "v", "attn_inp_kq_mask"], out = "__fattn__", scale = "1 / sqrt(n_embd_head_v)", prec = "f32" },
+  { op = "flash_attn_ext", in = ["q", "k", "v", "inp_pos"], out = "__fattn__", scale = "1 / sqrt(n_embd_head_v)", prec = "f32" },
   { op = "reshape", in = ["__fattn__"], out = "kqv_out", ne = ["src.ne0 * src.ne1", "src.ne2 * src.ne3"] },
 
   # build_attn: undo the V rotation on the attention output, then project.

@@ -212,13 +212,14 @@ pub(crate) const OPS: &[OpDef] = &[
     OpDef {
         name: "flash_attn_ext",
         ggml: Ggml::Op("FLASH_ATTN_EXT"),
-        min_inputs: 3,
+        min_inputs: 4,
         max_inputs: 4,
         params: &[
             p("scale", Float, Required),
             p("max_bias", Float, Init::Float(0.0)),
             p("logit_softcap", Float, Init::Float(0.0)),
             p("prec", Kind::Enum(PREC), Init::Name("default")),
+            p("chunk", Int, Init::Int(0)),
         ],
         shape: flash_attn_ext,
     },
@@ -838,16 +839,20 @@ fn rope(
     Ok(fresh(a.ne, a.ty))
 }
 
-/// Purpose: This function gives the result shape of `flash_attn_ext`.
+/// Purpose: This function gives the result shape of `flash_attn_ext`. Its fourth input is
+/// each token's position, i32, where ggml takes an f16 mask of every KV cell for every
+/// token: a token sees the cells up to its own position, so the mask says nothing the
+/// position does not, and it would take memory for cells no conversation has reached.
 ///
 /// Inputs:
 /// - `i`: the op's inputs.
-/// - `_`: the op's parameters, which this rule does not read.
+/// - `params`: the op's parameters; `chunk` must not be negative.
 ///
-/// Outputs: the result's shape and type, or an error when ggml would refuse the inputs.
+/// Outputs: the result's shape and type, or an error when ggml would refuse Q, K and V or
+/// the positions do not give one per token.
 fn flash_attn_ext(
     i: &[TInfo],
-    _: &mut BTreeMap<String, Param>,
+    params: &mut BTreeMap<String, Param>,
 ) -> Result<Out, String>
 {
     let (q, k, v) = (&i[0], &i[1], &i[2]);
@@ -855,12 +860,10 @@ fn flash_attn_ext(
     check(q.ne[2].is_multiple_of(k.ne[2]) && q.ne[3].is_multiple_of(k.ne[3]), "flash_attn_ext: Q heads are not a multiple of K heads")?;
     check(q.ne[3] == k.ne[3] && q.ne[3] == v.ne[3], "flash_attn_ext: Q, K and V differ in dim 3")?;
     check(k.ne[1] == v.ne[1], "flash_attn_ext: K and V differ in length")?;
-    if let Some(m) = i.get(3) {
-        check(m.ty == F16, "flash_attn_ext: the mask must be f16")?;
-        check(is_contiguous(m), "flash_attn_ext: the mask must be contiguous")?;
-        check(m.ne[0] == k.ne[1] && m.ne[1] >= q.ne[1], "flash_attn_ext: the mask does not cover the KV length and the tokens")?;
-        check(q.ne[2].is_multiple_of(m.ne[2]) && q.ne[3].is_multiple_of(m.ne[3]), "flash_attn_ext: the mask does not broadcast")?;
-    }
+    let pos = &i[3];
+    check(pos.ty == I32 && is_contiguous(pos), "flash_attn_ext: the positions must be contiguous i32 values")?;
+    check(pos.ne == [q.ne[1], 1, 1, 1], "flash_attn_ext: the positions are not one per token")?;
+    check(int(params, "chunk").is_some_and(|c| c >= 0), "flash_attn_ext: chunk must not be negative")?;
     // ggml returns the result permuted (0, 2, 1, 3): [head_dim_v, n_head, n_tokens].
     Ok(fresh([v.ne[0], q.ne[2], q.ne[1], q.ne[3]], F32))
 }

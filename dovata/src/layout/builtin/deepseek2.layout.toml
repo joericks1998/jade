@@ -106,12 +106,11 @@ tensors = [
   # build_inp_pos: one position per token.
   { name = "inp_pos", kind = "input", dtype = "i32", dims = ["n_tokens"] },
   # build_attn_inp_k for MLA, build_attn_inp_kv for the legacy path: the cache rows this
-  # step writes (one index per token) and the mask, which is f16 because flash attention
-  # needs it. Only the legacy path writes a V cache, and only it builds the Hadamard
+  # step writes (one index per token). It builds a mask too; attention here reads inp_pos
+  # instead. Only the legacy path writes a V cache, and only it builds the Hadamard
   # matrices for a quantized cache.
   { name = "inp_k_idxs", kind = "input", dtype = "i64", dims = ["n_tokens"] },
   { name = "inp_v_idxs", kind = "input", dtype = "i64", dims = ["n_tokens"], when = "!is_mla" },
-  { name = "attn_inp_kq_mask", kind = "input", dtype = "f16", dims = ["n_kv", "n_tokens", 1, 1] },
   { name = "attn_inp_k_rot", kind = "input", dtype = "f32", dims = ["n_attn_rot_k", "n_attn_rot_k"], when = "!is_mla && attn_rot_k" },
   { name = "attn_inp_v_rot", kind = "input", dtype = "f32", dims = ["n_attn_rot_v", "n_attn_rot_v"], when = "!is_mla && attn_rot_v" },
   # build_inp_out_ids: the rows whose logits the step returns.
@@ -229,7 +228,7 @@ block = [
   # n_embd_head_k is the MLA head width; mscale pre-scales for YaRN. max_bias and
   # logit_softcap stay 0: deepseek2 reads neither hparam. build_attn_mha sets F32
   # precision.
-  { op = "flash_attn_ext", in = ["q", "k", "v", "attn_inp_kq_mask"], out = "__fattn__", scale = "mscale * mscale / sqrt(n_embd_head_k_mla)", prec = "f32" },
+  { op = "flash_attn_ext", in = ["q", "k", "v", "inp_pos"], out = "__fattn__", scale = "mscale * mscale / sqrt(n_embd_head_k_mla)", prec = "f32" },
   # MLA: decompress the kv_lora_rank-wide result to n_embd_head_v_mla per head with
   # attn_v_b, as a batched matmul over heads. The permutes only reinterpret the data;
   # cont makes it contiguous for the reshape.
