@@ -1005,6 +1005,43 @@ fn rms_norm_matches_the_cpu() {
     });
 }
 
+/// A row of packed f32s is normed with all its loads in flight; the same
+/// values held as f16 go through the loop. Both give the same bits.
+#[test]
+fn a_norm_gives_the_same_bits_on_both_paths() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(6);
+        let floats = [1e-6f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        // Fewer values than threads, 4 a thread, 5, 8, and more than 8.
+        for n in [20i64, 128, 1000, 3072, 4096, 5120, 8192, 9000] {
+            let rows = 3i64;
+            // Exact in an f16 with every bit of it used, so a sum rounds and
+            // shows the order it was added in.
+            let half = |v: &f32| {
+                let v = if v.abs() < 0.001 { 0.001 } else { *v };
+                f32::from_bits(v.to_bits() & !0x1FFF)
+            };
+            let halves = |rng: &mut Rng, len: i64| -> Vec<f32> {
+                rng.floats(len).iter().map(half).collect()
+            };
+            let (x, res) = (halves(&mut rng, n * rows), halves(&mut rng, n * rows));
+            let w = halves(&mut rng, n);
+            let normed = |ty: i64, slot: usize, residual: bool| {
+                let wide = [n, rows, 1, 1];
+                let (x, res) = (T::floats(ty, wide, &x), T::floats(ty, wide, &res));
+                let w = T::floats(ty, [n, 1, 1, 1], &w);
+                let (sum, dst) = (T::zeros(0, wide), T::zeros(0, wide));
+                let srcs = [Some(&x), Some(&w), residual.then_some(&res), residual.then_some(&sum)];
+                READ_SLOT.with(|r| r.set(Some(slot)));
+                run(gpu, "k_rms_norm", srcs, &dst, floats, [0; 6], rows, norm_launch(n), 0).bytes
+            };
+            assert!(normed(0, 4, false) == normed(1, 4, false), "n {n}, no residual");
+            assert!(normed(0, 4, true) == normed(1, 4, true), "n {n}, with a residual");
+            assert!(normed(0, 3, true) == normed(1, 3, true), "n {n}, the kept sum");
+        }
+    });
+}
+
 /// A norm that adds a residual writes the sum, src0 + src2, into src3, as the
 /// `add` it replaces did, for the later ops that read it.
 #[test]

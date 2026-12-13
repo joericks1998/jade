@@ -1164,6 +1164,11 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         args.push(v.into());
         self.call(f, &args);
     }
+    /// Whether tensor `slot` holds f32s with nothing between them in a row.
+    fn packed_f32(&self, slot: usize) -> IntValue<'ctx> {
+        let f32s = self.eq(self.ty(slot), self.c(T_F32));
+        self.land(f32s, self.eq(self.nb(slot, 0), self.c(4)))
+    }
     /// The integer index at `(i0, i1)` of tensor `slot`, i32 or i64.
     fn index_t(&self, slot: usize, i0: IntValue<'ctx>, i1: IntValue<'ctx>) -> IntValue<'ctx> {
         let off = self.add(self.mul(i0, self.nb(slot, 0)), self.mul(i1, self.nb(slot, 1)));
@@ -2227,6 +2232,25 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.ne_i(a, k.c(0))
     };
     let (residual, keep_sum, weight) = (given(2), given(3), given(1));
+    // Rows of f32 with a few values a thread: every value's load in flight at
+    // once, in place of a trip to memory for each.
+    let none = |slot: usize| {
+        let a = k.b.build_ptr_to_int(k.tp(slot), k.i64t(), "").unwrap();
+        k.eq(a, k.c(0))
+    };
+    let mut plain = k.land(k.packed_f32(0), k.packed_f32(4));
+    for slot in [1, 2, 3] {
+        plain = k.land(plain, k.lor(none(slot), k.packed_f32(slot)));
+    }
+    plain = k.land(plain, k.lor(none(1), k.eq(k.ne(1, 0), n)));
+    let given = Given { residual, keep_sum, weight };
+    for per in [4, 8] {
+        let fits = k.ge(k.mul(threads, k.c(per)), n);
+        k.if_(k.land(plain, fits), |k| {
+            norm_row_at_once(k, partial, [i1, i2, i3], per, &given);
+            k.ret();
+        });
+    }
     let sum = k.var_f(0.0);
     k.for_(k.tid(), n, threads, |k, j| {
         let at = [j, i1, i2, i3];
@@ -2240,16 +2264,7 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let v = k.get_f(v);
         k.set(sum, k.fma(v, v, k.get_f(sum)));
     });
-    let warp_total = k.warp_sum(k.get_f(sum));
-    let warp = k.lshr(k.tid(), k.c(5));
-    k.if_(k.eq(k.lane(), k.c(0)), |k| k.st_f(partial, k.mul(warp, k.c(4)), warp_total));
-    k.barrier();
-    let total = k.var_f(0.0);
-    k.for_(k.c(0), k.lshr(threads, k.c(5)), k.c(1), |k, w| {
-        k.set(total, k.fadd(k.get_f(total), k.f(partial, k.mul(w, k.c(4)))));
-    });
-    let mean = k.fdiv(k.get_f(total), k.itof(n));
-    let scale = k.fdiv(k.cf(1.0), k.sqrt(k.fadd(mean, k.fparam(0))));
+    let scale = norm_scale(&k, partial, k.get_f(sum));
     let wn = k.ne(1, 0);
     k.for_(k.tid(), n, threads, |k, j| {
         let at = [j, i1, i2, i3];
@@ -2270,6 +2285,107 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.store_t(at, k.get_f(y));
     });
     k.finish();
+}
+
+/// Purpose: This function gives what a norm multiplies its row by, 1 over the
+/// root of the row's mean square, from each thread's part of the sum. Every
+/// thread of the block calls it.
+///
+/// Inputs:
+/// - `partial`: shared memory, an f32 for each warp.
+/// - `sum`: the squares this thread added.
+///
+/// Outputs: the scale.
+fn norm_scale<'ctx>(
+    k: &K<'_, 'ctx>,
+    partial: PointerValue<'ctx>,
+    sum: FloatValue<'ctx>,
+) -> FloatValue<'ctx> {
+    let warp_total = k.warp_sum(sum);
+    let warp = k.lshr(k.tid(), k.c(5));
+    k.if_(k.eq(k.lane(), k.c(0)), |k| k.st_f(partial, k.mul(warp, k.c(4)), warp_total));
+    k.barrier();
+    let total = k.var_f(0.0);
+    k.for_(k.c(0), k.lshr(k.sreg("ntid.x"), k.c(5)), k.c(1), |k, w| {
+        k.set(total, k.fadd(k.get_f(total), k.f(partial, k.mul(w, k.c(4)))));
+    });
+    let mean = k.fdiv(k.get_f(total), k.itof(k.ne(0, 0)));
+    k.fdiv(k.cf(1.0), k.sqrt(k.fadd(mean, k.fparam(0))))
+}
+
+/// Which of a norm's optional tensors an op carries (see `fuse_norms`).
+struct Given<'ctx> {
+    residual: IntValue<'ctx>,
+    keep_sum: IntValue<'ctx>,
+    weight: IntValue<'ctx>,
+}
+
+/// Purpose: This function norms one row of packed f32 values, at most `per` of
+/// them to a thread, each thread taking the values `k_rms_norm`'s loop gives
+/// it, in the same order, so the result is the same to the bit. It starts every
+/// load before it uses one, and keeps the values in registers.
+///
+/// Inputs:
+/// - `partial`: as for [`norm_scale`].
+/// - `row`: the row's place in the tensors' last three dimensions.
+/// - `per`: the most values a thread has.
+/// - `given`: the tensors the op carries.
+fn norm_row_at_once<'ctx>(
+    k: &K<'_, 'ctx>,
+    partial: PointerValue<'ctx>,
+    row: [IntValue<'ctx>; 3],
+    per: i64,
+    given: &Given<'ctx>,
+) {
+    let (n, threads) = (k.ne(0, 0), k.sreg("ntid.x"));
+    let start = |slot: usize| {
+        let mut off = k.c(0);
+        for (d, i) in row.iter().enumerate() {
+            off = k.add(off, k.mul(*i, k.nb(slot, d + 1)));
+        }
+        k.at(k.tp(slot), off)
+    };
+    let places: Vec<IntValue> = (0..per).map(|i| k.add(k.tid(), k.mul(threads, k.c(i)))).collect();
+    // A place past the row reads the row's first value and counts as 0.
+    let load = |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, at: IntValue<'ctx>| {
+        let inside = k.lt(at, n);
+        let v = k.f(base, k.mul(k.sel_i(inside, at, k.c(0)), k.c(4)));
+        k.sel_f(inside, v, k.cf(0.0))
+    };
+    let x = start(0);
+    let loaded: Vec<FloatValue> = places.iter().map(|at| load(k, x, *at)).collect();
+    let more: Vec<PointerValue> = places.iter().map(|_| k.var_f(0.0)).collect();
+    k.if_(given.residual, |k| {
+        let base = start(2);
+        for (v, at) in more.iter().zip(&places) {
+            k.set(*v, load(k, base, *at));
+        }
+    });
+    let by: Vec<PointerValue> = places.iter().map(|_| k.var_f(1.0)).collect();
+    k.if_(given.weight, |k| {
+        for (v, at) in by.iter().zip(&places) {
+            k.set(*v, load(k, k.tp(1), *at));
+        }
+    });
+    let values: Vec<FloatValue> = loaded
+        .iter()
+        .zip(&more)
+        .map(|(v, r)| k.sel_f(given.residual, k.fadd(*v, k.get_f(*r)), *v))
+        .collect();
+    let store = |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, vs: &[FloatValue<'ctx>]| {
+        for (v, at) in vs.iter().zip(&places) {
+            k.if_(k.lt(*at, n), |k| k.st_f(base, k.mul(*at, k.c(4)), *v));
+        }
+    };
+    k.if_(given.keep_sum, |k| store(k, start(3), &values));
+    let mut sum = k.cf(0.0);
+    for v in &values {
+        sum = k.fma(*v, *v, sum);
+    }
+    let scale = norm_scale(k, partial, sum);
+    let normed: Vec<FloatValue> =
+        values.iter().zip(&by).map(|(v, w)| k.fmul(k.fmul(*v, scale), k.get_f(*w))).collect();
+    store(k, start(4), &normed);
 }
 
 /// The binary ops: what `k_binary` does to each pair.
