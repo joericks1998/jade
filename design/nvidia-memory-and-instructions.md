@@ -1,7 +1,8 @@
 # NVIDIA: how weights are read, and which instructions multiply them
 
 Status: an inventory and measurements, 2026-12-13, on an RTX 3090 (GA102, sm_86) with Qwen3
-8B Q4_K_M. Nothing in "What to change" is built. It extends `weight-layouts.md`.
+8B Q4_K_M. Step 1 of "What to change" is built: see "As built". It extends
+`weight-layouts.md`.
 
 ## Where the weights go
 
@@ -80,8 +81,9 @@ not measured. A published test of an RTX 3070 Ti found the same for `mma`: 253, 
   slowest path the tensor cores have. `mma` with u8 and s8 does four times as many
   multiply-adds a clock. At the peak rates, 8.2 billion weights cost 0.20 ms a prompt token
   now and 0.05 ms in bytes; scaling each 32 values' sums takes part of that back.
-- *It would also make a prompt and a reply agree to the bit.* A reply rounds its inputs to
-  bytes and a prompt does not, which is why reading a conversation again can change the reply.
+- *It does not make a prompt and a reply agree to the bit.* Both round their inputs to bytes,
+  but they add each output's parts in a different order, and a prompt's attention is computed
+  in f16. Reading a conversation again can still change a reply.
 - *Small launches are most of the rest.* About 580 of a token's 691 launches are not matmuls of
   weights, and most take 1.5 to 2.7 us however little they do. Together with attention they are
   1.56 ms, 21% of a token.
@@ -98,6 +100,34 @@ not measured. A published test of an RTX 3070 Ti found the same for `mma`: 253, 
    place of `cvt.rni`. These are small, and the first two change the last bit of a result.
 4. q, k and v, at 85% of what the card can read.
 5. Loading a model: repack on several threads, into page-locked memory.
+
+## As built: step 1, prompts in bytes
+
+A prompt of 11,924 tokens is read in 4.2 s where it took 7.2, and one of 2,924 in 1.05 s where
+it took 1.7.
+
+- `k_mul_mm_q8` multiplies `q4_K_r` and `q6_K_r` rows by columns `k_mul_mv_q8` rounded. Value
+  `j` and value `j + 16` of a row share a byte, and those are the two halves of a thread's
+  fragment for `mma`, so nothing is unpacked into shared memory.
+- It is bound by moving data, not by `mma`. Starting the loads of the next 256 values before
+  multiplying the current ones took its time from 847 ms to 622 on the 2,924 tokens. Blocks
+  next to each other share rows rather than columns, so L2 serves most of the weights: 551 ms.
+  `k_mul_mm_tc` took 1,195. Tiles of 128 rows by 32 columns did no better than 64 by 64.
+- `k_flash_attn_tc` had two faults. It loaded each 64 cells in eight passes, waiting for each;
+  they are eight loads in flight now. And a warp's writes of the turned values all fell in one
+  bank of shared memory, because eight rows were a multiple of 128 bytes apart; a skew of 8
+  bytes every eight rows spreads them. On the 11,924 tokens it went from 1,808 ms to 1,239.
+  Loading behind the arithmetic, which helped the matmul, spilled registers here.
+- Replies: nine of twelve chat answers were the same word for word as before, and the others
+  worded differently. On five plain prompts llama.cpp's greedy reply matched two of the new
+  ones and one of the old.
+
+## The tokenizer
+
+It runs on the CPU, in the prelude. Encoding is fast: 40,002 tokens in 35 ms. Starting is not:
+every program builds the vocabulary's and the merges' dicts before it runs, 138 million cycles
+and 43 ms, more than half the CPU cycles of a short reply. The compiler could write them into
+the program as finished tables.
 
 ## Sources
 

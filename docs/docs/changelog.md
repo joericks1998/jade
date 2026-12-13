@@ -9,6 +9,7 @@ sidebar_label: Changelog
 *Replies are faster on NVIDIA, and a program's first run takes half as long.*
 
 - *The GPU kernels are 3 MB of PTX where they were 8.* Each read of one value carried a decoder for every weight type, and now they share one. The attention that reads a conversation for each token runs twice as fast for it. On an RTX 3090 a token of Qwen3 8B takes 14.3 million GPU cycles rather than 15.6, and a 512-token reply 4.06 s rather than 4.41, with the same result.
+- *Long prompts are read 1.7 times as fast.* On an RTX 3090, Qwen3 8B reads 11,924 tokens in 4.2 s rather than 7.2. A prompt's matmuls run on the tensor cores in bytes, its inputs rounded as a reply's are, and its attention loads its cells together. A reply to a prompt of more than one token may be worded differently than before.
 - *The first run after an upgrade waits less.* NVIDIA's driver compiles the kernels the first time a program runs them, which took 9.9 s and now takes 4.4. The first build of a program that runs a model takes 4.3 s rather than 9.3, and its binary is 7 MB rather than 12.
 
 ## v2.0.28
