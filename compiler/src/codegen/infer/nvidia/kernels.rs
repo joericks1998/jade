@@ -559,6 +559,14 @@ impl<'a, 'ctx> K<'a, 'ctx> {
     fn fcmp(&self, p: FloatPredicate, a: FloatValue<'ctx>, b: FloatValue<'ctx>) -> IntValue<'ctx> {
         self.b.build_float_compare(p, a, b, "").unwrap()
     }
+    fn sel_p(
+        &self,
+        c: IntValue<'ctx>,
+        a: PointerValue<'ctx>,
+        b: PointerValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        self.b.build_select(c, a, b, "").unwrap().into_pointer_value()
+    }
     fn sel_f(
         &self,
         c: IntValue<'ctx>,
@@ -1163,6 +1171,11 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         args.extend(i.iter().map(|v| BasicMetadataValueEnum::from(*v)));
         args.push(v.into());
         self.call(f, &args);
+    }
+    /// Whether tensor `slot` holds f32s with nothing between them in a row.
+    fn packed_f32(&self, slot: usize) -> IntValue<'ctx> {
+        let f32s = self.eq(self.ty(slot), self.c(T_F32));
+        self.land(f32s, self.eq(self.nb(slot, 0), self.c(4)))
     }
     /// The integer index at `(i0, i1)` of tensor `slot`, i32 or i64.
     fn index_t(&self, slot: usize, i0: IntValue<'ctx>, i1: IntValue<'ctx>) -> IntValue<'ctx> {
@@ -2227,6 +2240,25 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.ne_i(a, k.c(0))
     };
     let (residual, keep_sum, weight) = (given(2), given(3), given(1));
+    // Rows of f32 with a few values a thread: every value's load in flight at
+    // once, in place of a trip to memory for each.
+    let none = |slot: usize| {
+        let a = k.b.build_ptr_to_int(k.tp(slot), k.i64t(), "").unwrap();
+        k.eq(a, k.c(0))
+    };
+    let mut plain = k.land(k.packed_f32(0), k.packed_f32(4));
+    for slot in [1, 2, 3] {
+        plain = k.land(plain, k.lor(none(slot), k.packed_f32(slot)));
+    }
+    plain = k.land(plain, k.lor(none(1), k.eq(k.ne(1, 0), n)));
+    let given = Given { residual, keep_sum, weight };
+    for per in [4, 8] {
+        let fits = k.ge(k.mul(threads, k.c(per)), n);
+        k.if_(k.land(plain, fits), |k| {
+            norm_row_at_once(k, partial, [i1, i2, i3], per, &given);
+            k.ret();
+        });
+    }
     let sum = k.var_f(0.0);
     k.for_(k.tid(), n, threads, |k, j| {
         let at = [j, i1, i2, i3];
@@ -2240,16 +2272,7 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let v = k.get_f(v);
         k.set(sum, k.fma(v, v, k.get_f(sum)));
     });
-    let warp_total = k.warp_sum(k.get_f(sum));
-    let warp = k.lshr(k.tid(), k.c(5));
-    k.if_(k.eq(k.lane(), k.c(0)), |k| k.st_f(partial, k.mul(warp, k.c(4)), warp_total));
-    k.barrier();
-    let total = k.var_f(0.0);
-    k.for_(k.c(0), k.lshr(threads, k.c(5)), k.c(1), |k, w| {
-        k.set(total, k.fadd(k.get_f(total), k.f(partial, k.mul(w, k.c(4)))));
-    });
-    let mean = k.fdiv(k.get_f(total), k.itof(n));
-    let scale = k.fdiv(k.cf(1.0), k.sqrt(k.fadd(mean, k.fparam(0))));
+    let scale = norm_scale(&k, partial, k.get_f(sum));
     let wn = k.ne(1, 0);
     k.for_(k.tid(), n, threads, |k, j| {
         let at = [j, i1, i2, i3];
@@ -2270,6 +2293,107 @@ fn k_rms_norm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         k.store_t(at, k.get_f(y));
     });
     k.finish();
+}
+
+/// Purpose: This function gives what a norm multiplies its row by, 1 over the
+/// root of the row's mean square, from each thread's part of the sum. Every
+/// thread of the block calls it.
+///
+/// Inputs:
+/// - `partial`: shared memory, an f32 for each warp.
+/// - `sum`: the squares this thread added.
+///
+/// Outputs: the scale.
+fn norm_scale<'ctx>(
+    k: &K<'_, 'ctx>,
+    partial: PointerValue<'ctx>,
+    sum: FloatValue<'ctx>,
+) -> FloatValue<'ctx> {
+    let warp_total = k.warp_sum(sum);
+    let warp = k.lshr(k.tid(), k.c(5));
+    k.if_(k.eq(k.lane(), k.c(0)), |k| k.st_f(partial, k.mul(warp, k.c(4)), warp_total));
+    k.barrier();
+    let total = k.var_f(0.0);
+    k.for_(k.c(0), k.lshr(k.sreg("ntid.x"), k.c(5)), k.c(1), |k, w| {
+        k.set(total, k.fadd(k.get_f(total), k.f(partial, k.mul(w, k.c(4)))));
+    });
+    let mean = k.fdiv(k.get_f(total), k.itof(k.ne(0, 0)));
+    k.fdiv(k.cf(1.0), k.sqrt(k.fadd(mean, k.fparam(0))))
+}
+
+/// Which of a norm's optional tensors an op carries (see `fuse_norms`).
+struct Given<'ctx> {
+    residual: IntValue<'ctx>,
+    keep_sum: IntValue<'ctx>,
+    weight: IntValue<'ctx>,
+}
+
+/// Purpose: This function norms one row of packed f32 values, at most `per` of
+/// them to a thread, each thread taking the values `k_rms_norm`'s loop gives
+/// it, in the same order, so the result is the same to the bit. It starts every
+/// load before it uses one, and keeps the values in registers.
+///
+/// Inputs:
+/// - `partial`: as for [`norm_scale`].
+/// - `row`: the row's place in the tensors' last three dimensions.
+/// - `per`: the most values a thread has.
+/// - `given`: the tensors the op carries.
+fn norm_row_at_once<'ctx>(
+    k: &K<'_, 'ctx>,
+    partial: PointerValue<'ctx>,
+    row: [IntValue<'ctx>; 3],
+    per: i64,
+    given: &Given<'ctx>,
+) {
+    let (n, threads) = (k.ne(0, 0), k.sreg("ntid.x"));
+    let start = |slot: usize| {
+        let mut off = k.c(0);
+        for (d, i) in row.iter().enumerate() {
+            off = k.add(off, k.mul(*i, k.nb(slot, d + 1)));
+        }
+        k.at(k.tp(slot), off)
+    };
+    let places: Vec<IntValue> = (0..per).map(|i| k.add(k.tid(), k.mul(threads, k.c(i)))).collect();
+    // A place past the row reads the row's first value and counts as 0.
+    let load = |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, at: IntValue<'ctx>| {
+        let inside = k.lt(at, n);
+        let v = k.f(base, k.mul(k.sel_i(inside, at, k.c(0)), k.c(4)));
+        k.sel_f(inside, v, k.cf(0.0))
+    };
+    let x = start(0);
+    let loaded: Vec<FloatValue> = places.iter().map(|at| load(k, x, *at)).collect();
+    let more: Vec<PointerValue> = places.iter().map(|_| k.var_f(0.0)).collect();
+    k.if_(given.residual, |k| {
+        let base = start(2);
+        for (v, at) in more.iter().zip(&places) {
+            k.set(*v, load(k, base, *at));
+        }
+    });
+    let by: Vec<PointerValue> = places.iter().map(|_| k.var_f(1.0)).collect();
+    k.if_(given.weight, |k| {
+        for (v, at) in by.iter().zip(&places) {
+            k.set(*v, load(k, k.tp(1), *at));
+        }
+    });
+    let values: Vec<FloatValue> = loaded
+        .iter()
+        .zip(&more)
+        .map(|(v, r)| k.sel_f(given.residual, k.fadd(*v, k.get_f(*r)), *v))
+        .collect();
+    let store = |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, vs: &[FloatValue<'ctx>]| {
+        for (v, at) in vs.iter().zip(&places) {
+            k.if_(k.lt(*at, n), |k| k.st_f(base, k.mul(*at, k.c(4)), *v));
+        }
+    };
+    k.if_(given.keep_sum, |k| store(k, start(3), &values));
+    let mut sum = k.cf(0.0);
+    for v in &values {
+        sum = k.fma(*v, *v, sum);
+    }
+    let scale = norm_scale(k, partial, sum);
+    let normed: Vec<FloatValue> =
+        values.iter().zip(&by).map(|(v, w)| k.fmul(k.fmul(*v, scale), k.get_f(*w))).collect();
+    store(k, start(4), &normed);
 }
 
 /// The binary ops: what `k_binary` does to each pair.
@@ -2710,6 +2834,19 @@ fn mvc_entry_at<'ctx>(k: &K<'_, 'ctx>, c: IntValue<'ctx>, chunk: IntValue<'ctx>)
     k.add(k.mul(group, k.c(MVC_GROUP_BYTES)), k.mul(k.urem(chunk, k.c(32)), k.c(16)))
 }
 
+/// The slots of the matmuls a `k_mul_mv_cols` launch works past its op's own.
+pub const MVC_FOLLOWERS: [usize; 2] = [2, 3];
+
+/// One of the matmuls a `k_mul_mv_cols` launch works.
+struct Mat<'ctx> {
+    w: PointerValue<'ctx>,
+    ty: IntValue<'ctx>,
+    row_bytes: IntValue<'ctx>,
+    dst: PointerValue<'ctx>,
+    col_bytes: IntValue<'ctx>,
+    row_blocks: IntValue<'ctx>,
+}
+
 /// Purpose: This function defines a `k_mul_mv_cols` kernel, `mul_mat` for a
 /// batch step of a few tokens: [`k_mul_mv`]'s warp of [`MVC_ROWS`] rows, for
 /// `cols` columns at once. A block of [`MVC_WARPS`] warps works `MVC_ROWS *
@@ -2722,8 +2859,15 @@ fn mvc_entry_at<'ctx>(k: &K<'_, 'ctx>, c: IntValue<'ctx>, chunk: IntValue<'ctx>)
 /// behind a barrier, the columns kept a block's warps in step, none loading
 /// weights while the others multiplied, and the kernel ran at a third of the
 /// weights' bandwidth. Int 7, the count, is the blocks. The weights are a
-/// block type of [`QUANTS`], M a multiple of the block's rows, and every row
-/// reads whole.
+/// block type of [`QUANTS`], M a multiple of the block's rows, every row
+/// reads whole, and the destination is packed f32s.
+///
+/// One launch works up to three matmuls of the same columns, such as a layer's
+/// q, k and v, since starting and ending a launch takes as long as reading a
+/// small matrix. Sources 2 and 3, which a matmul has none of, are the second's
+/// and third's weights, 0 for none; each one's `ne[2]` is its destination's
+/// address and its `ne[3]` the bytes from one of its columns to the next. The
+/// blocks of each come after those of the one before.
 fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i64) {
     device_fns(ctx, m);
     let k = K::kernel(ctx, m, name);
@@ -2731,19 +2875,53 @@ fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i
     min_blocks(ctx, m, k.func, MVC_BLOCKS_PER_SM);
     k.if_(k.ge(k.block_id(), k.count()), |k| k.ret());
     let per_block = MVC_ROWS * MVC_WARPS;
-    let m_rows = k.ne(4, 0);
     let n_cols = k.ne(4, 1);
-    let row_blocks = k.udiv(m_rows, k.c(per_block));
-    let rb = k.urem(k.block_id(), row_blocks);
-    let c0 = k.mul(k.udiv(k.block_id(), row_blocks), k.c(cols));
+    let passes = k.udiv(k.add(n_cols, k.c(cols - 1)), k.c(cols));
+    // The matmul this block works: the op's own, or past its blocks the next
+    // one's that reads the same columns.
+    let mut mat = Mat {
+        w: k.tp(0),
+        ty: k.ty(0),
+        row_bytes: k.nb(0, 1),
+        dst: k.tp(4),
+        col_bytes: k.nb(4, 1),
+        row_blocks: k.udiv(k.ne(4, 0), k.c(per_block)),
+    };
+    let mut block = k.block_id();
+    let mut before = k.mul(mat.row_blocks, passes);
+    for slot in MVC_FOLLOWERS {
+        let there = k.b.build_ptr_to_int(k.tp(slot), k.i64t(), "").unwrap();
+        let past = k.land(k.ne_i(there, k.c(0)), k.ge(k.block_id(), before));
+        let dst = k.b.build_int_to_ptr(k.ne(slot, 2), k.tp(4).get_type(), "").unwrap();
+        let next = Mat {
+            w: k.tp(slot),
+            ty: k.ty(slot),
+            row_bytes: k.nb(slot, 1),
+            dst,
+            col_bytes: k.ne(slot, 3),
+            row_blocks: k.udiv(k.ne(slot, 1), k.c(per_block)),
+        };
+        block = k.sel_i(past, k.sub(k.block_id(), before), block);
+        before = k.add(before, k.mul(next.row_blocks, passes));
+        mat = Mat {
+            w: k.sel_p(past, next.w, mat.w),
+            ty: k.sel_i(past, next.ty, mat.ty),
+            row_bytes: k.sel_i(past, next.row_bytes, mat.row_bytes),
+            dst: k.sel_p(past, next.dst, mat.dst),
+            col_bytes: k.sel_i(past, next.col_bytes, mat.col_bytes),
+            row_blocks: k.sel_i(past, next.row_blocks, mat.row_blocks),
+        };
+    }
+    let rb = k.urem(block, mat.row_blocks);
+    let c0 = k.mul(k.udiv(block, mat.row_blocks), k.c(cols));
     let warp = k.lshr(k.tid(), k.c(5));
     let r0 = k.add(k.mul(rb, k.c(per_block)), k.mul(warp, k.c(MVC_ROWS)));
     let ws: Vec<PointerValue> =
-        (0..MVC_ROWS).map(|j| k.at(k.tp(0), k.mul(k.add(r0, k.c(j)), k.nb(0, 1)))).collect();
+        (0..MVC_ROWS).map(|j| k.at(mat.w, k.mul(k.add(r0, k.c(j)), mat.row_bytes))).collect();
     let live: Vec<IntValue> = (0..cols).map(|c| k.lt(k.add(c0, k.c(c)), n_cols)).collect();
     let lane = k.lane();
     let k_n = k.ne(0, 0);
-    let wt = k.ty(0);
+    let wt = mat.ty;
     let sums: Vec<Vec<PointerValue>> =
         (0..cols).map(|_| (0..MVC_ROWS).map(|_| k.var_f(0.0)).collect()).collect();
     let v4 = k.i32t().vec_type(4);
@@ -2773,8 +2951,9 @@ fn k_mul_mv_cols<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, cols: i
         let totals: Vec<FloatValue> = col.iter().map(|s| k.warp_sum(k.get_f(*s))).collect();
         k.if_(k.land(live[c], k.eq(lane, k.c(0))), |k| {
             for (j, v) in totals.iter().enumerate() {
-                let i = [k.add(r0, k.c(j as i64)), k.add(c0, k.c(c as i64)), k.c(0), k.c(0)];
-                k.store_t(i, *v);
+                let row = k.mul(k.add(r0, k.c(j as i64)), k.c(4));
+                let col = k.mul(k.add(c0, k.c(c as i64)), mat.col_bytes);
+                k.st_f(mat.dst, k.add(col, row), *v);
             }
         });
     }

@@ -45,6 +45,7 @@ const DRIVER: &[&str] = &[
     "cuInit",
     "cuDeviceGetByPCIBusId",
     "cuDevicePrimaryCtxRetain",
+    "cuDevicePrimaryCtxSetFlags_v2",
     "cuCtxSetCurrent",
     "cuIpcOpenMemHandle_v2",
     "cuModuleLoadData",
@@ -76,6 +77,9 @@ const DRIVER: &[&str] = &[
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
 /// default stream.
 const STREAM_NON_BLOCKING: i64 = 1;
+
+/// `CU_CTX_SCHED_BLOCKING_SYNC`: a wait for the GPU blocks the thread.
+const SCHED_BLOCKING_SYNC: i64 = 4;
 
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`: capturing the step's stream stops
 /// no other thread from calling the driver.
@@ -248,6 +252,7 @@ impl<'ctx> Cx<'ctx> {
             "cuInit" => vec![i32t.into()],
             "cuDeviceGetByPCIBusId" => vec![ptr.into(), ptr.into()],
             "cuDevicePrimaryCtxRetain" => vec![ptr.into(), i32t.into()],
+            "cuDevicePrimaryCtxSetFlags_v2" => vec![i32t.into(), i32t.into()],
             "cuCtxSetCurrent" => vec![ptr.into()],
             // The handle, 64 bytes, goes by value: on the stack, as `byval`.
             "cuIpcOpenMemHandle_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
@@ -445,6 +450,11 @@ impl<'ctx> Cx<'ctx> {
             );
             let ctx = f.var(f.null());
             let d = f.load_i32(dev);
+            // The thread sleeps while the GPU works. By default it spins, which
+            // keeps a core busy for the whole reply to save about 0.15 ms a step.
+            // A context something else in the program made first may refuse, and
+            // then the thread spins.
+            cx.cu_call(f, "cuDevicePrimaryCtxSetFlags_v2", &[d.into(), f.i32(SCHED_BLOCKING_SYNC).into()]);
             cx.cu_check(f, "cuDevicePrimaryCtxRetain", &[ctx.into(), d.into()], "the GPU's context could not be made: ");
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
@@ -1498,6 +1508,38 @@ impl<'ctx> Cx<'ctx> {
         self.cu_table("jade.cu.cache_table", CACHE_COLS, &rows)
     }
 
+    /// Purpose: This function gives, for each op, how many of the ops straight
+    /// after it are matmuls `k_mul_mv_cols` can work in the same launch: they
+    /// read the same columns, and everything else the kernel needs that differs
+    /// from the first's is fixed in the plan, so when the first may run on it
+    /// they may too.
+    fn cu_followers_table(&self) -> PointerValue<'ctx> {
+        let ops = &self.plan().ops;
+        // A tensor's words: region, offset, ne, nb, type, token dimension.
+        let tensor = |r: &[i64; OP_WORDS], slot: usize| -> [i64; 12] {
+            std::array::from_fn(|i| r[1 + slot * 12 + i])
+        };
+        let follows = |first: &[i64; OP_WORDS], r: &[i64; OP_WORDS]| {
+            let (w, dst) = (tensor(r, 0), tensor(r, 4));
+            let same_columns = tensor(first, 1) == tensor(r, 1) && tensor(first, 0)[2] == w[2];
+            let on16 = w[1] % 16 == 0 && w[7] % 16 == 0;
+            let per_block = kernels::MVC_ROWS * kernels::MVC_WARPS;
+            let whole_blocks = dst[2] % per_block == 0 && dst[4] * dst[5] == 1;
+            let types = kernels::MVC_TYPES.contains(&w[10]) && dst[10] == 0;
+            r[73] == threads::MAT && same_columns && on16 && whole_blocks && types
+        };
+        let rows: Vec<Vec<i64>> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, first)| {
+                let next = ops[i + 1..].iter().take(kernels::MVC_FOLLOWERS.len());
+                let n = next.take_while(|r| first[73] == threads::MAT && follows(first, r)).count();
+                vec![n as i64]
+            })
+            .collect();
+        self.cu_table("jade.cu.followers", 1, &rows)
+    }
+
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` on an
     /// NVIDIA GPU: one forward step over `n` tokens, whose ids are `tokens`,
     /// an array of ints, at positions `pos` onward.
@@ -1673,6 +1715,7 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.at_c(extra, 24), size);
             f.store(f.at_c(extra, 32), f.null());
             let table = cx.op_table();
+            let followers = cx.cu_followers_table();
             let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
             // A step of more tokens stages its first two layers' experts not in
             // slots before it starts; each layer's last expert matmul stages
@@ -1694,9 +1737,8 @@ impl<'ctx> Cx<'ctx> {
             }
             let word_at = |i: usize| (i * 8) as i64;
             let i32t = cx.i32t();
-            // What the last op's k_mul_mv_q8 rounded: the columns' address, K,
-            // how many and the bytes between them; 0 when it ran none.
-            let rounded = [0usize; 4].map(|_| f.var(f.i64(0)));
+            // The ops to come whose matmuls an earlier launch has worked.
+            let worked = f.var(f.i64(0));
             f.for_range(f.i64(0), f.i64(p.ops.len() as i64), |f, op, _| {
                 let rec = f.elem(i64t, table, f.mul(op, f.i64(OP_WORDS as i64)));
                 let word = |f: &F<'_, 'ctx>, i: i64| f.load_i64(f.elem(i64t, rec, f.i64(i)));
@@ -2104,47 +2146,78 @@ impl<'ctx> Cx<'ctx> {
                             .expect("positioned")
                             .into_pointer_value();
                 }
-                // k_mul_mv_cols reads its columns as k_mul_mv_q8 readies them. A
-                // layer's q, k and v read the same ones, as its gate and up do,
-                // one op after another: the first readies them for all. Only the
-                // matmul between wrote anything, and not over what is read here.
-                let columns =
-                    [f.load_i64(f.at_c(params, word_at(1))), ne(f, 0, 0), cnt, ne(f, 1, 5)];
+                // The matmuls straight after that read the same columns go in the
+                // same launch: a layer's q, k and v, and its gate and up.
+                let was_worked = f.sgt(f.load_i64(worked), f.i64(0));
+                let count = f.select_int(was_worked, f.i64(0), count);
                 let reads_columns = f.and(mvc, f.sgt(count, f.i64(0)));
-                let mut ready = f.bool(true);
-                for (last, now) in rounded.iter().zip(columns) {
-                    ready = f.and(ready, f.eq(f.load_i64(*last), now));
-                    f.store(*last, f.select_int(reads_columns, now, f.i64(0)));
-                }
+                let total = f.var(blocks);
+                f.if_else(
+                    was_worked,
+                    |f| f.store(worked, f.sub(f.load_i64(worked), f.i64(1))),
+                    |f| {
+                        let n_after = f.load_i64(f.elem(i64t, followers, op));
+                        f.store(worked, f.select_int(reads_columns, n_after, f.i64(0)));
+                    },
+                );
+                f.if_(reads_columns, |f| {
+                    for (i, slot) in kernels::MVC_FOLLOWERS.into_iter().enumerate() {
+                        let there = f.sgt(f.load_i64(worked), f.i64(i as i64));
+                        let next = f.mul(f.i64(i as i64 + 1), f.i64(OP_WORDS as i64));
+                        let next = f.elem(i64t, rec, next);
+                        let word =
+                            |f: &F<'_, 'ctx>, w: i64| f.load_i64(f.elem(i64t, next, f.i64(w)));
+                        let put = |f: &F<'_, 'ctx>, w: usize, v: IntValue<'ctx>| {
+                            f.store(f.at_c(params, word_at(w)), v);
+                        };
+                        let address = |f: &F<'_, 'ctx>, b: i64| {
+                            let base = f.elem(ptr, cx.infer_regions("base"), word(f, b));
+                            f.add(f.ptr_to_int(f.load_ptr(base)), word(f, b + 1))
+                        };
+                        put(f, slot, f.i64(0));
+                        f.if_(there, |f| {
+                            // Its weights, then its destination.
+                            let (w, dst, t) = (1i64, 49i64, abi::tensor(slot));
+                            let rows = word(f, dst + 2);
+                            put(f, slot, address(f, w));
+                            put(f, t + 1, rows);
+                            put(f, t + 2, address(f, dst));
+                            put(f, t + 3, word(f, dst + 7));
+                            put(f, t + 5, word(f, w + 7));
+                            put(f, t + 8, word(f, w + 10));
+                            let more = f.mul(f.sdiv(rows, f.i64(mvc_rows)), passes);
+                            f.store(total, f.add(f.load_i64(total), more));
+                        });
+                    }
+                });
+                let blocks = f.load_i64(total);
+                // k_mul_mv_cols reads its columns as k_mul_mv_q8 readies them.
                 f.if_(reads_columns, |f| {
                     let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
-                    f.if_(f.not(ready), |f| {
-                        let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
-                        f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
-                        let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
-                        let one = f.i32(1);
-                        checked(
-                            f,
-                            "cuLaunchKernel",
-                            &[
-                                f.load_ptr(cx.infer_global("jade.cu.k_mul_mv_q8", Slot::Ptr))
-                                    .into(),
-                                f.trunc(q8_blocks, i32t).into(),
-                                one.into(),
-                                one.into(),
-                                f.i32(256).into(),
-                                one.into(),
-                                one.into(),
-                                f.i32(0).into(),
-                                stream.into(),
-                                f.null().into(),
-                                extra.into(),
-                            ],
-                            "the GPU would not run a kernel of the model's step: ",
-                        );
-                        f.store(f.at_c(params, word_at(abi::INTS + 7)), mvc_blocks);
-                    });
+                    let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
+                    let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
+                    let one = f.i32(1);
+                    checked(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            f.load_ptr(cx.infer_global("jade.cu.k_mul_mv_q8", Slot::Ptr)).into(),
+                            f.trunc(q8_blocks, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(256).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                        "the GPU would not run a kernel of the model's step: ",
+                    );
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), blocks);
                 });
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);

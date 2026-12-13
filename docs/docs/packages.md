@@ -105,7 +105,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-jade-rs = { git = "https://github.com/joericks1998/jade", tag = "v2.0.27" }
+jade-rs = { git = "https://github.com/joericks1998/jade", tag = "v2.0.28" }
 ```
 
 ```rust

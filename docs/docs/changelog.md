@@ -14,7 +14,7 @@ sidebar_label: Changelog
 - *`dovata::grammarkit`* holds `int`, `float`, `bool` and `char`, as in `toInt(?p |> grammarkit.int)`, and `grammarkit.json(City)`, the grammar for a JSON object with a class's fields.
 - *`Grammar.new` and `g(?p)` are gone.* Each is a build error naming the new spelling, as is a grammar anywhere but straight after `?p`. `toInt(?p)` and the other converters still read a free reply; a grammar is always written in the code. The check cache's format is 24.
 
-*Replies and conversations have no limit but the model's own, unless you set one.* Needs the dovata released with it: add each model again and build its programs again.
+*Replies and conversations have no limit but the model's own, unless you set one.* Needs dovata 3.7.0, which no older jade reads: run `dovata upgrade`, add each model again and build its programs again.
 
 - *A reply runs until the model ends it.* Replies used to stop after 256 tokens, with no error, unless the program called `set_max_tokens`. Now `max_tokens()` starts at 0, no limit, and `set_max_tokens(0)` takes a limit away again. A reply that never ends raises `ContextFull` when the conversation fills the model's context.
 - *A conversation can always reach the length its model was trained for.* `dovata add` used to shorten the cache to what the machine could hold if it were full. On an NVIDIA GPU it now reserves the trained length and takes memory as conversations reach it, through VRAM and then RAM. `--ctx` is your own limit, and one past the trained length is refused.
@@ -22,7 +22,8 @@ sidebar_label: Changelog
 - *Attention reads each token's position instead of a mask.* The mask took memory for the whole context, 40 MiB for Qwen3 8B and a GiB for a model trained to a million tokens, and every step copied part of it to the GPU. On an RTX 3090 the attention that reads a long prompt is 20% faster, and replies are the same, byte for byte.
 - *A cache that failed to grow can grow again.* When host memory ran out part way through a piece, every later try failed too.
 - *Building a program that runs a model takes a seventh of the CPU cycles once its model has been built for.* The code that runs the model is an object of its own in the library cache, so an edit to the program compiles only the program: on a Ryzen 7 5800XT a two-line prompt program on Qwen3 8B takes 1.1 billion cycles to build, 0.29 s, rather than 8.7 billion, 1.86 s. Adding the model to dovata again, or changing a grammar, builds that object again.
-- *A token of a reply takes about 2% fewer GPU cycles.* On NVIDIA, the matmuls of a layer that read the same input, q, k and v and then gate and up, round it to bytes once rather than each for itself.
+- *A token of a reply takes about 11% fewer GPU cycles.* On NVIDIA, a norm starts all of a row's loads at once and keeps the values in registers, which more than halves its time. The matmuls of a layer that read the same input, q, k and v and then gate and up, round it once and run in one launch, since starting and ending a launch takes as long as reading a small matrix. Results are the same to the bit.
+- *A reply leaves the CPU free.* On NVIDIA a program slept through none of a step: it kept a core busy until the GPU was done. Now the thread sleeps, so a 512-token reply from Qwen3 8B takes 98% fewer CPU cycles. Waking costs about 0.15 ms a token, about 2% on Qwen3 8B and under 3% on Qwen3 0.6B.
 - *A short prompt is read once.* The text every prompt starts with was read and pinned before the first reply even when it filled no page of the KV cache, so no prompt could use it. Only its whole pages are read and pinned now.
 
 ## v2.0.27

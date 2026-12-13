@@ -32,7 +32,7 @@ const OWNERS: i64 = SEQS;
 
 impl<'ctx> F<'_, 'ctx> {
     /// Purpose: This function gives a pointer's address as an int.
-    fn ptr_to_int(&self, p: PointerValue<'ctx>) -> IntValue<'ctx> {
+    pub(super) fn ptr_to_int(&self, p: PointerValue<'ctx>) -> IntValue<'ctx> {
         self.b.build_ptr_to_int(p, self.cx.i64t(), "").expect("positioned")
     }
 }
