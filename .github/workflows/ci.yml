@@ -356,6 +356,17 @@ jobs:
       - name: Golden outputs
         run: ./compiler/src/scripts/golden.sh
 
+      # The linker a release ships, which only a release built before: it links
+      # a program, and loads nothing from Homebrew, which a user's Mac may lack.
+      - name: Build the release's linker
+        run: |
+          mkdir -p smoke/bin smoke/lib/jade
+          compiler/ld/build.sh "$LLVM_SYS_180_PREFIX" smoke/lib/jade/ld64.lld
+          cp target/debug/jade smoke/bin/jade
+          smoke/bin/jade run examples/strings/fstrings/fstrings.jde
+          otool -L smoke/lib/jade/ld64.lld
+          if otool -L smoke/lib/jade/ld64.lld | grep -q /opt/homebrew; then exit 1; fi
+
   tag-release:
     name: Tag release
     needs: [build, macos, memcheck, fuzz]

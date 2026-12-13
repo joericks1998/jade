@@ -20,6 +20,13 @@ libdir="$("$config" --libdir)"
 llvm_libs="$("$config" --link-static --libs)"
 system_libs="$("$config" --link-static --system-libs)"
 
+# On macOS zstd is Homebrew's, which a Mac may not have and the system linker
+# does not search: link its static library in.
+if [ "$(uname)" = Darwin ]; then
+  zstd="$(brew --prefix zstd)/lib/libzstd.a"
+  system_libs="$(printf '%s' "$system_libs" | sed "s|-lzstd|$zstd|g")"
+fi
+
 # shellcheck disable=SC2086
 ${CXX:-c++} $cxxflags "$here/main.cpp" -o "$out" \
   -L"$libdir" -llldMachO -llldELF -llldCommon $llvm_libs $system_libs -lpthread
