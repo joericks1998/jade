@@ -12,14 +12,36 @@ use crate::codegen::libcache::shared::Slot;
 use crate::codegen::memory::layout::{ARR_DATA, LEN};
 
 impl<'ctx> Cx<'ctx> {
-    /// Purpose: This function returns `jade.infer.pick(row, state) -> int`:
-    /// the token row `row` of the last step's logits favors, row 0 after a
-    /// prompt step and member `row`'s after a batch step, among the tokens
-    /// grammar state `state` allows, or among all of them when it is -1.
+    /// Purpose: This function returns `jade.infer.pick(row, state) -> int`: the
+    /// token `jade.infer.best` gives, or -1 when it ends a reply in grammar
+    /// state `state`: the reply could end there, and the model wants to go on
+    /// with what the grammar does not read (`src/infer/grammar.rs`).
     pub(super) fn infer_pick_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
         let params = [i64t.into(), i64t.into()];
         self.support("jade.infer.pick", Some(i64t.into()), &params, |f| {
+            let cx = f.cx;
+            let (row, state) = (f.param_int(0), f.param_int(1));
+            let best = f.call_int(cx.infer_best_fn(), &[row.into(), state.into()]);
+            if !cx.plan().grammar.starts.is_empty() {
+                f.if_(f.sge(state, f.i64(0)), |f| {
+                    let ask = [f.i64(3).into(), state.into(), best.into()];
+                    let ends = f.call_int(cx.infer_grammar_fn(), &ask);
+                    f.if_(f.ne(ends, f.i64(0)), |f| f.ret(f.i64(-1)));
+                });
+            }
+            f.ret(best);
+        })
+    }
+
+    /// Purpose: This function returns `jade.infer.best(row, state) -> int`:
+    /// the token row `row` of the last step's logits favors, row 0 after a
+    /// prompt step and member `row`'s after a batch step, among the tokens
+    /// grammar state `state` allows, or among all of them when it is -1.
+    fn infer_best_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into()];
+        self.support("jade.infer.best", Some(i64t.into()), &params, |f| {
             let cx = f.cx;
             let p = cx.plan().clone();
             let (f32t, i32t) = (cx.ctx.f32_type(), cx.i32t());

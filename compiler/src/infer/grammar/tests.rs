@@ -47,7 +47,11 @@ fn an_accepting_state_allows_only_what_ends_or_goes_on() {
     let done = t.after(s, id(&pieces, "s"));
     assert!(t.accepting[done as usize]);
     assert!(t.allows(done, stops[0] as usize));
-    assert!(!t.allows(done, id(&pieces, "s")));
+    // The reply may end here, so the model picks freely, and what the grammar
+    // does not read ends it.
+    assert!(t.allows(done, id(&pieces, "s")) && t.ends(done, id(&pieces, "s")));
+    assert!(t.ends(done, stops[0] as usize), "a special token writes no text");
+    assert!(!t.ends(s, id(&pieces, "s")), "the grammar goes on with it");
     assert_eq!(t.after(t.starts[0], id(&pieces, "yes")), done);
 }
 

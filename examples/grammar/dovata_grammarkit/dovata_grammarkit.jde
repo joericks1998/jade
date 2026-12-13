@@ -1,7 +1,8 @@
 // dovata::grammarkit's grammars constrain a reply the way a program's own do,
 // with nothing to write in GBNF. The scripted model's replies break some of
-// them: "8 legs" can only go on in digits, "yes" is not a bool, and "xyz" is
-// more than one char. Its masked picks take the lowest id the grammar allows.
+// them: "8 legs" ends at the 8, where the number is whole, "yes" is not a bool,
+// and "xyz" is more than one char. Its masked picks take the lowest id the
+// grammar allows.
 //
 // `grammarkit.json(City)` is the grammar for a JSON object with City's fields
 // in order, each value the JSON its type takes, as a stage or a declaration.

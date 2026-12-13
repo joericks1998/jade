@@ -1,0 +1,20 @@
+// A constrained reply ends once it is whole and the model wants to write what
+// the grammar does not allow, rather than being made to go on with what it does.
+use std::gbnf
+use dovata::grammarkit
+
+prompt legs = "A spider's legs:"
+print(toInt(?legs |> grammarkit.int))
+
+prompt pi = "Pi is"
+print(toFloat(?pi |> grammarkit.float))
+
+// Not whole yet, so the model is kept to the grammar until it is.
+grammar Pair = gbnf.compile("[0-9] \"-\" [0-9]+")
+prompt pair = "A pair:"
+print(toString(?pair |> Pair))
+
+// What the grammar allows goes on as before.
+grammar Words = gbnf.compile("[a-z]+ ( \" \" [a-z]+ )*")
+prompt words = "Some words:"
+print(toString(?words |> Words))

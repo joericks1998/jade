@@ -668,7 +668,8 @@ pub enum InferFn {
     /// `(op: int, a: int, b: int) -> int`: the program's grammars, `__infer.grammars`, for `?p |>
     /// G`: op 0 gives grammar `a`'s start state, 1 the state after token `b`
     /// from state `a`, 0 when the grammar rules it out, and 2 whether the
-    /// reply may end in state `a`, 1 or 0. See `src/infer/grammar.rs`.
+    /// reply may end in state `a`, 1 or 0, and 3 whether token `b` ends a
+    /// reply there. See `src/infer/grammar.rs`.
     Grammar,
     /// `(op: int, a: int, b: int) -> int`: the model's vocabulary,
     /// `__infer.tokens`: op 0 gives the symbol byte `a` starts as, 1 what
