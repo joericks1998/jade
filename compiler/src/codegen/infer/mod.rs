@@ -39,6 +39,7 @@ mod grammar;
 mod instance;
 mod map;
 mod metal;
+pub(super) mod module;
 mod next;
 mod nvidia;
 mod owners;
@@ -166,6 +167,9 @@ impl<'ctx> Cx<'ctx> {
                 "internal compiler error: a program that runs a model was built without its plan",
             );
             return (crate::codegen::memory::layout::zero(self.llty(&t)), t);
+        }
+        if self.inference.is_some() {
+            return (f.callv(self.infer_op_fn(m, &t, args), args), t);
         }
         let v = match m {
             InferFn::Data => f.callv(self.infer_data_fn(), args),

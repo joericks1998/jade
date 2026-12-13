@@ -34,6 +34,9 @@ pub struct Env<'a, 'ctx> {
     /// declares only the functions it calls; the rest are `None`.
     pub funcs: &'a [Option<FunctionValue<'ctx>>],
     pub globals: &'a [GlobalValue<'ctx>],
+    /// In the inference module, what declares the functions and globals it
+    /// uses that are not its own.
+    pub outside: Option<&'a super::infer::module::Outside<'a, 'ctx>>,
 }
 
 impl<'ctx> Env<'_, 'ctx> {
@@ -45,11 +48,19 @@ impl<'ctx> Env<'_, 'ctx> {
     /// Outputs: the function. Every module declares each function it calls
     /// before lowering any body, so a missing one is a bug in this backend.
     fn func(&self, id: crate::mir::FuncId) -> FunctionValue<'ctx> {
-        self.funcs
-            .get(id.0 as usize)
-            .copied()
-            .flatten()
+        let id = id.0 as usize;
+        let here = self.funcs.get(id).copied().flatten();
+        here.or_else(|| self.outside.map(|o| o.func(id)))
             .expect("the static backend declares every function a module calls")
+    }
+
+    /// Purpose: This function returns a Jade global's LLVM global.
+    fn global(&self, id: crate::mir::GlobalId) -> GlobalValue<'ctx> {
+        let id = id.0 as usize;
+        match self.outside {
+            Some(o) => o.global(id),
+            None => self.globals[id],
+        }
     }
 }
 
@@ -147,7 +158,7 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
     fn place_ptr(&self, p: &Place) -> PointerValue<'ctx> {
         match p {
             Place::Local(l) => self.slots[l.0 as usize],
-            Place::Global(g) => self.env.globals[g.0 as usize].as_pointer_value(),
+            Place::Global(g) => self.env.global(*g).as_pointer_value(),
         }
     }
 

@@ -42,6 +42,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::codegen::infer::module::belongs;
 use crate::mir::{self, BinOp, Const, Op, Operand, Place, Rvalue, Stmt, Ty};
 
 /// The most statements and terminators a copied instance has, counting
@@ -60,6 +61,8 @@ pub enum Kind {
     Object,
     /// Small: a private copy in every module that calls it.
     Copied,
+    /// In the inference module; see `infer/module.rs`.
+    Inference,
 }
 
 /// Purpose: This struct holds how each function of a program is compiled.
@@ -109,17 +112,15 @@ impl LibPlan {
                 copied[i] = false;
             }
         }
-        let kinds = ok
-            .iter()
-            .zip(&copied)
-            .map(|(ok, copied)| match (ok, copied) {
-                (false, _) => Kind::Program,
-                (true, true) => Kind::Copied,
-                (true, false) => Kind::Object,
-            })
-            .collect();
-        let symbols =
-            prog.funcs.iter().zip(&ok).map(|(f, ok)| ok.then(|| symbol(&f.name))).collect();
+        let kind = |(f, (ok, copied)): (&mir::Func, (&bool, &bool))| match (ok, copied) {
+            (false, _) if prog.infer.is_some() && belongs(f) => Kind::Inference,
+            (false, _) => Kind::Program,
+            (true, true) => Kind::Copied,
+            (true, false) => Kind::Object,
+        };
+        let kinds: Vec<Kind> = prog.funcs.iter().zip(ok.iter().zip(&copied)).map(kind).collect();
+        let named = |(f, k): (&mir::Func, &Kind)| (*k != Kind::Program).then(|| symbol(&f.name));
+        let symbols = prog.funcs.iter().zip(&kinds).map(named).collect();
         LibPlan { kinds, symbols }
     }
 
@@ -131,6 +132,18 @@ impl LibPlan {
     /// Purpose: This function returns a cacheable instance's symbol.
     pub fn symbol(&self, id: usize) -> Option<&str> {
         self.symbols.get(id).and_then(|s| s.as_deref())
+    }
+
+    /// Purpose: This function says whether another module defines a function,
+    /// so the program's only declares it.
+    pub fn elsewhere(&self, id: usize) -> bool {
+        matches!(self.kind(id), Kind::Object | Kind::Inference)
+    }
+
+    /// Purpose: This function says whether the program's inference code goes in
+    /// a module of its own.
+    pub fn has_inference(&self) -> bool {
+        self.kinds.contains(&Kind::Inference)
     }
 
     /// Purpose: This function lists the instances that get an object.
@@ -148,7 +161,8 @@ impl LibPlan {
     ///
     /// Outputs: none.
     pub fn demote(&mut self, prog: &mir::Program, ids: &[usize]) {
-        let mut ok: Vec<bool> = self.kinds.iter().map(|k| *k != Kind::Program).collect();
+        let cached = |k: &Kind| matches!(k, Kind::Object | Kind::Copied);
+        let mut ok: Vec<bool> = self.kinds.iter().map(cached).collect();
         for id in ids {
             if let Some(o) = ok.get_mut(*id) {
                 *o = false;
@@ -156,7 +170,7 @@ impl LibPlan {
         }
         refine(prog, &mut ok);
         for (i, ok) in ok.iter().enumerate() {
-            if !ok {
+            if !ok && self.kinds[i] != Kind::Inference {
                 self.kinds[i] = Kind::Program;
                 self.symbols[i] = None;
             }
