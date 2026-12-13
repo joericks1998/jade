@@ -16,7 +16,7 @@ codegen/infer is the code half of inference: it answers each `__infer` operation
 ## Files
 
 - `mod.rs`: `infer_op` and `infer_op_on`, which answer each `__infer` operation; the plan, the model's globals, the lock over the model's memory and the GPU, `infer_init_fn`, the input filling and the op table; and `kernels_text` and `nvidia_kernels_object` for `--emit kernels` and the kernels' object.
-- `tables.rs`: the tokenizer's pieces, merges and added tokens as constants, the Unicode classes its splitter asks about, and `taint`, which marks text as coming from outside the program.
+- `tables.rs`: the tables `src/infer/vocabulary.rs` finished as constants, with `jade.infer.tokens`, which looks a byte, a pair of ids or a token up in them, the added tokens, the Unicode classes its splitter asks about, and `taint`, which marks text as coming from outside the program.
 - `map.rs`: `map`, which opens each region of the model's memory by the name dovata's record gave, a part file by its path or a shared memory object with `shm_open`, and maps it.
 - `metal.rs`: `setup`, which builds a Metal device, compiles `kernels.metal` and makes a pipeline per kernel and a buffer over each region, and `step`, which encodes one forward step as one command buffer, ending in `k_pick` under the state `next` wrote. `setup` also puts the grammars' masks, with a row after them that allows every token, in shared buffers.
 - `module.rs`: the inference module: the prelude, the `dovata` functions a program calls and everything here, built apart from the program so the library cache keeps its object, with `Outside`, which declares what it uses of the program, and `Cx::inference_fn`, through which the program reaches it.

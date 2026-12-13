@@ -295,8 +295,12 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         logits,
         n_vocab,
         stops: vec![256, 257],
+        vocabulary: std::sync::Arc::new(super::vocabulary::Vocabulary::build(
+            &pieces.join("\n"),
+            "",
+            &added.join("\n"),
+        )?),
         pieces: pieces.join("\n"),
-        merges: String::new(),
         added: added.join("\n"),
         split: 1,
         turns,

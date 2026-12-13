@@ -670,6 +670,13 @@ pub enum InferFn {
     /// from state `a`, 0 when the grammar rules it out, and 2 whether the
     /// reply may end in state `a`, 1 or 0. See `src/infer/grammar.rs`.
     Grammar,
+    /// `(op: int, a: int, b: int) -> int`: the model's vocabulary,
+    /// `__infer.tokens`: op 0 gives the symbol byte `a` starts as, 1 what
+    /// symbols `a` and `b` merge into, its rank times 2^32 plus its id, or -1
+    /// when they do not, 2 byte `b` of token `a`, or -1 past its last, and 3 how
+    /// many tokens there are: a symbol from there on is none. See
+    /// `src/infer/vocabulary.rs`.
+    Tokens,
     /// `() -> int`: the most tokens a reply runs to, `max_tokens()`, 0 for no
     /// limit, which is how a program starts.
     MaxTokens,

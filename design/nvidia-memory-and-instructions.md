@@ -122,12 +122,22 @@ it took 1.7.
   worded differently. On five plain prompts llama.cpp's greedy reply matched two of the new
   ones and one of the old.
 
-## The tokenizer
+## As built: the tokenizer's tables
 
-It runs on the CPU, in the prelude. Encoding is fast: 40,002 tokens in 35 ms. Starting is not:
-every program builds the vocabulary's and the merges' dicts before it runs, 138 million cycles
-and 43 ms, more than half the CPU cycles of a short reply. The compiler could write them into
-the program as finished tables.
+The tokenizer runs on the CPU, in the prelude. Encoding was never the cost: 40,002 tokens took
+35 ms. Starting was: every program built dicts of the vocabulary and the merges, 139 million
+cycles and 44 ms. `src/infer/vocabulary.rs` finishes three tables at build time instead, and
+the prelude works on token ids rather than the pieces' text:
+
+- the symbol each byte starts as, 256 ids;
+- a hash table from a pair of ids to its merge's rank, 8 bytes a place, and the id each rank
+  makes;
+- every token's bytes, for decoding.
+
+A program starts in 0.23 million cycles and 0.4 ms. A one-token reply takes 74 million cycles
+and 179 ms where it took 201 million and 252. Encoding is twice as fast. The program is 1.4 MB
+larger than with the tables as text. Every id of 105,040 tokens of the project's own text, and
+of 312 odd strings, is the same as before.
 
 ## Sources
 

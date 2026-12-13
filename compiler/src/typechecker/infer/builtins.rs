@@ -617,7 +617,7 @@ impl<'a> Checker<'a> {
                     "next" => {
                         (vec![Ty::Array(Box::new(Ty::Int)), Ty::Int, Ty::Int, Ty::Int], Ty::Int)
                     }
-                    "grammars" => (vec![Ty::Int, Ty::Int, Ty::Int], Ty::Int),
+                    "grammars" | "tokens" => (vec![Ty::Int, Ty::Int, Ty::Int], Ty::Int),
                     "conversation" => (Vec::new(), Ty::Int),
                     "seq" => (vec![Ty::Str], Ty::Int),
                     "kv" => (vec![Ty::Int, Ty::Int, Ty::Int, Ty::Int], Ty::Int),

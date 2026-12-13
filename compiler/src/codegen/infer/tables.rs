@@ -6,7 +6,8 @@
 use inkwell::module::Linkage;
 use inkwell::values::{FunctionValue, PointerValue};
 
-use crate::codegen::Cx;
+use crate::codegen::{Cx, F};
+use crate::infer::vocabulary::{EMPTY, HASH, ID_BITS, RANK_BITS};
 
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns an immortal string object for a large
@@ -42,20 +43,90 @@ impl<'ctx> Cx<'ctx> {
         g.as_pointer_value()
     }
 
-    /// Purpose: This function returns `jade.infer.data(k) -> str`: the
-    /// tokenizer's pieces, merges or added tokens.
+    /// Purpose: This function returns a constant holding `words`' bytes, aligned
+    /// to 8, built in one piece rather than word by word.
+    fn word_table(&self, name: &str, words: Vec<u8>) -> PointerValue<'ctx> {
+        let name = &self.scoped(name);
+        if let Some(g) = self.module.get_global(name) {
+            return g.as_pointer_value();
+        }
+        let init = self.ctx.const_string(&words, false);
+        let g = self.module.add_global(init.get_type(), None, name);
+        g.set_initializer(&init);
+        g.set_constant(true);
+        g.set_linkage(Linkage::Private);
+        g.set_alignment(8);
+        g.as_pointer_value()
+    }
+
+    /// Purpose: This function returns `jade.infer.tokens(op, a, b) -> int`, the
+    /// vocabulary's operations (`InferFn::Tokens`), over the tables
+    /// `src/infer/vocabulary.rs` finished at build time.
+    pub(super) fn infer_tokens_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.infer.tokens", Some(i64t.into()), &params, |f| {
+            let cx = f.cx;
+            let v = cx.plan().vocabulary.clone();
+            let (op, a, b) = (f.param_int(0), f.param_int(1), f.param_int(2));
+            let i32t = cx.i32t();
+            let words = |of: &[u32]| of.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let at = |f: &F<'_, 'ctx>, table, i| f.zext(f.load_i32(f.elem(i32t, table, i)), i64t);
+            let inside =
+                |f: &F<'_, 'ctx>, i, n: usize| f.and(f.sge(i, f.i64(0)), f.slt(i, f.i64(n as i64)));
+            f.if_(f.eq(op, f.i64(0)), |f| {
+                let first = cx.word_table("jade.infer.first", words(&v.first));
+                f.ret(at(f, first, f.and(a, f.i64(255))));
+            });
+            f.if_(f.eq(op, f.i64(1)), |f| {
+                let pairs = v.pairs.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let pairs = cx.word_table("jade.infer.pairs", pairs);
+                let bits = i64::from(v.pairs.len().trailing_zeros());
+                let key = f.or(f.shl(a, f.i64(i64::from(ID_BITS))), b);
+                let start = f.lshr(f.mul(key, f.i64(HASH as i64)), f.i64(64 - bits));
+                let place = f.var(start);
+                let word = |f: &F<'_, 'ctx>| f.load_i64(f.elem(i64t, pairs, f.load_i64(place)));
+                let rank_bits = f.i64(i64::from(RANK_BITS));
+                // Some places are always empty, and one ends the search.
+                f.while_(
+                    |f| f.ne(word(f), f.i64(EMPTY as i64)),
+                    |f, _| {
+                        let w = word(f);
+                        f.if_(f.eq(f.lshr(w, rank_bits), key), |f| {
+                            let rank = f.and(w, f.i64((1 << RANK_BITS) - 1));
+                            let merged = cx.word_table("jade.infer.merged", words(&v.merged));
+                            f.ret(f.or(f.shl(rank, f.i64(32)), at(f, merged, rank)));
+                        });
+                        let next = f.add(f.load_i64(place), f.i64(1));
+                        f.store(place, f.and(next, f.i64(v.pairs.len() as i64 - 1)));
+                    },
+                );
+                f.ret(f.i64(-1));
+            });
+            f.if_(f.and(f.eq(op, f.i64(2)), inside(f, a, v.ends.len())), |f| {
+                let ends = cx.word_table("jade.infer.ends", words(&v.ends));
+                let start = f.var(f.i64(0));
+                f.if_(f.sgt(a, f.i64(0)), |f| f.store(start, at(f, ends, f.sub(a, f.i64(1)))));
+                let i = f.add(f.load_i64(start), b);
+                f.if_(f.and(f.sge(b, f.i64(0)), f.slt(i, at(f, ends, a))), |f| {
+                    let bytes = cx.word_table("jade.infer.bytes", v.bytes.clone());
+                    let byte = f.load(cx.i8t(), f.elem(cx.i8t(), bytes, i)).into_int_value();
+                    f.ret(f.zext(byte, i64t));
+                });
+            });
+            f.if_(f.eq(op, f.i64(3)), |f| f.ret(f.i64(i64::from(v.tokens))));
+            f.ret(f.i64(-1));
+        })
+    }
+
+    /// Purpose: This function returns `jade.infer.data(k) -> str`: the added
+    /// tokens for 2, and the turn format from 3 on.
     pub(super) fn infer_data_fn(&self) -> FunctionValue<'ctx> {
         self.support("jade.infer.data", Some(self.ptrt().into()), &[self.i64t().into()], |f| {
             let k = f.param_int(0);
             let p = f.cx.plan();
-            let tables = [
-                f.cx.big_lit("jade.infer.pieces", &p.pieces),
-                f.cx.big_lit("jade.infer.merges", &p.merges),
-                f.cx.big_lit("jade.infer.added", &p.added),
-            ];
-            for (i, t) in tables.iter().enumerate() {
-                f.if_(f.eq(k, f.i64(i as i64)), |f| f.ret(*t));
-            }
+            let added = f.cx.big_lit("jade.infer.added", &p.added);
+            f.if_(f.eq(k, f.i64(2)), |f| f.ret(added));
             // The turn format, for dovata::promptkit, from 3 on.
             let turns: Vec<_> = p.turns.iter().map(|t| f.cx.lit(t)).collect();
             for (i, t) in turns.iter().enumerate() {

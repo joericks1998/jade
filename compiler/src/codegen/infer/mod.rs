@@ -142,7 +142,7 @@ impl<'ctx> Cx<'ctx> {
             InferFn::Ready => Ty::Bool,
             InferFn::Map | InferFn::Setup => Ty::Nil,
             InferFn::Next | InferFn::Conversation | InferFn::Kv | InferFn::SeqOf => Ty::Int,
-            InferFn::Grammar => Ty::Int,
+            InferFn::Grammar | InferFn::Tokens => Ty::Int,
             InferFn::Adopt => Ty::Nil,
         };
         // The reply's length is the one setting a program without a model has.
@@ -229,6 +229,7 @@ impl<'ctx> Cx<'ctx> {
             }
             InferFn::MaxTokens | InferFn::SetMaxTokens => unreachable!("answered above"),
             InferFn::Grammar => f.callv(self.infer_grammar_fn(), args),
+            InferFn::Tokens => f.callv(self.infer_tokens_fn(), args),
             InferFn::Next => {
                 let (ptr, i64t) = (self.ptrt().into(), self.i64t().into());
                 let params = [ptr, i64t, i64t, i64t];

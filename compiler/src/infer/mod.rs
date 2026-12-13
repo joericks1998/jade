@@ -28,6 +28,7 @@ pub mod plan;
 pub mod rewrite;
 pub mod scripted;
 pub mod unicode;
+pub mod vocabulary;
 
 use crate::builtins::Package;
 
@@ -51,6 +52,7 @@ pub static INFER_PKG: Package = Package {
         "kv",
         "kit",
         "grammars",
+        "tokens",
     ],
 };
 

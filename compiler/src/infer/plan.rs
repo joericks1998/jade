@@ -284,8 +284,8 @@ pub struct InferPlan {
     pub stops: Vec<i64>,
     /// The token pieces in id order, one per line.
     pub pieces: String,
-    /// The merges in rank order, `a b` per line.
-    pub merges: String,
+    /// The tables the program's tokenizer runs on.
+    pub vocabulary: std::sync::Arc<super::vocabulary::Vocabulary>,
     /// The added tokens, `id text` per line.
     pub added: String,
     /// Which pre-tokenizer splits text: 1 Qwen 2's, 2 Llama 3's, 3 GPT-2's.
@@ -1215,7 +1215,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         n_vocab: out.ne[0],
         stops: tok.stops,
         pieces: tok.pieces,
-        merges: tok.merges,
+        vocabulary: std::sync::Arc::new(tok.vocabulary),
         added: tok.added,
         split: tok.split,
         turns: tok.turns,
@@ -1510,7 +1510,7 @@ fn kv_shift(
 struct Tokenizer {
     stops: Vec<i64>,
     pieces: String,
-    merges: String,
+    vocabulary: super::vocabulary::Vocabulary,
     added: String,
     split: i64,
     turns: Vec<String>,
@@ -1638,7 +1638,9 @@ fn read_tokenizer(model: &str, plan: &Plan) -> Result<Tokenizer, String> {
             ),
         ),
     };
-    Ok(Tokenizer { stops, pieces, merges, added, split, turns, turns_why })
+    let vocabulary =
+        super::vocabulary::Vocabulary::build(&pieces, &merges, &added).map_err(fail)?;
+    Ok(Tokenizer { stops, pieces, vocabulary, added, split, turns, turns_why })
 }
 
 /// Purpose: This function works out which split a pre-tokenizer makes.
