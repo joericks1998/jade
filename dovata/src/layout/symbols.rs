@@ -79,7 +79,18 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("expert_weights_scale", "`<arch>.expert_weights_scale`; 0 when absent"),
     ("f_attn_temp_scale", "`<arch>.attention.temperature_scale`; 0 when absent"),
     ("mscale", "deepseek2.cpp's YaRN factor for kq_scale, from `attn_factor`, `freq_scale` and `<arch>.rope.scaling.yarn_log_multiplier`"),
+    // Mamba-2 layers and their state, added with nemotron_h.
+    ("ssm_d_conv", "`<arch>.ssm.conv_kernel`; required when used"),
+    ("ssm_d_inner", "`<arch>.ssm.inner_size`; required when used"),
+    ("ssm_d_state", "`<arch>.ssm.state_size`; required when used"),
+    ("ssm_n_head", "`<arch>.ssm.time_step_rank`, which Mamba-2 uses as its head count; required when used"),
+    ("ssm_n_group", "`<arch>.ssm.group_count`; required when used"),
+    ("n_rs", "the rows of recurrent state: `n_outputs`, one for each reply of a batch, and 4 saved ones"),
 ];
+
+/// The rows of recurrent state kept past one for each reply of a batch. They hold the
+/// states prompts are started again from.
+const SAVED_STATES: i64 = 4;
 
 /// Purpose: This function tells whether a name is a layout symbol.
 ///
@@ -552,6 +563,12 @@ impl<'m> Hparams<'m> {
             "expert_weights_scale" => float(self.float_key("expert_weights_scale").unwrap_or(0.0)),
             "f_attn_temp_scale" => float(self.float_key("attention.temperature_scale").unwrap_or(0.0)),
             "mscale" => float(f64::from(self.mscale())),
+            "ssm_d_conv" => int(self.required_int("ssm.conv_kernel", None)?),
+            "ssm_d_inner" => int(self.required_int("ssm.inner_size", None)?),
+            "ssm_d_state" => int(self.required_int("ssm.state_size", None)?),
+            "ssm_n_head" => int(self.required_int("ssm.time_step_rank", None)?),
+            "ssm_n_group" => int(self.required_int("ssm.group_count", None)?),
+            "n_rs" => int(i64::from(self.opts.n_outputs) + SAVED_STATES),
             other => Err(format!("`{other}` is not a layout symbol")),
         }
     }
