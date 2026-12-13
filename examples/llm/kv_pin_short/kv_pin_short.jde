@@ -1,0 +1,10 @@
+// A prompt too short to fill a page of the KV cache is read once: prompts share
+// only whole pages, so there is nothing to pin before it runs.
+use dovata::kv
+
+prompt p = "Name a tea."
+let r = ?p
+print(r)
+// Every token the model read, the conversation still holds.
+print(kv.tokens_read() == kv.held())
+print(kv.pinned())

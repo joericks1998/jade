@@ -170,9 +170,10 @@ impl<'ctx> Cx<'ctx> {
         let v = match m {
             InferFn::Data => f.callv(self.infer_data_fn(), args),
             InferFn::Config => {
-                let (split, n_ctx) = (self.plan().split, self.plan().n_ctx);
+                let (split, n_ctx, page) = (self.plan().split, self.plan().n_ctx, self.plan().page);
                 let k = args[0].into_int_value();
-                let v = f.select_int(f.eq(k, f.i64(1)), f.i64(n_ctx), f.i64(0));
+                let v = f.select_int(f.eq(k, f.i64(2)), f.i64(page), f.i64(0));
+                let v = f.select_int(f.eq(k, f.i64(1)), f.i64(n_ctx), v);
                 f.select_int(f.eq(k, f.i64(0)), f.i64(split), v).into()
             }
             InferFn::CharClass => f.callv(self.infer_char_class_fn(), args),
