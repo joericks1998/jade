@@ -45,6 +45,7 @@ const DRIVER: &[&str] = &[
     "cuInit",
     "cuDeviceGetByPCIBusId",
     "cuDevicePrimaryCtxRetain",
+    "cuDevicePrimaryCtxSetFlags_v2",
     "cuCtxSetCurrent",
     "cuIpcOpenMemHandle_v2",
     "cuModuleLoadData",
@@ -76,6 +77,9 @@ const DRIVER: &[&str] = &[
 /// `CU_STREAM_NON_BLOCKING`: the step's stream does not wait on the legacy
 /// default stream.
 const STREAM_NON_BLOCKING: i64 = 1;
+
+/// `CU_CTX_SCHED_BLOCKING_SYNC`: a wait for the GPU blocks the thread.
+const SCHED_BLOCKING_SYNC: i64 = 4;
 
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`: capturing the step's stream stops
 /// no other thread from calling the driver.
@@ -248,6 +252,7 @@ impl<'ctx> Cx<'ctx> {
             "cuInit" => vec![i32t.into()],
             "cuDeviceGetByPCIBusId" => vec![ptr.into(), ptr.into()],
             "cuDevicePrimaryCtxRetain" => vec![ptr.into(), i32t.into()],
+            "cuDevicePrimaryCtxSetFlags_v2" => vec![i32t.into(), i32t.into()],
             "cuCtxSetCurrent" => vec![ptr.into()],
             // The handle, 64 bytes, goes by value: on the stack, as `byval`.
             "cuIpcOpenMemHandle_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
@@ -445,6 +450,11 @@ impl<'ctx> Cx<'ctx> {
             );
             let ctx = f.var(f.null());
             let d = f.load_i32(dev);
+            // The thread sleeps while the GPU works. By default it spins, which
+            // keeps a core busy for the whole reply to save about 0.15 ms a step.
+            // A context something else in the program made first may refuse, and
+            // then the thread spins.
+            cx.cu_call(f, "cuDevicePrimaryCtxSetFlags_v2", &[d.into(), f.i32(SCHED_BLOCKING_SYNC).into()]);
             cx.cu_check(f, "cuDevicePrimaryCtxRetain", &[ctx.into(), d.into()], "the GPU's context could not be made: ");
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
