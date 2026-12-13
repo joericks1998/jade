@@ -483,6 +483,96 @@ pub(crate) fn nemotron(
     h
 }
 
+/// The sizes of the nemotron_h test models' Mamba-2 layers, their expert layers' shared
+/// expert and their narrower copy of a row.
+pub(crate) const SSM_INNER: u64 = 32;
+pub(crate) const SSM_STATE: u64 = 16;
+pub(crate) const SSM_HEADS: u64 = 4;
+pub(crate) const SSM_GROUPS: u64 = 2;
+pub(crate) const SHEXP: u64 = 48;
+pub(crate) const LATENT: u64 = 32;
+
+/// Purpose: This function builds a small nemotron_h or nemotron_h_moe test header: a
+/// Mamba-2 layer, an attention layer, then an FFN or expert layer, and for the second a
+/// draft layer after them.
+///
+/// Inputs:
+/// - `s`: the model shape; the layers are always those three.
+/// - `ty`: the type of the large weights.
+/// - `moe`: whether the third layer holds experts.
+/// - `latent`: whether the experts read a narrower copy of the row.
+///
+/// Outputs: the header.
+pub(crate) fn nemotron_h(
+    s: &Shape,
+    ty: u32,
+    moe: bool,
+    latent: bool,
+) -> Header
+{
+    let arch = if moe { "nemotron_h_moe" } else { "nemotron_h" };
+    let mut h = Header::new(arch, s.n_vocab);
+    let n = |v: u64| u32::try_from(v).unwrap();
+    let int = |v: u64| i32::try_from(v).unwrap();
+    let (mut kv, mut ff) = (vec![0, int(s.n_head_kv), 0], vec![0, 0, int(s.n_ff)]);
+    if moe {
+        kv.push(int(s.n_head_kv));
+        ff.push(0);
+    }
+    h.u32("block_count", u32::try_from(kv.len()).unwrap())
+        .u32("context_length", 4096)
+        .u32("embedding_length", n(s.n_embd))
+        .u32("attention.head_count", n(s.n_head))
+        .i32s("attention.head_count_kv", &kv)
+        .i32s("feed_forward_length", &ff)
+        .u32("attention.key_length", n(s.head_dim))
+        .u32("attention.value_length", n(s.head_dim))
+        .f32("attention.layer_norm_rms_epsilon", 1e-5)
+        .u32("ssm.conv_kernel", 4)
+        .u32("ssm.inner_size", n(SSM_INNER))
+        .u32("ssm.state_size", n(SSM_STATE))
+        .u32("ssm.time_step_rank", n(SSM_HEADS))
+        .u32("ssm.group_count", n(SSM_GROUPS));
+    ends(&mut h, s, ty, false);
+    let channels = SSM_INNER + 2 * SSM_GROUPS * SSM_STATE;
+    h.tensor("blk.0.attn_norm.weight", &[s.n_embd], F32);
+    h.tensor("blk.0.ssm_in.weight", &[s.n_embd, SSM_INNER + channels + SSM_HEADS], ty);
+    h.tensor("blk.0.ssm_conv1d.weight", &[4, channels], F32);
+    h.tensor("blk.0.ssm_conv1d.bias", &[channels], F32);
+    h.tensor("blk.0.ssm_dt.bias", &[SSM_HEADS], F32);
+    h.tensor("blk.0.ssm_a", &[1, SSM_HEADS], F32);
+    h.tensor("blk.0.ssm_d", &[1, SSM_HEADS], F32);
+    h.tensor("blk.0.ssm_norm.weight", &[SSM_INNER / SSM_GROUPS, SSM_GROUPS], F32);
+    h.tensor("blk.0.ssm_out.weight", &[SSM_INNER, s.n_embd], ty);
+    attention(&mut h, s, 1, ty);
+    h.tensor("blk.2.attn_norm.weight", &[s.n_embd], F32);
+    if !moe {
+        h.tensor("blk.2.ffn_up.weight", &[s.n_embd, s.n_ff], ty);
+        h.tensor("blk.2.ffn_down.weight", &[s.n_ff, s.n_embd], ty);
+        return h;
+    }
+    h.u32("expert_count", n(s.n_expert))
+        .u32("expert_used_count", n(s.n_expert_used))
+        .u32("expert_feed_forward_length", n(s.n_ff_exp))
+        .u32("expert_shared_feed_forward_length", n(SHEXP))
+        .f32("expert_weights_scale", 2.5)
+        .u32("nextn_predict_layers", 1);
+    let width = if latent { LATENT } else { s.n_embd };
+    h.tensor("blk.2.ffn_gate_inp.weight", &[s.n_embd, s.n_expert], F32);
+    h.tensor("blk.2.exp_probs_b.bias", &[s.n_expert], F32);
+    h.tensor("blk.2.ffn_up_exps.weight", &[width, s.n_ff_exp, s.n_expert], ty);
+    h.tensor("blk.2.ffn_down_exps.weight", &[s.n_ff_exp, width, s.n_expert], ty);
+    h.tensor("blk.2.ffn_up_shexp.weight", &[s.n_embd, SHEXP], ty);
+    h.tensor("blk.2.ffn_down_shexp.weight", &[SHEXP, s.n_embd], ty);
+    if latent {
+        h.tensor("blk.2.ffn_latent_down.weight", &[s.n_embd, LATENT], ty);
+        h.tensor("blk.2.ffn_latent_up.weight", &[LATENT, s.n_embd], ty);
+    }
+    attention(&mut h, s, 3, ty);
+    h.tensor("blk.3.nextn.eh_proj.weight", &[2 * s.n_embd, s.n_embd], ty);
+    h
+}
+
 /// Purpose: This function builds a small deci test header with a given kind of layer at
 /// each index.
 ///

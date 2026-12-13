@@ -31,6 +31,9 @@ const TYPE_BYTE: u64 = 6;
 const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// Llama 3's split: Qwen 2's, with numbers in runs of up to three digits.
 const LLAMA3_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// The split of Mistral's Tekken tokenizers, which Nemotron 3 uses too: words end where
+/// their case changes, and numbers are single digits.
+const TEKKEN_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Purpose: This struct holds the parts of a `tokenizer.json` that depend on the GGUF's
 /// pre-tokenizer kind rather than on its vocabulary.
@@ -68,6 +71,12 @@ fn pre_tokenizer_for(
         "llama-bpe" | "llama3" | "llama-v3" => Some(PreTokenizer {
             normalizer: Json::Null,
             pre_tokenizer: json!({ "type": "Sequence", "pretokenizers": [split(LLAMA3_REGEX), byte_level(false)] }),
+            ignore_merges: true,
+            add_bos: true,
+        }),
+        "tekken" | "pixtral" => Some(PreTokenizer {
+            normalizer: Json::Null,
+            pre_tokenizer: json!({ "type": "Sequence", "pretokenizers": [split(TEKKEN_REGEX), byte_level(false)] }),
             ignore_merges: true,
             add_bos: true,
         }),

@@ -21,13 +21,14 @@ codegen/infer is the code half of inference: it answers each `__infer` operation
 - `metal.rs`: `setup`, which builds a Metal device, compiles `kernels.metal` and makes a pipeline per kernel and a buffer over each region, and `step`, which encodes one forward step as one command buffer, ending in `k_pick` under the state `next` wrote. `setup` also puts the grammars' masks, with a row after them that allows every token, in shared buffers.
 - `module.rs`: the inference module: the prelude, the `dovata` functions a program calls and everything here, built apart from the program so the library cache keeps its object, with `Outside`, which declares what it uses of the program, and `Cx::inference_fn`, through which the program reaches it.
 - [`nvidia/`](nvidia/README.md): the NVIDIA GPU: kernels built through LLVM's NVPTX backend, mapping VRAM by IPC handle, and the step on CUDA.
-- `scripted.rs`: the scripted model's step, which reads the reply off the program's replies file instead of running kernels.
+- `scripted.rs`: the scripted model's step, which reads the reply off the program's replies file instead of running kernels, and with `states=` in that file checks that each step starts from its own sequence's state.
 - `next.rs`: `next`, which runs the tokens the model has not seen through as many steps as they take, then picks the likeliest token the reply's grammar state allows with `pick`, or answers -1 at a stop token, -2 when the ids are more than the model or the user's `--ctx` allows, and -3 when the machine has no memory for the cells. On a GPU `pick` reads the token `k_pick` picked there; for the scripted model it scans the logits under the state's mask.
 - `grammar.rs`: the program's grammars at run time: the token tables `src/infer/grammar.rs` builds, written in as constants, and `__infer.grammars`, which gives a grammar's start state, the state after a token, whether a state accepts, and whether a token ends a reply there.
 - `batch.rs`: lets replies running at once share a step; a waiting task with no leader becomes one, gathers the queue, runs one step for all and wakes them.
 - `instance.rs`: claims the instance of the model the program runs, with a lock on `instance-<i>.claim`, and takes `instance-<i>.lock` around every step and cache operation.
 - `owners.rs`: the table of which string owns which KV cache sequence, `jade.infer.owners`.
 - `pages.rs`: the paged KV cache's pool of pages and table of sequences, on the host.
+- `recurrent.rs`: the rows of recurrent state of a model with Mamba layers: which tokens each has read, the one a prompt starts from, the states saved, and the wait for a row when every one has a reply going on. See [`design/recurrent-state.md`](../../../../design/recurrent-state.md).
 - `tiers.rs`: where a KV page is, VRAM, RAM or the program's swap file, and moving it to make room. A RAM page is given out only once the machine has memory for it.
 - `slide.rs`: `kv.slide` on pages, which drops whole pages from a sequence's table and turns the keys after it back with the rope kernel.
 

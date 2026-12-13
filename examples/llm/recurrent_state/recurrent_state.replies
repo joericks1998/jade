@@ -1,0 +1,5 @@
+@kv ctx=1024 states=12
+And linen => Flax
+brewed => Camellia
+served => Cups
+say its name => Fern

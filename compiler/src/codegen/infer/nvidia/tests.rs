@@ -272,6 +272,20 @@ fn dequant(ty: i64, b: &[u8]) -> Vec<f64> {
             }
             return y;
         }
+        3 => {
+            let q = |j: usize| f64::from((b[4 + j % 16] >> (j / 16 * 4)) & 0xF);
+            return (0..32).map(|j| h(0) * q(j) + h(2)).collect();
+        }
+        6 => {
+            let bits = u32::from_le_bytes(b[2..6].try_into().unwrap());
+            let mut y = vec![0.0; 32];
+            for (j, y) in y.iter_mut().enumerate() {
+                let low = (b[6 + j % 16] >> (j / 16 * 4)) & 0xF;
+                let q = u32::from(low) | ((bits >> j) & 1) << 4;
+                *y = h(0) * (f64::from(q) - 16.0);
+            }
+            return y;
+        }
         12 | 13 => {
             let (d, min) = (h(0), h(2));
             let scales = &b[4..16];
@@ -358,8 +372,8 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     }
     let (_, size) = block(ty).unwrap();
     let scales: &[usize] = match ty {
-        8 | 2 => &[0],
-        12 | 13 => &[0, 2],
+        8 | 2 | 6 => &[0],
+        3 | 12 | 13 => &[0, 2],
         14 => &[208],
         _ => unreachable!(),
     };
@@ -667,6 +681,8 @@ const TYPES: &[(i64, &str, i64)] = &[
     (30, "bf16", 80),
     (8, "q8_0", 96),
     (2, "q4_0", 96),
+    (3, "q4_1", 96),
+    (6, "q5_0", 96),
     (12, "q4_K", 512),
     (13, "q5_K", 512),
     (14, "q6_K", 512),
@@ -2324,6 +2340,222 @@ fn mul_mat_id_of_many_tokens_matches_the_cpu_for_every_weight_type() {
 
 /// Every kernel the plan names is one the tests above reach, so a kernel added
 /// to the plan without a check here is noticed.
+/// `k_unary` matches the CPU for each of its functions, far from 0 on both
+/// sides too.
+#[test]
+fn the_unary_ops_match_the_cpu() {
+    use crate::infer::plan::unary;
+    with_gpu(|gpu| {
+        let vals: Vec<f32> = (0..300).map(|i| (i as f32 - 150.0) * 0.2).collect();
+        let a = T::f32s([100, 3, 1, 1], &vals);
+        let dst = T::zeros(0, [100, 3, 1, 1]);
+        let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
+        let ops: [(i64, &dyn Fn(f64) -> f64); 5] = [
+            (unary::SILU, &|x| x * sigmoid(x)),
+            (unary::RELU, &|x| x.max(0.0)),
+            (unary::SQR, &|x| x * x),
+            (unary::SIGMOID, &sigmoid),
+            (unary::SCALE, &|x| x * 2.5 + 0.5),
+        ];
+        for (op, want) in ops {
+            let floats = [2.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let ints = [op, 0, 0, 0, 0, 0];
+            let out =
+                run(gpu, "k_unary", [Some(&a), None, None, None], &dst, floats, ints, 300, 1, 0);
+            for r in 0..3 {
+                for c in 0..100 {
+                    let want = want(a.get([c, r, 0, 0]));
+                    let what = format!("unary {op} of {}", a.get([c, r, 0, 0]));
+                    close(&what, out.get([c, r, 0, 0]), want, want.abs() * 2e-6 + 1e-7);
+                }
+            }
+        }
+    });
+}
+
+/// Purpose: This function gives the step's input that names each token's rows
+/// of state: the row read and the row written.
+fn state_rows(rows: &[(i32, i32)]) -> T {
+    let flat: Vec<i32> = rows.iter().flat_map(|r| [r.0, r.1]).collect();
+    T::i32s([2, rows.len() as i64, 1, 1], &flat)
+}
+
+/// Purpose: This function runs a Mamba kernel over `rows`' tokens and gives
+/// back its output and its state after.
+fn run_ssm(
+    gpu: &Gpu,
+    kernel: &str,
+    srcs: [Option<&T>; 4],
+    dst: &T,
+    groups: i64,
+    rows: &[(i32, i32)],
+) -> (T, T) {
+    let per = if kernel == "k_ssm_scan" { threads::GROUP } else { 1 };
+    let ints = [groups, 0, 0, 0, 0, 0];
+    let once = |slot: Option<usize>| {
+        EXTRA.with(|e| e.borrow_mut().push((1, state_rows(rows))));
+        READ_SLOT.with(|r| r.set(slot));
+        run(gpu, kernel, srcs, dst, [0.0; 8], ints, dst.ne[0], per, 0)
+    };
+    (once(None), once(Some(0)))
+}
+
+/// Purpose: This function gives columns `from` to `to` of a matrix.
+fn columns(t: &T, from: i64, to: i64) -> T {
+    let mut out = T::zeros(t.ty, [t.ne[0], to - from, 1, 1]);
+    let row = t.nb[1];
+    out.bytes.copy_from_slice(&t.bytes[(from * row) as usize..(to * row) as usize]);
+    out
+}
+
+/// Mamba-2's convolution matches the CPU, starts a new sequence from nothing,
+/// and leaves its last three tokens in the row it writes and no other.
+#[test]
+fn ssm_convolution_matches_the_cpu() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(101);
+        let (channels, n) = (150i64, 7i64);
+        let x = T::f32s([channels, n, 1, 1], &rng.floats(channels * n));
+        let w = T::f32s([4, channels, 1, 1], &rng.floats(4 * channels));
+        let state = T::f32s([3, channels, 4, 1], &rng.floats(12 * channels));
+        let dst = T::zeros(0, [channels, n, 1, 1]);
+        for from in [-1i32, 2] {
+            let rows = vec![(from, 1); n as usize];
+            let srcs = [Some(&state), Some(&x), Some(&w), None];
+            let (y, after) = run_ssm(gpu, "k_ssm_conv", srcs, &dst, 0, &rows);
+            for c in 0..channels {
+                let mut seen = vec![0.0; 3];
+                if from >= 0 {
+                    seen = (0..3).map(|j| state.get([j, c, from as i64, 0])).collect();
+                }
+                seen.extend((0..n).map(|t| x.get([c, t, 0, 0])));
+                for t in 0..n {
+                    let want: f64 =
+                        (0..4).map(|j| seen[(t + j) as usize] * w.get([j, c, 0, 0])).sum();
+                    close("conv", y.get([c, t, 0, 0]), want, 1e-5);
+                }
+                for j in 0..3 {
+                    close("last", after.get([j, c, 1, 0]), seen[(n + j) as usize], 0.0);
+                    for row in [0, 2, 3] {
+                        let was = state.get([j, c, row, 0]);
+                        close("another row", after.get([j, c, row, 0]), was, 0.0);
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// The sizes of a small Mamba-2 scan: heads of 5 channels, in 2 groups.
+const SCAN_HEADS: i64 = 8;
+const SCAN_INNER: i64 = 40;
+const SCAN_GROUPS: i64 = 2;
+
+/// Purpose: This struct holds a small Mamba-2 scan's inputs.
+struct Scan {
+    x: T,
+    dt: T,
+    a: T,
+    state: T,
+}
+
+/// Purpose: This function makes the inputs of a scan over `n` tokens, with 6
+/// rows of state.
+fn scan_inputs(rng: &mut Rng, n: i64) -> Scan {
+    let width = SCAN_INNER + 2 * SCAN_GROUPS * 128;
+    let dt: Vec<f32> = rng.floats(SCAN_HEADS * n).iter().map(|v| v * 6.0 - 3.0).collect();
+    let a: Vec<f32> = rng.floats(SCAN_HEADS).iter().map(|v| -0.5 - v.abs() * 8.0).collect();
+    Scan {
+        x: T::f32s([width, n, 1, 1], &rng.floats(width * n)),
+        dt: T::f32s([SCAN_HEADS, n, 1, 1], &dt),
+        a: T::f32s([1, SCAN_HEADS, 1, 1], &a),
+        state: T::f32s([128, SCAN_INNER, 6, 1], &rng.floats(128 * SCAN_INNER * 6)),
+    }
+}
+
+/// Mamba-2's scan matches the CPU from a saved state and from nothing.
+#[test]
+fn ssm_scan_matches_the_cpu() {
+    with_gpu(|gpu| {
+        let n = 9i64;
+        let s = scan_inputs(&mut Rng(102), n);
+        let dst = T::zeros(0, [SCAN_INNER, n, 1, 1]);
+        for from in [-1i32, 4] {
+            let srcs = [Some(&s.state), Some(&s.x), Some(&s.dt), Some(&s.a)];
+            let rows = vec![(from, 2); n as usize];
+            let (y, after) = run_ssm(gpu, "k_ssm_scan", srcs, &dst, SCAN_GROUPS, &rows);
+            for c in 0..SCAN_INNER {
+                let head = c / (SCAN_INNER / SCAN_HEADS);
+                let group = head / (SCAN_HEADS / SCAN_GROUPS);
+                let b = SCAN_INNER + group * 128;
+                let mut state = vec![0.0; 128];
+                if from >= 0 {
+                    state = (0..128).map(|i| s.state.get([i, c, from as i64, 0])).collect();
+                }
+                for t in 0..n {
+                    let dt = s.dt.get([head, t, 0, 0]).exp().ln_1p();
+                    let fade = (dt * s.a.get([0, head, 0, 0])).exp();
+                    let mut want = 0.0;
+                    for (i, v) in state.iter_mut().enumerate() {
+                        let i = i as i64;
+                        *v = *v * fade + s.x.get([b + i, t, 0, 0]) * s.x.get([c, t, 0, 0]) * dt;
+                        want += *v * s.x.get([b + SCAN_GROUPS * 128 + i, t, 0, 0]);
+                    }
+                    close("scan", y.get([c, t, 0, 0]), want, 3e-4);
+                }
+                for (i, v) in state.iter().enumerate() {
+                    close("state", after.get([i as i64, c, 2, 0]), *v, 1e-5);
+                }
+            }
+        }
+    });
+}
+
+/// A sequence's tokens give the same bits read in one step or split between
+/// two, and alone or beside other sequences in a batch: what makes a reply the
+/// same however its prompt was read.
+#[test]
+fn ssm_steps_give_the_same_bits_split_or_batched() {
+    with_gpu(|gpu| {
+        let n = 8i64;
+        let s = scan_inputs(&mut Rng(103), n);
+        let w = T::f32s([4, s.x.ne[0], 1, 1], &Rng(104).floats(4 * s.x.ne[0]));
+        let last = T::f32s([3, s.x.ne[0], 6, 1], &Rng(105).floats(18 * s.x.ne[0]));
+        let conv = |state: &T, from: i64, to: i64, rows: &[(i32, i32)]| {
+            let x = columns(&s.x, from, to);
+            let dst = T::zeros(0, x.ne);
+            run_ssm(gpu, "k_ssm_conv", [Some(state), Some(&x), Some(&w), None], &dst, 0, rows)
+        };
+        let scan = |state: &T, from: i64, to: i64, rows: &[(i32, i32)]| {
+            let (x, dt) = (columns(&s.x, from, to), columns(&s.dt, from, to));
+            let dst = T::zeros(0, [SCAN_INNER, to - from, 1, 1]);
+            let srcs = [Some(state), Some(&x), Some(&dt), Some(&s.a)];
+            run_ssm(gpu, "k_ssm_scan", srcs, &dst, SCAN_GROUPS, rows)
+        };
+        type Step<'a> = &'a dyn Fn(&T, i64, i64, &[(i32, i32)]) -> (T, T);
+        let kernels: [(&T, Step); 2] = [(&last, &conv), (&s.state, &scan)];
+        for (state, step) in kernels {
+            // Split after 5 tokens, the second part from the first's row into
+            // another, so the first's is a saved state.
+            let (whole, after) = step(state, 0, n, &[(3, 3); 8]);
+            let (one, between) = step(state, 0, 5, &[(3, 0); 5]);
+            let (two, end) = step(&between, 5, n, &[(0, 1); 3]);
+            assert!(whole.bytes == [one.bytes, two.bytes].concat(), "the split changed a token");
+            let row = state.nb[2] as usize;
+            let of = |t: &T, r: usize| t.bytes[r * row..(r + 1) * row].to_vec();
+            assert!(of(&after, 3) == of(&end, 1), "the split changed the state");
+            assert!(of(&between, 0) == of(&end, 0), "the saved state changed");
+            // One token each for three sequences, in place, against alone.
+            let (batch, after) = step(state, 0, 3, &[(5, 5), (0, 0), (2, 2)]);
+            for (j, r) in [(0i64, 5usize), (1, 0), (2, 2)] {
+                let (alone, own) = step(state, j, j + 1, &[(r as i32, r as i32)]);
+                assert!(columns(&batch, j, j + 1).bytes == alone.bytes, "member {j} differs");
+                assert!(of(&after, r) == of(&own, r), "member {j}'s state differs");
+            }
+        }
+    });
+}
+
 #[test]
 fn every_kernel_is_checked() {
     let src = include_str!("tests.rs");

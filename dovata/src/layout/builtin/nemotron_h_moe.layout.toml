@@ -1,0 +1,286 @@
+# nemotron_h_moe: nemotron_h with a mixture of experts in place of each FFN, such as
+# Nemotron 3 Nano 30B-A3B, Nemotron 3.5 Lightning and Nemotron 3 Super.
+#
+# Translated from llama.cpp at commit cd959ba:
+#   src/models/nemotron-h.cpp   load_arch_hparams, load_arch_tensors, and the graph in
+#                               graph::graph, build_attention_layer and build_ffn_layer
+#   src/models/mamba-base.cpp   build_mamba2_layer
+#   src/llama-graph.cpp         build_inp_embd, build_norm, build_qkv, build_attn,
+#                               build_attn_mha, build_moe_ffn, build_ffn, build_rs,
+#                               build_lora_mm
+#   src/llama-kv-cache.cpp      cpy_k, cpy_v, get_k, get_v, build_input_k_rot
+#
+# Each layer is one thing, after one norm and before one residual: Mamba-2 when it has
+# neither KV heads nor an FFN, attention when it has KV heads, else the experts. Nothing here
+# knows a token's position but the mask: there is no rope, and Mamba-2 reads the tokens
+# in order.
+#
+# A Mamba-2 layer keeps a row of state for each sequence, which stands for every token
+# before it, so it cannot be cut back to an earlier token as a KV cache can. llama.cpp
+# copies states in build_rs and after the scan. Here ssm_conv and ssm_scan read each
+# token's state from one row and write it to another, as inp_rs says: a row left alone is
+# a saved state, with nothing copied.
+#
+# A file may end with a draft layer, which guesses tokens ahead (MTP). One step of the
+# model does not read it.
+#
+# Some models give each layer its own number of experts, so the weights those size leave
+# out their dims, and the ops check them. LoRA adapters, control vectors and NVFP4
+# sidecar scales are not part of this layout.
+
+schema_version = 1
+arch = "nemotron_h_moe"
+description = "Nemotron-H: Mamba-2, attention without rope, and layers of experts"
+outputs = ["result_output"]
+
+# llama_model_nemotron_h::load_arch_tensors
+weights = [
+  { name = "token_embd.weight", dims = ["n_embd", "n_vocab"] },
+  { name = "output_norm.weight", dims = ["n_embd"] },
+  { name = "output.weight", dims = ["n_embd", "n_vocab"], fallback = "token_embd.weight" },
+
+  { name = "blk.{L}.attn_norm.weight", dims = ["n_embd"] },
+
+  # The Mamba-2 layers.
+  { name = "blk.{L}.ssm_in.weight", dims = ["n_embd", "2 * ssm_d_inner + 2 * ssm_n_group * ssm_d_state + ssm_n_head"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_conv1d.weight", dims = ["ssm_d_conv", "ssm_d_inner + 2 * ssm_n_group * ssm_d_state"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_conv1d.bias", dims = ["ssm_d_inner + 2 * ssm_n_group * ssm_d_state"], optional = true, when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_dt.bias", dims = ["ssm_n_head"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_a", dims = [1, "ssm_n_head"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_d", dims = [1, "ssm_n_head"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_norm.weight", dims = ["ssm_d_inner / ssm_n_group", "ssm_n_group"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "blk.{L}.ssm_out.weight", dims = ["ssm_d_inner", "n_embd"], when = "n_head_kv == 0 && n_ff == 0" },
+
+  # The attention layers.
+  { name = "blk.{L}.attn_qkv.weight", dims = ["n_embd", "n_embd_head_k * n_head + n_embd_k_gqa + n_embd_v_gqa"], optional = true, when = "n_head_kv != 0" },
+  { name = "blk.{L}.attn_qkv.bias", dims = ["n_embd_head_k * n_head + n_embd_k_gqa + n_embd_v_gqa"], optional = true, when = "n_head_kv != 0 && has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_q.weight", dims = ["n_embd", "n_embd_head_k * n_head"], when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_k.weight", dims = ["n_embd", "n_embd_k_gqa"], when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_v.weight", dims = ["n_embd", "n_embd_v_gqa"], when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_q.bias", dims = ["n_embd_head_k * n_head"], optional = true, when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_k.bias", dims = ["n_embd_k_gqa"], optional = true, when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_v.bias", dims = ["n_embd_v_gqa"], optional = true, when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)" },
+  { name = "blk.{L}.attn_output.weight", dims = ["n_embd_head_k * n_head", "n_embd"], when = "n_head_kv != 0" },
+  { name = "blk.{L}.attn_output.bias", dims = ["n_embd"], optional = true, when = "n_head_kv != 0" },
+
+  # The expert layers, and the one expert every token also takes.
+  { name = "blk.{L}.ffn_gate_inp.weight", when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.exp_probs_b.bias", when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.ffn_up_exps.weight", when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.ffn_down_exps.weight", when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.ffn_latent_down.weight", optional = true, when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.ffn_latent_up.weight", optional = true, when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.ffn_up_shexp.weight", dims = ["n_embd", "n_ff_shexp"], when = "n_head_kv == 0 && n_ff != 0" },
+  { name = "blk.{L}.ffn_down_shexp.weight", dims = ["n_ff_shexp", "n_embd"], when = "n_head_kv == 0 && n_ff != 0" },
+]
+
+unused = [
+  { name = "blk.{D}.attn_norm.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.attn_q.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.attn_k.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.attn_v.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.attn_output.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.attn_output.bias", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.post_attention_norm.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_gate_inp.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.exp_probs_b.bias", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_up_exps.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_down_exps.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_latent_down.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_latent_up.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_up_shexp.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.ffn_down_shexp.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.nextn.enorm.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.nextn.hnorm.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.nextn.eh_proj.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.nextn.embed_tokens.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.nextn.shared_head_head.weight", why = "the draft layer, read only to guess tokens ahead" },
+  { name = "blk.{D}.nextn.shared_head_norm.weight", why = "the draft layer, read only to guess tokens ahead" },
+]
+
+tensors = [
+  # build_inp_embd: the token ids of this step.
+  { name = "inp_tokens", kind = "input", dtype = "i32", dims = ["n_tokens"] },
+  # One position per token, which attention masks by.
+  { name = "inp_pos", kind = "input", dtype = "i32", dims = ["n_tokens"] },
+  # build_rs_inp: each token's row of state to read and to write. Tokens next to each
+  # other with the same row to write are one sequence's: only the first reads its row,
+  # or starts from zero when that is -1, and the last writes.
+  { name = "inp_rs", kind = "input", dtype = "i32", dims = [2, "n_tokens"] },
+  # build_attn_inp_kv: the cache rows this step writes (build_input_k_idxs and
+  # build_input_v_idxs; one index per token, since V is not transposed).
+  # It builds a mask too; attention here reads inp_pos instead.
+  { name = "inp_k_idxs", kind = "input", dtype = "i64", dims = ["n_tokens"] },
+  { name = "inp_v_idxs", kind = "input", dtype = "i64", dims = ["n_tokens"] },
+  # build_input_k_rot and build_input_v_rot: Hadamard matrices, present only when the
+  # cache is quantized and the head width divides by 64.
+  { name = "attn_inp_k_rot", kind = "input", dtype = "f32", dims = ["n_attn_rot_k", "n_attn_rot_k"], when = "attn_rot_k" },
+  { name = "attn_inp_v_rot", kind = "input", dtype = "f32", dims = ["n_attn_rot_v", "n_attn_rot_v"], when = "attn_rot_v" },
+  # build_inp_out_ids: the rows whose logits the step returns.
+  { name = "inp_out_ids", kind = "input", dtype = "i32", dims = ["n_outputs"] },
+  # llama_kv_cache's layers[il].k and .v, for the layers that attend.
+  { name = "cache_k_l{L}", kind = "kv", dtype = "kv_k", dims = ["n_embd_k_gqa", "n_ctx"], when = "n_head_kv != 0" },
+  { name = "cache_v_l{L}", kind = "kv", dtype = "kv_v", dims = ["n_embd_v_gqa", "n_ctx"], when = "n_head_kv != 0" },
+  # llama_memory_recurrent's r_l and s_l: the convolution's last tokens and the scan's
+  # state.
+  { name = "cache_r_l{L}", kind = "state", dtype = "f32", dims = ["ssm_d_conv - 1", "ssm_d_inner + 2 * ssm_n_group * ssm_d_state", "n_rs"], when = "n_head_kv == 0 && n_ff == 0" },
+  { name = "cache_s_l{L}", kind = "state", dtype = "f32", dims = ["ssm_d_state", "ssm_d_inner", "n_rs"], when = "n_head_kv == 0 && n_ff == 0" },
+]
+
+prologue = [
+  # build_inp_embd: the embedding rows of this step's tokens.
+  { op = "get_rows", in = ["token_embd.weight", "inp_tokens"], out = "inpL" },
+]
+
+block = [
+  # build_norm(inpL, attn_norm, NULL, LLM_NORM_RMS)
+  { op = "rms_norm", in = ["inpL"], out = "norm", eps = "f_norm_rms_eps" },
+  { op = "mul", in = ["norm", "blk.{L}.attn_norm.weight"], out = "attn_norm" },
+
+  # build_mamba2_layer: one projection holds the gate z, then x, B and C, then dt.
+  { op = "mul_mat", when = "n_head_kv == 0 && n_ff == 0", in = ["blk.{L}.ssm_in.weight", "attn_norm"], out = "zxBCdt" },
+  { op = "view", when = "n_head_kv == 0 && n_ff == 0", in = ["zxBCdt"], out = "z", ne = ["ssm_d_inner", "n_tokens"], nb = ["src.nb1"], offset = 0 },
+  { op = "view", when = "n_head_kv == 0 && n_ff == 0", in = ["zxBCdt"], out = "xBC", ne = ["ssm_d_inner + 2 * ssm_n_group * ssm_d_state", "n_tokens"], nb = ["src.nb1"], offset = "ssm_d_inner * src.nb0" },
+  { op = "view", when = "n_head_kv == 0 && n_ff == 0", in = ["zxBCdt"], out = "dt", ne = ["ssm_n_head", "n_tokens"], nb = ["src.nb1"], offset = "(2 * ssm_d_inner + 2 * ssm_n_group * ssm_d_state) * src.nb0" },
+  { op = "ssm_conv", when = "n_head_kv == 0 && n_ff == 0", in = ["cache_r_l{L}", "xBC", "blk.{L}.ssm_conv1d.weight", "inp_rs"], out = "xBC" },
+  { op = "add", when = "has(blk.{L}.ssm_conv1d.bias)", in = ["xBC", "blk.{L}.ssm_conv1d.bias"], out = "xBC" },
+  { op = "silu", when = "n_head_kv == 0 && n_ff == 0", in = ["xBC"], out = "xBC" },
+  # C++ copies dt before the bias, to make it contiguous; add's result already is.
+  { op = "add", when = "n_head_kv == 0 && n_ff == 0", in = ["dt", "blk.{L}.ssm_dt.bias"], out = "dt" },
+  { op = "ssm_scan", when = "n_head_kv == 0 && n_ff == 0", in = ["cache_s_l{L}", "xBC", "dt", "blk.{L}.ssm_a", "inp_rs"], out = "y_ssm", n_group = "ssm_n_group" },
+  # y + x * D, with one D a head.
+  { op = "view", when = "n_head_kv == 0 && n_ff == 0", in = ["xBC"], out = "x", ne = ["ssm_d_inner / ssm_n_head", "ssm_n_head", "n_tokens"], nb = ["ssm_d_inner / ssm_n_head * src.nb0", "src.nb1"], offset = 0 },
+  { op = "mul", when = "n_head_kv == 0 && n_ff == 0", in = ["x", "blk.{L}.ssm_d"], out = "x_d" },
+  { op = "reshape", when = "n_head_kv == 0 && n_ff == 0", in = ["x_d"], out = "x_d", ne = ["ssm_d_inner", "n_tokens"] },
+  { op = "add", when = "n_head_kv == 0 && n_ff == 0", in = ["y_ssm", "x_d"], out = "y" },
+  # ggml_swiglu_split(z, y): silu of the gate z, times y. C++ copies z first, because
+  # ggml's kernels want it contiguous.
+  { op = "cont", when = "n_head_kv == 0 && n_ff == 0", in = ["z"], out = "z" },
+  { op = "swiglu", when = "n_head_kv == 0 && n_ff == 0", in = ["z", "y"], out = "y" },
+  # The grouped RMS norm.
+  { op = "reshape", when = "n_head_kv == 0 && n_ff == 0", in = ["y"], out = "y", ne = ["ssm_d_inner / ssm_n_group", "ssm_n_group", "n_tokens"] },
+  { op = "rms_norm", when = "n_head_kv == 0 && n_ff == 0", in = ["y"], out = "y", eps = "f_norm_rms_eps" },
+  { op = "mul", when = "n_head_kv == 0 && n_ff == 0", in = ["y", "blk.{L}.ssm_norm.weight"], out = "y" },
+  { op = "reshape", when = "n_head_kv == 0 && n_ff == 0", in = ["y"], out = "y", ne = ["ssm_d_inner", "n_tokens"] },
+  { op = "mul_mat", when = "n_head_kv == 0 && n_ff == 0", in = ["blk.{L}.ssm_out.weight", "y"], out = "cur" },
+
+  # build_qkv, fused path: one matmul, then Q, K and V as views of its rows.
+  { op = "mul_mat", when = "n_head_kv != 0 && has(blk.{L}.attn_qkv.weight)", in = ["blk.{L}.attn_qkv.weight", "attn_norm"], out = "wqkv" },
+  { op = "add", when = "n_head_kv != 0 && has(blk.{L}.attn_qkv.bias)", in = ["wqkv", "blk.{L}.attn_qkv.bias"], out = "wqkv" },
+  { op = "view", when = "n_head_kv != 0 && has(blk.{L}.attn_qkv.weight)", in = ["wqkv"], out = "Qcur", ne = ["n_embd_head_v", "n_head", "n_tokens"], nb = ["row_size(n_embd_head_v)", "src.nb1"], offset = 0 },
+  { op = "view", when = "n_head_kv != 0 && has(blk.{L}.attn_qkv.weight)", in = ["wqkv"], out = "Kcur", ne = ["n_embd_head_v", "n_head_kv", "n_tokens"], nb = ["row_size(n_embd_head_v)", "src.nb1"], offset = "row_size(n_embd_head_v * n_head)" },
+  { op = "view", when = "n_head_kv != 0 && has(blk.{L}.attn_qkv.weight)", in = ["wqkv"], out = "Vcur", ne = ["n_embd_head_v", "n_head_kv", "n_tokens"], nb = ["row_size(n_embd_head_v)", "src.nb1"], offset = "row_size(n_embd_head_v * n_head + n_embd_head_v * n_head_kv)" },
+
+  # build_qkv, separate path: three matmuls, each with an optional bias, then a
+  # reshape to [head width, heads, tokens].
+  { op = "mul_mat", when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)", in = ["blk.{L}.attn_q.weight", "attn_norm"], out = "Qcur" },
+  { op = "add", when = "n_head_kv != 0 && has(blk.{L}.attn_q.bias)", in = ["Qcur", "blk.{L}.attn_q.bias"], out = "Qcur" },
+  { op = "mul_mat", when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)", in = ["blk.{L}.attn_k.weight", "attn_norm"], out = "Kcur" },
+  { op = "add", when = "n_head_kv != 0 && has(blk.{L}.attn_k.bias)", in = ["Kcur", "blk.{L}.attn_k.bias"], out = "Kcur" },
+  { op = "mul_mat", when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)", in = ["blk.{L}.attn_v.weight", "attn_norm"], out = "Vcur" },
+  { op = "add", when = "n_head_kv != 0 && has(blk.{L}.attn_v.bias)", in = ["Vcur", "blk.{L}.attn_v.bias"], out = "Vcur" },
+  { op = "reshape", when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)", in = ["Qcur"], out = "Qcur", ne = ["n_embd_head_v", "n_head", "n_tokens"] },
+  { op = "reshape", when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)", in = ["Kcur"], out = "Kcur", ne = ["n_embd_head_v", "n_head_kv", "n_tokens"] },
+  { op = "reshape", when = "n_head_kv != 0 && !has(blk.{L}.attn_qkv.weight)", in = ["Vcur"], out = "Vcur", ne = ["n_embd_head_v", "n_head_kv", "n_tokens"] },
+
+  # build_attn: with a quantized cache, rotate Q, K and V by a Hadamard matrix before
+  # the KV write (ggml_mul_mat_aux). Q and K share the K rotation, so Q.K is unchanged.
+  # ggml_mul_mat_aux reshapes a contiguous input and copies a strided one, which is
+  # why V takes cont on the fused path.
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_k", in = ["Qcur"], out = "Qrot", ne = ["n_attn_rot_k", "src.ne0 * src.ne1 * src.ne2 * src.ne3 / n_attn_rot_k"] },
+  { op = "mul_mat", when = "n_head_kv != 0 && attn_rot_k", in = ["attn_inp_k_rot", "Qrot"], out = "Qrot", hint = "src0_is_hadamard" },
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_k", in = ["Qrot"], out = "Qcur", ne = ["n_embd_head_k", "n_head", "n_tokens"] },
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_k", in = ["Kcur"], out = "Krot", ne = ["n_attn_rot_k", "src.ne0 * src.ne1 * src.ne2 * src.ne3 / n_attn_rot_k"] },
+  { op = "mul_mat", when = "n_head_kv != 0 && attn_rot_k", in = ["attn_inp_k_rot", "Krot"], out = "Krot", hint = "src0_is_hadamard" },
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_k", in = ["Krot"], out = "Kcur", ne = ["n_embd_head_k", "n_head_kv", "n_tokens"] },
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_v && !has(blk.{L}.attn_qkv.weight)", in = ["Vcur"], out = "Vrot", ne = ["n_attn_rot_v", "src.ne0 * src.ne1 * src.ne2 * src.ne3 / n_attn_rot_v"] },
+  { op = "cont", when = "n_head_kv != 0 && attn_rot_v && has(blk.{L}.attn_qkv.weight)", in = ["Vcur"], out = "Vrot", ne = ["n_attn_rot_v", "src.ne0 * src.ne1 * src.ne2 * src.ne3 / n_attn_rot_v"] },
+  { op = "mul_mat", when = "n_head_kv != 0 && attn_rot_v", in = ["attn_inp_v_rot", "Vrot"], out = "Vrot", hint = "src0_is_hadamard" },
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_v", in = ["Vrot"], out = "Vcur", ne = ["n_embd_head_v", "n_head_kv", "n_tokens"] },
+
+  # llama_kv_cache::cpy_k: merge the heads into one row per token, then write this
+  # step's rows into the cache at inp_k_idxs. set_rows returns a view of the cache.
+  { op = "view", when = "n_head_kv != 0", in = ["Kcur"], out = "k_cur", ne = ["n_embd_k_gqa", "n_tokens"], nb = ["src.nb2"] },
+  { op = "set_rows", when = "n_head_kv != 0", in = ["cache_k_l{L}", "k_cur", "inp_k_idxs"], out = "k_cache" },
+  # llama_kv_cache::cpy_v, the untransposed branch taken with flash attention.
+  { op = "view", when = "n_head_kv != 0", in = ["Vcur"], out = "v_cur", ne = ["n_embd_v_gqa", "n_tokens"], nb = ["src.nb2"] },
+  { op = "set_rows", when = "n_head_kv != 0", in = ["cache_v_l{L}", "v_cur", "inp_v_idxs"], out = "v_cache" },
+
+  # llama_kv_cache::get_k and get_v: the cache as [head width, KV heads, cells].
+  # llama.cpp views the cache tensor itself and relies on graph order; reading the
+  # set_rows result instead says outright that the read comes after the write.
+  { op = "view", when = "n_head_kv != 0", in = ["k_cache"], out = "k", ne = ["n_embd_head_k", "n_head_kv", "n_kv", 1], nb = ["row_size(n_embd_head_k)", "row_size(n_embd_k_gqa)", "row_size(n_embd_k_gqa * n_ctx)"] },
+  { op = "view", when = "n_head_kv != 0", in = ["v_cache"], out = "v", ne = ["n_embd_head_v", "n_head_kv", "n_kv", 1], nb = ["row_size(n_embd_head_v)", "row_size(n_embd_v_gqa)", "row_size(n_embd_v_gqa * n_ctx)"] },
+
+  # build_attn_mha: one stream, so the first view is all of Q; then heads to dim 2.
+  { op = "view", when = "n_head_kv != 0", in = ["Qcur"], out = "q", ne = ["src.ne0", "src.ne1", "src.ne2", 1], nb = ["src.nb1", "src.nb2", "src.nb3"] },
+  { op = "permute", when = "n_head_kv != 0", in = ["q"], out = "q", axes = [0, 2, 1, 3] },
+  { op = "permute", when = "n_head_kv != 0", in = ["k"], out = "k", axes = [0, 2, 1, 3] },
+  { op = "permute", when = "n_head_kv != 0", in = ["v"], out = "v", axes = [0, 2, 1, 3] },
+  # Flash attention reads f16 or quantized K and V; an f32 cache is cast to f16 first.
+  { op = "cpy", when = "n_head_kv != 0 && kv_k_f32", in = ["k"], out = "k", type = "f16" },
+  { op = "cpy", when = "n_head_kv != 0 && kv_v_f32", in = ["v"], out = "v", type = "f16" },
+  # kq_scale is 1/sqrt(n_embd_head); no nemotron_h file sets attention.scale.
+  # build_attn_mha sets F32 precision.
+  { op = "flash_attn_ext", when = "n_head_kv != 0", in = ["q", "k", "v", "inp_pos"], out = "__fattn__", scale = "1 / sqrt(n_embd_head_v)", prec = "f32" },
+  { op = "reshape", when = "n_head_kv != 0", in = ["__fattn__"], out = "kqv_out", ne = ["src.ne0 * src.ne1", "src.ne2 * src.ne3"] },
+
+  # build_attn: undo the V rotation on the attention output, then project, with the
+  # optional output bias.
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_v", in = ["kqv_out"], out = "kqv_rot", ne = ["n_attn_rot_v", "src.ne0 * src.ne1 * src.ne2 * src.ne3 / n_attn_rot_v"] },
+  { op = "mul_mat", when = "n_head_kv != 0 && attn_rot_v", in = ["attn_inp_v_rot", "kqv_rot"], out = "kqv_rot", hint = "src0_is_hadamard" },
+  { op = "reshape", when = "n_head_kv != 0 && attn_rot_v", in = ["kqv_rot"], out = "kqv_out", ne = ["n_embd_head_v * n_head", "n_tokens"] },
+  { op = "mul_mat", when = "n_head_kv != 0", in = ["blk.{L}.attn_output.weight", "kqv_out"], out = "cur" },
+  { op = "add", when = "n_head_kv != 0 && has(blk.{L}.attn_output.bias)", in = ["cur", "blk.{L}.attn_output.bias"], out = "cur" },
+
+  # build_moe_ffn with a sigmoid gate: the bias moves which experts are picked, and not
+  # their weights.
+  { op = "mul_mat", when = "n_head_kv == 0 && n_ff != 0", in = ["blk.{L}.ffn_gate_inp.weight", "attn_norm"], out = "ffn_moe_logits" },
+  { op = "sigmoid", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_logits"], out = "ffn_moe_probs" },
+  { op = "add", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_probs", "blk.{L}.exp_probs_b.bias"], out = "selection_probs" },
+  { op = "argsort", when = "n_head_kv == 0 && n_ff != 0", in = ["selection_probs"], out = "ffn_moe_argsort", order = "desc" },
+  { op = "view", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_argsort"], out = "ffn_moe_topk", ne = ["n_expert_used", "src.ne1", "src.ne2", "src.ne3"], nb = ["src.nb1", "src.nb2", "src.nb3"] },
+  { op = "reshape", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_probs"], out = "probs", ne = [1, "src.ne0", "src.ne1"] },
+  { op = "get_rows", when = "n_head_kv == 0 && n_ff != 0", in = ["probs", "ffn_moe_topk"], out = "ffn_moe_weights" },
+  { op = "reshape", when = "n_head_kv == 0 && n_ff != 0 && expert_weights_norm", in = ["ffn_moe_weights"], out = "ffn_moe_weights", ne = ["n_expert_used", "src.ne2"] },
+  { op = "sum_rows", when = "n_head_kv == 0 && n_ff != 0 && expert_weights_norm", in = ["ffn_moe_weights"], out = "ffn_moe_weights_sum" },
+  { op = "clamp", when = "n_head_kv == 0 && n_ff != 0 && expert_weights_norm", in = ["ffn_moe_weights_sum"], out = "ffn_moe_weights_sum_clamped", min = 6.103515625e-5, max = inf },
+  { op = "div", when = "n_head_kv == 0 && n_ff != 0 && expert_weights_norm", in = ["ffn_moe_weights", "ffn_moe_weights_sum_clamped"], out = "ffn_moe_weights_norm" },
+  { op = "reshape", when = "n_head_kv == 0 && n_ff != 0 && expert_weights_norm", in = ["ffn_moe_weights_norm"], out = "ffn_moe_weights", ne = [1, "n_expert_used", "src.ne1"] },
+  { op = "scale", when = "n_head_kv == 0 && n_ff != 0 && expert_weights_scale != 0 && expert_weights_scale != 1", in = ["ffn_moe_weights"], out = "ffn_moe_weights", s = "expert_weights_scale" },
+  # The larger models run their experts on a narrower copy of the row.
+  { op = "mul_mat", when = "has(blk.{L}.ffn_latent_down.weight)", in = ["blk.{L}.ffn_latent_down.weight", "attn_norm"], out = "inp_latent" },
+  { op = "reshape", when = "has(blk.{L}.ffn_latent_down.weight)", in = ["inp_latent"], out = "moe_in", ne = ["src.ne0", 1, "src.ne1"] },
+  { op = "reshape", when = "n_head_kv == 0 && n_ff != 0 && !has(blk.{L}.ffn_latent_down.weight)", in = ["attn_norm"], out = "moe_in", ne = ["src.ne0", 1, "src.ne1"] },
+  { op = "mul_mat_id", when = "n_head_kv == 0 && n_ff != 0", in = ["blk.{L}.ffn_up_exps.weight", "moe_in", "ffn_moe_topk"], out = "ffn_moe_up" },
+  { op = "relu", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_up"], out = "ffn_moe_relu" },
+  { op = "sqr", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_relu"], out = "ffn_moe_sqr" },
+  { op = "mul_mat_id", when = "n_head_kv == 0 && n_ff != 0", in = ["blk.{L}.ffn_down_exps.weight", "ffn_moe_sqr", "ffn_moe_topk"], out = "ffn_moe_down" },
+  { op = "mul", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_down", "ffn_moe_weights"], out = "ffn_moe_weighted" },
+  # The sum over the picked experts.
+  { op = "view", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_weighted"], out = "ffn_moe_out", ne = ["src.ne0", "src.ne2"], nb = ["src.nb2"], offset = 0 },
+  { op = "view", when = "n_head_kv == 0 && n_ff != 0", for = "e in 1..n_expert_used", in = ["ffn_moe_weighted"], out = "cur_experts.{e}", ne = ["src.ne0", "src.ne2"], nb = ["src.nb2"], offset = "e * src.nb1" },
+  { op = "add", when = "n_head_kv == 0 && n_ff != 0", for = "e in 1..n_expert_used", in = ["ffn_moe_out", "cur_experts.{e}"], out = "ffn_moe_out" },
+  { op = "cont", when = "n_head_kv == 0 && n_ff != 0 && n_expert_used == 1", in = ["ffn_moe_out"], out = "ffn_moe_out" },
+  { op = "mul_mat", when = "has(blk.{L}.ffn_latent_up.weight)", in = ["blk.{L}.ffn_latent_up.weight", "ffn_moe_out"], out = "ffn_moe_out" },
+  # The expert every token takes: up, squared ReLU, down.
+  { op = "mul_mat", when = "n_head_kv == 0 && n_ff != 0", in = ["blk.{L}.ffn_up_shexp.weight", "attn_norm"], out = "ffn_up" },
+  { op = "relu", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_up"], out = "ffn_relu" },
+  { op = "sqr", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_relu"], out = "ffn_sqr" },
+  { op = "mul_mat", when = "n_head_kv == 0 && n_ff != 0", in = ["blk.{L}.ffn_down_shexp.weight", "ffn_sqr"], out = "ffn_shexp" },
+  { op = "add", when = "n_head_kv == 0 && n_ff != 0", in = ["ffn_moe_out", "ffn_shexp"], out = "cur" },
+
+  # The last layer keeps only the rows whose logits are wanted, from here on.
+  { op = "get_rows", when = "L == n_layer - 1", in = ["cur", "inp_out_ids"], out = "cur" },
+  { op = "get_rows", when = "L == n_layer - 1", in = ["inpL", "inp_out_ids"], out = "inpL" },
+  # The residual; the result is the next layer's input.
+  { op = "add", in = ["cur", "inpL"], out = "inpL" },
+]
+
+epilogue = [
+  # build_norm(inpL, output_norm, NULL, LLM_NORM_RMS, -1)
+  { op = "rms_norm", in = ["inpL"], out = "norm", eps = "f_norm_rms_eps" },
+  { op = "mul", in = ["norm", "output_norm.weight"], out = "result_norm" },
+  # build_lora_mm(output): the LM head.
+  { op = "mul_mat", in = ["output.weight", "result_norm"], out = "result_output" },
+]

@@ -245,6 +245,10 @@ pub(crate) const OPS: &[OpDef] = &[
     // Tiling, as ggml_repeat_4d builds it: llama4's build_moe_ffn copies each token's row
     // once per chosen expert, and deepseek2's legacy attention broadcasts K's rope part.
     OpDef { name: "repeat", ggml: Ggml::Op("REPEAT"), min_inputs: 1, max_inputs: 1, params: &[p("ne", Ints, Required)], shape: repeat },
+    // Mamba-2, added for nemotron_h. Both read and write their rows of state in place, at
+    // the rows the last input names; see their rules.
+    OpDef { name: "ssm_conv", ggml: Ggml::Op("SSM_CONV"), min_inputs: 4, max_inputs: 4, params: &[], shape: ssm_conv },
+    OpDef { name: "ssm_scan", ggml: Ggml::Op("SSM_SCAN"), min_inputs: 5, max_inputs: 5, params: &[p("n_group", Int, Required)], shape: ssm_scan },
 ];
 
 /// Purpose: This function looks up an op by its layout name.
@@ -948,6 +952,83 @@ fn concat(
         }
     }
     Ok(fresh(ne, a.ty))
+}
+
+/// Purpose: This function checks the ids a Mamba-2 op finds its state by: for each
+/// token, the row it reads and the row it writes.
+///
+/// Inputs:
+/// - `op`: the op's name, for the error.
+/// - `ids`: the ids.
+/// - `n_tokens`: the step's tokens.
+///
+/// Outputs: `Ok(())`, or an error.
+fn state_rows(
+    op: &str,
+    ids: &TInfo,
+    n_tokens: u64,
+) -> Result<(), String>
+{
+    check(ids.ty == I32, &format!("{op}: the state rows must be i32"))?;
+    check(ids.ne == [2, n_tokens, 1, 1], &format!("{op}: each of the {n_tokens} tokens needs a row to read and a row to write"))
+}
+
+/// Purpose: This function gives the result shape of `ssm_conv`: Mamba-2's convolution
+/// over each channel's last few tokens. ggml_ssm_conv takes the state already joined to
+/// the tokens; here the op joins them, and leaves the last tokens in the state.
+///
+/// Inputs:
+/// - `i`: the state `{d_conv - 1, channels, rows}`, the tokens `{channels, n_tokens}`,
+///   the weight `{d_conv, channels}` and the state rows `{2, n_tokens}`.
+/// - `_`: the op's parameters, which this rule does not read.
+///
+/// Outputs: the result's shape and type, or an error.
+fn ssm_conv(
+    i: &[TInfo],
+    _: &mut BTreeMap<String, Param>,
+) -> Result<Out, String>
+{
+    let (state, x, w, ids) = (&i[0], &i[1], &i[2], &i[3]);
+    let channels = x.ne[0];
+    check(state.ty == F32 && x.ty == F32 && w.ty == F32, "ssm_conv: the state, the tokens and the weight must be f32")?;
+    check(x.ne[2] == 1 && x.ne[3] == 1, "ssm_conv: the tokens must be a matrix")?;
+    check(w.ne[0] > 1 && w.ne[1] == channels, &format!("ssm_conv: the weight is {:?} for {channels} channels", &w.ne[..2]))?;
+    check(state.ne[0] == w.ne[0] - 1 && state.ne[1] == channels, &format!("ssm_conv: the state is {:?} for {channels} channels", &state.ne[..2]))?;
+    check(is_contiguous(state) && is_contiguous(w), "ssm_conv needs a contiguous state and weight")?;
+    state_rows("ssm_conv", ids, x.ne[1])?;
+    Ok(fresh([channels, x.ne[1], 1, 1], F32))
+}
+
+/// Purpose: This function gives the result shape of `ssm_scan`: Mamba-2's state update
+/// and its output, token after token. ggml_ssm_scan takes x, B and C as three tensors
+/// and returns the new state after the output; here they are one tensor, as the
+/// convolution leaves them, and the new state goes to its row.
+///
+/// Inputs:
+/// - `i`: the state `{d_state, d_inner, rows}`, x, B and C `{d_inner + 2 * n_group *
+///   d_state, n_tokens}`, dt `{n_head, n_tokens}`, A `{1, n_head}` and the state rows
+///   `{2, n_tokens}`.
+/// - `params`: the op's parameters.
+///
+/// Outputs: the result's shape and type, or an error.
+fn ssm_scan(
+    i: &[TInfo],
+    params: &mut BTreeMap<String, Param>,
+) -> Result<Out, String>
+{
+    let (state, x, dt, a, ids) = (&i[0], &i[1], &i[2], &i[3], &i[4]);
+    let n_group = int(params, "n_group").and_then(|g| u64::try_from(g).ok()).filter(|g| *g > 0).ok_or("ssm_scan: n_group must be 1 or more")?;
+    let (d_state, d_inner) = (state.ne[0], state.ne[1]);
+    let (n_head, n_tokens) = (dt.ne[0], dt.ne[1]);
+    check([state, x, dt, a].iter().all(|t| t.ty == F32), "ssm_scan: every input but the rows must be f32")?;
+    check([state, x, dt, a].iter().all(|t| is_contiguous(t)), "ssm_scan needs contiguous inputs")?;
+    check(n_head > 0 && d_inner.is_multiple_of(n_head), &format!("ssm_scan: {d_inner} channels do not split into {n_head} heads"))?;
+    check(n_head.is_multiple_of(n_group), &format!("ssm_scan: {n_head} heads do not split into {n_group} groups"))?;
+    let width = n_group.checked_mul(d_state).and_then(|b| b.checked_mul(2)).and_then(|bc| bc.checked_add(d_inner)).ok_or("ssm_scan: too many channels")?;
+    check(x.ne == [width, n_tokens, 1, 1], &format!("ssm_scan: x, B and C are {:?}, not {width} by {n_tokens}", &x.ne[..2]))?;
+    check(a.ne == [1, n_head, 1, 1], "ssm_scan: A must have one value a head, as Mamba-2's does")?;
+    state_rows("ssm_scan", ids, n_tokens)?;
+    Ok(fresh([d_inner, n_tokens, 1, 1], F32))
 }
 
 /// Purpose: This function gives the result shape of `fill`.

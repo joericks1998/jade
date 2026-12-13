@@ -13,7 +13,7 @@ use super::expr::Value;
 /// against it and an unknown name can be answered with the list.
 pub const SYMBOLS: &[(&str, &str)] = &[
     // The model's shape.
-    ("n_layer", "`<arch>.block_count`"),
+    ("n_layer", "`<arch>.block_count`, less nemotron_h_moe's `nextn_predict_layers` at the end"),
     ("n_embd", "`<arch>.embedding_length`"),
     ("n_head", "`<arch>.attention.head_count`, per layer when it is an array; 0 when absent"),
     ("n_head_kv", "`<arch>.attention.head_count_kv`, per layer when it is an array; `n_head` when absent"),
@@ -24,8 +24,9 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("n_rot", "`<arch>.rope.dimension_count`; `n_embd_head_k` when absent"),
     ("n_ff", "`<arch>.feed_forward_length`, per layer when it is an array; 0 when absent"),
     ("n_expert", "`<arch>.expert_count`; 0 when absent"),
-    ("n_expert_used", "`<arch>.expert_used_count`; 0 when absent"),
-    ("n_ff_exp", "`<arch>.expert_feed_forward_length`; 0 when absent"),
+    ("n_expert_used", "`<arch>.expert_used_count`, per layer when it is an array; 0 when absent"),
+    ("n_ff_exp", "`<arch>.expert_feed_forward_length`, per layer when it is an array; 0 when absent"),
+    ("n_ff_shexp", "`<arch>.expert_shared_feed_forward_length`; required when used"),
     ("n_vocab", "the length of `tokenizer.ggml.tokens`, else `<arch>.vocab_size`"),
     ("n_ctx_train", "`<arch>.context_length`"),
     // Hparams passed to ops.
@@ -79,7 +80,18 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("expert_weights_scale", "`<arch>.expert_weights_scale`; 0 when absent"),
     ("f_attn_temp_scale", "`<arch>.attention.temperature_scale`; 0 when absent"),
     ("mscale", "deepseek2.cpp's YaRN factor for kq_scale, from `attn_factor`, `freq_scale` and `<arch>.rope.scaling.yarn_log_multiplier`"),
+    // Mamba-2 layers and their state, added with nemotron_h.
+    ("ssm_d_conv", "`<arch>.ssm.conv_kernel`; required when used"),
+    ("ssm_d_inner", "`<arch>.ssm.inner_size`; required when used"),
+    ("ssm_d_state", "`<arch>.ssm.state_size`; required when used"),
+    ("ssm_n_head", "`<arch>.ssm.time_step_rank`, which Mamba-2 uses as its head count; required when used"),
+    ("ssm_n_group", "`<arch>.ssm.group_count`; required when used"),
+    ("n_rs", "the rows of recurrent state: `n_outputs`, one for each reply of a batch, and 4 saved ones"),
 ];
+
+/// The rows of recurrent state kept past one for each reply of a batch. They hold the
+/// states prompts are started again from.
+const SAVED_STATES: i64 = 4;
 
 /// Purpose: This function tells whether a name is a layout symbol.
 ///
@@ -100,6 +112,8 @@ pub(crate) struct Hparams<'m> {
     arch: &'m str,
     opts: BindOptions,
     n_layer: u32,
+    /// The layers after those, which only guess tokens ahead.
+    n_draft: u32,
 }
 
 impl<'m> Hparams<'m> {
@@ -118,11 +132,17 @@ impl<'m> Hparams<'m> {
     {
         let meta = model.meta();
         let arch = model.architecture();
-        let n_layer = meta
+        let blocks = meta
             .u64(&format!("{arch}.block_count"))
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("the model has no `{arch}.block_count`"))?;
-        Ok(Hparams { meta, arch, opts: *opts, n_layer })
+        // nemotron_h_moe counts its draft layers among its blocks.
+        let n_draft = match arch {
+            "nemotron_h_moe" => meta.u64(&format!("{arch}.nextn_predict_layers")).unwrap_or(0),
+            _ => 0,
+        };
+        let n_draft = u32::try_from(n_draft).ok().filter(|d| *d <= blocks).ok_or_else(|| format!("the model has {blocks} blocks, {n_draft} of them draft layers"))?;
+        Ok(Hparams { meta, arch, opts: *opts, n_layer: blocks - n_draft, n_draft })
     }
 
     /// Purpose: This function returns the model's layer count.
@@ -133,6 +153,17 @@ impl<'m> Hparams<'m> {
     pub(crate) fn n_layer(&self) -> u32
     {
         self.n_layer
+    }
+
+    /// Purpose: This function returns the indices of the model's draft layers, which come
+    /// after its others.
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs: the indices.
+    pub(crate) fn draft_layers(&self) -> std::ops::Range<u32>
+    {
+        self.n_layer..self.n_layer + self.n_draft
     }
 
     /// Purpose: This function builds a full GGUF key from a key suffix.
@@ -450,8 +481,9 @@ impl<'m> Hparams<'m> {
             },
             "n_ff" => int(self.int_key("feed_forward_length", layer).unwrap_or(0)),
             "n_expert" => int(self.int_key("expert_count", None).unwrap_or(0)),
-            "n_expert_used" => int(self.int_key("expert_used_count", None).unwrap_or(0)),
-            "n_ff_exp" => int(self.int_key("expert_feed_forward_length", None).unwrap_or(0)),
+            "n_expert_used" => int(self.int_key("expert_used_count", layer).unwrap_or(0)),
+            "n_ff_exp" => int(self.int_key("expert_feed_forward_length", layer).unwrap_or(0)),
+            "n_ff_shexp" => int(self.required_int("expert_shared_feed_forward_length", None)?),
             "n_vocab" => {
                 if let Some(n) = self.meta.get("tokenizer.ggml.tokens").and_then(GValue::len) {
                     return int(i64::try_from(n).map_err(|_| "vocabulary too large")?);
@@ -552,6 +584,12 @@ impl<'m> Hparams<'m> {
             "expert_weights_scale" => float(self.float_key("expert_weights_scale").unwrap_or(0.0)),
             "f_attn_temp_scale" => float(self.float_key("attention.temperature_scale").unwrap_or(0.0)),
             "mscale" => float(f64::from(self.mscale())),
+            "ssm_d_conv" => int(self.required_int("ssm.conv_kernel", None)?),
+            "ssm_d_inner" => int(self.required_int("ssm.inner_size", None)?),
+            "ssm_d_state" => int(self.required_int("ssm.state_size", None)?),
+            "ssm_n_head" => int(self.required_int("ssm.time_step_rank", None)?),
+            "ssm_n_group" => int(self.required_int("ssm.group_count", None)?),
+            "n_rs" => int(i64::from(self.opts.n_outputs) + SAVED_STATES),
             other => Err(format!("`{other}` is not a layout symbol")),
         }
     }

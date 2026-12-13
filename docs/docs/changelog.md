@@ -4,6 +4,16 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## v2.0.30
+
+*NVIDIA's Nemotron 3 models run on NVIDIA GPUs.* They need dovata 3.8.0: run `dovata upgrade`. Models already added keep working.
+
+- *Models with Mamba layers:* Nemotron 3 Nano 4B and Nemotron 3.5 Lightning 30B-A3B, whose replies match llama.cpp's. Nemotron Nano 9B v2, Nemotron 3 Nano 30B-A3B and Nemotron 3 Super load by the same layouts and have not been run. They keep a state for each conversation as well as a KV cache; see [What a prompt reads again](dovata.md#what-a-prompt-reads-again-and-what-stays). Apple's GPU does not run them yet, and a build for it says so.
+- *Weights in `q5_0` and `q4_1`,* which a file quantized to Q4_K_M or Q4_0 uses for rows that are not a multiple of 256 wide. On NVIDIA only, for now.
+- *Tokenizers that split words by case,* Mistral's Tekken and Nemotron 3's. Special tokens that do not start with `<`, such as `[INST]`, are read as one token too.
+- *A long prompt could be misread on NVIDIA.* A norm and the add before it run as one kernel, which could write over a part of the add's input it had not read yet, when a step was nearly full and the model's plan put the two in the same memory. Qwen3 8B, 0.6B and 30B-A3B, Qwen2.5 7B, Llama 3.1 8B and Llama 3.2 3B are not affected at the default step size.
+- *An expert model's reply is the same alone and in a batch.* A batch ran the router and the experts on other kernels than one reply does, so a reply could differ in its last bits, and then in its words.
+
 ## v2.0.29
 
 *Replies are faster on NVIDIA, and a program's first run takes half as long.* 2.0.28 was not released on its own, so its changes, below, ship in this release too. It needs dovata 3.7.0: run `dovata upgrade`, then add each model again.

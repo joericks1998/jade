@@ -1,0 +1,51 @@
+// A model with Mamba layers keeps a row of state for each conversation, which
+// stands for every token read and cannot be cut back to an earlier one. So a
+// prompt starts from the longest part of it a row was left at: the end of a
+// page of the KV cache, or the end of a conversation.
+//
+// The replies file gives the scripted model 12 such rows. Each holds a hash of
+// the tokens read into it, and a step that starts from the wrong row fails.
+use dovata::kv
+
+let rules = "You answer questions about plants in one short word, with no other text at all. "
+
+fn ask(question) {
+    prompt p = rules + question
+    let before = kv.tokens_read()
+    print(toString(?p))
+    return kv.tokens_read() - before
+}
+
+// The same prompt again reads less than a page of it.
+let first = ask("What is tea brewed from?")
+let again = ask("What is tea brewed from?")
+print(first > 80 and again < 40)
+
+// A conversation that goes on starts from where it ended.
+let more = ask("What is tea brewed from?Camellia And linen?")
+print(more < 40)
+
+// A prompt that parts from another part way starts from a page before that.
+let other = ask("What is tea served in, as a rule, when guests come?")
+print(other < first + 40)
+
+// More replies at once than there are rows: the later ones wait for a row, and
+// none reads its prompt twice.
+async fn plant(n) {
+    prompt p = f"Plant number {n}: say its name."
+    return toString(?p)
+}
+let before = kv.tokens_read()
+let tasks = []
+let i = 10
+while (i < 40) {
+    tasks.push(plant(i))
+    i = i + 1
+}
+let right = 0
+for t in tasks {
+    if (await t == "Fern") {
+        right = right + 1
+    }
+}
+print(f"{right} ferns, {kv.tokens_read() - before} tokens read")

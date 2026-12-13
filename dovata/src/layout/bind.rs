@@ -966,6 +966,9 @@ impl<'a> Binder<'a> {
             for layer in self.instances(&u.name) {
                 unused.insert(expand(&u.name, layer, None));
             }
+            for layer in self.hp.draft_layers() {
+                unused.insert(u.name.replace("{D}", &layer.to_string()));
+            }
         }
         let missing: Vec<String> = self
             .by_file

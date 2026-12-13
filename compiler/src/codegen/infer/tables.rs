@@ -193,9 +193,10 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function returns `jade.infer.char_class(c) -> int`: 1 for a
-    /// letter, 2 a number, 3 white space, else 0.
+    /// letter with no case, 2 a number, 3 white space, 4 an upper case letter,
+    /// 5 a lower case one, 6 a mark, else 0.
     pub(super) fn infer_char_class_fn(&self) -> FunctionValue<'ctx> {
-        use crate::infer::unicode::{LETTERS, NUMBERS, SPACES};
+        use crate::infer::unicode::{LETTERS, LOWER, MARKS, NUMBERS, SPACES, UPPER};
         self.support(
             "jade.infer.char_class",
             Some(self.i64t().into()),
@@ -204,6 +205,9 @@ impl<'ctx> Cx<'ctx> {
                 // A tainted char carries its taint in bit 31.
                 let c = f.and(f.param_int(0), f.cx.i32t().const_int(0x1F_FFFF, false));
                 let tables = [
+                    (5, f.cx.range_table("jade.infer.lower", LOWER), LOWER.len()),
+                    (4, f.cx.range_table("jade.infer.upper", UPPER), UPPER.len()),
+                    (6, f.cx.range_table("jade.infer.marks", MARKS), MARKS.len()),
                     (1, f.cx.range_table("jade.infer.letters", LETTERS), LETTERS.len()),
                     (2, f.cx.range_table("jade.infer.numbers", NUMBERS), NUMBERS.len()),
                     (3, f.cx.range_table("jade.infer.spaces", SPACES), SPACES.len()),
