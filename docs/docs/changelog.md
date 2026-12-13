@@ -23,7 +23,7 @@ sidebar_label: Changelog
 - *`dovata::grammarkit`* holds `int`, `float`, `bool` and `char`, as in `toInt(?p |> grammarkit.int)`, and `grammarkit.json(City)`, the grammar for a JSON object with a class's fields.
 - *`Grammar.new` and `g(?p)` are gone.* Each is a build error naming the new spelling, as is a grammar anywhere but straight after `?p`. `toInt(?p)` and the other converters still read a free reply; a grammar is always written in the code. The check cache's format is 24.
 
-*Replies and conversations have no limit but the model's own, unless you set one.* Needs the dovata released with it: add each model again and build its programs again.
+*Replies and conversations have no limit but the model's own, unless you set one.* Needs dovata 3.7.0, which no older jade reads: run `dovata upgrade`, add each model again and build its programs again.
 
 - *A reply runs until the model ends it.* Replies used to stop after 256 tokens, with no error, unless the program called `set_max_tokens`. Now `max_tokens()` starts at 0, no limit, and `set_max_tokens(0)` takes a limit away again. A reply that never ends raises `ContextFull` when the conversation fills the model's context.
 - *A conversation can always reach the length its model was trained for.* `dovata add` used to shorten the cache to what the machine could hold if it were full. On an NVIDIA GPU it now reserves the trained length and takes memory as conversations reach it, through VRAM and then RAM. `--ctx` is your own limit, and one past the trained length is refused.
