@@ -21,6 +21,7 @@ sidebar_label: Changelog
 - *Running out of memory is one error, as the program runs:* `OutOfMemory`, with `held`, `needed` and `partial`, once idle conversations have made what room they can. `ContextFull` is now only for a conversation longer than the model or your `--ctx` allows, and its `reason` is `"trained"` or `"limit"`, where it was `"capacity"` or `"memory"`. A program that caught `ContextFull` for memory catches `OutOfMemory` instead.
 - *Attention reads each token's position instead of a mask.* The mask took memory for the whole context, 40 MiB for Qwen3 8B and a GiB for a model trained to a million tokens, and every step copied part of it to the GPU. On an RTX 3090 the attention that reads a long prompt is 20% faster, and replies are the same, byte for byte.
 - *A cache that failed to grow can grow again.* When host memory ran out part way through a piece, every later try failed too.
+- *A short prompt is read once.* The text every prompt starts with was read and pinned before the first reply even when it filled no page of the KV cache, so no prompt could use it. Only its whole pages are read and pinned now.
 
 ## v2.0.27
 

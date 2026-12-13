@@ -138,7 +138,8 @@ sequences leave it. Both are explicit.
 - The scripted model plans 16-cell pages, so tests reach several pages per prompt.
 - Known cost: the partial page at the end of a shared prefix is read again, up to
   255 tokens of the pinned prefix per new prompt. Copying that page on write
-  would remove it.
+  would remove it. The prelude pins only the prefix's whole pages, so a partial
+  page is not also read before the first prompt.
 
 ## As built: step 3, a prompt owns its sequence
 
