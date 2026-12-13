@@ -246,11 +246,7 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function gives whether the last claim starts from the
     /// sequence's own row, which a batch needs: another member may be writing
     /// any other.
-    pub(super) fn rs_starts_own(
-        &self,
-        f: &F<'_, 'ctx>,
-        handle: IntValue<'ctx>,
-    ) -> IntValue<'ctx> {
+    pub(super) fn rs_starts_own(&self, f: &F<'_, 'ctx>, handle: IntValue<'ctx>) -> IntValue<'ctx> {
         if self.rs_rows() == 0 {
             return f.bool(true);
         }

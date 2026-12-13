@@ -3014,9 +3014,8 @@ impl<'ctx> K<'_, 'ctx> {
     fn state_rows(&self, t: IntValue<'ctx>) -> Rows<'ctx> {
         let at = self.mul(t, self.c(8));
         let pair = self.load(self.i32t().vec_type(2), self.iptr(1, at), 8).into_vector_value();
-        let [from, to] = [0, 1].map(|i| {
-            self.b.build_extract_element(pair, self.c32(i), "").unwrap().into_int_value()
-        });
+        let [from, to] = [0, 1]
+            .map(|i| self.b.build_extract_element(pair, self.c32(i), "").unwrap().into_int_value());
         Rows { from: self.wide(from), to: self.wide(to) }
     }
 

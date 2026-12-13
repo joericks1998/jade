@@ -33,7 +33,9 @@ use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerVa
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, SSM_CONV, SSM_SCAN, threads};
+use crate::infer::plan::{
+    Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, SSM_CONV, SSM_SCAN, threads,
+};
 use crate::mir::Ty;
 use kernels::abi;
 
