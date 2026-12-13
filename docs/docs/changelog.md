@@ -6,7 +6,7 @@ sidebar_label: Changelog
 
 ## v2.0.29
 
-*Replies are faster on NVIDIA, and a program's first run takes half as long.*
+*Replies are faster on NVIDIA, and a program's first run takes half as long.* 2.0.28 was not released on its own, so its changes, below, ship in this release too. It needs dovata 3.7.0: run `dovata upgrade`, then add each model again.
 
 - *The GPU kernels are 3 MB of PTX where they were 8.* Each read of one value carried a decoder for every weight type, and now they share one. The attention that reads a conversation for each token runs twice as fast for it. On an RTX 3090 a token of Qwen3 8B takes 14.3 million GPU cycles rather than 15.6, and a 512-token reply 4.06 s rather than 4.41, with the same result.
 - *A program starts with its vocabulary ready.* Every program that runs a model used to build the tokenizer's tables each time it started, 139 million CPU cycles and 44 ms for Qwen3 8B. The compiler finishes them now and writes them into the program, which takes 0.2 million cycles and 0.4 ms to start. Text becomes the same tokens, twice as fast.
