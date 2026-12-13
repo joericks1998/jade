@@ -436,6 +436,10 @@ thread_local! {
     /// Buffers the next `run` copies to the GPU and passes as int `i` of the op,
     /// each its device address.
     static EXTRA: std::cell::RefCell<Vec<(usize, T)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Where the next `run`'s matmuls past the first write, for a
+    /// `k_mul_mv_cols` launch of several: the slot of each one's weights, its
+    /// byte offset in the destination, and the bytes of one of its columns.
+    static FOLLOWERS: std::cell::RefCell<Vec<(usize, i64, i64)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A source the next `run` gives back instead of the destination, by its
     /// slot, for a kernel that writes one, as a fused norm does its sum.
     static READ_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -496,6 +500,10 @@ fn run(
                 (floats[2 * k].to_bits() as i64) | ((floats[2 * k + 1].to_bits() as i64) << 32);
         }
         words[abi::INTS..abi::INTS + 6].copy_from_slice(&ints);
+        for (slot, offset, column) in FOLLOWERS.with(|f| std::mem::take(&mut *f.borrow_mut())) {
+            words[abi::tensor(slot) + 2] = words[4] + offset;
+            words[abi::tensor(slot) + 3] = column;
+        }
         // Buffers a test hands over as ints, such as a spilled cache's cells.
         let mut extras = Vec::new();
         let table = EXPERT_TABLE.with(|t| std::mem::take(&mut *t.borrow_mut()));
@@ -830,6 +838,66 @@ fn every_batch_matmul_matches_the_cpu_for_every_weight_type() {
                             );
                         }
                     }
+                }
+            }
+        }
+    });
+}
+
+/// One `k_mul_mv_cols` launch of two or three matmuls that read the same
+/// columns gives each the bits a launch of its own does, for matmuls of
+/// different weight types and row counts, as a layer's q, k and v are.
+#[test]
+fn matmuls_in_one_launch_give_the_bits_of_their_own() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(71);
+        let per_block = super::kernels::MVC_ROWS * super::kernels::MVC_WARPS;
+        let width = 32 * super::kernels::MVC_WARPS;
+        let k = 2304i64;
+        let types = super::kernels::MVC_TYPES;
+        for (i, ty) in types.iter().enumerate() {
+            let rows = [64i64, 32, 16];
+            let ws: Vec<T> = (0..3)
+                .map(|j| weights(&mut rng, types[(i + j) % types.len()], [k, rows[j], 1, 1]))
+                .collect();
+            for (n, (kernel, cols)) in [1i64, 2, 5, 11].into_iter().zip(super::kernels::MVC_KERNELS)
+            {
+                let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+                let passes = (n + cols - 1) / cols;
+                let launch = |srcs: [Option<&T>; 4], dst: &T, blocks: i64| {
+                    let groups = n * ((k + 1023) / 1024);
+                    let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
+                    EXTRA.with(|e| e.borrow_mut().push((5, q8)));
+                    THEN.with(|t| *t.borrow_mut() = Some((kernel, blocks, -2000 - width)));
+                    run(gpu, "k_mul_mv_q8", srcs, dst, [0.0; 8], [0; 6], n * (k / 32), 1, 0).bytes
+                };
+                let alone: Vec<Vec<u8>> = (0..3)
+                    .map(|j| {
+                        let dst = T::zeros(0, [rows[j], n, 1, 1]);
+                        let blocks = rows[j] / per_block * passes;
+                        launch([Some(&ws[j]), Some(&x), None, None], &dst, blocks)
+                    })
+                    .collect();
+                for of in [2usize, 3] {
+                    // The second and third write past the first, one after another.
+                    let dst = T::zeros(0, [rows[0], n, 2, 1]);
+                    let starts = [0, rows[0] * n * 4, (rows[0] + rows[1]) * n * 4];
+                    for (j, slot) in super::kernels::MVC_FOLLOWERS.into_iter().enumerate() {
+                        if j + 1 < of {
+                            let follower = (slot, starts[j + 1], rows[j + 1] * 4);
+                            FOLLOWERS.with(|f| f.borrow_mut().push(follower));
+                        }
+                    }
+                    let third = (of == 3).then_some(&ws[2]);
+                    let blocks = rows[..of].iter().sum::<i64>() / per_block * passes;
+                    let got = launch([Some(&ws[0]), Some(&x), Some(&ws[1]), third], &dst, blocks);
+                    for j in 0..of {
+                        let at = starts[j] as usize;
+                        let mine = &got[at..at + alone[j].len()];
+                        assert!(mine == alone[j], "type {ty}, {kernel}, matmul {j} of {of}");
+                    }
+                    let end = starts[of - 1] as usize + alone[of - 1].len();
+                    assert!(got[end..].iter().all(|b| *b == 0), "wrote past the matmuls");
                 }
             }
         }
