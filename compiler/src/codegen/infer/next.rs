@@ -163,6 +163,7 @@ impl<'ctx> Cx<'ctx> {
                 crate::infer::plan::Gpu::Scripted => {}
             }
             cx.rs_begin(f, seq, f.i64(0));
+            f.store(cx.rs_member(), f.i64(0));
             // A model with Mamba layers saves its state at the prompt's last
             // whole page, so a step ends there (recurrent.rs).
             let whole = f.and(f.sub(n, f.i64(1)), f.i64(!(p.page - 1)));

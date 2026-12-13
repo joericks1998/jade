@@ -550,7 +550,11 @@ impl<'ctx> Cx<'ctx> {
         });
         if let Some(states) = p.states {
             let at = self.gpu_input(f, states.input);
-            let rows = self.rs_step_rows().map(|r| f.trunc(f.load_i64(r), i32t));
+            let member = f.load_i64(self.rs_member());
+            let rows = self.rs_step_rows().map(|r| {
+                let row = f.load_i64(f.elem(i64t, r, member));
+                f.trunc(row, i32t)
+            });
             f.for_range(f.i64(0), n, |f, k, _| {
                 for (side, row) in rows.iter().enumerate() {
                     let word = f.add(f.mul(k, f.i64(2)), f.i64(side as i64));

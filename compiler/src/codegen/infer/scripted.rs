@@ -14,7 +14,7 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use super::super::{Cx, F};
 use crate::codegen::libcache::shared::Slot;
-use crate::infer::plan::Addr;
+use crate::infer::plan::{Addr, StateRows};
 
 /// The token past the end of a reply: `<|im_end|>`, which stops it.
 const STOP: i64 = 256;
@@ -77,6 +77,48 @@ impl<'ctx> Cx<'ctx> {
         f.load_i64(found)
     }
 
+    /// Purpose: This function works out a step's recurrent state as a Mamba
+    /// layer does, from the rows the step's input names: here a hash of every
+    /// token read. It fails when the row read does not hold the sequence's
+    /// first `pos` ids.
+    ///
+    /// Inputs:
+    /// - `states`: the model's rows.
+    /// - `ids`: the sequence's ids, to the end of the step.
+    /// - `pos`, `n`: the step's first position and its tokens.
+    fn scripted_state(
+        &self,
+        f: &F<'_, 'ctx>,
+        states: StateRows,
+        ids: PointerValue<'ctx>,
+        pos: IntValue<'ctx>,
+        n: IntValue<'ctx>,
+    ) {
+        let (i32t, i64t) = (self.i32t(), self.i64t());
+        let held = self.infer_global("jade.infer.script_state", Slot::Words(states.rows as u32));
+        let hash = |f: &F<'_, 'ctx>, upto: IntValue<'ctx>| {
+            let h = f.var(f.i64(1));
+            f.for_range(f.i64(0), upto, |f, i, _| {
+                let id = f.load_i64(f.elem(i64t, ids, i));
+                let mixed = f.add(f.mul(f.load_i64(h), f.i64(1_000_003)), f.add(id, f.i64(1)));
+                f.store(h, mixed);
+            });
+            f.load_i64(h)
+        };
+        let input = self.gpu_input(f, states.input);
+        let row = |f: &F<'_, 'ctx>, k: i64| {
+            f.sext(f.load(i32t, f.elem(i32t, input, f.i64(k))).into_int_value(), i64t)
+        };
+        let (from, to) = (row(f, 0), row(f, 1));
+        let new = f.slt(from, f.i64(0));
+        let at = f.select_int(new, f.i64(0), from);
+        let state = f.select_int(new, f.i64(1), f.load_i64(f.elem(i64t, held, at)));
+        f.if_(f.ne(state, hash(f, pos)), |f| {
+            f.fail("a step started from a state that has read other tokens than its own");
+        });
+        f.store(f.elem(i64t, held, to), hash(f, f.add(pos, n)));
+    }
+
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` for
     /// the scripted model: it fills the step's inputs as a GPU's step does,
     /// then leaves logits that pick the reply's next token.
@@ -91,6 +133,9 @@ impl<'ctx> Cx<'ctx> {
             let ids = cx.infer_global("jade.infer.script_ids", Slot::Words(p.n_ctx as u32));
             let slot = f.load_i64(cx.kv_slot());
             cx.kv_logical_ids(f, slot, f.add(pos, n), ids);
+            if let Some(states) = p.states {
+                cx.scripted_state(f, states, ids, pos, n);
+            }
             let plen = f.load_i64(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)));
             // Which token of the reply this step's logits pick.
             let k = f.sub(f.add(pos, n), plen);

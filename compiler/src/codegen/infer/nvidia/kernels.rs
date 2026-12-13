@@ -3241,10 +3241,6 @@ pub const MVC_WARPS: i64 = 8;
 /// at one.
 const MVC_BLOCKS_PER_SM: i64 = 2;
 
-/// The most tokens a batch step's `mul_mat` runs on `k_mul_mv_cols`; more
-/// run on the tensor cores.
-pub const MVC_MAX_TOKENS: i64 = 32;
-
 /// How many 32s a pass of `k_mul_mv_cols`'s loop over repacked weights takes.
 const MVC_AHEAD: i64 = 1;
 

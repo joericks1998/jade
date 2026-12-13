@@ -25,7 +25,9 @@
 //! reaches every tier with a few prompts. `ram=R` is how many of the RAM
 //! tier's cells the machine has memory for (default all), and `bound=B` what C
 //! comes from: `trained` (the default), `user` or `memory`. See
-//! design/dovata-context-limits.md. A prompt no line matches gets its own text
+//! design/dovata-context-limits.md. `states=S` gives it S rows of recurrent
+//! state, as a model with Mamba layers has, each a hash of the tokens read into
+//! it: a step that starts from a row of other tokens than its own fails. A prompt no line matches gets its own text
 //! back, without its special tokens: the echo shows what the program sent the
 //! model.
 //!
@@ -166,11 +168,20 @@ struct KvSizes {
     disk: i64,
     ram: i64,
     bound: ContextBound,
+    /// The rows of recurrent state, 0 for none.
+    states: i64,
 }
 
 impl Default for KvSizes {
     fn default() -> KvSizes {
-        KvSizes { ctx: N_CTX, vram: N_CTX, disk: N_CTX, ram: N_CTX, bound: ContextBound::Trained }
+        KvSizes {
+            ctx: N_CTX,
+            vram: N_CTX,
+            disk: N_CTX,
+            ram: N_CTX,
+            bound: ContextBound::Trained,
+            states: 0,
+        }
     }
 }
 
@@ -197,6 +208,12 @@ fn kv_sizes(text: &str) -> Result<KvSizes, String> {
                     return Err(format!("{ENV}: @kv bound takes trained, user or memory, not {v}"));
                 }
             };
+            continue;
+        }
+        if key == "states" {
+            // One for each reply of a batch, one to keep and one to write.
+            let n = v.parse().ok().filter(|n| (10..=64).contains(n));
+            k.states = n.ok_or_else(|| format!("{ENV}: @kv states is from 10 to 64, not {v}"))?;
             continue;
         }
         let n: i64 = v
@@ -254,6 +271,11 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
     let v_cells = take(N_TOKENS * 8);
     let out_ids = take(4);
     let logits = take(n_vocab * 4);
+    let state_rows = take(N_TOKENS * 8);
+    let states = match sizes.states {
+        0 => None,
+        rows => Some(super::plan::StateRows { input: state_rows, rows }),
+    };
     let turns = [
         "",
         "",
@@ -292,7 +314,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         k_cells,
         v_cells,
         out_ids,
-        states: None,
+        states,
         logits,
         n_vocab,
         stops: vec![256, 257],

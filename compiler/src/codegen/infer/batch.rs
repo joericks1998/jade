@@ -396,9 +396,7 @@ impl<'ctx> Cx<'ctx> {
                         let r = f.load_ptr(f.elem(ptr, members, j));
                         let slot = f.load_i64(f.elem(i64t, b_slots, j));
                         f.store(cx.kv_slot(), slot);
-                        for rows in cx.rs_step_rows() {
-                            f.store(rows, f.load_i64(f.elem(i64t, rows, j)));
-                        }
+                        f.store(cx.rs_member(), j);
                         if p.gpu == Gpu::Scripted {
                             let plen = f.load_i64(f.at_c(r, REQ_PLEN));
                             f.store(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)), plen);

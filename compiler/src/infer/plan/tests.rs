@@ -651,6 +651,70 @@ fn a_norm_is_not_folded_over_a_source_it_would_overwrite() {
     assert_eq!(kernels(2560 + 64), vec![NORM, 2, 3], "over the sum: only the mul stays apart");
 }
 
+/// Purpose: This function gives a Mamba-2 layer's entries and ops, over a step
+/// of 8 tokens, with 6 rows of state.
+fn mamba_layer() -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut at = 4096;
+    let mut e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value| {
+        at += 1 << 20;
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
+               "region": 1, "offset": at})
+    };
+    let extra = vec![
+        e("inp_rs", "input", 26, json!([2, 8])),
+        e("cache_r_l0", "state", 0, json!([3, 520, 6])),
+        e("cache_s_l0", "state", 0, json!([128, 8, 6])),
+        e("conv.weight", "weight", 0, json!([4, 520])),
+        e("ssm_a", "weight", 0, json!([1, 4])),
+        e("dt", "scratch", 0, json!([4, 8])),
+        e("xBC", "scratch", 0, json!([520, 8])),
+        e("conv", "scratch", 0, json!([520, 8])),
+        e("act", "scratch", 0, json!([520, 8])),
+        e("y", "scratch", 0, json!([8, 8])),
+    ];
+    let op = |op: &str, inputs: serde_json::Value, output: &str| json!({"op": op, "inputs": inputs, "outputs": [output], "params": {"n_group": 2}});
+    let ops = json!([
+        op("ssm_conv", json!(["cache_r_l0", "xBC", "conv.weight", "inp_rs"]), "conv"),
+        op("silu", json!(["conv"]), "act"),
+        op("ssm_scan", json!(["cache_s_l0", "act", "dt", "ssm_a", "inp_rs"]), "y"),
+    ]);
+    (ops, extra)
+}
+
+#[test]
+fn a_mamba_layer_reads_on_nvidia_with_its_rows_of_state() {
+    let (ops, extra) = mamba_layer();
+    let r = read_nvidia(&plan(ops.clone(), extra.clone())).unwrap();
+    let kernels: Vec<&str> = r.ops.iter().map(|o| KERNELS[o[0] as usize]).collect();
+    assert_eq!(kernels, ["k_ssm_conv", "k_unary", "k_ssm_scan"]);
+    assert_eq!(r.states.map(|s| s.rows), Some(6));
+    let scan = &r.ops[2];
+    assert_eq!(scan[65], 2, "int 0, the groups");
+    assert_eq!((scan[73], scan[74]), (threads::CHANNELS, threads::GROUP), "a warp a channel");
+    let axes: Vec<i64> = (0..5).map(|slot| scan[1 + slot * 12 + 11]).collect();
+    assert_eq!(axes, [-1, 1, 1, -1, 1], "the state and A do not grow with the step");
+    // Apple's kernels have none of these yet.
+    let err = read_test(&plan(ops, extra)).unwrap_err();
+    assert!(err.contains("`ssm_conv`, which only a program on an NVIDIA GPU runs"), "{err}");
+}
+
+#[test]
+fn a_mamba_layer_of_another_shape_is_refused() {
+    let (ops, extra) = mamba_layer();
+    let with = |name: &str, dims: serde_json::Value| {
+        let mut extra = extra.clone();
+        let e = extra.iter_mut().find(|e| e["tensor"] == name).unwrap();
+        e["dims"] = dims;
+        read_nvidia(&plan(ops.clone(), extra)).unwrap_err()
+    };
+    let err = with("conv.weight", json!([5, 520]));
+    assert!(err.contains("convolve 5 tokens"), "{err}");
+    let err = with("cache_s_l0", json!([64, 8, 6]));
+    assert!(err.contains("keep 64 values of state"), "{err}");
+    let err = with("cache_r_l0", json!([3, 520, 5]));
+    assert!(err.contains("rows"), "{err}");
+}
+
 #[test]
 fn a_norm_block_has_about_four_values_a_thread() {
     use super::norm_threads;

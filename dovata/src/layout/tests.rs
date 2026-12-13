@@ -495,6 +495,71 @@ fn nemotron_requires_its_output_weight()
     assert_eq!(err, LayoutError::MissingWeight { name: "output.weight".into() });
 }
 
+#[test]
+fn builtin_nemotron_h_binds_its_three_kinds_of_layer()
+{
+    let g = bind("nemotron_h", &testutil::nemotron_h(&SMALL, F16, false, false), KvType::F16);
+    check_invariants(&g);
+    let ops = |l: u32| g.layer_ops(l).map(|o| o.op).collect::<Vec<_>>();
+    assert_eq!(ops(0).iter().filter(|o| o.starts_with("ssm_")).copied().collect::<Vec<_>>(), ["ssm_conv", "ssm_scan"]);
+    assert!(!ops(0).contains(&"flash_attn_ext") && !ops(0).contains(&"relu"));
+    assert!(ops(1).contains(&"flash_attn_ext") && !ops(1).contains(&"ssm_scan"));
+    assert!(ops(2).contains(&"sqr") && !ops(2).contains(&"flash_attn_ext"));
+    assert_eq!(ops_named(&g, "rope").count(), 0, "nothing turns by position");
+    // Only the attention layer has a KV cache, and only the Mamba-2 layer has state: a
+    // row for each reply of a batch and four saved.
+    let of = |kind: TensorKind| g.tensors.iter().filter(|t| t.kind == kind).map(|t| t.name.as_str()).collect::<Vec<_>>();
+    assert_eq!(of(TensorKind::Kv), ["cache_k_l1", "cache_v_l1"]);
+    assert_eq!(of(TensorKind::State), ["cache_r_l0", "cache_s_l0"]);
+    let rows = u64::from(g.options.n_outputs) + 4;
+    assert_eq!(g.tensor(g.find("cache_r_l0").unwrap()).dims, [3, 96, rows]);
+    assert_eq!(g.tensor(g.find("cache_s_l0").unwrap()).dims, [16, 32, rows]);
+}
+
+#[test]
+fn builtin_nemotron_h_moe_leaves_out_its_draft_layer()
+{
+    for latent in [false, true] {
+        let g = bind("nemotron_h_moe", &testutil::nemotron_h(&SMALL, F16, true, latent), KvType::F16);
+        check_invariants(&g);
+        assert_eq!(g.n_layer, 3, "the fourth layer only guesses tokens ahead");
+        let ops = g.layer_ops(2).map(|o| o.op).collect::<Vec<_>>();
+        let count = |op: &str| ops.iter().filter(|o| **o == op).count();
+        assert_eq!((count("mul_mat_id"), count("sigmoid"), count("argsort")), (2, 1, 1));
+        // The experts' weights are scaled, and not made to add up to 1 unless the file
+        // says so.
+        assert_eq!((count("scale"), count("div")), (1, 0));
+        // The router and the shared expert's two, with one in and one out of the
+        // narrower row.
+        assert_eq!(count("mul_mat"), if latent { 5 } else { 3 });
+    }
+}
+
+#[test]
+fn ssm_ops_refuse_shapes_the_kernels_would_read_past()
+{
+    use super::ops::{op, TInfo};
+    let t = |ne: [u64; 4], ty: u32| TInfo { ne, nb: super::ops::packed_nb(ne, ty).unwrap(), ty };
+    let shape = |name: &str, i: &[TInfo]| (op(name).unwrap().shape)(i, &mut [("n_group".to_owned(), Param::Int(2))].into());
+    let (f, int) = (super::ops::F32, super::ops::I32);
+    let conv = [t([3, 96, 5, 1], f), t([96, 8, 1, 1], f), t([4, 96, 1, 1], f), t([2, 8, 1, 1], int)];
+    assert_eq!(shape("ssm_conv", &conv).unwrap().ne, [96, 8, 1, 1]);
+    let scan = [t([16, 32, 5, 1], f), t([96, 8, 1, 1], f), t([4, 8, 1, 1], f), t([1, 4, 1, 1], f), t([2, 8, 1, 1], int)];
+    assert_eq!(shape("ssm_scan", &scan).unwrap().ne, [32, 8, 1, 1]);
+    // Each input in turn with one size off by a little.
+    for (name, inputs) in [("ssm_conv", conv.to_vec()), ("ssm_scan", scan.to_vec())] {
+        for i in 0..inputs.len() {
+            for d in 0..2 {
+                let mut bad = inputs.clone();
+                let mut ne = bad[i].ne;
+                ne[d] += 1;
+                bad[i] = t(ne, bad[i].ty);
+                assert!(shape(name, &bad).is_err(), "{name}: input {i} as {ne:?}");
+            }
+        }
+    }
+}
+
 /// The deci test layers, as (n_head, n_head_kv, n_ff): self-attention, linear attention,
 /// attention-free, a dummy layer with neither attention nor FFN, and a last
 /// self-attention layer with its own KV head count and FFN width.

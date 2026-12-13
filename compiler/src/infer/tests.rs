@@ -90,6 +90,7 @@ fn the_prelude_tokenizes_as_llama_cpp_does() {
     let texts = [
         "Hello, world! It's 2025: naïve café 中文 123456 x",
         "  two  spaces\n\nnew lines\tand tabs <|im_start|>user\nhi<|im_end|>",
+        "HTTPServer parseJSON iPhone 日本ABC a/b//c.TXT",
         "I'VE seen 3.14159 and   -42, ok?!  ",
     ];
     // The prelude's own functions, called by name: its source pasted in front.

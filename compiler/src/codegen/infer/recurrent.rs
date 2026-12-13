@@ -83,6 +83,12 @@ impl<'ctx> Cx<'ctx> {
         [self.infer_global("jade.infer.rs.from", w), self.infer_global("jade.infer.rs.to", w)]
     }
 
+    /// Purpose: This function returns which of [`Cx::rs_step_rows`] a step of one
+    /// sequence runs on: 0, or its member's of a batch run one at a time.
+    pub(super) fn rs_member(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.rs.member", Slot::Word(0))
+    }
+
     /// Purpose: This function returns the row the last claim starts from, -1
     /// for a sequence that starts from nothing.
     fn rs_start(&self) -> PointerValue<'ctx> {

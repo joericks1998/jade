@@ -1971,8 +1971,11 @@ impl<'ctx> Cx<'ctx> {
                     f.store(count, f.mul(ne(f, 0, 2), tiles));
                 });
                 // A mul_mat over more than one token runs on the tensor cores,
-                // in tiles of TC_TILE rows by TC_TILE tokens.
-                let tensor = f.and(f.eq(rule, f.i64(threads::MAT)), f.sgt(ne(f, 4, 1), f.i64(1)));
+                // in tiles of TC_TILE rows by TC_TILE tokens. A batch step's runs
+                // what a step of one token does, over each token, so a reply's
+                // arithmetic is the same alone and in a batch.
+                let many = f.and(f.sgt(ne(f, 4, 1), f.i64(1)), f.bool(!batched));
+                let tensor = f.and(f.eq(rule, f.i64(threads::MAT)), many);
                 f.if_(tensor, |f| {
                     let tile = f.i64(kernels::TC_TILE);
                     let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(kernels::TC_TILE - 1)), tile);
@@ -1981,9 +1984,9 @@ impl<'ctx> Cx<'ctx> {
                 });
                 let tiled = f.bool(false);
                 // A mul_mat_id over more than one token runs as one tile of rows
-                // per expert.
-                let tiled_id =
-                    f.and(f.eq(rule, f.i64(threads::MAT_ID)), f.sgt(ne(f, 4, 2), f.i64(1)));
+                // per expert, but for a batch's, as above.
+                let many = f.and(f.sgt(ne(f, 4, 2), f.i64(1)), f.bool(!batched));
+                let tiled_id = f.and(f.eq(rule, f.i64(threads::MAT_ID)), many);
                 f.if_(tiled_id, |f| {
                     let tile = f.i64(threads::TILE);
                     let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
@@ -2123,11 +2126,7 @@ impl<'ctx> Cx<'ctx> {
                         ),
                         x_ok,
                     );
-                    let fits = if batched {
-                        f.sle(cnt, f.i64(kernels::MVC_MAX_TOKENS))
-                    } else {
-                        f.eq(cnt, f.i64(1))
-                    };
+                    let fits = f.or(f.bool(batched), f.eq(cnt, f.i64(1)));
                     f.and(f.and(f.eq(rule, f.i64(threads::MAT)), aligned), f.and(shape, fits))
                 };
                 let cols = f.select_int(
