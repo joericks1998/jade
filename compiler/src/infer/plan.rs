@@ -51,7 +51,24 @@ pub const KERNELS: &[&str] = &[
     "k_div",
     "k_mul_mat_id",
     "k_mul_mm_id",
+    "k_unary",
+    "k_ssm_conv",
+    "k_ssm_scan",
 ];
+
+/// How many of [`KERNELS`], the first ones, `kernels.metal` has. The rest run
+/// on NVIDIA only.
+pub const METAL_KERNELS: usize = 18;
+
+/// Mamba-2's convolution and its scan, by their places in [`KERNELS`]. The
+/// step gives both where each token's rows of state are, in int 1.
+pub const SSM_CONV: i64 = 19;
+pub const SSM_SCAN: i64 = 20;
+
+/// The sizes of a Mamba-2 layer the kernels are written for: the tokens its
+/// convolution reads, and the values of state each channel has.
+pub const SSM_D_CONV: i64 = 4;
+pub const SSM_D_STATE: i64 = 128;
 
 /// The kernel a `mul_mat` runs in a step of more than one token, by its place
 /// in [`KERNELS`]. No op record names it; the step picks it.
@@ -87,6 +104,9 @@ pub mod threads {
     /// [`super::MUL_MM_ID`] instead, with one per expert and tile of [`TILE`]
     /// rows, and [`TILE_THREADS`] threads each.
     pub const MAT_ID: i64 = 5;
+    /// One per value of the destination's first row, for Mamba-2's kernels,
+    /// each of which works a channel's tokens in order.
+    pub const CHANNELS: i64 = 6;
     /// The rows of weights and the tokens in one `k_mul_mm` tile. `TILE` in
     /// `kernels.metal` is the same number.
     pub const TILE: i64 = 32;
@@ -97,6 +117,20 @@ pub mod threads {
     /// `flash_attn_ext`, which read a whole row for each: one SIMD group. Word
     /// 74 of a record is this or 1.
     pub const GROUP: i64 = 32;
+}
+
+/// What `k_unary` works out of each value, int 0 of its record.
+pub mod unary {
+    /// x / (1 + e^-x).
+    pub const SILU: i64 = 0;
+    /// The larger of x and 0.
+    pub const RELU: i64 = 1;
+    /// x times x.
+    pub const SQR: i64 = 2;
+    /// 1 / (1 + e^-x).
+    pub const SIGMOID: i64 = 3;
+    /// x times f[0], plus f[1].
+    pub const SCALE: i64 = 4;
 }
 
 /// Purpose: This struct holds where a tensor is: a region and a byte offset.
@@ -277,6 +311,8 @@ pub struct InferPlan {
     pub k_cells: Addr,
     pub v_cells: Addr,
     pub out_ids: Addr,
+    /// The rows of recurrent state a model with Mamba layers has, or `None`.
+    pub states: Option<StateRows>,
     /// The logits of the last token, `n_vocab` f32 values.
     pub logits: Addr,
     pub n_vocab: i64,
@@ -350,6 +386,19 @@ pub struct InferPlan {
     pub scratch: i64,
 }
 
+/// Purpose: This struct holds the rows of recurrent state of a model with Mamba
+/// layers. A row holds what every such layer keeps of one sequence's tokens
+/// (codegen/infer/states.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateRows {
+    /// The step's input that gives, for each token, the row its sequence's
+    /// state is read from, -1 for a new sequence, and the row it is written to:
+    /// two i32s.
+    pub input: Addr,
+    /// How many rows there are.
+    pub rows: i64,
+}
+
 /// Purpose: This struct holds one MoE expert tensor whose experts the program keeps in
 /// VRAM slots by how often tokens pick them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +436,7 @@ pub fn block(t: i64) -> Option<(i64, i64)> {
         27 => (1, 8),     // i64
         8 => (32, 34),    // q8_0
         2 => (32, 18),    // q4_0
+        6 => (32, 22),    // q5_0
         12 => (256, 144), // q4_K
         13 => (256, 176), // q5_K
         14 => (256, 210), // q6_K
@@ -681,6 +731,26 @@ fn largest_axis(ne: &[i64; 4], nb: &[i64; 4], len: i64) -> Option<usize> {
     (0..4).filter(|&i| ne[i] == len).max_by_key(|&i| nb[i])
 }
 
+/// Purpose: This function counts a model's rows of recurrent state, which every
+/// state tensor has as its last dimension.
+///
+/// Inputs:
+/// - `input`: the step's input that names each token's rows.
+/// - `plan`: the model's plan.
+///
+/// Outputs: the rows, or a message when the state tensors differ.
+fn state_rows(input: Addr, plan: &Plan) -> Result<StateRows, String> {
+    let mut rows: Option<i64> = None;
+    for e in plan.entries.iter().filter(|e| e.role == Role::State) {
+        let n = e.dims.get(2).map_or(1, |n| *n as i64);
+        if *rows.get_or_insert(n) != n {
+            return Err(format!("its state {} has {n} rows, and another has not", e.tensor));
+        }
+    }
+    let rows = rows.ok_or("its step names rows of state, and it has none")?;
+    Ok(StateRows { input, rows })
+}
+
 /// Purpose: This function finds where a cache tensor, or a view of one, has
 /// its cells past the split.
 ///
@@ -853,12 +923,20 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             "clamp" => (14, threads::DST, 1),
             "div" => (15, threads::DST, 1),
             "mul_mat_id" => (16, threads::MAT_ID, threads::GROUP),
+            "silu" | "relu" | "sqr" | "sigmoid" | "scale" => (18, threads::DST, 1),
+            "ssm_conv" => (SSM_CONV, threads::CHANNELS, 1),
+            "ssm_scan" => (SSM_SCAN, threads::CHANNELS, threads::GROUP),
             other => {
                 return Err(fail(format!(
                     "its step uses the op `{other}`, which the kernels do not run yet"
                 )));
             }
         };
+        if gpu == Gpu::Apple && kernel >= METAL_KERNELS as i64 {
+            return Err(fail(format!(
+                "its step uses the op `{kind}`, which only a program on an NVIDIA GPU runs so far"
+            )));
+        }
         let mut rec = [0i64; OP_WORDS];
         rec[0] = kernel;
         for slot in 0..5 {
@@ -868,6 +946,12 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             put_tensor(&mut rec, i, tensor(name)?);
         }
         put_tensor(&mut rec, 4, tensor(output)?);
+        if gpu == Gpu::Apple && rec[1 + 10] == 6 {
+            return Err(fail(format!(
+                "its weight {} is q5_0, which only a program on an NVIDIA GPU reads so far",
+                inputs.first().unwrap_or(&"")
+            )));
+        }
         let mut f = [0f32; 8];
         let mut ints = [0i64; 8];
         match kind {
@@ -909,6 +993,31 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     return Err(fail(format!("its argsort {output} does not write i32")));
                 }
                 ints[0] = int(params, "order");
+            }
+            "silu" => ints[0] = unary::SILU,
+            "relu" => ints[0] = unary::RELU,
+            "sqr" => ints[0] = unary::SQR,
+            "sigmoid" => ints[0] = unary::SIGMOID,
+            "scale" => {
+                ints[0] = unary::SCALE;
+                f[0] = p("s") as f32;
+                f[1] = p("b") as f32;
+            }
+            "ssm_conv" if rec[1 + 2 * 12 + 2] != SSM_D_CONV => {
+                return Err(fail(format!(
+                    "its Mamba layers convolve {} tokens, and the kernels convolve {SSM_D_CONV}",
+                    rec[1 + 2 * 12 + 2]
+                )));
+            }
+            "ssm_scan" => {
+                if rec[1 + 2] != SSM_D_STATE {
+                    return Err(fail(format!(
+                        "its Mamba layers keep {} values of state a channel, and the kernels \
+                         keep {SSM_D_STATE}",
+                        rec[1 + 2]
+                    )));
+                }
+                ints[0] = int(params, "n_group");
             }
             "clamp" => {
                 f[0] = p("min") as f32;
@@ -1129,7 +1238,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     // The inputs a step fills. Anything else the layout names as an input,
     // such as the rotation a quantized cache takes, is not one this program
     // knows how to fill.
-    let known = ["inp_tokens", "inp_pos", "inp_k_idxs", "inp_v_idxs", "inp_out_ids"];
+    let known = ["inp_tokens", "inp_pos", "inp_k_idxs", "inp_v_idxs", "inp_out_ids", "inp_rs"];
     // A quantized cache's rotations, which NVIDIA's step fills: Hadamard
     // matrices llama.cpp turns Q, K and V by before the cache, so a few large
     // values do not take a whole block's range.
@@ -1166,6 +1275,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let k_cells = at("inp_k_idxs", 27)?;
     let v_cells = at("inp_v_idxs", 27)?;
     let out_ids = at("inp_out_ids", 26)?;
+    let states = match entries.contains_key("inp_rs") {
+        true => Some(state_rows(at("inp_rs", 26)?, plan).map_err(fail)?),
+        false => None,
+    };
     let out_name = step.outputs.first().map_or("result_output", String::as_str);
     let out = tensor(out_name)?;
     if out.ty != 0 {
@@ -1211,6 +1324,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         k_cells,
         v_cells,
         out_ids,
+        states,
         logits: out.addr,
         n_vocab: out.ne[0],
         stops: tok.stops,

@@ -292,6 +292,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         k_cells,
         v_cells,
         out_ids,
+        states: None,
         logits,
         n_vocab,
         stops: vec![256, 257],

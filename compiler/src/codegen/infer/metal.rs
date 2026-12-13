@@ -15,7 +15,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Poi
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, OP_WORDS, threads};
+use crate::infer::plan::{Addr, KERNELS, METAL_KERNELS, MUL_MM, MUL_MM_ID, OP_WORDS, threads};
 use crate::mir::Ty;
 
 /// The Metal kernels, compiled when the program first runs a prompt.
@@ -114,7 +114,7 @@ impl<'ctx> Cx<'ctx> {
     }
 
     fn infer_pipelines(&self) -> PointerValue<'ctx> {
-        self.infer_global("jade.infer.pipelines", Slot::Ptrs(KERNELS.len() as u32))
+        self.infer_global("jade.infer.pipelines", Slot::Ptrs(METAL_KERNELS as u32))
     }
 
     /// Purpose: This function returns the body of `__infer.setup()`, called
@@ -142,7 +142,7 @@ impl<'ctx> Cx<'ctx> {
                 cx.fail_ns(f, "the GPU kernels did not compile: ", e);
             });
             let pipes = cx.infer_pipelines();
-            for (k, name) in KERNELS.iter().enumerate() {
+            for (k, name) in KERNELS[..METAL_KERNELS].iter().enumerate() {
                 let n = cx.nsstring(f, cx.cstr(name));
                 let func = cx.send_ptr(f, lib, "newFunctionWithName:", &[n.into()]);
                 f.fail_if(f.is_null(func), "a GPU kernel is missing from the compiled library");

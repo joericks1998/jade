@@ -41,7 +41,7 @@ use inkwell::values::{
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel};
 
-use crate::infer::plan::KERNELS;
+use crate::infer::plan::{KERNELS, SSM_D_CONV, SSM_D_STATE, unary};
 
 /// The oldest GPU generation the PTX runs on: Ampere's GA10x, compute
 /// capability 8.6, the RTX 3090's. NVIDIA's driver compiles it for any newer
@@ -94,6 +94,7 @@ pub mod abi {
 const T_F32: i64 = 0;
 const T_F16: i64 = 1;
 const T_Q4_0: i64 = 2;
+const T_Q5_0: i64 = 6;
 const T_Q8_0: i64 = 8;
 const T_Q4_K: i64 = 12;
 const T_Q5_K: i64 = 13;
@@ -256,6 +257,9 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
             "k_clamp" => k_clamp(ctx, &m),
             "k_mul_mat_id" => k_mul_mat_id(ctx, &m),
             "k_mul_mm_id" => k_mul_mm_id(ctx, &m),
+            "k_unary" => k_unary(ctx, &m),
+            "k_ssm_conv" => k_ssm_conv(ctx, &m),
+            "k_ssm_scan" => k_ssm_scan(ctx, &m),
             other => return Err(format!("internal compiler error: no NVIDIA kernel {other}")),
         }
     }
@@ -1343,6 +1347,17 @@ fn quant_at<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let v = k.sel_i(k.lt(j, k.c(16)), k.and(q, k.c32(0xF)), k.lshr(q, k.c32(4)));
         k.ret_v(k.fmul(k.h(b, k.c(0)), k.itof(k.sub(v, k.c32(8)))));
     });
+    k.if_(k.eq(ty, k.c(T_Q5_0)), |k| {
+        // The factor, a fifth bit for each value, then the low nibbles.
+        let b = k.at(row, k.mul(k.div(idx, k.c(32)), k.c(22)));
+        let j = k.rem(idx, k.c(32));
+        let q = k.u8(b, k.add(k.c(6), k.rem(j, k.c(16))));
+        let lo = k.sel_i(k.lt(j, k.c(16)), k.and(q, k.c32(0xF)), k.lshr(q, k.c32(4)));
+        let bits = k.u8(b, k.add(k.c(2), k.div(j, k.c(8))));
+        let hi = k.and(k.lshr(bits, k.narrow(k.rem(j, k.c(8)))), k.c32(1));
+        let v = k.or(lo, k.shl(hi, k.c32(4)));
+        k.ret_v(k.fmul(k.h(b, k.c(0)), k.itof(k.sub(v, k.c32(16)))));
+    });
     let blk = k.div(idx, k.c(256));
     let j = k.narrow(k.rem(idx, k.c(256)));
     k.if_(k.lor(k.eq(ty, k.c(T_Q4_K)), k.eq(ty, k.c(T_Q5_K))), |k| {
@@ -1496,7 +1511,7 @@ fn device_fns<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 // fails one value at a time.
 
 /// The weight types whose blocks `decode32` and `dot32` read.
-const QUANTS: [i64; 7] = [T_Q8_0, T_Q4_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
+const QUANTS: [i64; 8] = [T_Q8_0, T_Q4_0, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
 
 /// A weight's quant as its decoder reads it: an integer from 0 to 255 and the
 /// bias its value is lowered by, the value being `q - bias`.
@@ -1609,6 +1624,29 @@ impl<'ctx> K<'_, 'ctx> {
                 for v in &bytes[..16] {
                     q.push((self.lshr(*v, self.c32(4)), 8.0));
                 }
+                (q, [d, d], zero)
+            }
+            T_Q5_0 => {
+                let b = self.at(w, self.mul(self.udiv(k0, self.c(32)), self.c(22)));
+                let d = self.h(b, self.c(0));
+                // The bits and the nibbles, 20 bytes from the third on: the
+                // reader of 32 would run past the block.
+                let half = |at: i64| {
+                    let v = self.load(self.ctx.i16_type(), self.at(b, self.c(at)), 2);
+                    self.b.build_int_z_extend(v.into_int_value(), self.i32t(), "").unwrap()
+                };
+                let bits = self.or(half(2), self.shl(half(4), self.c32(16)));
+                let halves: Vec<_> = (0..8).map(|i| half(6 + 2 * i)).collect();
+                let q = (0..32i64)
+                    .map(|l| {
+                        let j = l % 16;
+                        let shift = (j % 2) * 8 + (l / 16) * 4;
+                        let word = halves[(j / 2) as usize];
+                        let lo = self.and(self.lshr(word, self.c32(shift)), self.c32(0xF));
+                        let hi = self.and(self.lshr(bits, self.c32(l)), self.c32(1));
+                        (self.or(lo, self.shl(hi, self.c32(4))), 16.0)
+                    })
+                    .collect();
                 (q, [d, d], zero)
             }
             T_Q4_K | T_Q5_K => {
@@ -2933,6 +2971,194 @@ fn k_clamp<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.finish();
 }
 
+/// Purpose: This function defines `k_unary`: dst = what int 0 names of each
+/// value of src0, from [`unary`].
+fn k_unary<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let k = K::kernel(ctx, m, "k_unary");
+    let g = k.gid();
+    k.if_(k.ge(g, k.count()), |k| k.ret());
+    let i = k.unflatten(g, 4);
+    let x = k.load_t(0, i);
+    let which = |k: &K<'_, 'ctx>, op: i64| k.eq(k.iparam(0), k.c(op));
+    k.if_(which(&k, unary::RELU), |k| {
+        let v = k.fmax(x, k.cf(0.0));
+        k.store_t(i, v);
+        k.ret();
+    });
+    k.if_(which(&k, unary::SQR), |k| {
+        k.store_t(i, k.fmul(x, x));
+        k.ret();
+    });
+    k.if_(which(&k, unary::SCALE), |k| {
+        k.store_t(i, k.fadd(k.fmul(x, k.fparam(0)), k.fparam(1)));
+        k.ret();
+    });
+    // SILU and SIGMOID: both divide by 1 + e^-x.
+    let top = k.sel_f(which(&k, unary::SILU), x, k.cf(1.0));
+    let neg = k.fsub(k.cf(0.0), x);
+    k.store_t(i, k.fdiv(top, k.fadd(k.cf(1.0), k.exp(neg))));
+    k.finish();
+}
+
+/// Purpose: This struct holds where a token's sequence has its state: the row
+/// it is read from, below 0 for none, and the row it is written to.
+struct Rows<'ctx> {
+    from: IntValue<'ctx>,
+    to: IntValue<'ctx>,
+}
+
+impl<'ctx> K<'_, 'ctx> {
+    /// Purpose: This function reads token `t`'s rows of state from the step's
+    /// input, whose address int 1 holds.
+    fn state_rows(&self, t: IntValue<'ctx>) -> Rows<'ctx> {
+        let at = self.mul(t, self.c(8));
+        let pair = self.load(self.i32t().vec_type(2), self.iptr(1, at), 8).into_vector_value();
+        let [from, to] = [0, 1].map(|i| {
+            self.b.build_extract_element(pair, self.c32(i), "").unwrap().into_int_value()
+        });
+        Rows { from: self.wide(from), to: self.wide(to) }
+    }
+
+    /// Purpose: This function walks a channel through the step's tokens, its
+    /// state in `state`. Tokens next to each other that write one row are one
+    /// sequence's: its first reads the state and its last writes it.
+    ///
+    /// Inputs:
+    /// - `state`: the thread's values of the channel's state.
+    /// - `at`: where those values are in row `row` of src0.
+    /// - `token`: works token `t`, from `state` and into it.
+    fn walk_tokens(
+        &self,
+        state: &[PointerValue<'ctx>],
+        at: impl Fn(&Self, IntValue<'ctx>) -> Vec<PointerValue<'ctx>>,
+        token: impl FnOnce(&Self, IntValue<'ctx>),
+    ) {
+        let save = |k: &Self, row: IntValue<'ctx>| {
+            for (s, p) in state.iter().zip(at(k, row)) {
+                k.st_f(p, k.c(0), k.get_f(*s));
+            }
+        };
+        let row = self.var(self.c(-1).into());
+        self.for_(self.c(0), self.ne(4, 1), self.c(1), |k, t| {
+            let rows = k.state_rows(t);
+            let held = k.get_i(row);
+            k.if_(k.ne_i(rows.to, held), |k| {
+                k.if_(k.ge(held, k.c(0)), |k| save(k, held));
+                k.set(row, rows.to);
+                k.if_else(
+                    k.lt(rows.from, k.c(0)),
+                    |k| {
+                        for s in state {
+                            k.set(*s, k.cf(0.0));
+                        }
+                    },
+                    |k| {
+                        for (s, p) in state.iter().zip(at(k, rows.from)) {
+                            k.set(*s, k.f(p, k.c(0)));
+                        }
+                    },
+                );
+            });
+            token(k, t);
+        });
+        let held = self.get_i(row);
+        self.if_(self.ge(held, self.c(0)), |k| save(k, held));
+    }
+
+    /// `ln(1 + e^x)`: the larger of x and 0, plus `ln(1 + e)` for an e of at
+    /// most 1, from the series of `2 atanh(e / (2 + e))`. The GPU's own
+    /// logarithm loses most of its digits this close to 1.
+    fn softplus(&self, x: FloatValue<'ctx>) -> FloatValue<'ctx> {
+        let e = self.exp(self.fsub(self.cf(0.0), self.fabs(x)));
+        let z = self.fdiv(e, self.fadd(e, self.cf(2.0)));
+        let z2 = self.fmul(z, z);
+        let mut sum = self.cf(2.0 / 13.0);
+        for odd in [11.0, 9.0, 7.0, 5.0, 3.0, 1.0] {
+            sum = self.fma(sum, z2, self.cf(2.0 / odd));
+        }
+        self.fma(sum, z, self.fmax(x, self.cf(0.0)))
+    }
+}
+
+/// Purpose: This function defines `k_ssm_conv`, Mamba-2's convolution: each
+/// channel's output at a token is the dot product of src2's four weights with
+/// the channel's last three tokens and that one, of src1. src0 keeps those
+/// three for each sequence, in its row. One thread a channel.
+fn k_ssm_conv<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let k = K::kernel(ctx, m, "k_ssm_conv");
+    let c = k.gid();
+    k.if_(k.ge(c, k.count()), |k| k.ret());
+    let last = SSM_D_CONV - 1;
+    let w = k.at(k.tp(2), k.mul(c, k.nb(2, 1)));
+    let w: Vec<_> = (0..SSM_D_CONV).map(|j| k.f(w, k.c(4 * j))).collect();
+    let seen: Vec<_> = (0..last).map(|_| k.var_f(0.0)).collect();
+    let (x, y) = (k.at(k.tp(1), k.mul(c, k.c(4))), k.at(k.tp(4), k.mul(c, k.c(4))));
+    let at = |k: &K<'_, 'ctx>, row: IntValue<'ctx>| {
+        let own = k.add(k.mul(row, k.nb(0, 2)), k.mul(c, k.nb(0, 1)));
+        (0..last).map(|j| k.at(k.tp(0), k.add(own, k.c(4 * j)))).collect()
+    };
+    k.walk_tokens(&seen, at, |k, t| {
+        let now = k.f(x, k.mul(t, k.nb(1, 1)));
+        let mut sum = k.fmul(now, w[last as usize]);
+        for (s, w) in seen.iter().zip(&w) {
+            sum = k.fma(k.get_f(*s), *w, sum);
+        }
+        k.st_f(y, k.mul(t, k.nb(4, 1)), sum);
+        for j in 1..seen.len() {
+            k.set(seen[j - 1], k.get_f(seen[j]));
+        }
+        k.set(seen[seen.len() - 1], now);
+    });
+    k.finish();
+}
+
+/// Purpose: This function defines `k_ssm_scan`, Mamba-2's state update. Each
+/// channel of x has 128 values of state, which every token fades by its head's
+/// `e^(dt A)` and adds `dt x B` to; the channel's output is their dot product
+/// with C. src1 holds x, then B and C for each of int 0's groups of heads, src2
+/// dt before its softplus, src3 A. One warp a channel, four values of state a
+/// thread, held in registers from the sequence's first token to its last.
+fn k_ssm_scan<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let k = K::kernel(ctx, m, "k_ssm_scan");
+    let c = k.lshr(k.gid(), k.c(5));
+    let lane = k.lane();
+    k.if_(k.ge(c, k.count()), |k| k.ret());
+    let (d_inner, heads, groups) = (k.ne(4, 0), k.ne(2, 0), k.iparam(0));
+    let head = k.udiv(c, k.udiv(d_inner, heads));
+    let group = k.udiv(head, k.udiv(heads, groups));
+    let a = k.f(k.tp(3), k.mul(head, k.c(4)));
+    let mine = k.mul(lane, k.c(16));
+    let b_at = k.add(k.mul(k.add(d_inner, k.mul(group, k.c(SSM_D_STATE))), k.c(4)), mine);
+    let c_at = k.add(b_at, k.mul(groups, k.c(SSM_D_STATE * 4)));
+    let state: Vec<_> = (0..SSM_D_STATE / 32).map(|_| k.var_f(0.0)).collect();
+    let at = |k: &K<'_, 'ctx>, row: IntValue<'ctx>| {
+        let own = k.add(k.mul(row, k.nb(0, 2)), k.add(k.mul(c, k.nb(0, 1)), mine));
+        (0..SSM_D_STATE / 32).map(|j| k.at(k.tp(0), k.add(own, k.c(4 * j)))).collect()
+    };
+    k.walk_tokens(&state, at, |k, t| {
+        let x = k.at(k.tp(1), k.mul(t, k.nb(1, 1)));
+        let dt = k.at(k.tp(2), k.add(k.mul(t, k.nb(2, 1)), k.mul(head, k.c(4))));
+        let dt = k.softplus(k.f(dt, k.c(0)));
+        let fade = k.exp(k.fmul(dt, a));
+        let x_dt = k.fmul(k.f(x, k.mul(c, k.c(4))), dt);
+        let (b, c_) = (k.f4(x, b_at), k.f4(x, c_at));
+        let mut sum = k.cf(0.0);
+        for (j, s) in state.iter().enumerate() {
+            let v = k.fma(k.get_f(*s), fade, k.fmul(b[j], x_dt));
+            k.set(*s, v);
+            sum = k.fma(v, c_[j], sum);
+        }
+        let y = k.warp_sum(sum);
+        k.if_(k.eq(lane, k.c(0)), |k| {
+            k.st_f(k.tp(4), k.add(k.mul(t, k.nb(4, 1)), k.mul(c, k.c(4))), y);
+        });
+    });
+    k.finish();
+}
+
 /// Purpose: This function defines `k_mul_mat` for a step of one token: each
 /// output is the dot product of a row of src0 and a column of src1, src0's
 /// batch dimensions broadcast over src1's. One warp per output: thread `lane`
@@ -3096,7 +3322,7 @@ pub const MVC_ENTRY: i64 = 12;
 pub const MVC_GROUP_BYTES: i64 = 32 * MVC_ENTRY * 4;
 
 /// The weight types `k_mul_mv_cols` takes: the block types.
-pub const MVC_TYPES: [i64; 7] = QUANTS;
+pub const MVC_TYPES: [i64; 8] = QUANTS;
 
 /// Purpose: This function defines `k_mul_mv_q8`, which readies a batch step's
 /// columns for `k_mul_mv_cols`: a thread to each 32 values of each column,
