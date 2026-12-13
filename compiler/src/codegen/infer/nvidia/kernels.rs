@@ -94,6 +94,7 @@ pub mod abi {
 const T_F32: i64 = 0;
 const T_F16: i64 = 1;
 const T_Q4_0: i64 = 2;
+const T_Q4_1: i64 = 3;
 const T_Q5_0: i64 = 6;
 const T_Q8_0: i64 = 8;
 const T_Q4_K: i64 = 12;
@@ -1347,6 +1348,14 @@ fn quant_at<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let v = k.sel_i(k.lt(j, k.c(16)), k.and(q, k.c32(0xF)), k.lshr(q, k.c32(4)));
         k.ret_v(k.fmul(k.h(b, k.c(0)), k.itof(k.sub(v, k.c32(8)))));
     });
+    k.if_(k.eq(ty, k.c(T_Q4_1)), |k| {
+        // The factor, the least value, then the nibbles.
+        let b = k.at(row, k.mul(k.div(idx, k.c(32)), k.c(20)));
+        let j = k.rem(idx, k.c(32));
+        let q = k.u8(b, k.add(k.c(4), k.rem(j, k.c(16))));
+        let v = k.sel_i(k.lt(j, k.c(16)), k.and(q, k.c32(0xF)), k.lshr(q, k.c32(4)));
+        k.ret_v(k.fadd(k.fmul(k.h(b, k.c(0)), k.itof(v)), k.h(b, k.c(2))));
+    });
     k.if_(k.eq(ty, k.c(T_Q5_0)), |k| {
         // The factor, a fifth bit for each value, then the low nibbles.
         let b = k.at(row, k.mul(k.div(idx, k.c(32)), k.c(22)));
@@ -1511,7 +1520,7 @@ fn device_fns<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 // fails one value at a time.
 
 /// The weight types whose blocks `decode32` and `dot32` read.
-const QUANTS: [i64; 8] = [T_Q8_0, T_Q4_0, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
+const QUANTS: [i64; 9] = [T_Q8_0, T_Q4_0, T_Q4_1, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
 
 /// A weight's quant as its decoder reads it: an integer from 0 to 255 and the
 /// bias its value is lowered by, the value being `q - bias`.
@@ -1625,6 +1634,27 @@ impl<'ctx> K<'_, 'ctx> {
                     q.push((self.lshr(*v, self.c32(4)), 8.0));
                 }
                 (q, [d, d], zero)
+            }
+            T_Q4_1 => {
+                let b = self.at(w, self.mul(self.udiv(k0, self.c(32)), self.c(20)));
+                let d = self.h(b, self.c(0));
+                let low = self.fsub(zero, self.h(b, self.c(2)));
+                let halves: Vec<_> = (0..8)
+                    .map(|i| {
+                        let at = self.at(b, self.c(4 + 2 * i));
+                        let v = self.load(self.ctx.i16_type(), at, 2).into_int_value();
+                        self.b.build_int_z_extend(v, self.i32t(), "").unwrap()
+                    })
+                    .collect();
+                let q = (0..32i64)
+                    .map(|l| {
+                        let j = l % 16;
+                        let shift = (j % 2) * 8 + (l / 16) * 4;
+                        let word = halves[(j / 2) as usize];
+                        (self.and(self.lshr(word, self.c32(shift)), self.c32(0xF)), 0.0)
+                    })
+                    .collect();
+                (q, [d, d], low)
             }
             T_Q5_0 => {
                 let b = self.at(w, self.mul(self.udiv(k0, self.c(32)), self.c(22)));
@@ -2201,7 +2231,7 @@ impl<'ctx> K<'_, 'ctx> {
                 let rows: Vec<_> = ws.iter().map(|w| k.quants32(*w, t, k0)).collect();
                 // sum(scale * q * x - low * x): the 32 share each term's factor.
                 let mut xs = k.cf(0.0);
-                if t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R {
+                if t == T_Q4_1 || t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R {
                     for x in &xv {
                         xs = k.fadd(xs, *x);
                     }
@@ -2216,7 +2246,7 @@ impl<'ctx> K<'_, 'ctx> {
                         }
                     }
                     let v = k.fadd(k.fmul(scale[0], first), k.fmul(scale[1], second));
-                    let v = if t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R {
+                    let v = if t == T_Q4_1 || t == T_Q4_K || t == T_Q5_K || t == T_Q4_K_R {
                         k.fsub(v, k.fmul(*low, xs))
                     } else {
                         v
@@ -2299,7 +2329,7 @@ impl<'ctx> K<'_, 'ctx> {
                         (words, scale, low, bias)
                     })
                     .collect();
-                let lows = t == T_Q4_K || t == T_Q5_K;
+                let lows = t == T_Q4_1 || t == T_Q4_K || t == T_Q5_K;
                 let entries: Vec<_> = (0..cols).map(|c| entry(k, c, k0)).collect();
                 for (e, out) in entries.iter().zip(&outs) {
                     for ((words, scale, low, bias), o) in rows.iter().zip(out) {
@@ -3321,7 +3351,7 @@ pub const MVC_ENTRY: i64 = 12;
 pub const MVC_GROUP_BYTES: i64 = 32 * MVC_ENTRY * 4;
 
 /// The weight types `k_mul_mv_cols` takes: the block types.
-pub const MVC_TYPES: [i64; 8] = QUANTS;
+pub const MVC_TYPES: [i64; 9] = QUANTS;
 
 /// Purpose: This function defines `k_mul_mv_q8`, which readies a batch step's
 /// columns for `k_mul_mv_cols`: a thread to each 32 values of each column,

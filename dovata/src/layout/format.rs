@@ -285,7 +285,8 @@ impl Layout {
         let mut unused = Vec::new();
         for (i, u) in raw.unused.into_iter().enumerate() {
             let at = format!("unused[{i}] ({})", u.name);
-            check_template(&u.name, &[], &at)?;
+            // `{D}` is each draft layer, past the model's others.
+            check_template(&u.name.replace("{D}", "{L}"), &[], &at)?;
             if declared.contains(&u.name) {
                 return Err(bad(&at, "also declared as a weight; a tensor is one or the other".into()));
             }

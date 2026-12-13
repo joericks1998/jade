@@ -24,7 +24,7 @@ pub use symbols::SYMBOLS;
 
 /// The architectures with a built-in layout, as `general.architecture` spells them.
 /// Only what exists: a name here always has a file in `builtin/`.
-pub const SUPPORTED: &[&str] = &["llama", "llama4", "qwen2", "qwen3", "qwen3moe", "deepseek2", "nemotron", "nemotron_h", "deci"];
+pub const SUPPORTED: &[&str] = &["llama", "llama4", "qwen2", "qwen3", "qwen3moe", "deepseek2", "nemotron", "nemotron_h", "nemotron_h_moe", "deci"];
 
 /// Purpose: This function returns the text of a layout file built into dovata.
 ///
@@ -45,6 +45,7 @@ fn builtin_source(
         "qwen2" => include_str!("builtin/qwen2.layout.toml"),
         "nemotron" => include_str!("builtin/nemotron.layout.toml"),
         "nemotron_h" => include_str!("builtin/nemotron_h.layout.toml"),
+        "nemotron_h_moe" => include_str!("builtin/nemotron_h_moe.layout.toml"),
         "deci" => include_str!("builtin/deci.layout.toml"),
         "deepseek2" => include_str!("builtin/deepseek2.layout.toml"),
         _ => return None,

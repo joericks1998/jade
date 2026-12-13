@@ -272,6 +272,10 @@ fn dequant(ty: i64, b: &[u8]) -> Vec<f64> {
             }
             return y;
         }
+        3 => {
+            let q = |j: usize| f64::from((b[4 + j % 16] >> (j / 16 * 4)) & 0xF);
+            return (0..32).map(|j| h(0) * q(j) + h(2)).collect();
+        }
         6 => {
             let bits = u32::from_le_bytes(b[2..6].try_into().unwrap());
             let mut y = vec![0.0; 32];
@@ -369,7 +373,7 @@ fn weights(rng: &mut Rng, ty: i64, ne: [i64; 4]) -> T {
     let (_, size) = block(ty).unwrap();
     let scales: &[usize] = match ty {
         8 | 2 | 6 => &[0],
-        12 | 13 => &[0, 2],
+        3 | 12 | 13 => &[0, 2],
         14 => &[208],
         _ => unreachable!(),
     };
@@ -677,6 +681,7 @@ const TYPES: &[(i64, &str, i64)] = &[
     (30, "bf16", 80),
     (8, "q8_0", 96),
     (2, "q4_0", 96),
+    (3, "q4_1", 96),
     (6, "q5_0", 96),
     (12, "q4_K", 512),
     (13, "q5_K", 512),

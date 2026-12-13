@@ -437,6 +437,7 @@ pub fn block(t: i64) -> Option<(i64, i64)> {
         27 => (1, 8),     // i64
         8 => (32, 34),    // q8_0
         2 => (32, 18),    // q4_0
+        3 => (32, 20),    // q4_1
         6 => (32, 22),    // q5_0
         12 => (256, 144), // q4_K
         13 => (256, 176), // q5_K
@@ -947,9 +948,9 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
             put_tensor(&mut rec, i, tensor(name)?);
         }
         put_tensor(&mut rec, 4, tensor(output)?);
-        if gpu == Gpu::Apple && rec[1 + 10] == 6 {
+        if gpu == Gpu::Apple && [3, 6].contains(&rec[1 + 10]) {
             return Err(fail(format!(
-                "its weight {} is q5_0, which only a program on an NVIDIA GPU reads so far",
+                "its weight {} is q4_1 or q5_0, which only a program on an NVIDIA GPU reads so far",
                 inputs.first().unwrap_or(&"")
             )));
         }
