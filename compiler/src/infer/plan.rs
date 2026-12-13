@@ -1446,6 +1446,23 @@ pub fn norm_threads(n: i64) -> i64 {
 /// holds a sum for each of its warps, so it is the same number.
 pub const NORM_MAX_THREADS: i64 = 1024;
 
+/// Purpose: This function gives whether a kernel that works every row at once
+/// could write a row of `dst` over another row of `src` before it is read: the
+/// two share bytes, and are not the same rows in the same places.
+///
+/// Inputs:
+/// - `dst`, `src`: the twelve words of a record's tensors.
+fn overwrites(dst: [i64; 12], src: [i64; 12]) -> bool {
+    if dst[0] != src[0] || dst[..10] == src[..10] {
+        return false;
+    }
+    let end = |t: [i64; 12]| {
+        let last: i64 = (0..4).map(|d| (t[2 + d] - 1) * t[6 + d]).sum();
+        t[1] + last + t[6]
+    };
+    dst[1] < end(src) && src[1] < end(dst)
+}
+
 /// Purpose: This function folds into each norm, on NVIDIA, the ops next to it
 /// that only feed it or only use it, so a step launches fewer kernels:
 /// - an `add` just before it, whose sum it normalizes: the norm adds the two
@@ -1456,6 +1473,10 @@ pub const NORM_MAX_THREADS: i64 = 1024;
 ///
 /// A transformer runs each of its norms so, `add`, `rms_norm`, `mul`, and
 /// both folds drop three launches to one.
+///
+/// The plan may put an op's result where an earlier op's source was, which the
+/// folded norm still reads, so an op stays apart when the norm's result
+/// [`overwrites`] a source of it.
 ///
 /// Inputs:
 /// - `ops`: the records, in run order.
@@ -1491,23 +1512,7 @@ fn fuse_norms(
         }
         let mut rec = ops[i];
         let x = slot(&rec, 0);
-        // The add just before, whose sum this norm reads, both its sources
-        // the sum's shape.
-        if let Some(&p) = from.last()
-            && p + 1 == i
-            && named[p].0 == "add"
-            && inputs.first() == Some(&named[p].2)
-        {
-            let add = ops[p];
-            let (a, b, sum) = (slot(&add, 0), slot(&add, 1), slot(&add, 4));
-            if a[2..6] == sum[2..6] && b[2..6] == sum[2..6] && same_shape(sum, x) {
-                out.pop();
-                from.pop();
-                put(&mut rec, 0, a);
-                put(&mut rec, 2, b);
-                put(&mut rec, 3, sum);
-            }
-        }
+        let mut took = 1;
         // The mul just after, by a weight of one row, the norm's only reader.
         if let Some((nk, nin, _)) = named.get(i + 1)
             && *nk == "mul"
@@ -1517,18 +1522,35 @@ fn fuse_norms(
             let mul = ops[i + 1];
             let (w, dst) = (slot(&mul, 1), slot(&mul, 4));
             let one_row = w[3..6] == [1, 1, 1] && w[2] == x[2];
-            if one_row && f32_row(w) && dst[2..6] == slot(&rec, 4)[2..6] {
+            let same_rows = dst[2..6] == slot(&rec, 4)[2..6];
+            if one_row && f32_row(w) && same_rows && !overwrites(dst, x) {
                 put(&mut rec, 1, w);
                 put(&mut rec, 4, dst);
-                out.push(rec);
-                from.push(i);
-                i += 2;
-                continue;
+                took = 2;
+            }
+        }
+        // The add just before, whose sum this norm reads, both its sources
+        // the sum's shape.
+        if let Some(&p) = from.last()
+            && p + 1 == i
+            && named[p].0 == "add"
+            && inputs.first() == Some(&named[p].2)
+        {
+            let add = ops[p];
+            let (a, b, sum) = (slot(&add, 0), slot(&add, 1), slot(&add, 4));
+            let shapes = a[2..6] == sum[2..6] && b[2..6] == sum[2..6] && same_shape(sum, x);
+            let dst = slot(&rec, 4);
+            if shapes && !overwrites(dst, a) && !overwrites(dst, b) {
+                out.pop();
+                from.pop();
+                put(&mut rec, 0, a);
+                put(&mut rec, 2, b);
+                put(&mut rec, 3, sum);
             }
         }
         out.push(rec);
         from.push(i);
-        i += 1;
+        i += took;
     }
     out
 }

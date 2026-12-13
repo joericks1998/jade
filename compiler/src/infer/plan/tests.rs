@@ -615,6 +615,42 @@ fn on_nvidia_a_norm_takes_in_the_add_before_it_and_the_weight_after_it() {
     assert_eq!(r.ops[0][1 + 12], -1, "no weight");
 }
 
+/// The plan may reuse an op's source for the next op's result. A folded norm
+/// reads both, every row at once, so a result a few rows into a source must
+/// keep the ops apart.
+#[test]
+fn a_norm_is_not_folded_over_a_source_it_would_overwrite() {
+    let e = |name: &str, kind: &str, dims: serde_json::Value, region: i64, offset: i64| {
+        json!({"tensor": name, "role": {"kind": kind}, "ggml_type": 0, "dims": dims,
+               "region": region, "offset": offset})
+    };
+    let op = |op: &str, inputs: serde_json::Value, output: &str| json!({"op": op, "inputs": inputs, "outputs": [output], "params": {"eps": 1e-6}});
+    let ops = json!([
+        op("add", json!(["inpL", "res"]), "sum"),
+        op("rms_norm", json!(["sum"]), "normed"),
+        op("mul", json!(["normed", "norm.weight"]), "out"),
+        op("add", json!(["out", "sum"]), "next"),
+    ]);
+    let kernels = |out: i64| {
+        let extra = vec![
+            e("norm.weight", "weight", json!([4]), 0, 48),
+            e("res", "scratch", json!([4, 8]), 1, 2304),
+            e("sum", "scratch", json!([4, 8]), 1, 2560),
+            e("normed", "scratch", json!([4, 8]), 1, 2816),
+            e("out", "scratch", json!([4, 8]), 1, out),
+            e("next", "scratch", json!([4, 8]), 1, 3328),
+        ];
+        let r = read_nvidia(&plan(ops.clone(), extra)).unwrap();
+        r.ops.iter().map(|o| o[0]).collect::<Vec<_>>()
+    };
+    // `res` is the 128 bytes from 2304.
+    assert_eq!(kernels(2304 + 128), vec![NORM, 3], "after the source");
+    assert_eq!(kernels(2304), vec![NORM, 3], "each row over its own source");
+    assert_eq!(kernels(2304 + 16), vec![3, NORM, 3], "a row over the next source");
+    assert_eq!(kernels(2304 - 16), vec![3, NORM, 3], "a row over the last source");
+    assert_eq!(kernels(2560 + 64), vec![NORM, 2, 3], "over the sum: only the mul stays apart");
+}
+
 #[test]
 fn a_norm_block_has_about_four_values_a_thread() {
     use super::norm_threads;
