@@ -104,7 +104,7 @@ const T_Q6_K_R: i64 = dovata::repack::Q6_K_R as i64;
 /// `dovata::repack`'s `q4_K_r`.
 const T_Q4_K_R: i64 = dovata::repack::Q4_K_R as i64;
 /// The layouts whose prompt tiles a block stages in shared memory together.
-const STAGED: [i64; 2] = [T_Q4_K_R, T_Q6_K_R];
+pub const STAGED: [i64; 2] = [T_Q4_K_R, T_Q6_K_R];
 const T_I64: i64 = 27;
 const T_BF16: i64 = 30;
 const T_I32: i64 = 26;
@@ -262,6 +262,7 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
     // NVIDIA's alone, so not in KERNELS, which Metal's library answers too.
     k_flash_attn_tile(ctx, &m);
     k_mul_mm_tc(ctx, &m);
+    k_mul_mm_q8(ctx, &m);
     k_flash_attn_tc(ctx, &m);
     k_attn_part(ctx, &m);
     for (name, rows, slices) in MV_KERNELS {
@@ -1800,6 +1801,102 @@ impl<'ctx> K<'_, 'ctx> {
         );
     }
 
+    /// Purpose: This function lists what one thread of a [`k_mul_mm_q8`] block
+    /// copies into shared memory for each 256 values of K: its share of the
+    /// tile's raw rows, as [`K::stage_rows`] lays them out, and of the columns'
+    /// entries, a column each [`MMQ_X_ROW`] bytes, its three planes 128 bytes
+    /// each. A thread's neighbors take the neighboring 16 bytes.
+    ///
+    /// Inputs:
+    /// - `layout`: the rows' layout, one of [`STAGED`].
+    /// - `tq`, `tx`: the shared rows and columns.
+    /// - `r0`, `c0`: the tile's first row and column.
+    fn tile_pieces(
+        &self,
+        layout: i64,
+        (tq, tx): (PointerValue<'ctx>, PointerValue<'ctx>),
+        (r0, c0): (IntValue<'ctx>, IntValue<'ctx>),
+    ) -> Vec<Piece<'ctx>> {
+        let mut out = Vec::new();
+        let (sixteenth, rows) = (self.lshr(self.ne(0, 0), self.c(4)), self.ne(4, 0));
+        // Each part of a row: its bytes for 256 values, the sixteenths of K
+        // values before it in a row, and where it goes in a shared row.
+        let parts: &[(i64, i64, i64)] = if layout == T_Q6_K_R {
+            &[(128, 0, 0), (64, 8, 128), (16, 12, 192)]
+        } else {
+            &[(128, 0, 0), (16, 8, 128)]
+        };
+        let row_piece = |row: IntValue<'ctx>, at: IntValue<'ctx>, to: IntValue<'ctx>| {
+            let row_at = self.mul(self.add(r0, row), self.nb(0, 1));
+            let ok = self.land(self.lt(row, self.c(MMQ_ROWS)), self.lt(self.add(r0, row), rows));
+            let from = self.at(self.tp(0), self.add(row_at, at));
+            (ok, from, self.at(tq, self.add(self.mul(row, self.c(TC_Q_ROW)), to)))
+        };
+        for (bytes, before, to) in parts {
+            let per_row = bytes / 16;
+            for it in 0..(MMQ_ROWS * per_row + MMQ_THREADS - 1) / MMQ_THREADS {
+                let p = self.add(self.tid(), self.c(it * MMQ_THREADS));
+                let part = self.mul(self.urem(p, self.c(per_row)), self.c(16));
+                let at = self.add(self.mul(sixteenth, self.c(*before)), part);
+                let (ok, from, to) =
+                    row_piece(self.udiv(p, self.c(per_row)), at, self.add(self.c(*to), part));
+                out.push(Piece { ok, from, to, step: *bytes, jump: 0, words: 4 });
+            }
+        }
+        if layout == T_Q6_K_R {
+            let at = self.mul(sixteenth, self.c(13));
+            let (ok, from, to) = row_piece(self.tid(), at, self.c(208));
+            out.push(Piece { ok, from, to, step: 2, jump: 0, words: 0 });
+        }
+        for it in 0..(MMQ_COLS * 3 * 8 + MMQ_THREADS - 1) / MMQ_THREADS {
+            let p = self.add(self.tid(), self.c(it * MMQ_THREADS));
+            let part = self.and(p, self.c(7));
+            let run = self.lshr(p, self.c(3));
+            let (plane, col) = (self.urem(run, self.c(3)), self.udiv(run, self.c(3)));
+            let c = self.add(c0, col);
+            let entry = self.add(mvc_entry_at(self, c, part), self.mul(plane, self.c(512)));
+            let to = self.add(self.mul(plane, self.c(128)), self.mul(part, self.c(16)));
+            out.push(Piece {
+                ok: self.land(self.lt(col, self.c(MMQ_COLS)), self.lt(c, self.ne(4, 1))),
+                from: self.iptr(5, entry),
+                to: self.at(tx, self.add(self.mul(col, self.c(MMQ_X_ROW)), to)),
+                step: 128,
+                // 1024 values' planes, less the four steps inside a plane.
+                jump: MVC_GROUP_BYTES - 512,
+                words: 4,
+            });
+        }
+        out
+    }
+
+    /// Purpose: This function starts the loads of every piece for block `blk` of
+    /// 256 values.
+    ///
+    /// Outputs: each piece's value, undefined where the thread has no such piece.
+    fn load_pieces(
+        &self,
+        pieces: &[Piece<'ctx>],
+        blk: IntValue<'ctx>,
+        into: &[PointerValue<'ctx>],
+    ) {
+        for (p, v) in pieces.iter().zip(into) {
+            let jumps = self.mul(self.lshr(blk, self.c(2)), self.c(p.jump));
+            let at = self.at(p.from, self.add(self.mul(blk, self.c(p.step)), jumps));
+            self.if_(p.ok, |k| k.set(*v, k.load(p.ty(k), at, p.align())));
+        }
+    }
+
+    /// Purpose: This function writes the pieces [`K::load_pieces`] loaded to their
+    /// places in shared memory.
+    fn store_pieces(&self, pieces: &[Piece<'ctx>], from: &[PointerValue<'ctx>]) {
+        for (p, v) in pieces.iter().zip(from) {
+            self.if_(p.ok, |k| {
+                let value = k.b.build_load(p.ty(k), *v, "").unwrap();
+                k.b.build_store(p.to, value).unwrap().set_alignment(p.align()).unwrap();
+            });
+        }
+    }
+
     /// Purpose: This function stages a tile's rows for whichever repacked
     /// layout `wt` is, as [`K::stage_rows`] does; nothing for another type.
     #[allow(clippy::too_many_arguments)]
@@ -2351,6 +2448,19 @@ impl<'ctx> K<'_, 'ctx> {
         let nibbles = self.c32(0x0F0F_0F0F);
         let mut words: Vec<IntValue> = q.iter().map(|w| self.and(*w, nibbles)).collect();
         words.extend(q.iter().map(|w| self.and(self.lshr(*w, self.c32(4)), nibbles)));
+        let (scale, low) = self.q4kr_scales(h, shift, first_four);
+        (words, [scale, scale], Some(low), 0.0)
+    }
+
+    /// Purpose: This function unpacks the scale of 32 values of a `q4_K_r` row
+    /// and what each is lowered by, from their block's header; its inputs are
+    /// [`K::unpack_q4kr`]'s.
+    fn q4kr_scales(
+        &self,
+        h: [IntValue<'ctx>; 4],
+        shift: IntValue<'ctx>,
+        first_four: IntValue<'ctx>,
+    ) -> (FloatValue<'ctx>, FloatValue<'ctx>) {
         let [a, b, c] = [1, 2, 3].map(|i| self.lshr(h[i], shift));
         let six = |v: IntValue<'ctx>| self.and(v, self.c32(63));
         let top_two = |v: IntValue<'ctx>| self.and(self.lshr(v, self.c32(2)), self.c32(0x30));
@@ -2361,7 +2471,7 @@ impl<'ctx> K<'_, 'ctx> {
         let m = self.sel_i(first_four, six(b), m_hi);
         let scale = self.fmul(self.half_of(h[0], false), self.itof(s));
         let low = self.fmul(self.half_of(h[0], true), self.itof(m));
-        (words, [scale, scale], Some(low), 0.0)
+        (scale, low)
     }
 
     /// Purpose: This function unpacks 32 values of a `q6_K_r` row a word at a
@@ -3511,8 +3621,9 @@ fn k_mul_mm<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// and its threads.
 pub const TC_TILE: i64 = 64;
 /// A row of a q6_K_r tile's raw bytes in shared memory, for 256 values: 128
-/// of low nibbles, 64 of high bits, 16 of scales and 2 of the factor, on 16.
-const TC_Q_ROW: i64 = 224;
+/// of low nibbles, 64 of high bits, 16 of scales and 2 of the factor, and
+/// enough more that eight rows' same words are in eight different banks.
+const TC_Q_ROW: i64 = 240;
 pub const TC_THREADS: i64 = 128;
 /// A tile's rows in shared memory are this many f16 values apart: 32 for K
 /// and 8 more, so a row starts on 16 bytes and the eight rows a fragment load
@@ -3712,6 +3823,219 @@ fn k_mul_mm_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                 let c = k.add(k.add(c0, k.add(wn, k.c(nt * 8 + x % 2))), k.mul(tg, k.c(2)));
                 let v = k.get_f(acc[((mt * 4 + nt) * 4 + x) as usize]);
                 k.if_(k.land(k.lt(r, rows), k.lt(c, n)), |k| k.store_t([r, c, i2, i3], v));
+            }
+        }
+    }
+    k.finish();
+}
+
+/// The rows of weights and the tokens one block of [`k_mul_mm_q8`] multiplies,
+/// each a multiple of 32, and its threads, a warp for each 32 by 32.
+pub const MMQ_ROWS: i64 = 64;
+pub const MMQ_COLS: i64 = 64;
+pub const MMQ_THREADS: i64 = MMQ_ROWS / 32 * MMQ_COLS;
+/// The blocks of [`k_mul_mm_q8`] a multiprocessor should hold at once.
+const MMQ_BLOCKS_PER_SM: i64 = 2;
+
+/// One copy a thread of [`k_mul_mm_q8`] makes for each 256 values of K.
+struct Piece<'ctx> {
+    /// Whether the tile has it.
+    ok: IntValue<'ctx>,
+    /// Where it is for the first 256 values, and where it goes.
+    from: PointerValue<'ctx>,
+    to: PointerValue<'ctx>,
+    /// The bytes to the next 256 values' piece, and more to skip every four.
+    step: i64,
+    jump: i64,
+    /// Its 32-bit words, or 0 for 16 bits.
+    words: u32,
+}
+
+impl<'ctx> Piece<'ctx> {
+    fn ty(&self, k: &K<'_, 'ctx>) -> BasicTypeEnum<'ctx> {
+        match self.words {
+            0 => k.ctx.i16_type().into(),
+            n => k.i32t().vec_type(n).into(),
+        }
+    }
+    fn align(&self) -> u32 {
+        self.words.max(1) * 4 / if self.words == 0 { 2 } else { 1 }
+    }
+}
+
+/// The bytes of a column in [`k_mul_mm_q8`]'s shared memory: its entries for
+/// 256 values, plane by plane as `k_mul_mv_q8` left them, and 16 more, so eight
+/// columns' same words are in eight different banks.
+const MMQ_X_ROW: i64 = 400;
+
+/// Purpose: This function defines `k_mul_mm_q8`, `mul_mat` for a step of many
+/// tokens on the tensor cores in bytes: a block for every [`MMQ_ROWS`] rows by
+/// [`MMQ_COLS`] tokens, for repacked weights and columns `k_mul_mv_q8` rounded,
+/// at int 5. `mma` multiplies u8 by
+/// s8 at four times the rate it does f16 with f32 sums.
+///
+/// For every 256 values of K a block copies its tile's raw rows and its
+/// columns' entries into shared memory, and each thread unpacks the fragments
+/// it multiplies from there: value `j` of 32 and value `j + 16` share a byte,
+/// and those are the two halves of a thread's fragment, so one word gives
+/// both. Each 32 values' sums are whole numbers, scaled once by the row's scale
+/// and the column's; a `q6_K_r` row has a scale for each 16, so it takes two
+/// `mma`s of 16. For K a multiple of 256 and a packed f32 destination of two
+/// dimensions: the step checks.
+fn k_mul_mm_q8<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let i32t = ctx.i32_type();
+    let tq = shared_array(m, i32t, MMQ_ROWS * TC_Q_ROW / 4, "mmq_w");
+    let tx = shared_array(m, i32t, MMQ_COLS * MMQ_X_ROW / 4, "mmq_x");
+    let k = K::kernel(ctx, m, "k_mul_mm_q8");
+    max_threads(ctx, m, k.func, MMQ_THREADS);
+    min_blocks(ctx, m, k.func, MMQ_BLOCKS_PER_SM);
+    let item = k.block_id();
+    k.if_(k.ge(item, k.count()), |k| k.ret());
+    let (tid, lane) = (k.tid(), k.lane());
+    let warp = k.lshr(tid, k.c(5));
+    let (rows, n) = (k.ne(4, 0), k.ne(4, 1));
+    // Blocks next to each other share rows of weights, so one reads them from
+    // VRAM and the rest find them in L2.
+    let col_tiles = k.udiv(k.add(n, k.c(MMQ_COLS - 1)), k.c(MMQ_COLS));
+    let c0 = k.mul(k.urem(item, col_tiles), k.c(MMQ_COLS));
+    let r0 = k.mul(k.udiv(item, col_tiles), k.c(MMQ_ROWS));
+    let wt = k.ty(0);
+    // The warp's 32 by 32 of the tile, and the thread's place in a fragment.
+    let wm = k.mul(k.urem(warp, k.c(MMQ_ROWS / 32)), k.c(32));
+    let wn = k.mul(k.udiv(warp, k.c(MMQ_ROWS / 32)), k.c(32));
+    let g = k.lshr(lane, k.c(2));
+    let tg = k.and(lane, k.c(3));
+    let tg4 = k.mul(tg, k.c(4));
+    let acc: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
+    // The weights' rows this thread holds, which are also its outputs' rows, and
+    // the columns: those it holds, and its outputs'.
+    let my_rows: Vec<PointerValue> =
+        (0..4).map(|i| k.at(tq, k.mul(k.add(k.add(wm, k.c(i * 8)), g), k.c(TC_Q_ROW)))).collect();
+    let column = |c: IntValue<'ctx>| k.at(tx, k.mul(c, k.c(MMQ_X_ROW)));
+    let held: Vec<PointerValue> =
+        (0..4).map(|nt| column(k.add(k.add(wn, k.c(nt * 8)), g))).collect();
+    let mine: Vec<PointerValue> = (0..8)
+        .map(|i| column(k.add(k.add(wn, k.c((i / 2) * 8 + i % 2)), k.mul(tg, k.c(2)))))
+        .collect();
+    let mma = |of: i64| {
+        let (a, b) = if of == 32 { (4, 2) } else { (2, 1) };
+        let ps = vec![BasicMetadataTypeEnum::from(i32t); a + b + 4];
+        let ty = ctx.struct_type(&[i32t.into(); 4], false).fn_type(&ps, false);
+        k.intrinsic(&format!("llvm.nvvm.mma.m16n8k{of}.row.col.u8.s8"), ty)
+    };
+    let (mma32, mma16) = (mma(32), mma(16));
+    let multiply = |k: &K<'_, 'ctx>, f: FunctionValue<'ctx>, parts: &[IntValue<'ctx>]| {
+        let zero = k.c32(0);
+        let args: Vec<BasicMetadataValueEnum> =
+            parts.iter().copied().chain([zero; 4]).map(Into::into).collect();
+        let r = match k.b.build_call(f, &args, "").unwrap().try_as_basic_value() {
+            inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
+            inkwell::values::ValueKind::Instruction(_) => unreachable!("mma returns four sums"),
+        };
+        [0, 1, 2, 3].map(|x| k.b.build_extract_value(r, x, "").unwrap().into_int_value())
+    };
+    let f32_of =
+        |k: &K<'_, 'ctx>, v| k.b.build_bit_cast(v, k.f32t(), "").unwrap().into_float_value();
+    for t in STAGED {
+        k.if_(k.eq(wt, k.c(t)), |k| {
+            let pieces = k.tile_pieces(t, (tq, tx), (r0, c0));
+            let held_pieces: Vec<PointerValue> =
+                pieces.iter().map(|p| k.var(p.ty(k).const_zero())).collect();
+            let blocks = k.udiv(k.ne(0, 0), k.c(256));
+            k.load_pieces(&pieces, k.c(0), &held_pieces);
+            k.for_(k.c(0), blocks, k.c(1), |k, blk| {
+                k.store_pieces(&pieces, &held_pieces);
+                k.barrier();
+                // The next 256 values' loads run behind this 256's arithmetic.
+                let next = k.min(k.add(blk, k.c(1)), k.sub(blocks, k.c(1)));
+                k.load_pieces(&pieces, next, &held_pieces);
+                let nibbles = k.c32(0x0F0F_0F0F);
+                let heads: Vec<_> = my_rows.iter().map(|r| k.words4(*r, k.c(128))).collect();
+                for j in 0..8i64 {
+                    let word = |p: PointerValue<'ctx>, at: i64| k.ld_i32(p, k.add(tg4, k.c(at)));
+                    // Each row's two words of quants, u8 each.
+                    let quants: Vec<[IntValue; 2]> = my_rows
+                        .iter()
+                        .map(|r| {
+                            let lo = word(*r, j * 16);
+                            let pair = [k.and(lo, nibbles), k.and(k.lshr(lo, k.c32(4)), nibbles)];
+                            if t == T_Q4_K_R {
+                                return pair;
+                            }
+                            let at = k.add(k.c(128 + j * 8), k.mul(k.and(tg, k.c(1)), k.c(4)));
+                            let hi = k.ld_i32(*r, at);
+                            let shift = k.narrow(k.mul(k.lshr(tg, k.c(1)), k.c(2)));
+                            let hi = k.lshr(hi, shift);
+                            let top = |v| k.shl(k.and(v, k.c32(0x0303_0303)), k.c32(4));
+                            [k.or(pair[0], top(hi)), k.or(pair[1], top(k.lshr(hi, k.c32(4))))]
+                        })
+                        .collect();
+                    let xs: Vec<[IntValue; 2]> =
+                        held.iter().map(|c| [word(*c, j * 16), word(*c, 128 + j * 16)]).collect();
+                    let cols: Vec<[IntValue; 4]> =
+                        mine.iter().map(|c| k.words4(*c, k.c(256 + j * 16))).collect();
+                    let scales: Vec<[FloatValue; 2]> = my_rows
+                        .iter()
+                        .zip(&heads)
+                        .map(|(r, h)| {
+                            if t == T_Q4_K_R {
+                                let first = k.lt(k.c(j), k.c(4));
+                                let (s, low) = k.q4kr_scales(*h, k.c32(8 * (j % 4)), first);
+                                return [s, low];
+                            }
+                            let d = k.h(*r, k.c(208));
+                            [0, 1].map(|b| k.fmul(d, k.itof(k.s8(*r, k.c(192 + j * 2 + b)))))
+                        })
+                        .collect();
+                    for mt in 0..2usize {
+                        let (a, b) = (quants[mt * 2], quants[mt * 2 + 1]);
+                        for nt in 0..4usize {
+                            let x = xs[nt];
+                            let halves = if t == T_Q4_K_R {
+                                vec![multiply(k, mma32, &[a[0], b[0], a[1], b[1], x[0], x[1]])]
+                            } else {
+                                vec![
+                                    multiply(k, mma16, &[a[0], b[0], x[0]]),
+                                    multiply(k, mma16, &[a[1], b[1], x[1]]),
+                                ]
+                            };
+                            for i in 0..4usize {
+                                let [s0, s1] = scales[mt * 2 + i / 2];
+                                let col = cols[nt * 2 + i % 2];
+                                let d = f32_of(k, col[0]);
+                                let at = acc[(mt * 4 + nt) * 4 + i];
+                                let mut sum = k.get_f(at);
+                                if t == T_Q4_K_R {
+                                    sum = k.fma(k.itof(halves[0][i]), k.fmul(s0, d), sum);
+                                    let low = k.fmul(s1, k.cf(-1.0));
+                                    sum = k.fma(low, f32_of(k, col[1]), sum);
+                                } else {
+                                    for (h, s) in [s0, s1].into_iter().enumerate() {
+                                        let bias = k.shl(col[2 + h], k.c32(5));
+                                        let v = k.itof(k.sub(halves[h][i], bias));
+                                        sum = k.fma(v, k.fmul(s, d), sum);
+                                    }
+                                }
+                                k.set(at, sum);
+                            }
+                        }
+                    }
+                }
+                k.barrier();
+            });
+        });
+    }
+    for mt in 0..2i64 {
+        for nt in 0..4i64 {
+            for x in 0..4i64 {
+                let r = k.add(k.add(r0, k.add(wm, k.c(mt * 16 + (x / 2) * 8))), g);
+                let c = k.add(k.add(c0, k.add(wn, k.c(nt * 8 + x % 2))), k.mul(tg, k.c(2)));
+                let v = k.get_f(acc[((mt * 4 + nt) * 4 + x) as usize]);
+                k.if_(k.land(k.lt(r, rows), k.lt(c, n)), |k| {
+                    let at = k.add(k.mul(c, k.nb(4, 1)), k.mul(r, k.c(4)));
+                    k.st_f(k.tp(4), at, v)
+                });
             }
         }
     }

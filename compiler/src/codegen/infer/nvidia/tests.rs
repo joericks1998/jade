@@ -907,6 +907,56 @@ fn matmuls_in_one_launch_give_the_bits_of_their_own() {
     });
 }
 
+/// `k_mul_mm_q8`, a prompt's matmul in bytes, matches the CPU within the
+/// rounding of its columns for both repacked layouts, with a last tile of rows
+/// and of tokens only partly full, and writes nothing past them.
+#[test]
+fn byte_mul_mat_matches_the_cpu_for_both_repacked_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(83);
+        let (tall, wide) = (super::kernels::MMQ_ROWS, super::kernels::MMQ_COLS);
+        let width = super::kernels::MMQ_THREADS;
+        for (ty, k, rows, n) in [
+            (Q4_K_R, 1280i64, 150i64, 90i64),
+            (Q4_K_R, 256, 64, 2),
+            (Q6_K_R, 1280, 150, 90),
+            (Q6_K_R, 2304, 16, 65),
+        ] {
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+            let dst = T::zeros(0, [rows, n, 1, 1]);
+            let tiles = ((rows + tall - 1) / tall) * ((n + wide - 1) / wide);
+            let groups = n * ((k + 1023) / 1024);
+            let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
+            EXTRA.with(|e| e.borrow_mut().push((5, q8)));
+            THEN.with(|t| *t.borrow_mut() = Some(("k_mul_mm_q8", tiles, -2000 - width)));
+            let srcs = [Some(&w), Some(&x), None, None];
+            let out = run(gpu, "k_mul_mv_q8", srcs, &dst, [0.0; 8], [0; 6], n * (k / 32), 1, 0);
+            for r in 0..rows {
+                let wr = w.row(r, 0, 0);
+                for c in 0..n {
+                    let xr = x.row(c, 0, 0);
+                    let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                    let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                    // Each 32 values of the column are rounded to a 127th of
+                    // their largest, so each is off by at most half that.
+                    let mut rounding = 0.0;
+                    for (w, x) in wr.chunks(32).zip(xr.chunks(32)) {
+                        let step = x.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 127.0;
+                        rounding += w.iter().map(|v| v.abs()).sum::<f64>() * step / 2.0;
+                    }
+                    close(
+                        &format!("type {ty} k {k} row {r} token {c}"),
+                        out.get([r, c, 0, 0]),
+                        want,
+                        rounding * 1.01 + mag * 1e-5 + 1e-6,
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// The tensor-core matmul a step of many tokens runs matches the CPU for
 /// every weight type, with a last tile of rows and of tokens only partly
 /// full, within what rounding both sides to f16 allows.
