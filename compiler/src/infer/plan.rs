@@ -324,7 +324,8 @@ pub struct InferPlan {
     pub vocabulary: std::sync::Arc<super::vocabulary::Vocabulary>,
     /// The added tokens, `id text` per line.
     pub added: String,
-    /// Which pre-tokenizer splits text: 1 Qwen 2's, 2 Llama 3's, 3 GPT-2's.
+    /// Which pre-tokenizer splits text: 1 Qwen 2's, 2 Llama 3's, 3 GPT-2's,
+    /// 4 Tekken's.
     pub split: i64,
     /// The model's turn format, for `dovata::promptkit`: `__infer.data(3)` to
     /// `data(16)`, in the order `dovata::promptkit` lists them, the last the
@@ -1781,6 +1782,7 @@ fn pre_tokenizer(p: &serde_json::Value) -> Option<i64> {
         }
     }
     match patterns.as_slice() {
+        [r] if r == TEKKEN => Some(4),
         [r] if r.contains(r"\p{N}{1,3}") => Some(2),
         [r] if r.contains(r"[^\r\n\p{L}\p{N}]?\p{L}+") && r.contains(r"\p{N}") => Some(1),
         [] if byte_level_regex => Some(3),
@@ -1788,6 +1790,9 @@ fn pre_tokenizer(p: &serde_json::Value) -> Option<i64> {
         _ => None,
     }
 }
+
+/// The split Mistral's Tekken tokenizers use, and NVIDIA's Nemotron 3 models.
+const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[cfg(test)]
 mod tests;

@@ -317,8 +317,9 @@ impl<'ctx> Cx<'ctx> {
                     let n = f.load_i64(f.at_c(r, REQ_N));
                     let data = f.load_ptr(f.at_c(f.load_ptr(f.at_c(r, REQ_IDS)), ARR_DATA));
                     cx.kv_set(f, slot, SeqWord::Last, cx.kv_tick(f));
-                    let from = f.call_int(cx.kv_claim_fn(), &[slot.into(), data.into(), n.into()]);
-                    let ok = f.var(f.eq(from, f.sub(n, f.i64(1))));
+                    let from = cx.claim(f, seq, slot, data, n);
+                    let held = f.eq(from, f.sub(n, f.i64(1)));
+                    let ok = f.var(f.and(held, cx.rs_starts_own(f, seq)));
                     if p.gpu == Gpu::Nvidia && p.spill.is_some() {
                         f.if_(f.ne(f.load_i64(ok), f.i64(0)), |f| {
                             let hi = cx.kv_hi(f, slot, n);
@@ -337,6 +338,7 @@ impl<'ctx> Cx<'ctx> {
                             let id = f.load_i64(f.elem(i64t, data, at));
                             f.store(f.elem(i64t, cx.kv_ids(), cx.kv_phys(f, slot, at)), id);
                             let j = f.load_i64(m);
+                            cx.rs_begin(f, seq, j);
                             f.store(f.elem(i64t, b_ids, j), id);
                             f.store(f.elem(i64t, b_slots, j), slot);
                             f.store(f.elem(i64t, b_pos, j), at);
@@ -388,6 +390,9 @@ impl<'ctx> Cx<'ctx> {
                         let r = f.load_ptr(f.elem(ptr, members, j));
                         let slot = f.load_i64(f.elem(i64t, b_slots, j));
                         f.store(cx.kv_slot(), slot);
+                        for rows in cx.rs_step_rows() {
+                            f.store(rows, f.load_i64(f.elem(i64t, rows, j)));
+                        }
                         if p.gpu == Gpu::Scripted {
                             let plen = f.load_i64(f.at_c(r, REQ_PLEN));
                             f.store(cx.infer_global("jade.infer.prompt_len", Slot::Word(0)), plen);
@@ -427,6 +432,8 @@ impl<'ctx> Cx<'ctx> {
                     cx.kv_set(f, slot, SeqWord::Pure, n);
                 });
                 cx.kv_set(f, slot, SeqWord::Len, n);
+                let ids = f.load_ptr(f.at_c(f.load_ptr(f.at_c(r, REQ_IDS)), ARR_DATA));
+                cx.rs_done(f, j, ids, f.sub(n, f.i64(1)), n);
                 let next = f.load_i64(f.elem(i64t, tokens, j));
                 let mut stop = f.slt(next, f.i64(0));
                 for s in &p.stops {

@@ -33,7 +33,7 @@ use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerVa
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
-use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, threads};
+use crate::infer::plan::{Addr, KERNELS, MUL_MM, MUL_MM_ID, NORM, OP_WORDS, SSM_CONV, SSM_SCAN, threads};
 use crate::mir::Ty;
 use kernels::abi;
 
@@ -151,6 +151,9 @@ struct Stage {
     /// two i32s a token, then each sequence's pages (see
     /// [`Cx::cu_table_words`]).
     pages: i64,
+    /// Each token's rows of recurrent state, two i32s, for a model with Mamba
+    /// layers.
+    state_rows: i64,
     bytes: i64,
 }
 
@@ -186,7 +189,11 @@ impl<'ctx> Cx<'ctx> {
             at = up(at + n * n * 4);
         }
         let pages = at;
-        let at = up(pages + self.cu_table_words() * 4);
+        let state_rows = up(pages + self.cu_table_words() * 4);
+        let at = match p.states {
+            Some(_) => up(state_rows + n * 8),
+            None => state_rows,
+        };
         Stage {
             tokens,
             positions,
@@ -198,6 +205,7 @@ impl<'ctx> Cx<'ctx> {
             picks,
             rot,
             pages,
+            state_rows,
             bytes: at,
         }
     }
@@ -216,6 +224,7 @@ impl<'ctx> Cx<'ctx> {
         ]
         .iter()
         .copied()
+        .chain(p.states.map(|r| (r.input, s.state_rows)))
         .chain(p.rot.iter().zip(&s.rot).map(|((at, _), o)| (*at, *o)))
         .find(|(at, _)| *at == a)
         .map(|(_, o)| o)
@@ -1697,6 +1706,9 @@ impl<'ctx> Cx<'ctx> {
             input(f, p.k_cells, f.mul(n, f.i64(8)));
             input(f, p.v_cells, f.mul(n, f.i64(8)));
             input(f, p.out_ids, f.mul(outs, f.i64(4)));
+            if let Some(states) = p.states {
+                input(f, states.input, f.mul(n, f.i64(8)));
+            }
             for (a, n) in &p.rot {
                 input(f, *a, f.i64(n * n * 4));
             }
@@ -1781,6 +1793,14 @@ impl<'ctx> Cx<'ctx> {
                     f.store(f.at_c(params, word_at(abi::INTS + k)), word(f, 65 + k as i64));
                 }
                 f.store(f.at_c(params, word_at(abi::INTS + 6)), cells);
+                // Mamba-2's kernels find each token's rows of state at int 1.
+                if let Some(states) = p.states {
+                    let op = word(f, 0);
+                    f.if_(f.or(f.eq(op, f.i64(SSM_CONV)), f.eq(op, f.i64(SSM_SCAN))), |f| {
+                        let at = cx.cu_dev(f, states.input);
+                        f.store(f.at_c(params, word_at(abi::INTS + 1)), at);
+                    });
+                }
                 // A layer's first mul_mat_id counts its picks: int 0 is where
                 // its layer's row of counts is, from the plan's place in the
                 // table plus one.
@@ -1859,6 +1879,7 @@ impl<'ctx> Cx<'ctx> {
                     f.store(count, f.mul(ne(f, 4, 1), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
                 });
                 f.if_(f.eq(rule, f.i64(threads::SRC1)), |f| f.store(count, all(f, 1)));
+                f.if_(f.eq(rule, f.i64(threads::CHANNELS)), |f| f.store(count, ne(f, 4, 0)));
                 f.if_(f.eq(rule, f.i64(threads::ATTENTION)), |f| {
                     f.store(count, f.mul(ne(f, 0, 1), ne(f, 0, 2)));
                 });

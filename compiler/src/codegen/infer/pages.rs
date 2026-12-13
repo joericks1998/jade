@@ -254,9 +254,9 @@ impl<'ctx> Cx<'ctx> {
         t
     }
 
-    /// Purpose: This function returns `jade.infer.kv.claim(slot, ids, n) ->
-    /// int`: where sequence `slot` must start working out `ids`, its first `n`
-    /// ids, with the cells before it already held and the pages for all `n`
+    /// Purpose: This function returns `jade.infer.kv.claim(slot, ids, n, most)
+    /// -> int`: where sequence `slot` must start working out `ids`, its first `n`
+    /// ids, at most `most` of them held, at most all but one, with the cells before it already held and the pages for all `n`
     /// listed in its table and in the pool, or -1 when the pool could not give
     /// a page.
     ///
@@ -268,7 +268,7 @@ impl<'ctx> Cx<'ctx> {
     /// start of is let go, and that page read again.
     pub(super) fn kv_claim_fn(&self) -> FunctionValue<'ctx> {
         let (ptr, i64t) = (self.ptrt(), self.i64t());
-        let params = [i64t.into(), ptr.into(), i64t.into()];
+        let params = [i64t.into(), ptr.into(), i64t.into(), i64t.into()];
         self.support("jade.infer.kv.claim", Some(i64t.into()), &params, |f| {
             let cx = f.cx;
             let page = cx.plan().page;
@@ -294,7 +294,7 @@ impl<'ctx> Cx<'ctx> {
                 );
                 f.load_i64(i)
             };
-            let last = f.sub(n, f.i64(1));
+            let last = f.param_int(3);
             let own = matching(f, slot, min(f, f.load_i64(cx.kv_word(f, slot, LEN)), last));
             let from = f.var(own);
             // Another sequence's whole pure pages, when they hold more.
@@ -398,6 +398,7 @@ impl<'ctx> Cx<'ctx> {
     /// program's own, still hold what they did, so a sequence keeps the ones
     /// before its first page in the pool.
     pub(super) fn kv_forget_all(&self, f: &F<'_, 'ctx>) {
+        self.rs_forget_all(f);
         let p = self.kv_pages();
         f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
             let keep = f.var(f.i64(0));

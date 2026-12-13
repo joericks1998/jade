@@ -142,7 +142,7 @@ impl<'ctx> Cx<'ctx> {
             f.store(cx.kv_current(), seq);
             f.store(cx.kv_slot(), slot);
             let data = f.load_ptr(f.at_c(ids, ARR_DATA));
-            let from = f.call_int(cx.kv_claim_fn(), &[slot.into(), data.into(), n.into()]);
+            let from = cx.claim(f, seq, slot, data, n);
             f.if_(f.slt(from, f.i64(0)), |f| f.ret(f.i64(-3)));
             // A cache spilled to host memory gets memory for the cells this call
             // fills first; none is `kv.MEMORY`, raised by the prelude.
@@ -162,19 +162,30 @@ impl<'ctx> Cx<'ctx> {
                 crate::infer::plan::Gpu::Apple => f.store(cx.mtl_state(), state),
                 crate::infer::plan::Gpu::Scripted => {}
             }
+            cx.rs_begin(f, seq, f.i64(0));
+            // A model with Mamba layers saves its state at the prompt's last
+            // whole page, so a step ends there (recurrent.rs).
+            let whole = f.and(f.sub(n, f.i64(1)), f.i64(!(p.page - 1)));
+            let save = if cx.rs_rows() > 0 { whole } else { f.i64(0) };
             let pos = f.var(from);
             f.while_(
                 |f| f.slt(f.load_i64(pos), n),
                 |f, _| {
                     let at = f.load_i64(pos);
-                    let left = f.sub(n, at);
+                    let end = f.select_int(f.slt(at, save), save, n);
+                    let left = f.sub(end, at);
                     let cnt = f.select_int(f.sgt(left, f.i64(p.n_tokens)), f.i64(p.n_tokens), left);
                     let first = f.elem(i64t, data, at);
                     f.call(cx.gpu_step_fn(), &[first.into(), cnt.into(), at.into()]);
                     f.if_(f.err_pending(), |f| f.ret(f.i64(0)));
                     f.store(pos, f.add(at, cnt));
+                    cx.rs_next(f);
+                    if cx.rs_rows() > 0 {
+                        f.if_(f.eq(f.add(at, cnt), save), |f| cx.rs_save(f, seq, data, save));
+                    }
                 },
             );
+            cx.rs_done(f, f.i64(0), data, f.i64(0), n);
             let read = cx.infer_global("jade.infer.kv.read", Slot::Word(0));
             f.store(read, f.add(f.load_i64(read), f.sub(n, from)));
             // Cells worked out here from pure ones are pure; cells added after

@@ -44,6 +44,7 @@ mod next;
 mod nvidia;
 mod owners;
 mod pages;
+mod recurrent;
 mod scripted;
 mod slide;
 mod tables;
@@ -545,6 +546,16 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.elem(i64t, kp, k), cell);
             f.store(f.elem(i64t, vp, k), cell);
         });
+        if let Some(states) = p.states {
+            let at = self.gpu_input(f, states.input);
+            let rows = self.rs_step_rows().map(|r| f.trunc(f.load_i64(r), i32t));
+            f.for_range(f.i64(0), n, |f, k, _| {
+                for (side, row) in rows.iter().enumerate() {
+                    let word = f.add(f.mul(k, f.i64(2)), f.i64(side as i64));
+                    f.store(f.elem(i32t, at, word), *row);
+                }
+            });
+        }
         let oi = self.gpu_input(f, p.out_ids);
         f.store(oi, f.trunc(f.sub(n, f.i64(1)), i32t));
         // A quantized cache's rotations: an n by n Hadamard matrix, entry (i, j)
@@ -611,6 +622,14 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.elem(i64t, kp, j), cell);
             f.store(f.elem(i64t, vp, j), cell);
             f.store(f.elem(i32t, oi, j), f.trunc(j, i32t));
+            if let Some(states) = p.states {
+                let at = self.gpu_input(f, states.input);
+                for (side, rows) in self.rs_step_rows().iter().enumerate() {
+                    let row = f.load_i64(f.elem(i64t, *rows, j));
+                    let word = f.add(f.mul(j, f.i64(2)), f.i64(side as i64));
+                    f.store(f.elem(i32t, at, word), f.trunc(row, i32t));
+                }
+            }
         });
         hi
     }

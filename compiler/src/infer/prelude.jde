@@ -36,15 +36,28 @@ fn read_added() {
 
 let ADDED = read_added()
 let ADDED_TEXT = ADDED.keys()
+
+// Purpose: This function gives the chars an added token starts with.
+fn read_added_starts() {
+    let out = {}
+    for t in ADDED_TEXT {
+        out[toString(t[0])] = true
+    }
+    return out
+}
+
+let ADDED_STARTS = read_added_starts()
 // Which pre-tokenizer splits the text: 1 for Qwen 2's, 2 for Llama 3's, 3 for
-// GPT-2's. They differ in how they group digits and spaces.
+// GPT-2's, 4 for Tekken, Mistral's and Nemotron 3's. They differ in how they
+// group digits and spaces, and Tekken's splits words by case.
 let SPLIT = __infer.config(0)
 
 // ── splitting text into words ───────────────────────────────────────────────
 
 // Purpose: This function says whether a char is a letter.
 fn is_letter(c) {
-    return __infer.char_class(c) == 1
+    let kind = __infer.char_class(c)
+    return kind == 1 or kind == 4 or kind == 5
 }
 
 // Purpose: This function says whether a char is a number.
@@ -89,6 +102,67 @@ fn contraction(cs, i, n, fold) {
     return i
 }
 
+// Purpose: This function finds where a run of chars starting at `i` ends: not
+// `without`, a letter's case by its class, 4 for upper and 5 for lower. Letters
+// with no case, and marks, are in either run.
+fn cased_run(cs, i, n, without) {
+    let j = i
+    while (j < n) {
+        let kind = __infer.char_class(cs[j])
+        if (kind == 0 or kind == 2 or kind == 3 or kind == without) {
+            return j
+        }
+        j = j + 1
+    }
+    return j
+}
+
+// Purpose: This function finds where a word of `[\p{Lu}...]*[\p{Ll}...]+`
+// starting at `i` ends, or returns `i` when there is none: capitals, then at
+// least one letter that is not one.
+fn lower_word(cs, i, n) {
+    let capitals = cased_run(cs, i, n, 5)
+    let end = cased_run(cs, capitals, n, 4)
+    if (end > capitals) {
+        return end
+    }
+    // Nothing follows the capitals, so the word ends at the last of them with
+    // no case.
+    let k = capitals
+    while (k > i) {
+        if (__infer.char_class(cs[k - 1]) != 4) {
+            return k
+        }
+        k = k - 1
+    }
+    return i
+}
+
+// Purpose: This function finds where a word starting at `i` ends by the
+// Tekken pattern, which splits words where their case changes, or returns `i`
+// when there is none. One char that is neither a letter, a number nor the end
+// of a line may come first.
+fn tekken_word(cs, i, n) {
+    let first = i
+    if (not is_letter(cs[i]) and not is_number(cs[i]) and not is_newline(cs[i])) {
+        first = i + 1
+    }
+    let end = lower_word(cs, first, n)
+    if (end > first) {
+        return end
+    }
+    end = lower_word(cs, i, n)
+    if (end > i) {
+        return end
+    }
+    // `[\p{Lu}...]+[\p{Ll}...]*`: only capitals are left.
+    end = cased_run(cs, first, n, 5)
+    if (end > first) {
+        return end
+    }
+    return i
+}
+
 // Purpose: This function finds where the word starting at `i` ends, by the
 // model's pre-tokenizer pattern.
 //
@@ -101,7 +175,13 @@ fn contraction(cs, i, n, fold) {
 fn word_end(cs, i, n) {
     let c = cs[i]
     let gpt2 = SPLIT == 3
-    let end = contraction(cs, i, n, not gpt2)
+    let tekken = SPLIT == 4
+    let end = i
+    if (tekken) {
+        end = tekken_word(cs, i, n)
+    } else {
+        end = contraction(cs, i, n, not gpt2)
+    }
     if (end > i) {
         return end
     }
@@ -142,7 +222,7 @@ fn word_end(cs, i, n) {
             }
             return j
         }
-        // `\p{N}` for Qwen 2, `\p{N}{1,3}` for Llama 3
+        // `\p{N}` for Qwen 2 and Tekken, `\p{N}{1,3}` for Llama 3
         if (is_number(c)) {
             let most = 1
             if (SPLIT == 2) {
@@ -154,7 +234,7 @@ fn word_end(cs, i, n) {
             }
             return k
         }
-        // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        // ` ?[^\s\p{L}\p{N}]+[\r\n]*`, with `/` too at the end for Tekken
         let k = i
         if (c == " " and i + 1 < n) {
             k = i + 1
@@ -164,7 +244,7 @@ fn word_end(cs, i, n) {
             while (k < n and not is_space(cs[k]) and not is_letter(cs[k]) and not is_number(cs[k])) {
                 k = k + 1
             }
-            while (k < n and is_newline(cs[k])) {
+            while (k < n and (is_newline(cs[k]) or (tekken and cs[k] == "/"))) {
                 k = k + 1
             }
             return k
@@ -290,7 +370,7 @@ fn encode(text) {
     let i = 0
     while (i < n) {
         let found = ""
-        if (cs[i] == "<") {
+        if (toString(cs[i]) in ADDED_STARTS) {
             let window = ""
             let k = i
             while (k < n and k - i < longest) {
