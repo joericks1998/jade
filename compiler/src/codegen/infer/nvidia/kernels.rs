@@ -2840,16 +2840,13 @@ fn k_mul_mat<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.finish();
 }
 
-/// The `mul_mat` kernels for a step of one token that read several rows at a
-/// time, NVIDIA's alone, by the rows a group of warps works and the warps of
+/// The `mul_mat` kernels for float weights and a step of one token that read
+/// several rows at a time, NVIDIA's alone, by the rows a group of warps works and the warps of
 /// a group, its slices, both fixed when the kernel is built so that its rows'
 /// sums stay in registers. The plan picks one for each op, ints 3 and 4 of
 /// the op (`infer::plan::mv_layout`), and the step runs it when the op's rows
 /// all read whole and come in whole blocks, `k_mul_mat` when not.
-pub const MV_KERNELS: [(&str, i64, i64); 9] = [
-    ("k_mul_mv_r2s1", 2, 1),
-    ("k_mul_mv_r2s2", 2, 2),
-    ("k_mul_mv_r2s4", 2, 4),
+pub const MV_KERNELS: [(&str, i64, i64); 6] = [
     ("k_mul_mv_r4s1", 4, 1),
     ("k_mul_mv_r4s2", 4, 2),
     ("k_mul_mv_r4s4", 4, 4),
@@ -4715,22 +4712,27 @@ fn k_attn_merge<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let first = k.mul(k.mul(k.add(k.mul(t, heads), h), k.c(ATTN_PARTS)), rec);
     let base = k.iptr(5, first);
     k.if_(k.lt(tid, dv), |k| {
-        let top = k.var_f(f64::NEG_INFINITY);
-        k.for_(k.c(0), k.c(ATTN_PARTS), k.c(1), |k, p| {
-            k.set(top, k.fmax(k.get_f(top), k.f(base, k.mul(p, rec))));
-        });
-        let top = k.get_f(top);
+        // Every piece's score, sum and value first, so their loads are in
+        // flight together, then the arithmetic.
+        let val = k.mul(k.add(tid, k.c(2)), four);
+        let parts: Vec<[FloatValue; 3]> = (0..ATTN_PARTS)
+            .map(|p| {
+                let at = k.mul(k.c(p), rec);
+                [k.f(base, at), k.f(base, k.add(at, four)), k.f(base, k.add(at, val))]
+            })
+            .collect();
+        let mut top = k.cf(f64::NEG_INFINITY);
+        for [score, _, _] in &parts {
+            top = k.fmax(top, *score);
+        }
         let none = k.fcmp(FloatPredicate::OEQ, top, k.cf(f64::NEG_INFINITY));
         let shift = k.sel_f(none, k.cf(0.0), top);
-        let (num, den) = (k.var_f(0.0), k.var_f(0.0));
-        let val = k.mul(k.add(tid, k.c(2)), four);
-        k.for_(k.c(0), k.c(ATTN_PARTS), k.c(1), |k, p| {
-            let at = k.mul(p, rec);
-            let f = k.exp(k.fsub(k.f(base, at), shift));
-            k.set(den, k.fma(k.f(base, k.add(at, four)), f, k.get_f(den)));
-            k.set(num, k.fma(k.f(base, k.add(at, val)), f, k.get_f(num)));
-        });
-        let (num, den) = (k.get_f(num), k.get_f(den));
+        let (mut num, mut den) = (k.cf(0.0), k.cf(0.0));
+        for [score, sum, value] in &parts {
+            let f = k.exp(k.fsub(*score, shift));
+            den = k.fma(*sum, f, den);
+            num = k.fma(*value, f, num);
+        }
         let ok = k.fcmp(FloatPredicate::OGT, den, k.cf(0.0));
         let v = k.sel_f(ok, k.fdiv(num, den), k.cf(0.0));
         k.store_t([tid, h, t, k.c(0)], v);
