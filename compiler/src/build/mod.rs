@@ -59,7 +59,7 @@ pub struct CompileOutcome {
 
 /// Purpose: This struct holds a program with its imports merged and its
 /// defaults filled, ready for the checker.
-struct Merged {
+pub(crate) struct Merged {
     program: Program,
     /// The Rust packages' staticlib, when the program calls one.
     rust: Option<crate::rustpkg::Link>,
@@ -69,7 +69,7 @@ struct Merged {
     pinned: HashMap<String, String>,
     /// The program's grammars, by id, which become token tables for each
     /// model once its plan is read.
-    grammars: Vec<crate::gbnf::Dfa>,
+    pub(crate) grammars: Vec<crate::gbnf::Dfa>,
 }
 
 /// Purpose: This function merges a program's imports and applies the rules
@@ -82,7 +82,10 @@ struct Merged {
 ///
 /// Outputs: the merged program, or why import resolution or the class rules
 /// refused it.
-fn merge(program: Program, source_path: Option<&Path>) -> Result<Merged, imports::ResolveError> {
+pub(crate) fn merge(
+    program: Program,
+    source_path: Option<&Path>,
+) -> Result<Merged, imports::ResolveError> {
     let (mut program, rust, sigs) = match source_path {
         Some(src) => {
             let r = imports::resolve_and_namespace(program.stmts, src)?;
@@ -120,7 +123,7 @@ fn merge(program: Program, source_path: Option<&Path>) -> Result<Merged, imports
 /// - `m`: the merged program.
 ///
 /// Outputs: the MIR, or the first error.
-fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
+pub(crate) fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
     let mut program = m.program.clone();
     let mut typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
         .map_err(|e| e.to_string())?;

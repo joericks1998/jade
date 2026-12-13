@@ -4,8 +4,12 @@
 //! `src/link/mod.rs`). A release ships it in `<prefix>/lib/jade/`; a build from
 //! source finds it in the LLVM 18 install it was built against, which this
 //! script records as `JADE_LLVM_BIN`.
+//!
+//! It also records a hash of the compiler's sources as `JADE_SOURCE_HASH`, which
+//! tells one build of the compiler's GPU kernels from another's.
 
-use std::path::PathBuf;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 fn main() {
     // Jade is Unix-only (see the matching `compile_error!` in src/lib.rs). The
@@ -21,6 +25,7 @@ fn main() {
         );
     }
     record_llvm_bin();
+    record_source_hash();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LLVM_SYS_181_PREFIX");
     println!("cargo:rerun-if-env-changed=LLVM_SYS_180_PREFIX");
@@ -39,4 +44,34 @@ fn record_llvm_bin() {
     };
     let bin = PathBuf::from(prefix).join("bin");
     println!("cargo:rustc-env=JADE_LLVM_BIN={}", bin.display());
+}
+
+/// Purpose: This function records a hash of every Rust source the kernels could
+/// come from, the compiler's and dovata's, and of the versions they build with.
+fn record_source_hash() {
+    let mut files = vec![PathBuf::from("../Cargo.lock")];
+    for dir in ["src", "../dovata/src"] {
+        println!("cargo:rerun-if-changed={dir}");
+        rust_files(Path::new(dir), &mut files);
+    }
+    println!("cargo:rerun-if-changed=../Cargo.lock");
+    files.sort();
+    let mut h = DefaultHasher::new();
+    for f in files {
+        f.hash(&mut h);
+        std::fs::read(&f).unwrap_or_default().hash(&mut h);
+    }
+    println!("cargo:rustc-env=JADE_SOURCE_HASH={:016x}", h.finish());
+}
+
+/// Purpose: This function adds every `.rs` file under a directory to `files`.
+fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files(&path, files);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            files.push(path);
+        }
+    }
 }

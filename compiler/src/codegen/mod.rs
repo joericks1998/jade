@@ -124,6 +124,9 @@ pub struct Cx<'ctx> {
     /// Which kind of module this is: the program's, or a cached library
     /// instance's; see `shared.rs`.
     role: libcache::shared::Role,
+    /// In the program's module, the module its inference code goes in, when
+    /// that is a module of its own; see `infer/module.rs`.
+    inference: Option<Box<Cx<'ctx>>>,
     /// In a library module, each shared name it declared, for the program's
     /// module to define.
     refs: RefCell<BTreeMap<String, libcache::shared::Shared>>,
@@ -158,6 +161,7 @@ impl<'ctx> Cx<'ctx> {
             more: prog.more.clone(),
             model: Cell::new(0),
             role,
+            inference: None,
             refs: RefCell::new(BTreeMap::new()),
             dependent: Cell::new(false),
         }
@@ -186,9 +190,25 @@ impl<'ctx> Cx<'ctx> {
             more: Vec::new(),
             model: Cell::new(0),
             role: libcache::shared::Role::Library,
+            inference: None,
             refs: RefCell::new(BTreeMap::new()),
             dependent: Cell::new(false),
         }
+    }
+
+    /// Purpose: This function makes an empty module for a program's inference
+    /// code. It knows the program's classes and models, and, like a library
+    /// instance's, declares the shared state the program defines.
+    ///
+    /// Inputs:
+    /// - `ctx`: the LLVM context, the program's.
+    /// - `prog`: the program.
+    ///
+    /// Outputs: the module context.
+    fn inference(ctx: &'ctx Context, prog: &mir::Program) -> Self {
+        let cx = Cx::new(ctx, prog, libcache::shared::Role::Library);
+        cx.module.set_name("jade_inference");
+        cx
     }
 
     pub fn i64t(&self) -> IntType<'ctx> {
@@ -486,12 +506,15 @@ fn libc_symbol(name: &str) -> &str {
 ///
 /// Outputs: the verified module, or LLVM's complaint about it.
 pub fn build_module<'ctx>(ctx: &'ctx Context, prog: &mir::Program) -> Result<Module<'ctx>, String> {
-    build_program_module(
-        ctx,
-        prog,
-        &libcache::plan::LibPlan::whole(prog),
-        libcache::shared::Role::Whole,
-    )
+    let plan = libcache::plan::LibPlan::whole(prog);
+    Ok(build_program_module(ctx, prog, &plan, libcache::shared::Role::Whole)?.program)
+}
+
+/// Purpose: This struct holds the modules a program's own code compiles to.
+struct Modules<'ctx> {
+    program: Module<'ctx>,
+    /// Its inference code, when the plan puts that in a module of its own.
+    inference: Option<Module<'ctx>>,
 }
 
 /// Purpose: This function builds the program's module: its own functions,
@@ -505,14 +528,20 @@ pub fn build_module<'ctx>(ctx: &'ctx Context, prog: &mir::Program) -> Result<Mod
 /// - `role`: whole, or the program beside library objects, with what they
 ///   refer to.
 ///
-/// Outputs: the verified module, or LLVM's complaint about it.
+/// Outputs: the verified module, and the inference module when the plan has
+/// one, or LLVM's complaint about either.
 fn build_program_module<'ctx>(
     ctx: &'ctx Context,
     prog: &mir::Program,
     plan: &libcache::plan::LibPlan,
     role: libcache::shared::Role,
-) -> Result<Module<'ctx>, String> {
+) -> Result<Modules<'ctx>, String> {
     let mut cx = Cx::new(ctx, prog, role);
+    let used = plan.has_inference().then(|| {
+        let (inner, used) = infer::module::build(&cx, prog, plan);
+        cx.inference = Some(Box::new(inner));
+        used
+    });
     let globals: Vec<GlobalValue> = prog
         .globals
         .iter()
@@ -531,7 +560,9 @@ fn build_program_module<'ctx>(
         .map(|(i, f)| {
             let ty = cx.fn_type(f);
             match (plan.kind(i), plan.symbol(i)) {
-                (libcache::plan::Kind::Object, Some(sym)) => Some(cx.declare_lib(sym, ty)),
+                (libcache::plan::Kind::Object | libcache::plan::Kind::Inference, Some(sym)) => {
+                    Some(cx.declare_lib(sym, ty))
+                }
                 _ => Some(cx.module.add_function(
                     &format!("jade.fn{i}.{}", f.name),
                     ty,
@@ -540,6 +571,15 @@ fn build_program_module<'ctx>(
             }
         })
         .collect();
+    for id in used.iter().flat_map(|u| &u.globals) {
+        infer::module::export(globals[*id]);
+    }
+    for id in used.iter().flat_map(|u| &u.funcs) {
+        if let Some(f) = funcs[*id].filter(|_| !plan.elsewhere(*id)) {
+            f.as_global_value().set_name(&libcache::plan::symbol(&prog.funcs[*id].name));
+            infer::module::export(f.as_global_value());
+        }
+    }
     cx.drops = prog
         .drops
         .iter()
@@ -547,9 +587,9 @@ fn build_program_module<'ctx>(
             (class.clone(), ids.iter().filter_map(|id| funcs[id.0 as usize]).collect())
         })
         .collect();
-    let env = func::Env { prog, funcs: &funcs, globals: &globals };
+    let env = func::Env { prog, funcs: &funcs, globals: &globals, outside: None };
     for (i, f) in prog.funcs.iter().enumerate() {
-        if plan.kind(i) == libcache::plan::Kind::Object {
+        if plan.elsewhere(i) {
             continue;
         }
         if let Some(fv) = funcs[i] {
@@ -557,14 +597,21 @@ fn build_program_module<'ctx>(
         }
     }
     cx.define_exports();
+    cx.define_for_inference();
     let top = funcs
         .get(prog.main.0 as usize)
         .copied()
         .flatten()
         .ok_or("internal compiler error: the program has no top level")?;
     emit_c_main(&cx, top);
+    // `main` sets the model up, which may ask inference for more.
+    cx.define_for_inference();
     cx.module.verify().map_err(|e| e.to_string())?;
-    Ok(cx.module)
+    let inference = cx.inference.take().map(|inner| inner.module);
+    if let Some(m) = &inference {
+        m.verify().map_err(|e| format!("in the inference module: {e}"))?;
+    }
+    Ok(Modules { program: cx.module, inference })
 }
 
 impl<'ctx> Cx<'ctx> {
@@ -630,11 +677,12 @@ fn emit_c_main<'ctx>(cx: &Cx<'ctx>, top: FunctionValue<'ctx>) {
     if cx.infer.is_some() {
         for i in 0..=cx.more.len() {
             cx.model.set(i);
-            f.call(cx.infer_init_fn(), &[]);
+            f.call(cx.inference_fn(|cx| cx.infer_init_fn()), &[]);
         }
         cx.model.set(0);
         // Freeing a prompt's text ends its KV cache sequence.
-        let drop = cx.prompt_drop_fn().as_global_value().as_pointer_value();
+        let drop = cx.inference_fn(|cx| cx.prompt_drop_fn());
+        let drop = drop.as_global_value().as_pointer_value();
         f.store(cx.prompt_hook(), drop);
     }
     // A pthread_attr_t and a pthread_t are opaque; 128 bytes holds either on

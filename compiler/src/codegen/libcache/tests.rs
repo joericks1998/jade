@@ -310,7 +310,7 @@ fn a_library_modules_key_is_stable_and_covers_its_inputs() {
     let ir_of = |prog: &mir::Program, plan: &LibPlan, id: usize| {
         let ctx = Context::create();
         let (cx, _) = library_module(&ctx, prog, plan, id).expect("compiles alone");
-        cx.module.print_to_string().to_string()
+        cx.module.write_bitcode_to_memory().as_slice().to_vec()
     };
     let (one, two) = (mir_of(BIG), mir_of(BIG));
     let (p1, p2) = (LibPlan::new(&one), LibPlan::new(&two));
@@ -321,7 +321,7 @@ fn a_library_modules_key_is_stable_and_covers_its_inputs() {
     let a = ir_of(&one, &p1, p1.objects()[0]);
     let t = "arm64-apple-darwin";
     assert_eq!(object_key(&a, t), object_key(&a.clone(), t));
-    assert_ne!(object_key(&a, t), object_key(&format!("{a} "), t));
+    assert_ne!(object_key(&a, t), object_key(&[&a[..], b" "].concat(), t));
     assert_ne!(object_key(&a, t), object_key(&a, "x86_64-unknown-linux-gnu"));
     assert_eq!(object_key(&a, t).len(), 64);
 }
@@ -361,4 +361,99 @@ fn demoting_an_instance_demotes_its_callers() {
     for c in callers {
         assert_eq!(plan.kind(c), Kind::Program, "{} calls the demoted one", prog.funcs[c].name);
     }
+}
+
+/// Purpose: This function lowers a program that runs a model, the scripted
+/// one, which answers a prompt with the prompt's own text.
+fn prompt_mir(src: &str) -> mir::Program {
+    let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
+    let ast = crate::frontend::parser::parse(tokens).expect("parse");
+    let tree = crate::typechecker::resolve::resolve(ast).expect("resolve");
+    let merged = crate::build::merge(tree, None).map_err(|e| e.to_string()).expect("merges");
+    let mut prog = crate::build::lower(&merged).expect("lowers");
+    let mut plan = crate::infer::scripted::plan("scripted").expect("the scripted plan");
+    let (pieces, added, stops) = (&plan.pieces, &plan.added, &plan.stops);
+    let n_vocab = plan.n_vocab as usize;
+    plan.grammar = crate::infer::grammar::tables(&merged.grammars, pieces, added, stops, n_vocab);
+    prog.infer = Some(plan);
+    prog
+}
+
+/// Purpose: This function returns the object a build linked its inference
+/// code from.
+fn inference_of(r: &Report) -> &LibObject {
+    r.objects.iter().find(|o| o.label == "inference").expect("an inference object")
+}
+
+#[test]
+fn an_edited_prompt_program_keeps_its_inference_object() {
+    let s = Scratch::new("inference");
+    let root = s.path("lib");
+    let one = prompt_mir("prompt p = \"Say tea.\"\nprint(?p)\n");
+    let first = compile(&one, &s.path("one"), &root).expect("first build");
+    assert_clean(&first);
+    assert!(!inference_of(&first).hit);
+    let edited = "fn twice(s) {\n    return s + s\n}\nlet n = 4\nprompt q = \"Say coffee.\"\n\
+                  print(twice(toString(?q)))\nprint(n)\n";
+    let two = prompt_mir(edited);
+    let second = compile(&two, &s.path("two"), &root).expect("second build");
+    assert_clean(&second);
+    assert!(inference_of(&second).hit, "{:?}", second.objects);
+    assert_eq!(inference_of(&first).path, inference_of(&second).path);
+    // Each prints what a build in one module does.
+    for (prog, name) in [(&one, "one"), (&two, "two")] {
+        let whole = s.path("whole");
+        crate::build::binary(prog, &whole, None).expect("builds whole");
+        assert_eq!(run(&s.path(name)), run(&whole), "{name}");
+    }
+}
+
+#[test]
+fn a_changed_plan_gets_a_new_inference_object() {
+    let s = Scratch::new("inference-plan");
+    let root = s.path("lib");
+    let mut prog = prompt_mir("prompt p = \"Say tea.\"\nprint(?p)\n");
+    let first = compile(&prog, &s.path("one"), &root).expect("first build");
+    if let Some(plan) = prog.infer.as_mut() {
+        plan.added.push_str("261 <|extra|>\n");
+    }
+    let second = compile(&prog, &s.path("two"), &root).expect("second build");
+    assert_clean(&second);
+    assert!(!inference_of(&second).hit);
+    assert_ne!(inference_of(&first).path, inference_of(&second).path);
+}
+
+/// Handlers, streams, tasks, grammars and raised errors all cross between the
+/// program's module and the inference module.
+#[test]
+fn what_crosses_the_inference_module_works() {
+    let src = "use dovata::kv\nuse dovata::grammarkit\n\
+               class Note {\n    @public text\n}\n\
+               let seen = [0]\nfn full(sig) {\n    seen.push(sig.held)\n    return kv.STOP\n}\n\
+               kv.handle(kv.FULL, full)\nset_max_tokens(8)\n\
+               async fn ask(q) {\n    prompt p = q\n    return toString(?p)\n}\n\
+               let a = ask(\"one two\")\nlet b = ask(\"three four\")\n\
+               print(await a)\nprint(await b)\n\
+               prompt p = \"Say tea.\"\nlet out = \"\"\nfor piece in ?p {\n    out = out + piece\n}\n\
+               print(out)\nlet n = Note { text: out }\nprint(n.text)\n\
+               try {\n    print(toInt(?p))\n} catch RuntimeError e {\n    print(\"no number\")\n}\n\
+               print(toBool(?p |> grammarkit.bool))\nprint(kv.held() > 0)\nkv.clear()\nprint(kv.held())\n";
+    let s = Scratch::new("inference-crossing");
+    let prog = prompt_mir(src);
+    let r = compile(&prog, &s.path("prog"), &s.path("lib")).expect("builds");
+    assert_clean(&r);
+    crate::build::binary(&prog, &s.path("whole"), None).expect("builds whole");
+    let got = run(&s.path("prog"));
+    assert_eq!(got, run(&s.path("whole")));
+    assert!(got.contains("no number"), "{got}");
+}
+
+/// The inference module is built with no destructors, since no class of the
+/// prelude's or the `dovata` library's has one.
+#[test]
+fn no_inference_class_has_a_destructor() {
+    let uses =
+        "use dovata::kv\nuse dovata::experts\nuse dovata::promptkit\nuse dovata::grammarkit\n";
+    let prog = prompt_mir(&format!("{uses}prompt p = \"Say tea.\"\nprint(?p)\n"));
+    assert!(prog.drops.is_empty(), "{:?}", prog.drops);
 }

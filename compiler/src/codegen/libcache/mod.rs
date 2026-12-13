@@ -11,13 +11,18 @@
 //! *Where.* `~/.jade/lib/<version>/<triple>/<key>.o` ([`default_root`]). The
 //! key is the SHA-256 of the compiler's version, the target triple, CPU,
 //! features and code-generation options, the optimization pipeline, and the
-//! instance's module as IR text before optimization. Since the key covers the
+//! instance's module as bitcode before optimization. Since the key covers the
 //! IR, a development build whose library or codegen changed never reads an
 //! object built from older code, even at the same version. Nothing prunes the
 //! directories of older versions; `rm -rf ~/.jade/lib` clears the cache.
 //!
-//! *Each build* makes every cached instance's module, which is quick, prints
-//! its IR, and hashes it. A hit links the object as it is. A miss optimizes
+//! *A program that runs a model* also keeps its inference code here, the
+//! prelude, the model's tables and the code behind `__infer`, as one object
+//! (`../infer/module.rs`). Its IR names the model's plan, so adding the model to
+//! dovata again makes a new one.
+//!
+//! *Each build* makes every cached instance's module, which is quick, and
+//! hashes its bitcode. A hit links the object as it is. A miss optimizes
 //! the module, writes the object under a name of its own in the same
 //! directory and renames it into place, so two builds at once never read a
 //! half-written file. The program's module is built last, with what the
@@ -42,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use inkwell::context::Context;
-use inkwell::module::Linkage;
+use inkwell::module::{Linkage, Module};
 use inkwell::targets::{FileType, TargetMachine};
 use sha2::{Digest, Sha256};
 
@@ -128,7 +133,7 @@ struct Built {
 /// the cache; or the error compiling in one module gives.
 pub fn objects(prog: &mir::Program, out: &Path, root: &Path) -> Result<Objects, String> {
     let plan = LibPlan::new(prog);
-    if plan.objects().is_empty() {
+    if plan.objects().is_empty() && !plan.has_inference() {
         return super::whole(prog, out);
     }
     match split(prog, out, root, plan) {
@@ -220,20 +225,23 @@ fn split(
     let obj = out.with_extension("o");
     let ctx = Context::create();
     let program = super::build_program_module(&ctx, prog, &plan, Role::Program { exports })
-        .and_then(|module| super::write_object(&module, &machine, &obj));
-    if let Err(e) = program {
-        remove_scratch_objects(built.iter().map(|b| &b.obj));
-        return Err(e);
-    }
-    let mut objs = vec![obj];
-    objs.extend(built.iter().map(|b| b.obj.path.clone()));
-    let report = Report {
-        objects: built.into_iter().map(|b| b.obj).collect(),
-        dir,
-        demoted,
-        fallback: None,
-        relinked: None,
+        .and_then(|modules| {
+            super::write_object(&modules.program, &machine, &obj)?;
+            let Some(m) = modules.inference else { return Ok(None) };
+            let beside = out.with_extension("infer.o");
+            cached_object(&m, "inference", dir.as_deref(), &beside, &triple, &machine).map(Some)
+        });
+    let inference = match program {
+        Ok(o) => o,
+        Err(e) => {
+            remove_scratch_objects(built.iter().map(|b| &b.obj));
+            return Err(e);
+        }
     };
+    let objects: Vec<LibObject> = built.into_iter().map(|b| b.obj).chain(inference).collect();
+    let mut objs = vec![obj];
+    objs.extend(objects.iter().map(|o| o.path.clone()));
+    let report = Report { objects, dir, demoted, fallback: None, relinked: None };
     Ok((report, objs))
 }
 
@@ -353,39 +361,61 @@ fn build_object(
 ) -> Result<Built, String> {
     let ctx = Context::create();
     let (cx, dependent) = library_module(&ctx, prog, plan, id)?;
-    let f = &prog.funcs[id];
-    super::set_target(&cx.module, machine);
-    let ir = cx.module.print_to_string().to_string();
-    let name = format!("{}.o", object_key(&ir, triple));
-    let refs = cx.take_refs();
-    let made = |path: PathBuf, hit: bool, scratch: bool| Built {
-        id,
-        obj: LibObject { label: f.name.clone(), path, hit, scratch },
-        dependent,
-        refs: refs.clone(),
+    let beside = out.with_extension(format!("lib{id}.o"));
+    let obj = cached_object(&cx.module, &prog.funcs[id].name, dir, &beside, triple, machine)?;
+    Ok(Built { id, obj, dependent, refs: cx.take_refs() })
+}
+
+/// Purpose: This function returns a module's object: the cached one when the
+/// key of its IR matches, else a new one, kept for the next build.
+///
+/// Inputs:
+/// - `module`: the module, not yet optimized.
+/// - `label`: what it holds, for the report and for errors.
+/// - `dir`, `triple`: as for [`build_objects`].
+/// - `beside`: where to write it when the cache cannot take it.
+/// - `machine`: this thread's target machine.
+///
+/// Outputs: the object, or an error naming the label.
+fn cached_object(
+    module: &Module<'_>,
+    label: &str,
+    dir: Option<&Path>,
+    beside: &Path,
+    triple: &str,
+    machine: &TargetMachine,
+) -> Result<LibObject, String> {
+    super::set_target(module, machine);
+    // Bitcode, since the model's tables take ten times longer to print as text.
+    let ir = module.write_bitcode_to_memory();
+    let name = format!("{}.o", object_key(ir.as_slice(), triple));
+    let made = |path: PathBuf, hit: bool, scratch: bool| LibObject {
+        label: label.to_string(),
+        path,
+        hit,
+        scratch,
     };
     if let Some(d) = dir
         && is_object(&d.join(&name))
     {
         return Ok(made(d.join(&name), true, false));
     }
-    super::optimize(&cx.module, machine)?;
+    super::optimize(module, machine)?;
     let buf = machine
-        .write_to_memory_buffer(&cx.module, FileType::Object)
-        .map_err(|e| format!("{}: {e}", f.name))?;
+        .write_to_memory_buffer(module, FileType::Object)
+        .map_err(|e| format!("{label}: {e}"))?;
     if let Some(d) = dir
         && let Ok(path) = write_atomic(d, &name, buf.as_slice())
     {
         return Ok(made(path, false, false));
     }
-    let path = out.with_extension(format!("lib{id}.o"));
-    std::fs::write(&path, buf.as_slice()).map_err(|e| {
+    std::fs::write(beside, buf.as_slice()).map_err(|e| {
         format!(
             "cannot write {}: {e}; check that the output's directory is writable",
-            path.display()
+            beside.display()
         )
     })?;
-    Ok(made(path, false, true))
+    Ok(made(beside.to_path_buf(), false, true))
 }
 
 /// Purpose: This function builds one library instance's module: the
@@ -393,7 +423,7 @@ fn build_object(
 /// each small instance it calls; and a declaration of each cached one.
 ///
 /// Inputs:
-/// - `ctx`: the module's own LLVM context, so its IR text names nothing
+/// - `ctx`: the module's own LLVM context, so its IR names nothing
 ///   another module made first.
 /// - `prog`, `plan`: the program and how each function is compiled.
 /// - `id`: the instance.
@@ -432,7 +462,7 @@ pub(super) fn library_module<'ctx>(
             _ => cx.declare_lib(sym, ty),
         });
     }
-    let env = func::Env { prog, funcs: &funcs, globals: &[] };
+    let env = func::Env { prog, funcs: &funcs, globals: &[], outside: None };
     func::lower(&cx, &env, f, me);
     for c in copies {
         if let Some(fv) = funcs[c] {
@@ -447,25 +477,25 @@ pub(super) fn library_module<'ctx>(
 /// Purpose: This function computes an object's key.
 ///
 /// Inputs:
-/// - `ir`: the module's IR text, before optimization.
+/// - `ir`: the module's IR as bitcode, before optimization.
 /// - `triple`: the target triple.
 ///
 /// Outputs: 64 hex digits of the SHA-256 of the compiler's version, the
 /// target, the code-generation options, the pipeline and the IR, each
 /// prefixed by its length so no two inputs run together.
-pub fn object_key(ir: &str, triple: &str) -> String {
+pub fn object_key(ir: &[u8], triple: &str) -> String {
     let mut h = Sha256::new();
     for part in [
-        env!("CARGO_PKG_VERSION"),
-        triple,
-        super::CPU,
-        super::FEATURES,
-        super::CODEGEN,
-        super::PIPELINE,
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        triple.as_bytes(),
+        super::CPU.as_bytes(),
+        super::FEATURES.as_bytes(),
+        super::CODEGEN.as_bytes(),
+        super::PIPELINE.as_bytes(),
         ir,
     ] {
         h.update((part.len() as u64).to_le_bytes());
-        h.update(part.as_bytes());
+        h.update(part);
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }

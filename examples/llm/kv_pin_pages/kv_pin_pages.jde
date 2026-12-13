@@ -1,0 +1,18 @@
+// The text every prompt starts with is pinned in whole pages of the KV cache:
+// each prompt starts from those pages and reads only what follows them.
+use dovata::kv
+
+fn ask(question) {
+    prompt p = "You answer questions about plants in one short word, with no other text. " + question
+    let before = kv.tokens_read()
+    let r = ?p
+    print(r)
+    return [kv.tokens_read() - before, kv.held()]
+}
+
+// The first reply also reads the pinned pages, once.
+let first = ask("What is tea brewed from?")
+print(first[0] == first[1])
+let second = ask("Linen is woven from what?")
+print(second[1] - second[0] == kv.pinned())
+print(kv.pinned() > 0)

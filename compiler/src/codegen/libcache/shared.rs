@@ -284,22 +284,34 @@ impl<'ctx> Cx<'ctx> {
             Role::Library | Role::Whole => return,
         };
         for (name, s) in exports {
-            match s {
-                Shared::State(st) => {
-                    self.state(&name, st);
-                }
-                Shared::Func(SharedFn::SetErr) => {
-                    self.set_err_fn();
-                }
-                Shared::Func(SharedFn::RaiseMsg) => {
-                    self.raise_msg_fn();
-                }
-                Shared::Func(SharedFn::ReleaseStruct) => {
-                    self.release_fn(&crate::mir::Ty::Error);
-                }
-                Shared::Func(SharedFn::NewError) => {
-                    self.new_error_fn();
-                }
+            self.define_shared(&name, s);
+        }
+    }
+
+    /// Purpose: This function defines one shared name in the program's module,
+    /// when nothing has yet.
+    ///
+    /// Inputs:
+    /// - `name`: the symbol.
+    /// - `shared`: what it is.
+    ///
+    /// Outputs: none.
+    pub fn define_shared(&self, name: &str, shared: Shared) {
+        match shared {
+            Shared::State(st) => {
+                self.state(name, st);
+            }
+            Shared::Func(SharedFn::SetErr) => {
+                self.set_err_fn();
+            }
+            Shared::Func(SharedFn::RaiseMsg) => {
+                self.raise_msg_fn();
+            }
+            Shared::Func(SharedFn::ReleaseStruct) => {
+                self.release_fn(&crate::mir::Ty::Error);
+            }
+            Shared::Func(SharedFn::NewError) => {
+                self.new_error_fn();
             }
         }
     }

@@ -452,7 +452,8 @@ fn ensure_model() {
 // cache, and pins it there: every later prompt that starts with it reads only
 // what follows, `kv.slide` never drops it, and `kv.clear` keeps it. Its last
 // token is left out, since the text that follows it in a prompt may join it
-// into another token.
+// into another token. So are the tokens past its last whole page: prompts share
+// only whole pages, so each would read those again.
 fn pin_prefix() {
     let text = pinned_text()
     if (len(text) == 0) {
@@ -464,6 +465,14 @@ fn pin_prefix() {
     }
     ids.pop()
     if (len(ids) >= __infer.kv(1, 0, 0, 0)) {
+        return nil
+    }
+    let extra = len(ids) % __infer.config(2)
+    while (extra > 0) {
+        ids.pop()
+        extra = extra - 1
+    }
+    if (len(ids) == 0) {
         return nil
     }
     // A sequence of its own, never ended: every new prompt starts from its
