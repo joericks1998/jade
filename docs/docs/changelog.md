@@ -4,9 +4,9 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
-## Unreleased
+## v2.0.30
 
-*NVIDIA's Nemotron 3 models run on NVIDIA GPUs.*
+*NVIDIA's Nemotron 3 models run on NVIDIA GPUs.* They need dovata 3.8.0: run `dovata upgrade`. Models already added keep working.
 
 - *Models with Mamba layers:* Nemotron 3 Nano 4B and Nemotron 3.5 Lightning 30B-A3B, whose replies match llama.cpp's. Nemotron Nano 9B v2, Nemotron 3 Nano 30B-A3B and Nemotron 3 Super load by the same layouts and have not been run. They keep a state for each conversation as well as a KV cache; see [What a prompt reads again](dovata.md#what-a-prompt-reads-again-and-what-stays). Apple's GPU does not run them yet, and a build for it says so.
 - *Weights in `q5_0` and `q4_1`,* which a file quantized to Q4_K_M or Q4_0 uses for rows that are not a multiple of 256 wide. On NVIDIA only, for now.
