@@ -17,7 +17,7 @@ config="$prefix/bin/llvm-config"
 # language level, RTTI and the standard library.
 cxxflags="$("$config" --cxxflags)"
 libdir="$("$config" --libdir)"
-llvm_libs="$("$config" --link-static --libs)"
+llvm_libs="$("$config" --link-static --libfiles)"
 system_libs="$("$config" --link-static --system-libs)"
 
 # On macOS zstd is Homebrew's, which a Mac may not have and the system linker
@@ -27,6 +27,8 @@ if [ "$(uname)" = Darwin ]; then
   system_libs="$(printf '%s' "$system_libs" | sed "s|-lzstd|$zstd|g")"
 fi
 
+# Each library by its path, not a search of LLVM's directory: on macOS that holds
+# a libc++ and libunwind of its own, which the linker would then load from there.
 # shellcheck disable=SC2086
 ${CXX:-c++} $cxxflags "$here/main.cpp" -o "$out" \
-  -L"$libdir" -llldMachO -llldELF -llldCommon $llvm_libs $system_libs -lpthread
+  "$libdir/liblldMachO.a" "$libdir/liblldELF.a" "$libdir/liblldCommon.a" $llvm_libs $system_libs -lpthread
