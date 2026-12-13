@@ -4051,6 +4051,12 @@ const FAT_CELLS: i64 = 64;
 /// cells and 8 more, in f16, so rows start on 16 bytes in different banks.
 const FAT_K_ROW: i64 = 136;
 const FAT_V_ROW: i64 = 72;
+/// And every eight value rows are this many f16 values further on. A thread
+/// writes eight rows at once, so a warp's writes are eight rows apart, which
+/// without it is the same bank for all of them.
+const FAT_V_SKEW: i64 = 4;
+/// Every value row and its skew.
+const FAT_V_SIZE: i64 = FA_MAX_HEAD * FAT_V_ROW + FA_MAX_HEAD / 8 * FAT_V_SKEW;
 
 /// Purpose: This function defines `k_flash_attn_tc`, flash_attn_ext for a step
 /// of many tokens on the tensor cores, the way FlashAttention-2 computes it.
@@ -4069,8 +4075,13 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
     let h16 = ctx.f16_type();
     let sk = shared_array(m, h16, FAT_CELLS * FAT_K_ROW, "fatc_k");
-    let svt = shared_array(m, h16, FA_MAX_HEAD * FAT_V_ROW, "fatc_v");
+    let svt = shared_array(m, h16, FAT_V_SIZE, "fatc_v");
     let k = K::kernel(ctx, m, "k_flash_attn_tc");
+    // Where value `e` of the head starts in `svt`, in bytes.
+    let value_row = |k: &K<'_, 'ctx>, e: IntValue<'ctx>| {
+        let skew = k.mul(k.lshr(e, k.c(3)), k.c(FAT_V_SKEW * 2));
+        k.add(k.mul(e, k.c(FAT_V_ROW * 2)), skew)
+    };
     let item = k.block_id();
     k.if_(k.ge(item, k.count()), |k| k.ret());
     let tid = k.tid();
@@ -4190,44 +4201,64 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         }
         v
     };
-    let sixteenths = k.udiv(d, k.c(8));
+    // The thread's pieces of each FAT_CELLS cells, eight f16 values of a key and
+    // of a value each, in pieces side by side along a cell.
+    let eighths = k.udiv(d, k.c(8));
+    let passes = FAT_CELLS * (FA_MAX_HEAD / 8) / FAT_THREADS;
+    let pieces: Vec<[IntValue; 3]> = (0..passes)
+        .map(|p| {
+            let i = k.add(tid, k.c(p * FAT_THREADS));
+            let ok = k.lt(i, k.mul(k.c(FAT_CELLS), eighths));
+            [ok, k.udiv(i, eighths), k.urem(i, eighths)]
+        })
+        .collect();
+    let zero = half8.const_zero();
+    let loaded: Vec<[PointerValue; 2]> =
+        pieces.iter().map(|_| [0; 2].map(|_| k.var(zero.into()))).collect();
+    // Starts the loads of the cells from `c0`; zeros where there is no cell.
+    let load_cells = |k: &K<'_, 'ctx>, c0: IntValue<'ctx>| {
+        // Every page is looked up before any cell is read.
+        let found: Vec<(IntValue, IntValue)> = pieces
+            .iter()
+            .map(|[ok, j, _]| {
+                let cell = k.add(c0, *j);
+                let ok = k.land(*ok, k.lt(cell, n_kv));
+                // A step of many tokens is one sequence's: any token's table.
+                (ok, k.paged(k.sel_i(ok, cell, k.c(0)), k.c(0)))
+            })
+            .collect();
+        for (([_, _, e8], (ok, pc)), [kv, vv]) in pieces.iter().zip(found).zip(&loaded) {
+            k.set(*kv, zero);
+            k.set(*vv, zero);
+            k.if_(ok, |k| {
+                let at = k.mul(*e8, k.c(16));
+                let kp = k.at(k.cell_at(k_head, k_spill, split, pc, k_nb1), at);
+                let vp = k.at(k.cell_at(v_head, v_spill, split, pc, v_nb1), at);
+                k.set(*kv, k.load(half8, kp, 16));
+                k.set(*vv, k.load(half8, vp, 16));
+            });
+        }
+    };
     k.for_(k.c(0), n_kv, k.c(FAT_CELLS), |k, c0| {
+        load_cells(k, c0);
         k.barrier();
         // Keys as they are, values turned: eight f16 values at a time.
-        k.for_(tid, k.mul(k.c(FAT_CELLS), sixteenths), k.c(FAT_THREADS), |k, i| {
-            let (j, e8) = (k.udiv(i, sixteenths), k.urem(i, sixteenths));
-            let cell = k.add(c0, j);
-            let ok = k.lt(cell, n_kv);
-            let kv = k.var(half8.const_zero().into());
-            let vv = k.var(half8.const_zero().into());
-            k.if_(ok, |k| {
-                // A step of many tokens is one sequence's: any token's table.
-                let pc = k.paged(cell, k.c(0));
-                let kp = k.at(k.cell_at(k_head, k_spill, split, pc, k_nb1), k.mul(e8, k.c(16)));
-                let vp = k.at(k.cell_at(v_head, v_spill, split, pc, v_nb1), k.mul(e8, k.c(16)));
-                k.b.build_store(kv, k.load(half8, kp, 16)).unwrap();
-                k.b.build_store(vv, k.load(half8, vp, 16)).unwrap();
+        for ([ok, j, e8], [kv, vv]) in pieces.iter().zip(&loaded) {
+            k.if_(*ok, |k| {
+                let key = k.load(half8, *kv, 16);
+                let to = k.add(k.mul(*j, k.c(FAT_K_ROW * 2)), k.mul(*e8, k.c(16)));
+                let st = k.b.build_store(k.at(sk, to), key).unwrap();
+                st.set_alignment(16).unwrap();
+                let v = k.load(half8, *vv, 16).into_vector_value();
+                for x in 0..8 {
+                    let e = k.add(k.mul(*e8, k.c(8)), k.c(x));
+                    let value = k.b.build_extract_element(v, k.c32(x), "").unwrap();
+                    let to = k.add(value_row(k, e), k.mul(*j, k.c(2)));
+                    let st = k.b.build_store(k.at(svt, to), value).unwrap();
+                    st.set_alignment(2).unwrap();
+                }
             });
-            let st =
-                k.b.build_store(
-                    k.at(sk, k.add(k.mul(j, k.c(FAT_K_ROW * 2)), k.mul(e8, k.c(16)))),
-                    k.load(half8, kv, 16),
-                )
-                .unwrap();
-            st.set_alignment(16).unwrap();
-            let v = k.load(half8, vv, 16).into_vector_value();
-            for x in 0..8 {
-                let e = k.add(k.mul(e8, k.c(8)), k.c(x));
-                let hv = k.b.build_extract_element(v, k.c32(x), "").unwrap();
-                let st =
-                    k.b.build_store(
-                        k.at(svt, k.add(k.mul(e, k.c(FAT_V_ROW * 2)), k.mul(j, k.c(2)))),
-                        hv,
-                    )
-                    .unwrap();
-                st.set_alignment(2).unwrap();
-            }
-        });
+        }
         k.barrier();
         // Scores: sixteen tokens by 64 cells, eight tiles of eight cells.
         let ntiles = (FAT_CELLS / 8) as usize;
@@ -4299,7 +4330,7 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             for (nd, od) in o.iter().enumerate() {
                 let e = k.add(k.c(nd as i64 * 8), g);
                 let live_d = k.lt(k.c(nd as i64 * 8), d);
-                let row = k.mul(e, k.c(FAT_V_ROW * 2));
+                let row = value_row(k, e);
                 k.if_(live_d, |k| {
                     let b = [
                         ld2(k, svt, k.add(row, cell0)),
