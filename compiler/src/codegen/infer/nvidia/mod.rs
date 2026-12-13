@@ -1694,6 +1694,9 @@ impl<'ctx> Cx<'ctx> {
             }
             let word_at = |i: usize| (i * 8) as i64;
             let i32t = cx.i32t();
+            // What the last op's k_mul_mv_q8 rounded: the columns' address, K,
+            // how many and the bytes between them; 0 when it ran none.
+            let rounded = [0usize; 4].map(|_| f.var(f.i64(0)));
             f.for_range(f.i64(0), f.i64(p.ops.len() as i64), |f, op, _| {
                 let rec = f.elem(i64t, table, f.mul(op, f.i64(OP_WORDS as i64)));
                 let word = |f: &F<'_, 'ctx>, i: i64| f.load_i64(f.elem(i64t, rec, f.i64(i)));
@@ -2101,33 +2104,47 @@ impl<'ctx> Cx<'ctx> {
                             .expect("positioned")
                             .into_pointer_value();
                 }
-                // k_mul_mv_cols reads its columns as k_mul_mv_q8 readies them.
-                f.if_(f.and(mvc, f.sgt(count, f.i64(0))), |f| {
+                // k_mul_mv_cols reads its columns as k_mul_mv_q8 readies them. A
+                // layer's q, k and v read the same ones, as its gate and up do,
+                // one op after another: the first readies them for all. Only the
+                // matmul between wrote anything, and not over what is read here.
+                let columns =
+                    [f.load_i64(f.at_c(params, word_at(1))), ne(f, 0, 0), cnt, ne(f, 1, 5)];
+                let reads_columns = f.and(mvc, f.sgt(count, f.i64(0)));
+                let mut ready = f.bool(true);
+                for (last, now) in rounded.iter().zip(columns) {
+                    ready = f.and(ready, f.eq(f.load_i64(*last), now));
+                    f.store(*last, f.select_int(reads_columns, now, f.i64(0)));
+                }
+                f.if_(reads_columns, |f| {
                     let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
-                    let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
-                    f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
-                    let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
-                    let one = f.i32(1);
-                    checked(
-                        f,
-                        "cuLaunchKernel",
-                        &[
-                            f.load_ptr(cx.infer_global("jade.cu.k_mul_mv_q8", Slot::Ptr)).into(),
-                            f.trunc(q8_blocks, i32t).into(),
-                            one.into(),
-                            one.into(),
-                            f.i32(256).into(),
-                            one.into(),
-                            one.into(),
-                            f.i32(0).into(),
-                            stream.into(),
-                            f.null().into(),
-                            extra.into(),
-                        ],
-                        "the GPU would not run a kernel of the model's step: ",
-                    );
-                    f.store(f.at_c(params, word_at(abi::INTS + 7)), mvc_blocks);
+                    f.if_(f.not(ready), |f| {
+                        let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
+                        f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
+                        let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
+                        let one = f.i32(1);
+                        checked(
+                            f,
+                            "cuLaunchKernel",
+                            &[
+                                f.load_ptr(cx.infer_global("jade.cu.k_mul_mv_q8", Slot::Ptr))
+                                    .into(),
+                                f.trunc(q8_blocks, i32t).into(),
+                                one.into(),
+                                one.into(),
+                                f.i32(256).into(),
+                                one.into(),
+                                one.into(),
+                                f.i32(0).into(),
+                                stream.into(),
+                                f.null().into(),
+                                extra.into(),
+                            ],
+                            "the GPU would not run a kernel of the model's step: ",
+                        );
+                        f.store(f.at_c(params, word_at(abi::INTS + 7)), mvc_blocks);
+                    });
                 });
                 f.if_(f.sgt(count, f.i64(0)), |f| {
                     let one = f.i32(1);
