@@ -21,7 +21,7 @@ compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code ge
 ## Files
 
 - `Cargo.toml`: the `jade` package, its version and its dependencies; a new version here ships a release.
-- `build.rs`: refuses a non-Unix target, compiles the LLD bridge and links LLD's libraries.
+- `build.rs`: refuses a non-Unix target, and records where LLVM's tools are and a hash of the sources, which the GPU kernels' cached object is found by.
 - `rustfmt.toml`: the formatting `cargo fmt -p jade` holds the code to.
 - [`src/`](src/README.md): `main.rs`, the `jade` binary's command-line definition, `lib.rs`, the library the binary and the tests use, and one folder per compiler stage or `std` package.
 - [`fuzz/`](fuzz/README.md): the cargo-fuzz target for `jade check` and the crashes it found.

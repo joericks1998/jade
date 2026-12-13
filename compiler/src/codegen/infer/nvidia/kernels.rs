@@ -128,7 +128,8 @@ pub fn ptx() -> Result<String, String> {
 
 /// Purpose: This function gives the object that carries the kernels' PTX to
 /// the linker, from `dir` when an earlier build left it there, else built and
-/// left there for the next.
+/// left there for the next. A `.key` file beside it remembers which object this
+/// compiler's kernels are, so only a compiler's first build makes their IR.
 ///
 /// Inputs:
 /// - `dir`: the directory the objects are kept in, made if it is missing.
@@ -138,9 +139,22 @@ pub fn object(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
     static OBJECT: OnceLock<Result<std::path::PathBuf, String>> = OnceLock::new();
     OBJECT
         .get_or_init(|| {
+            let (a, b, c) = inkwell::support::get_llvm_version();
+            let note = format!("{}-{a}.{b}.{c}.key", env!("JADE_SOURCE_HASH"));
+            let object_of = |key: &str| dir.join(format!("kernels-{key}.o"));
+            if let Ok(known) = std::fs::read_to_string(dir.join(&note)) {
+                let path = object_of(&known);
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
             let ctx = Context::create();
             let (m, tm) = module(&ctx)?;
-            let path = dir.join(format!("kernels-{}.o", key(&m)));
+            let key = key(&m);
+            let path = object_of(&key);
+            // Without the note the next build only makes the IR again.
+            std::fs::create_dir_all(dir).ok();
+            crate::codegen::libcache::write_atomic(dir, &note, key.as_bytes()).ok();
             if path.is_file() {
                 return Ok(path);
             }
