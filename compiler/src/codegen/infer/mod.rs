@@ -243,6 +243,7 @@ impl<'ctx> Cx<'ctx> {
                         f.if_(f.err_pending(), |f| f.ret(f.i64(0)));
                         f.if_(f.ne(r, f.i64(batch::ALONE)), |f| f.ret(r));
                     }
+                    f.cx.rs_wait(f, ps[1].into_int_value());
                     // A turn on the model's instance, which other programs may share.
                     f.cx.infer_turn_begin(f);
                     let r = f.call_int(f.cx.infer_next_fn(), ps);
@@ -404,6 +405,7 @@ impl<'ctx> Cx<'ctx> {
                         f.if_(f.eq(op, f.i64(14)), |f| {
                             // Its reply is over: no batch waits for it.
                             f.store(cx.kv_word(f, slot, pages::BATCH), f.i64(0));
+                            cx.rs_rest(f, h);
                             f.if_(f.not(cx.owned(f, h)), |f| cx.kv_end(f, h));
                             f.ret(f.i64(0));
                         });

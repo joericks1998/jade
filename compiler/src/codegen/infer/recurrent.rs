@@ -9,8 +9,14 @@
 //! one of its own, so the first stays as it was.
 //!
 //! A prompt stops at its last whole KV page and goes on in another row. The
-//! one it leaves is a saved state: the pinned prefix, a reply asked for again
+//! one it leaves, while there are rows to spare, is a saved state: the pinned prefix, a reply asked for again
 //! and a conversation whose last reply was edited all start from one.
+//!
+//! A row is large, so there are few: one for each reply of the largest batch
+//! and some to spare. A prompt that finds a reply going on in every row waits
+//! for one to end, since taking a row back makes its reply read every token
+//! again. It waits only while the model works: a program may hold one reply
+//! open until another has ended, and then the row used least recently is taken.
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
@@ -19,9 +25,13 @@ use super::pages::{BATCH, IN_BATCH, LIVE, STATE};
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
 
-/// What taking back a live sequence's row costs over a saved one's: more than
-/// any tick.
+/// What taking back the row of a reply going on costs over another's: more
+/// than any tick.
 const LIVE_COST: i64 = 1 << 40;
+
+/// How long, in nanoseconds, the model must do nothing before a waiting prompt
+/// takes a row from a reply.
+const IDLE_NS: i64 = 100_000_000;
 
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function gives how many rows of state the model has, 0
@@ -48,6 +58,13 @@ impl<'ctx> Cx<'ctx> {
     /// written at.
     fn rs_last(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
         let g = self.infer_global("jade.infer.rs.last", Slot::Words(self.rs_rows() as u32));
+        f.elem(self.i64t(), g, row)
+    }
+
+    /// Purpose: This function returns 1 while row `row`'s sequence is in the
+    /// middle of a reply, else 0.
+    fn rs_busy(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let g = self.infer_global("jade.infer.rs.busy", Slot::Words(self.rs_rows() as u32));
         f.elem(self.i64t(), g, row)
     }
 
@@ -168,10 +185,82 @@ impl<'ctx> Cx<'ctx> {
         f.call_int(self.kv_claim_fn(), &[slot.into(), ids.into(), n.into(), most.into()])
     }
 
+    /// Purpose: This function returns `jade.infer.rs.spare(handle, keep) -> int`:
+    /// 1 when the sequence can have a row other than `keep` without taking one
+    /// from a reply, else 0.
+    fn rs_spare_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into()];
+        self.support("jade.infer.rs.spare", Some(i64t.into()), &params, |f| {
+            let cx = f.cx;
+            let (handle, keep) = (f.param_int(0), f.param_int(1));
+            f.for_range(f.i64(0), f.i64(cx.rs_rows()), |f, row, _| {
+                f.if_(f.ne(row, keep), |f| {
+                    let owner = f.load_i64(cx.rs_owner(f, row));
+                    let empty = f.eq(f.load_i64(cx.rs_len(f, row)), f.i64(0));
+                    let idle = f.eq(f.load_i64(cx.rs_busy(f, row)), f.i64(0));
+                    let free = f.or(f.or(empty, idle), f.eq(owner, handle));
+                    f.if_(free, |f| f.ret(f.i64(1)));
+                    let slot = f.call_int(cx.kv_slot_of_fn(), &[owner.into()]);
+                    f.if_(f.slt(slot, f.i64(0)), |f| f.ret(f.i64(1)));
+                    let live = f.eq(f.load_i64(cx.kv_word(f, slot, STATE)), f.i64(LIVE));
+                    f.if_(f.not(live), |f| f.ret(f.i64(1)));
+                });
+            });
+            f.ret(f.i64(0));
+        })
+    }
+
+    /// Purpose: This function waits until sequence `handle` can have a row
+    /// without taking one from a reply, or until the model has done nothing for
+    /// [`IDLE_NS`]. Called with the model's lock held, which waiting gives
+    /// back, and before the turn on the instance.
+    pub(super) fn rs_wait(&self, f: &F<'_, 'ctx>, handle: IntValue<'ctx>) {
+        if self.rs_rows() == 0 {
+            return;
+        }
+        let read = self.infer_global("jade.infer.kv.read", Slot::Word(0));
+        let full = |f: &F<'_, 'ctx>| {
+            let spare = f.call_int(self.rs_spare_fn(), &[handle.into(), f.i64(-1).into()]);
+            f.eq(spare, f.i64(0))
+        };
+        // The tokens read and the time when the model last did something.
+        let (seen, since) = (f.var(f.load_i64(read)), f.var(self.now_ns(f)));
+        f.while_(full, |f, done| {
+            self.batch_wait_for(f, IDLE_NS);
+            let (total, now) = (f.load_i64(read), self.now_ns(f));
+            f.if_else(
+                f.ne(total, f.load_i64(seen)),
+                |f| {
+                    f.store(seen, total);
+                    f.store(since, now);
+                },
+                |f| {
+                    let idle = f.sub(now, f.load_i64(since));
+                    f.if_(f.sge(idle, f.i64(IDLE_NS)), |f| f.br(done));
+                },
+            );
+        });
+    }
+
+    /// Purpose: This function records that sequence `handle`'s reply is over,
+    /// so its row can be taken, and wakes the prompts waiting for one.
+    pub(super) fn rs_rest(&self, f: &F<'_, 'ctx>, handle: IntValue<'ctx>) {
+        if self.rs_rows() == 0 {
+            return;
+        }
+        f.for_range(f.i64(0), f.i64(self.rs_rows()), |f, row, _| {
+            f.if_(f.eq(f.load_i64(self.rs_owner(f, row)), handle), |f| {
+                f.store(self.rs_busy(f, row), f.i64(0));
+            });
+        });
+        self.wake_all(f);
+    }
+
     /// Purpose: This function returns `jade.infer.rs.take(handle, keep) ->
     /// row`: a row for the sequence to write, whatever it held forgotten: one
-    /// that holds nothing first, else the saved one used least recently, else
-    /// a live sequence's, which must then read its tokens again. Never `keep`,
+    /// that holds nothing first, else the one used least recently that no reply
+    /// is going on in, else a reply's, which must then read its tokens again. Never `keep`,
     /// nor the row of a member of the batch being run; there are more rows
     /// than members.
     fn rs_take_fn(&self) -> FunctionValue<'ctx> {
@@ -195,7 +284,8 @@ impl<'ctx> Cx<'ctx> {
                     let slot = f.call_int(cx.kv_slot_of_fn(), &[owner.into()]);
                     f.if_(f.sge(slot, f.i64(0)), |f| {
                         let live = f.eq(f.load_i64(cx.kv_word(f, slot, STATE)), f.i64(LIVE));
-                        f.if_(live, |f| {
+                        let busy = f.ne(f.load_i64(cx.rs_busy(f, row)), f.i64(0));
+                        f.if_(f.and(live, busy), |f| {
                             f.store(cost, f.add(f.load_i64(cost), f.i64(LIVE_COST)));
                         });
                         let runs = f.eq(f.load_i64(cx.kv_word(f, slot, BATCH)), f.i64(IN_BATCH));
@@ -212,6 +302,7 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.slt(row, f.i64(0)), |f| f.fail("every row of the model's state is in use"));
             f.store(cx.rs_len(f, row), f.i64(0));
             f.store(cx.rs_owner(f, row), handle);
+            f.store(cx.rs_busy(f, row), f.i64(1));
             f.ret(row);
         })
     }
@@ -238,6 +329,7 @@ impl<'ctx> Cx<'ctx> {
         });
         let to = f.load_i64(to);
         f.store(self.rs_len(f, to), f.i64(0));
+        f.store(self.rs_busy(f, to), f.i64(1));
         let [from_at, to_at] = self.rs_step_rows();
         f.store(f.elem(self.i64t(), from_at, j), start);
         f.store(f.elem(self.i64t(), to_at, j), to);
@@ -292,7 +384,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function leaves the row a prompt has written, which has
     /// read the first `n` of `ids`, as a saved state, and gives the sequence
-    /// another to go on in.
+    /// another to go on in. With no row to spare it goes on in the same one.
     pub(super) fn rs_save(
         &self,
         f: &F<'_, 'ctx>,
@@ -300,11 +392,14 @@ impl<'ctx> Cx<'ctx> {
         ids: PointerValue<'ctx>,
         n: IntValue<'ctx>,
     ) {
-        self.rs_done(f, f.i64(0), ids, f.i64(0), n);
         let [_, to_at] = self.rs_step_rows();
         let saved = f.load_i64(to_at);
-        f.store(self.rs_owner(f, saved), f.i64(0));
-        f.store(to_at, f.call_int(self.rs_take_fn(), &[handle.into(), saved.into()]));
+        let spare = f.call_int(self.rs_spare_fn(), &[f.i64(0).into(), saved.into()]);
+        f.if_(f.ne(spare, f.i64(0)), |f| {
+            self.rs_done(f, f.i64(0), ids, f.i64(0), n);
+            f.store(self.rs_owner(f, saved), f.i64(0));
+            f.store(to_at, f.call_int(self.rs_take_fn(), &[handle.into(), saved.into()]));
+        });
     }
 
     /// Purpose: This function forgets what every row holds, when another

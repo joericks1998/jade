@@ -97,13 +97,13 @@ impl<'ctx> Cx<'ctx> {
         );
     }
 
-    fn wake_all(&self, f: &F<'_, 'ctx>) {
+    pub(super) fn wake_all(&self, f: &F<'_, 'ctx>) {
         f.call(self.libc("pthread_cond_broadcast"), &[self.batch_cv().into()]);
     }
 
     /// Purpose: This function gives the time now, in nanoseconds, by the
     /// clock `pthread_cond_timedwait` reads.
-    fn now_ns(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+    pub(super) fn now_ns(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
         let ts = f.alloca(self.i64t().array_type(2));
         f.call(self.libc("clock_gettime"), &[f.i32(0).into(), ts.into()]);
         let s = f.load_i64(f.at_c(ts, 0));
@@ -180,15 +180,21 @@ impl<'ctx> Cx<'ctx> {
     fn batch_let_in(&self, f: &F<'_, 'ctx>) {
         let waiting = self.infer_global("jade.infer.lock_waiters", Slot::Word(0));
         f.if_(f.sgt(f.atomic_add(waiting, 0), f.i64(0)), |f| {
-            let end = f.add(self.now_ns(f), f.i64(WAIT_MIN_NS));
-            let ts = f.alloca(self.i64t().array_type(2));
-            f.store(f.at_c(ts, 0), f.sdiv(end, f.i64(1_000_000_000)));
-            f.store(f.at_c(ts, 8), f.srem(end, f.i64(1_000_000_000)));
-            f.call(
-                self.libc("pthread_cond_timedwait"),
-                &[self.batch_cv().into(), self.infer_mutex().into(), ts.into()],
-            );
+            self.batch_wait_for(f, WAIT_MIN_NS);
         });
+    }
+
+    /// Purpose: This function gives the model's lock back until another task
+    /// wakes the waiting ones, or for `ns` nanoseconds.
+    pub(super) fn batch_wait_for(&self, f: &F<'_, 'ctx>, ns: i64) {
+        let end = f.add(self.now_ns(f), f.i64(ns));
+        let ts = f.alloca(self.i64t().array_type(2));
+        f.store(f.at_c(ts, 0), f.sdiv(end, f.i64(1_000_000_000)));
+        f.store(f.at_c(ts, 8), f.srem(end, f.i64(1_000_000_000)));
+        f.call(
+            self.libc("pthread_cond_timedwait"),
+            &[self.batch_cv().into(), self.infer_mutex().into(), ts.into()],
+        );
     }
 
     /// Purpose: This function gives how many sequences are generating a

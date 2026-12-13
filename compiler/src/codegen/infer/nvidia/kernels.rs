@@ -1520,7 +1520,8 @@ fn device_fns<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 // fails one value at a time.
 
 /// The weight types whose blocks `decode32` and `dot32` read.
-const QUANTS: [i64; 9] = [T_Q8_0, T_Q4_0, T_Q4_1, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
+const QUANTS: [i64; 9] =
+    [T_Q8_0, T_Q4_0, T_Q4_1, T_Q5_0, T_Q4_K, T_Q5_K, T_Q6_K, T_Q4_K_R, T_Q6_K_R];
 
 /// A weight's quant as its decoder reads it: an integer from 0 to 255 and the
 /// bias its value is lowered by, the value being `q - bias`.
