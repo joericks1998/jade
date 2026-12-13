@@ -2023,8 +2023,14 @@ impl<'ctx> Cx<'ctx> {
                 );
                 // Only a step of one token: one of more runs on the tensor cores.
                 let one = f.and(f.eq(kernel, f.i64(mul_mat)), f.not(tensor));
+                // `k_mul_mv` reads float weights; k_mul_mv_cols, below, takes the
+                // block types, and k_mul_mat what neither can.
+                let floats = [0, 1, 30]
+                    .map(|t| f.eq(wt, f.i64(t)))
+                    .into_iter()
+                    .fold(f.bool(false), |a, t| f.or(a, t));
                 let mv = f.and(
-                    f.and(one, chosen),
+                    f.and(f.and(one, chosen), floats),
                     f.and(aligned, f.eq(f.srem(ne(f, 4, 0), per_block), f.i64(0))),
                 );
                 let blocks = f.select_int(mv, f.sdiv(count, per_block), blocks);
@@ -2324,7 +2330,7 @@ impl<'ctx> Cx<'ctx> {
                     f.trunc(outs, i32t).into(),
                     one.into(),
                     one.into(),
-                    f.i32(kernels::BLOCK).into(),
+                    f.i32(kernels::PICK_THREADS).into(),
                     one.into(),
                     one.into(),
                     f.i32(0).into(),

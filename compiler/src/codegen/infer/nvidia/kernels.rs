@@ -25,6 +25,7 @@
 
 use std::sync::OnceLock;
 
+use inkwell::attributes::{Attribute, AttributeLoc};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::Context;
@@ -1472,6 +1473,12 @@ fn store_elem<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 fn device_fns<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     if m.get_function("quant_at").is_none() {
         quant_at(ctx, m);
+        // One copy, called: it decodes every block type, and pasted into each
+        // read of one value it was most of the kernels' code, which the driver
+        // compiles the first time a program runs.
+        let kind = Attribute::get_named_enum_kind_id("noinline");
+        let decode = m.get_function("quant_at").expect("just defined");
+        decode.add_attribute(AttributeLoc::Function, ctx.create_enum_attribute(kind, 0));
         load_elem(ctx, m);
         store_elem(ctx, m);
     }
@@ -2011,7 +2018,7 @@ impl<'ctx> K<'_, 'ctx> {
         k0: IntValue<'ctx>,
         len: IntValue<'ctx>,
     ) -> FloatValue<'ctx> {
-        self.dot32_rows(&[w], wt, wnb, x, xnb, xt, k0, len)[0]
+        self.dot32_rows(&QUANTS, &[w], wt, wnb, x, xnb, xt, k0, len)[0]
     }
 
     /// Purpose: This function gives the dot products of 32 values of each of
@@ -2019,12 +2026,15 @@ impl<'ctx> K<'_, 'ctx> {
     /// which it reads once for all of them. Each row's quants are read before
     /// any is multiplied, so their loads are in flight together.
     ///
-    /// Inputs: as [`K::dot32`], with `ws` the rows' first bytes.
+    /// Inputs: as [`K::dot32`], with `ws` the rows' first bytes, and `blocks`
+    /// the block types the rows may have besides the float ones: a kernel carries
+    /// the code of each.
     ///
     /// Outputs: a dot product for each row.
     #[allow(clippy::too_many_arguments)]
     fn dot32_rows(
         &self,
+        blocks: &[i64],
         ws: &[PointerValue<'ctx>],
         wt: IntValue<'ctx>,
         wnb: IntValue<'ctx>,
@@ -2050,7 +2060,7 @@ impl<'ctx> K<'_, 'ctx> {
                 }
             }
         });
-        for t in QUANTS {
+        for t in blocks.iter().copied() {
             self.if_(self.eq(wt, self.c(t)), |k| {
                 // Every row's quants first, then the sums.
                 let rows: Vec<_> = ws.iter().map(|w| k.quants32(*w, t, k0)).collect();
@@ -2700,6 +2710,10 @@ fn k_argsort<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.finish();
 }
 
+/// The threads of a `k_pick` block, the most the GPU allows: one block reads a
+/// whole vocabulary, so its threads are all the reads in flight.
+pub const PICK_THREADS: i64 = 1024;
+
 /// Purpose: This function defines `k_pick`, the token pick
 /// (`design/grammar-constraints.md`): for row `r` of the logits, src0
 /// `[n_vocab, rows]` f32, dst[r], an i32, is the token with the largest logit
@@ -2707,15 +2721,16 @@ fn k_argsort<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// src3[s], an i32, of src2: int 1 u32 words a row, bit `t % 32` of word
 /// `t / 32` allowing token `t`; a state below 0 has row int 2, which allows
 /// every token. Int 0 is `n_vocab`. Ties go to the lower id, as the host's pick does, and a row with
-/// nothing allowed picks 0. One block of [`BLOCK`] threads a row: each thread
-/// takes every BLOCK-th token, a warp's lanes trade their best by shuffles,
+/// nothing allowed picks 0. One block of [`PICK_THREADS`] threads a row: each thread
+/// takes every PICK_THREADS-th token, a warp's lanes trade their best by shuffles,
 /// and thread 0 takes the warps' best from shared memory.
 fn k_pick<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
-    let warps = BLOCK / 32;
+    let warps = PICK_THREADS / 32;
     let part_v = shared_array(m, ctx.f32_type(), warps, "pick_v");
     let part_i = shared_array(m, ctx.i32_type(), warps, "pick_i");
     let k = K::kernel(ctx, m, "k_pick");
+    max_threads(ctx, m, k.func, PICK_THREADS);
     let row = k.block_id();
     k.if_(k.ge(row, k.count()), |k| k.ret());
     let (n, words) = (k.iparam(0), k.iparam(1));
@@ -2729,7 +2744,7 @@ fn k_pick<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let mask = k.at(k.tp(2), k.mul(which, k.mul(words, k.c(4))));
     let best = k.var_f(f64::NEG_INFINITY);
     let at = k.var(k.c32(-1).into());
-    k.for_(k.tid(), n, k.c(BLOCK), |k, t| {
+    k.for_(k.tid(), n, k.c(PICK_THREADS), |k, t| {
         let word = k.ld_i32(mask, k.mul(k.lshr(t, k.c(5)), k.c(4)));
         let bit = k.and(k.lshr(word, k.narrow(k.and(t, k.c(31)))), k.c32(1));
         let allowed = k.b.build_int_compare(IntPredicate::NE, bit, k.c32(0), "").unwrap();
@@ -3274,7 +3289,7 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         let start = self.add(self.mul(lane, self.c(32)), self.mul(slice, self.c(32 * 32)));
         self.for_(start, k_n, self.mul(self.c(32 * 32), slices), |k, k0| {
             let len = k.min(k.sub(k_n, k0), k.c(32));
-            let d = k.dot32_rows(ws, wt, wnb, x, xnb, xt, k0, len);
+            let d = k.dot32_rows(&[], ws, wt, wnb, x, xnb, xt, k0, len);
             for (s, d) in sums.iter().zip(d) {
                 k.set(*s, k.fadd(k.get_f(*s), d));
             }

@@ -731,14 +731,17 @@ fn mul_mat_of_many_tokens_matches_the_cpu_for_every_weight_type() {
 }
 
 /// Every `k_mul_mv` kernel, each layout of rows and slices the plan can pick,
-/// matches the CPU for every weight type, with rows long enough that each of
-/// four slices has values to take and, for f32, f16 and bf16, rows that end
-/// part way through a chunk of 32.
+/// matches the CPU for every float type, the ones those kernels take, with rows
+/// long enough that each of four slices has values to take, and that end part
+/// way through a chunk of 32.
 #[test]
-fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
+fn every_one_token_matmul_layout_matches_the_cpu_for_every_float_type() {
     with_gpu(|gpu| {
         let mut rng = Rng(53);
         for &(ty, name, short) in TYPES {
+            if ![0, 1, 30].contains(&ty) {
+                continue;
+            }
             let k = 3072 + short;
             let rows = 64;
             let w = weights(&mut rng, ty, [k, rows, 1, 1]);
@@ -3113,7 +3116,7 @@ fn the_token_pick_matches_the_cpu() {
             [0.0; 8],
             [n, words, 3, 0, 0, 0],
             rows,
-            -2000 - BLOCK,
+            -2000 - super::kernels::PICK_THREADS,
             0,
         );
         for r in 0..rows as usize {
