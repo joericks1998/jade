@@ -428,7 +428,7 @@ impl<'ctx> Cx<'ctx> {
                 });
                 cx.kv_set(f, slot, SeqWord::Len, n);
                 let next = f.load_i64(f.elem(i64t, tokens, j));
-                let mut stop = f.bool(false);
+                let mut stop = f.slt(next, f.i64(0));
                 for s in &p.stops {
                     stop = f.or(stop, f.eq(next, f.i64(*s)));
                 }

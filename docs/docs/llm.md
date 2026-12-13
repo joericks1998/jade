@@ -319,7 +319,9 @@ The model can only pick a token that keeps the reply inside the grammar. The com
 - *A rule may refer to itself,* up to 8 levels deep.
 - *Types do not constrain by themselves.* `toInt(?p)` lets the model write freely and reads the first number out of the reply; `toInt(?p |> grammarkit.int)` constrains it first.
 
-A grammar limits what the model can write, not what it wants to. Ask for the shape in the prompt too: a model asked "What is 17 times 23?" wants to write `17 × 23 = 391`, and a number grammar turns that into `17` followed by more digits. "Answer with just the number" gives `391`.
+A constrained reply ends when it is whole and the model wants to write something the grammar does not allow. Asked `"2 + 2 = "`, a model writes `4` and then a line break; with `grammarkit.int` the reply is `4`. Until the reply is whole, the model is kept to the grammar.
+
+A grammar limits what the model can write, not what it wants to. Ask for the shape in the prompt too: a model asked "What is 17 times 23?" wants to write `17 × 23 = 391`, and with a number grammar the reply is `17`. In a chat prompt, "Answer with just the number" gives `391`.
 
 ### Predefined grammars: `dovata::grammarkit`
 

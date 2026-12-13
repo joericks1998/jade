@@ -59,7 +59,8 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns `jade.infer.grammar(op, a, b) -> int`,
     /// `__infer.grammars`: op 0 gives grammar `a`'s start state, 1 the state
     /// after token `b` from state `a`, walking the DFA over the token's bytes,
-    /// and 2 whether state `a` accepts. A program with no grammars never asks.
+    /// 2 whether state `a` accepts, and 3 whether token `b` ends a reply in state
+    /// `a`, as `GrammarTables::ends` says. A program with no grammars never asks.
     pub(super) fn infer_grammar_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
         let params = [i64t.into(), i64t.into(), i64t.into()];
@@ -91,7 +92,12 @@ impl<'ctx> Cx<'ctx> {
                 let at = f.add(f.mul(f.load_i64(s), f.i64(256)), byte);
                 f.store(s, word(next, at));
             });
-            f.ret(f.load_i64(s));
+            let after = f.load_i64(s);
+            f.if_(f.eq(op, f.i64(3)), |f| {
+                let no_text = f.eq(from, to);
+                f.ret(f.zext(f.or(no_text, f.eq(after, f.i64(0))), i64t));
+            });
+            f.ret(after);
         })
     }
 }

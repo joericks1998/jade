@@ -741,6 +741,14 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_mul_mm_tc is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.mm_tc", Slot::Ptr), f.load_ptr(func));
+            // And the same for repacked weights, in bytes.
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_mul_mm_q8").into()],
+                "the GPU kernel k_mul_mm_q8 is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.mm_q8", Slot::Ptr), f.load_ptr(func));
             cx.cu_check(
                 f,
                 "cuModuleGetFunction",
@@ -794,9 +802,9 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's attention could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.scratch", Slot::Word(0)), f.load_i64(scratch));
-            // A batch step's columns as k_mul_mv_q8 readies them for
-            // k_mul_mv_cols: an entry for each 32 values of the widest matmul,
-            // for each token of the largest batch it takes.
+            // A step's columns as k_mul_mv_q8 readies them for k_mul_mv_cols
+            // and k_mul_mm_q8: an entry for each 32 values of the widest
+            // matmul, for each token of the longest step.
             {
                 let widest = cx
                     .plan()
@@ -807,7 +815,7 @@ impl<'ctx> Cx<'ctx> {
                     .map(|r| r[3])
                     .max()
                     .unwrap_or(0);
-                let tokens = cx.batch_max().clamp(1, kernels::MVC_MAX_TOKENS);
+                let tokens = cx.plan().n_tokens.max(cx.batch_max());
                 let bytes = (widest + 1023) / 1024 * kernels::MVC_GROUP_BYTES * tokens;
                 let q8 = f.var(f.i64(0));
                 cx.cu_check(
@@ -2023,8 +2031,14 @@ impl<'ctx> Cx<'ctx> {
                 );
                 // Only a step of one token: one of more runs on the tensor cores.
                 let one = f.and(f.eq(kernel, f.i64(mul_mat)), f.not(tensor));
+                // `k_mul_mv` reads float weights; k_mul_mv_cols, below, takes the
+                // block types, and k_mul_mat what neither can.
+                let floats = [0, 1, 30]
+                    .map(|t| f.eq(wt, f.i64(t)))
+                    .into_iter()
+                    .fold(f.bool(false), |a, t| f.or(a, t));
                 let mv = f.and(
-                    f.and(one, chosen),
+                    f.and(f.and(one, chosen), floats),
                     f.and(aligned, f.eq(f.srem(ne(f, 4, 0), per_block), f.i64(0))),
                 );
                 let blocks = f.select_int(mv, f.sdiv(count, per_block), blocks);
@@ -2128,9 +2142,42 @@ impl<'ctx> Cx<'ctx> {
                     f.b.build_select(fa_tc, fa_tc_fn, func, "")
                         .expect("positioned")
                         .into_pointer_value();
+                // Repacked weights, K whole blocks of 256, packed f32 columns and
+                // sums: the tensor cores take them as bytes.
+                let in_bytes = {
+                    let x_addr = f.load_i64(f.at_c(params, word_at(1)));
+                    let mut repacked = f.bool(false);
+                    for t in kernels::STAGED {
+                        repacked = f.or(repacked, f.eq(ne(f, 0, 8), f.i64(t)));
+                    }
+                    let columns = f.and(
+                        f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
+                        f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
+                    );
+                    let sums = f.and(
+                        f.and(f.eq(ne(f, 4, 8), f.i64(0)), f.eq(ne(f, 4, 4), f.i64(4))),
+                        f.eq(f.mul(ne(f, 4, 2), ne(f, 4, 3)), f.i64(1)),
+                    );
+                    let whole = f.eq(f.srem(ne(f, 0, 0), f.i64(256)), f.i64(0));
+                    let fits = f.and(f.and(repacked, whole), f.and(columns, sums));
+                    f.and(f.and(tensor, f.not(mvc)), fits)
+                };
+                let tiles =
+                    |of: IntValue<'ctx>, size: i64| f.sdiv(f.add(of, f.i64(size - 1)), f.i64(size));
+                let byte_tiles = f.mul(
+                    tiles(ne(f, 4, 0), kernels::MMQ_ROWS),
+                    tiles(ne(f, 4, 1), kernels::MMQ_COLS),
+                );
+                let blocks = f.select_int(in_bytes, byte_tiles, blocks);
+                let width = f.select_int(in_bytes, f.i64(kernels::MMQ_THREADS), width);
                 let tc_fn = f.load_ptr(cx.infer_global("jade.cu.mm_tc", Slot::Ptr));
                 let func =
                     f.b.build_select(tensor, tc_fn, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let mm_q8 = f.load_ptr(cx.infer_global("jade.cu.mm_q8", Slot::Ptr));
+                let func =
+                    f.b.build_select(in_bytes, mm_q8, func, "")
                         .expect("positioned")
                         .into_pointer_value();
                 let ap_fn = f.load_ptr(cx.infer_global("jade.cu.ap", Slot::Ptr));
@@ -2191,8 +2238,10 @@ impl<'ctx> Cx<'ctx> {
                     }
                 });
                 let blocks = f.load_i64(total);
-                // k_mul_mv_cols reads its columns as k_mul_mv_q8 readies them.
-                f.if_(reads_columns, |f| {
+                // k_mul_mv_cols and k_mul_mm_q8 read their columns as k_mul_mv_q8
+                // readies them.
+                let rounds = f.or(reads_columns, f.and(in_bytes, f.sgt(count, f.i64(0))));
+                f.if_(rounds, |f| {
                     let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
                     let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
@@ -2324,7 +2373,7 @@ impl<'ctx> Cx<'ctx> {
                     f.trunc(outs, i32t).into(),
                     one.into(),
                     one.into(),
-                    f.i32(kernels::BLOCK).into(),
+                    f.i32(kernels::PICK_THREADS).into(),
                     one.into(),
                     one.into(),
                     f.i32(0).into(),

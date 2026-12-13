@@ -9,81 +9,17 @@
 // behind `__infer.next`, which the backend writes from the model's plan and
 // which gives one token per call.
 //
-// The tokenizer is byte-level BPE, the kind Qwen, Llama 3 and GPT-2 use. Its
-// tables come from the model's plan through `__infer.data`, and are built once,
-// when the program starts, so a task that dereferences a prompt only ever
-// reads them.
+// The tokenizer is byte-level BPE, the kind Qwen, Llama 3 and GPT-2 use. It
+// works on token ids, over tables the compiler finished and wrote into the
+// program, `__infer.tokens` (src/infer/vocabulary.rs). Only the added tokens,
+// a few dozen, are read when the program starts, so a task that dereferences a
+// prompt only ever reads them.
 
 use std::__infer
 use std::bytes
 use dovata::kv
 
-// ── the byte alphabet ───────────────────────────────────────────────────────
-
-// Purpose: This function lists the char byte-level BPE writes each byte as:
-// the printable bytes as themselves, the rest moved past 255 in order, so
-// every byte has a visible char.
-fn byte_alphabet() {
-    let out = []
-    let extra = 256
-    let b = 0
-    while (b < 256) {
-        let printable = (b >= 33 and b <= 126) or (b >= 161 and b <= 172) or (b >= 174 and b <= 255)
-        if (printable) {
-            out.push(toChar(b))
-        } else {
-            out.push(toChar(extra))
-            extra = extra + 1
-        }
-        b = b + 1
-    }
-    return out
-}
-
-// Purpose: This function maps each char of the byte alphabet back to its
-// byte, by the char's text.
-fn byte_values(alphabet) {
-    let out = {}
-    let b = 0
-    while (b < 256) {
-        out[toString(alphabet[b])] = b
-        b = b + 1
-    }
-    return out
-}
-
 // ── the tables ──────────────────────────────────────────────────────────────
-
-// Purpose: This function reads the token pieces, one per line in id order.
-fn read_pieces() {
-    return __infer.data(0).split("\n")
-}
-
-// Purpose: This function maps each piece to its id.
-fn read_vocab(pieces) {
-    let out = {}
-    let id = 0
-    for p in pieces {
-        if (len(p) > 0 and not out.has(p)) {
-            out[p] = id
-        }
-        id = id + 1
-    }
-    return out
-}
-
-// Purpose: This function maps each merge, written `a b`, to its rank.
-fn read_ranks() {
-    let out = {}
-    let rank = 0
-    for m in __infer.data(1).split("\n") {
-        if (len(m) > 0) {
-            out[m] = rank
-        }
-        rank = rank + 1
-    }
-    return out
-}
 
 // Purpose: This function reads the added tokens, which are matched in the
 // text before anything else, as `id` then the token's text, one per line.
@@ -98,11 +34,6 @@ fn read_added() {
     return out
 }
 
-let ALPHABET = byte_alphabet()
-let BYTE_OF = byte_values(ALPHABET)
-let PIECES = read_pieces()
-let VOCAB = read_vocab(PIECES)
-let RANKS = read_ranks()
 let ADDED = read_added()
 let ADDED_TEXT = ADDED.keys()
 // Which pre-tokenizer splits the text: 1 for Qwen 2's, 2 for Llama 3's, 3 for
@@ -268,28 +199,28 @@ fn word_end(cs, i, n) {
 
 // ── byte pair encoding ──────────────────────────────────────────────────────
 
-// Purpose: This function encodes one word: its bytes as the byte alphabet,
-// then merged pair by pair, lowest rank first, until no pair merges.
+// Purpose: This function encodes one word: each byte as its own symbol, then
+// merged pair by pair, lowest rank first, until no pair merges. Symbols are
+// ids, and the tables that start and merge them are in the program.
 fn encode_word(word, out) {
     let symbols = []
     let raw = word.encode()
     let k = 0
     while (k < len(raw)) {
-        symbols.push(toString(ALPHABET[raw[k]]))
+        symbols.push(__infer.tokens(0, raw[k], 0))
         k = k + 1
     }
     while (len(symbols) > 1) {
+        // A merge is its rank, then the symbol it makes, so the least is the
+        // lowest rank.
         let best = -1
         let at = -1
         let i = 0
         while (i + 1 < len(symbols)) {
-            let pair = symbols[i] + " " + symbols[i + 1]
-            if (RANKS.has(pair)) {
-                let r = RANKS[pair]
-                if (best < 0 or r < best) {
-                    best = r
-                    at = i
-                }
+            let merge = __infer.tokens(1, symbols[i], symbols[i + 1])
+            if (merge >= 0 and (best < 0 or merge < best)) {
+                best = merge
+                at = i
             }
             i = i + 1
         }
@@ -299,11 +230,12 @@ fn encode_word(word, out) {
         // Merge every occurrence of the best pair, left to right.
         let left = symbols[at]
         let right = symbols[at + 1]
+        let made = best % 4294967296
         let merged = []
         let j = 0
         while (j < len(symbols)) {
             if (j + 1 < len(symbols) and symbols[j] == left and symbols[j + 1] == right) {
-                merged.push(left + right)
+                merged.push(made)
                 j = j + 2
             } else {
                 merged.push(symbols[j])
@@ -312,9 +244,10 @@ fn encode_word(word, out) {
         }
         symbols = merged
     }
+    let tokens = __infer.tokens(3, 0, 0)
     for s in symbols {
-        if (VOCAB.has(s)) {
-            out.push(VOCAB[s])
+        if (s < tokens) {
+            out.push(s)
         }
     }
 }
@@ -385,21 +318,12 @@ fn encode(text) {
 
 // Purpose: This function adds one token's bytes to a list of bytes.
 fn push_token_bytes(id, raw) {
-    let piece = PIECES[id]
-    if (ADDED.has(piece)) {
-        let utf8 = piece.encode()
-        let k = 0
-        while (k < len(utf8)) {
-            raw.push(utf8[k])
-            k = k + 1
-        }
-    } else {
-        for c in piece {
-            let key = toString(c)
-            if (BYTE_OF.has(key)) {
-                raw.push(BYTE_OF[key])
-            }
-        }
+    let k = 0
+    let b = __infer.tokens(2, id, 0)
+    while (b >= 0) {
+        raw.push(b)
+        k = k + 1
+        b = __infer.tokens(2, id, k)
     }
 }
 

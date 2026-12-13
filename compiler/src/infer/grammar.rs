@@ -4,10 +4,14 @@
 //! The grammars' DFAs (`src/gbnf/`) are joined into one, with one dead state
 //! shared at 0, so a grammar state is one number across all of them. For each
 //! state, a mask says which tokens may come next: a token whose bytes the DFA
-//! can read from the state, and, where the state accepts, the tokens that end
-//! the reply. Equal masks are kept once. After the model picks a token, the
-//! program walks the DFA over the token's bytes for the next state, so no
-//! table of every token's next state is needed.
+//! can read from the state. Equal masks are kept once. After the model picks a
+//! token, the program walks the DFA over the token's bytes for the next state,
+//! so no table of every token's next state is needed.
+//!
+//! Where a reply may end, the model picks freely, and a pick the grammar does
+//! not read ends the reply. The model rarely writes the token that ends a reply
+//! to a bare prompt; after `7` it wants a line break. Were only digits and that
+//! token allowed, the next digit would win, and so on to the grammar's last.
 
 use crate::gbnf::{DEAD, Dfa};
 
@@ -39,6 +43,13 @@ impl GrammarTables {
     pub fn allows(&self, state: u32, token: usize) -> bool {
         let row = self.mask_of[state as usize] as usize * self.words;
         self.masks[row + token / 32] & (1 << (token % 32)) != 0
+    }
+
+    /// Purpose: This function says whether a token ends a reply in a state, as
+    /// the program works it out: it has no bytes of text, as a special token has
+    /// none, or the grammar does not read them.
+    pub fn ends(&self, state: u32, token: usize) -> bool {
+        self.token_at[token] == self.token_at[token + 1] || self.after(state, token) == DEAD
     }
 
     /// Purpose: This function gives the state after a token, as the program
@@ -89,7 +100,11 @@ pub fn tables(
         if state != DEAD {
             trie.allow(&next, state, &mut mask);
         }
-        if accepting[state as usize] {
+        // A grammar's first state keeps to the grammar, so a reply that may be
+        // empty is so only when the model ends it.
+        if accepting[state as usize] && !starts.contains(&state) {
+            mask = (0..words).map(|w| !0 >> (32 - (n_vocab - w * 32).min(32))).collect();
+        } else if accepting[state as usize] {
             for s in stops {
                 let t = *s as usize;
                 if t < n_vocab {

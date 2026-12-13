@@ -136,7 +136,7 @@ fn a_plan_becomes_op_records_and_tables() {
     assert_eq!(r.tokens, Addr { region: 1, offset: 0 });
     assert_eq!(r.n_vocab, 3);
     assert_eq!(r.pieces, "a\nb\nab\n<|endoftext|>\n");
-    assert_eq!(r.merges, "a b\n");
+    assert_eq!(r.vocabulary.merged, vec![2], "`a b` makes token 2");
     assert_eq!(r.added, "3 <|endoftext|>\n");
     assert_eq!(r.split, 1);
     assert_eq!(r.stops, vec![2, 3], "<|endoftext|> ends a raw completion too");

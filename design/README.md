@@ -20,6 +20,7 @@ Each file is the design for one large change to the language, the compiler or do
 - `dovata-batching.md`: agreed for 2.0.26; steps that run tokens from several concurrent sequences at once, so they read the weights once.
 - `grammar-constraints.md`: proposed; a `grammar Name = gbnf.compile("...")` declaration used as `?p |> Name`, predefined grammars in `dovata::grammarkit`, compiled to token tables and applied by a pick kernel on the GPU.
 - `weight-layouts.md`: proposed, not built; a table of weight layouts by quantization and access pattern, so every byte a warp fetches is one it uses.
+- `nvidia-memory-and-instructions.md`: how the NVIDIA kernels read a model's weights, what each instruction costs on an RTX 3090, and what to change first.
 
 ## Who uses it
 

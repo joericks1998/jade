@@ -114,6 +114,9 @@ Two steps, split where the model comes in:
    from the DFA and the plan's `pieces`: for each DFA state, a bitmask of
    the tokens whose bytes the DFA can read from that state, and for each allowed token
    the state it ends in. An accepting state also allows the plan's `stops`.
+   *Changed in 2.0.29:* an accepting state, but for a grammar's first, allows every token, and a
+   pick the DFA does not read ends the reply. A bare prompt's reply ran on otherwise, since the
+   model wants a line break there and not its end token.
 
 The bitmask is `n_vocab` bits a state, 19 KB for a 152k vocabulary. The transitions
 are sparse, one entry per allowed token, sorted by token id.

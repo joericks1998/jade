@@ -731,14 +731,17 @@ fn mul_mat_of_many_tokens_matches_the_cpu_for_every_weight_type() {
 }
 
 /// Every `k_mul_mv` kernel, each layout of rows and slices the plan can pick,
-/// matches the CPU for every weight type, with rows long enough that each of
-/// four slices has values to take and, for f32, f16 and bf16, rows that end
-/// part way through a chunk of 32.
+/// matches the CPU for every float type, the ones those kernels take, with rows
+/// long enough that each of four slices has values to take, and that end part
+/// way through a chunk of 32.
 #[test]
-fn every_one_token_matmul_layout_matches_the_cpu_for_every_weight_type() {
+fn every_one_token_matmul_layout_matches_the_cpu_for_every_float_type() {
     with_gpu(|gpu| {
         let mut rng = Rng(53);
         for &(ty, name, short) in TYPES {
+            if ![0, 1, 30].contains(&ty) {
+                continue;
+            }
             let k = 3072 + short;
             let rows = 64;
             let w = weights(&mut rng, ty, [k, rows, 1, 1]);
@@ -898,6 +901,56 @@ fn matmuls_in_one_launch_give_the_bits_of_their_own() {
                     }
                     let end = starts[of - 1] as usize + alone[of - 1].len();
                     assert!(got[end..].iter().all(|b| *b == 0), "wrote past the matmuls");
+                }
+            }
+        }
+    });
+}
+
+/// `k_mul_mm_q8`, a prompt's matmul in bytes, matches the CPU within the
+/// rounding of its columns for both repacked layouts, with a last tile of rows
+/// and of tokens only partly full, and writes nothing past them.
+#[test]
+fn byte_mul_mat_matches_the_cpu_for_both_repacked_layouts() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(83);
+        let (tall, wide) = (super::kernels::MMQ_ROWS, super::kernels::MMQ_COLS);
+        let width = super::kernels::MMQ_THREADS;
+        for (ty, k, rows, n) in [
+            (Q4_K_R, 1280i64, 150i64, 90i64),
+            (Q4_K_R, 256, 64, 2),
+            (Q6_K_R, 1280, 150, 90),
+            (Q6_K_R, 2304, 16, 65),
+        ] {
+            let w = weights(&mut rng, ty, [k, rows, 1, 1]);
+            let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
+            let dst = T::zeros(0, [rows, n, 1, 1]);
+            let tiles = ((rows + tall - 1) / tall) * ((n + wide - 1) / wide);
+            let groups = n * ((k + 1023) / 1024);
+            let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
+            EXTRA.with(|e| e.borrow_mut().push((5, q8)));
+            THEN.with(|t| *t.borrow_mut() = Some(("k_mul_mm_q8", tiles, -2000 - width)));
+            let srcs = [Some(&w), Some(&x), None, None];
+            let out = run(gpu, "k_mul_mv_q8", srcs, &dst, [0.0; 8], [0; 6], n * (k / 32), 1, 0);
+            for r in 0..rows {
+                let wr = w.row(r, 0, 0);
+                for c in 0..n {
+                    let xr = x.row(c, 0, 0);
+                    let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
+                    let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
+                    // Each 32 values of the column are rounded to a 127th of
+                    // their largest, so each is off by at most half that.
+                    let mut rounding = 0.0;
+                    for (w, x) in wr.chunks(32).zip(xr.chunks(32)) {
+                        let step = x.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 127.0;
+                        rounding += w.iter().map(|v| v.abs()).sum::<f64>() * step / 2.0;
+                    }
+                    close(
+                        &format!("type {ty} k {k} row {r} token {c}"),
+                        out.get([r, c, 0, 0]),
+                        want,
+                        rounding * 1.01 + mag * 1e-5 + 1e-6,
+                    );
                 }
             }
         }
@@ -2412,18 +2465,18 @@ fn bench_mul_mat_layouts() {
     with_gpu(|gpu| {
         let mut rng = Rng(5);
         let shapes = [
-            (12, 1024, 1024),
-            (12, 1024, 2048),
-            (12, 1024, 3072),
-            (14, 3072, 1024),
-            (12, 2048, 1024),
-            (14, 1024, 151936),
-            (12, 5120, 5120),
-            (12, 5120, 1024),
-            (14, 5120, 1024),
-            (12, 5120, 17408),
-            (14, 17408, 5120),
-            (14, 5120, 151936),
+            (1, 1024, 1024),
+            (1, 1024, 2048),
+            (1, 1024, 3072),
+            (1, 3072, 1024),
+            (1, 2048, 1024),
+            (1, 1024, 151936),
+            (1, 5120, 5120),
+            (1, 5120, 1024),
+            (1, 5120, 1024),
+            (1, 5120, 17408),
+            (1, 17408, 5120),
+            (1, 5120, 151936),
         ];
         for (ty, k, rows) in shapes {
             let w = weights(&mut rng, ty, [k, rows, 1, 1]);
@@ -2431,7 +2484,7 @@ fn bench_mul_mat_layouts() {
             let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
             let dst = T::zeros(0, [rows, 1, 1, 1]);
             let mut line = format!("type {ty:2} {k:5} x {rows:6}:");
-            for r in [2i64, 4, 8] {
+            for r in [4i64, 8] {
                 for wp in [1i64, 2, 4] {
                     // wp: the warps that share a group of rows.
                     let name = super::kernels::MV_KERNELS
@@ -2476,7 +2529,7 @@ fn bench_mul_mat() {
                 let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
                 let dst = T::zeros(0, [rows, n, 1, 1]);
                 let (kernel, count, per) = if n == 1 {
-                    ("k_mul_mv_r4s1", rows, mv(4, 1))
+                    ("k_mul_mat", rows, 32)
                 } else {
                     ("k_mul_mm", ((rows + 31) / 32) * ((n + 31) / 32), 0)
                 };
@@ -2557,36 +2610,6 @@ fn bench_q4k_layouts() {
     with_gpu(|gpu| {
         let mut rng = Rng(41);
         let pair = |w: &T| (w.clone(), repack(w, dovata::repack::Q4_K_R));
-        // One token: Qwen3 0.6B's up, 14B's q and o, k and v, gate and up.
-        for (k, rows) in [(1024i64, 3072i64), (5120, 5120), (5120, 1024), (5120, 17408)] {
-            let (q, r) = pair(&weights(&mut rng, 12, [k, rows, 1, 1]));
-            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
-            let dst = T::zeros(0, [rows, 1, 1, 1]);
-            let best = |w: &T| {
-                super::kernels::MV_KERNELS
-                    .iter()
-                    .map(|m| {
-                        time_kernel(
-                            gpu,
-                            m.0,
-                            [Some(w), Some(&x), None, None],
-                            &dst,
-                            rows,
-                            mv(m.1, m.2),
-                            30,
-                        )
-                    })
-                    .fold(f64::MAX, f64::min)
-            };
-            let (a, b) = (best(&q), best(&r));
-            let gb = q.bytes.len() as f64 / 1e9;
-            eprintln!(
-                "one token {k:5} x {rows:6}: q4_K {a:7.1} us ({:4.0} GB/s), q4_K_r {b:7.1} us ({:4.0} GB/s), {:4.2}x",
-                gb / (a / 1e6),
-                gb / (b / 1e6),
-                a / b
-            );
-        }
         // Qwen3-30B-A3B's gate experts: 128 experts of 2048 x 768.
         let (e, u, k, rows) = (128i64, 8i64, 2048i64, 768i64);
         let (q, r) = pair(&weights(&mut rng, 12, [k, rows, e, 1]));
@@ -2683,36 +2706,6 @@ fn bench_q6k_layouts() {
     with_gpu(|gpu| {
         let mut rng = Rng(31);
         let pair = |w: &T| (w.clone(), repack_q6k(w));
-        // One token: Qwen3 0.6B's down and output, 14B's down and output.
-        for (k, rows) in [(3072i64, 1024i64), (1024, 151936), (17408, 5120), (5120, 151936)] {
-            let (q, r) = pair(&weights(&mut rng, 14, [k, rows, 1, 1]));
-            let x = T::f32s([k, 1, 1, 1], &rng.floats(k));
-            let dst = T::zeros(0, [rows, 1, 1, 1]);
-            let best = |w: &T| {
-                super::kernels::MV_KERNELS
-                    .iter()
-                    .map(|m| {
-                        time_kernel(
-                            gpu,
-                            m.0,
-                            [Some(w), Some(&x), None, None],
-                            &dst,
-                            rows,
-                            mv(m.1, m.2),
-                            30,
-                        )
-                    })
-                    .fold(f64::MAX, f64::min)
-            };
-            let (a, b) = (best(&q), best(&r));
-            let gb = q.bytes.len() as f64 / 1e9;
-            eprintln!(
-                "one token {k:5} x {rows:6}: q6_K {a:7.1} us ({:4.0} GB/s), q6_K_r {b:7.1} us ({:4.0} GB/s), {:4.2}x",
-                gb / (a / 1e6),
-                gb / (b / 1e6),
-                a / b
-            );
-        }
         // Qwen3-30B-A3B's q6_K down experts: 128 experts of 768 x 2048.
         let (e, u, k, rows) = (128i64, 8i64, 768i64, 2048i64);
         let (q, r) = pair(&weights(&mut rng, 14, [k, rows, e, 1]));
@@ -3113,7 +3106,7 @@ fn the_token_pick_matches_the_cpu() {
             [0.0; 8],
             [n, words, 3, 0, 0, 0],
             rows,
-            -2000 - BLOCK,
+            -2000 - super::kernels::PICK_THREADS,
             0,
         );
         for r in 0..rows as usize {
