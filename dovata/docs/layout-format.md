@@ -75,6 +75,9 @@ classification head. Those are listed here, with the reason, and stay in the bou
 graph as weights no op reads, so the planner can still give every file tensor an
 address.
 
+`{D}` in a name stands for each draft layer, the layers after the model's others that
+guess tokens ahead, where `{L}` stands for each of the others.
+
 ## Declared tensors: inputs, KV and state
 
 ```toml
@@ -90,7 +93,7 @@ tensors = [
 |---|---|
 | `input` | Filled by the program before each step: token ids, positions, KV write indices, output row ids, the KV rotation matrices. These are what llama.cpp's `build_inp_*` functions make. Counted as produced when the step starts. |
 | `kv` | The KV cache, persistent across steps. `dtype = "kv_k"` or `"kv_v"` takes the type from the bind options. |
-| `state` | Recurrent state, persistent across steps. Reserved for the hybrid architectures; it binds, but no built-in uses it yet. |
+| `state` | Recurrent state, persistent across steps, such as a Mamba-2 layer's. Its last dim is `n_rs`, the rows. |
 
 Activations are not declared. The op that produces one names it with `out`, and its
 shape follows from ggml's own rule for that op.
@@ -204,7 +207,7 @@ llama.cpp's own.
 
 | Symbol | Where it comes from |
 |---|---|
-| `n_layer` | `<arch>.block_count` |
+| `n_layer` | `<arch>.block_count`, less `nextn_predict_layers` for nemotron_h_moe |
 | `n_embd` | `<arch>.embedding_length` |
 | `n_head` | `<arch>.attention.head_count`, per layer when the key is an array |
 | `n_head_kv` | `<arch>.attention.head_count_kv`, per layer; `n_head` when absent |
@@ -254,6 +257,10 @@ llama.cpp's own.
 | `expert_weights_scale` | `<arch>.expert_weights_scale`; 0 when absent |
 | `f_attn_temp_scale` | `<arch>.attention.temperature_scale`; 0 when absent |
 | `mscale` | deepseek2.cpp's YaRN factor for its `kq_scale`, from `attn_factor`, `freq_scale` and `<arch>.rope.scaling.yarn_log_multiplier` |
+| `n_ff_shexp` | `<arch>.expert_shared_feed_forward_length`; required when used |
+| `ssm_d_conv`, `ssm_d_inner`, `ssm_d_state`, `ssm_n_group` | `<arch>.ssm.conv_kernel`, `inner_size`, `state_size` and `group_count`; required when used |
+| `ssm_n_head` | `<arch>.ssm.time_step_rank`, which Mamba-2 uses as its head count; required when used |
+| `n_rs` | the rows of recurrent state: `n_outputs`, one for each reply of a batch, and 4 saved ones |
 
 Outside a block, a per-layer symbol reads layer 0, as llama.cpp's `n_head()` does.
 Hparams only some architectures read, such as `attention.scale`, have no symbol yet,
@@ -352,6 +359,14 @@ hide nodes the kernels must still implement.
 | `concat` | a, b (same type; every dim but `dim` equal) | `dim` |
 | `fill` | a (f32 or f16, contiguous) | `c`, the value of every element of a new tensor shaped like a |
 | `repeat` | a | `ne`, the result's shape: a whole number of copies of a in every dim |
+| `ssm_conv` | state, tokens, weight, state rows | |
+| `ssm_scan` | state, x with B and C after it, dt, A, state rows | `n_group` |
+
+`ssm_conv` and `ssm_scan` differ from ggml too. ggml takes a sequence's state as an input
+and returns the new one, and the graph copies both. Here each op reads and writes the state
+in place: the state rows give, for each token, the row it is read from, -1 for none, and the
+row it is written to. `ssm_scan` also takes x, B and C as the one tensor the convolution
+leaves them in.
 
 `flash_attn_ext` differs from ggml in one way: where ggml takes a mask, it takes each
 token's position. A token at position p sees the cells from 0 to p or, with `chunk` set,
@@ -624,6 +639,22 @@ Four places were awkward to write, and are open for review:
 - *A logarithm.* The expression language has none, so `mscale` is a symbol computed in
   Rust instead of a formula in the layout.
 
+## nemotron_h: Mamba-2, attention and experts
+
+`builtin/nemotron_h.layout.toml` and `builtin/nemotron_h_moe.layout.toml` cover Nemotron Nano
+9B v2 and the Nemotron 3 and 3.5 models built on Mamba-2. Each layer is one thing, told by
+its per-layer keys: Mamba-2 when `n_head_kv` and `n_ff` are both 0, attention when
+`n_head_kv` is not, else the FFN or the experts. They needed the `ssm_` symbols, `n_rs`, the
+two ops above, and state, which `design/recurrent-state.md` in the repository's root
+describes.
+
+`nemotron_h_moe` counts its draft layers in `block_count`, so `n_layer` leaves out the last
+`nextn_predict_layers`. Some of its models give each layer its own number of experts; the
+weights those size state no dims, and the ops check them.
+
+The layouts bind real headers of Nemotron Nano 9B v2, Nemotron 3 Nano 4B and 30B-A3B,
+Nemotron 3.5 Lightning 30B-A3B and Nemotron 3 Super 120B-A12B. They were translated at
+commit cd959ba.
 
 ## Adding a layout
 

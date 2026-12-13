@@ -19,7 +19,7 @@ tokenize gives a model's plan its tokenizer, as `TokenizerPlan`: the GGUF's toke
 
 - `mod.rs`: `TokenizerPlan`, `Mismatch`, `VocabMismatch` and `TokenizeError`; reading the GGUF's vocabulary, token types and special ids; the hash.
 - `find.rs`: `find`, the places a `tokenizer.json` comes from, in order.
-- `embedded.rs`: `from_gguf`, which rebuilds a `tokenizer.json` from a GGUF's byte-level BPE tokenizer when its `tokenizer.ggml.pre` is `qwen2`, `llama-bpe`, `gpt-2` or `smollm`, and refuses any other, and `save`, which keeps it under its hash.
+- `embedded.rs`: `from_gguf`, which rebuilds a `tokenizer.json` from a GGUF's byte-level BPE tokenizer when its `tokenizer.ggml.pre` is `qwen2`, `llama-bpe`, `tekken`, `pixtral`, `gpt-2` or `smollm`, and refuses any other, and `save`, which keeps it under its hash.
 - `vocab.rs`: `check_vocab`, which compares every id and accepts only the converter's `[PAD<id>]` padding and its rewrites of added tokens; behind the `tokenize` feature.
 - `engine.rs`: `describe`, `Tokenizer` and `Stream`; behind the `tokenize` feature.
 - `turns.rs`: `TurnFormat` and `Turns`, the fixed text a model's chat template wraps each role's turn in, which `template::turns` finds.

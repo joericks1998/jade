@@ -18,7 +18,7 @@ A layout is one model architecture's forward step written as data: a TOML file o
 - `symbols.rs`: `SYMBOLS`, the names expressions may use, each reading a GGUF key or a bind option; [`docs/layout-format.md`](../../docs/layout-format.md) lists them.
 - `ops.rs`: the ops a layout may use, with their ggml enum, their parameters and the shape rule ported from each op's constructor in `ggml.c`; [`docs/layout-format.md`](../../docs/layout-format.md) lists them.
 - `bind.rs`: `Layout::bind` and the bound types `BindOptions`, `BoundGraph`, `BoundOp`, `BoundTensor`, `TensorId`, `TensorKind` and `Param`.
-- `builtin/`: the built-in layouts, one `<arch>.layout.toml` each for `llama`, `llama4`, `qwen2`, `qwen3`, `qwen3moe`, `deepseek2`, `nemotron` and `deci`, compiled in with `include_str!`.
+- `builtin/`: the built-in layouts, one `<arch>.layout.toml` each for `llama`, `llama4`, `qwen2`, `qwen3`, `qwen3moe`, `deepseek2`, `nemotron`, `nemotron_h`, `nemotron_h_moe` and `deci`, compiled in with `include_str!`.
 - `ggml-ops.txt`: ggml's graph node types, copied from `ggml.h` at the pinned llama.cpp commit; every layout op is checked against it.
 - `testutil.rs`: synthetic GGUF headers for each built-in architecture, following its `load_arch_tensors`, so every layout binds with no model file; `memplan/`'s tests use them too.
 - `tests.rs`: tests that read and bind the layouts, including one that `docs/layout-format.md` names every symbol and op in backticks, and `a_real_header_binds_its_builtin_layout`.
