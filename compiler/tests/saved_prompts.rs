@@ -117,7 +117,8 @@ fn files_are_named_by_the_text_up_to_their_end() {
     let mut key = jade::infer::saved::model_key(&plan).unwrap().to_vec();
     let prompt = text(20) + "Why?";
     let mut want = Vec::new();
-    for page in prompt.as_bytes()[..prompt.len() - 1].chunks_exact(PAGE) {
+    let whole = (prompt.len() - 1) / PAGE * PAGE;
+    for page in prompt.as_bytes()[..whole].chunks(PAGE) {
         for b in page {
             key.extend(i64::from(*b).to_le_bytes());
         }

@@ -23,6 +23,7 @@ infer is how a prompt dereference, `?p`, compiles into a program that runs a lan
 - `grammar/tests.rs`: the token tables' tests, with tokens that cross a rule's end and characters split across tokens.
 - `scripted.rs`: the plan of the scripted model a build with `JADE_SCRIPTED_MODEL` set uses instead of dovata's: byte tokens, ChatML's turns, and a step that reads its reply off a replies file.
 - `kernels.metal`: the Metal kernels, one per op but for Mamba-2's and the activations' that only NVIDIA runs so far, and `k_pick`, the token pick under a grammar state's mask, which `src/codegen/infer/metal.rs` puts in the program as source.
+- `saved.rs`: `model_key`, which a program's saved prompts are kept under, from the model's files, its KV cache's shape and jade's version, and `FOLDER_ENV`, where `jade run` says they go.
 - `vocabulary.rs`: a model's vocabulary as finished tables, which the program carries and the prelude's tokenizer runs on: the token each byte starts as, a hash table from a pair of ids to its merge, and every token's bytes.
 - `unicode.rs`: the letter, case, mark, number and white space ranges the tokenizer's splitter asks about through `__infer.char_class`.
 - `tests.rs`: compares a program's tokens and greedy reply with llama.cpp's on the same GGUF file; skips, saying why, without a supported GPU, a dovata process holding one model, or llama.cpp.

@@ -1,7 +1,7 @@
 # Saved prompts: a KV cache that outlives the program
 
-Status: decided 2026-12-14 with Joe, being built: in a small folder beside the built program, and
-with no limit on its size.
+Status: decided 2026-12-14 with Joe, built the same day on NVIDIA: in a small folder beside
+the built program, and with no limit on its size. Apple's GPU is left.
 
 ## The problem
 
@@ -126,3 +126,26 @@ Each is its own commit, tested before the next.
 2. *No size limit.*
 3. *A reply is not saved by itself.* One that is part of the next prompt, as in a chat, is saved
    with that prompt.
+
+## As built
+
+Measured on an RTX 3090 with Nemotron 3.5 Lightning 30B-A3B, from the dereference to the first
+piece of the reply:
+
+| a prompt of 35,266 tokens | |
+|---|---|
+| first run | 13.1 s |
+| a later run, the files still in memory | 0.3 s |
+| a later run, the files read from disk | 0.5 s |
+
+- `saved_load` runs after `claim` has given a prompt its pages, and fills those from the files, so
+  nothing else in the paged cache changed.
+- A 200-token reply was the same word for word from a saved prompt as from one just read, on
+  Lightning and on Qwen3 0.6B, which has attention in every layer.
+- `tests/saved_prompts.rs` restarts a program on the scripted model: changed endings, broken
+  files, a folder that cannot be made, and eight programs saving at once.
+- Saving is on the calling thread when a reply ends. A prompt the compiler pins is saved when it
+  is read.
+- A write cut short, here by a limit on a file's size, left no file and no error, and the reply was
+  right.
+- *Not checked:* a cache that spills to RAM, and a disk that is really full.
