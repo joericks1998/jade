@@ -469,8 +469,55 @@ thread_local! {
     static HOST_SRC0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Purpose: This function runs `k_expert_picks` for the expert matmul `words`
+/// describes, as the step does before `k_mul_mm_id`, over the lists at int 5.
+///
+/// # Safety
+/// `words` holds device addresses of live buffers, the lists' among them.
+unsafe fn sort_picks(gpu: &Gpu, mut words: [i64; abi::WORDS]) {
+    let experts = words[abi::tensor(0) + 2];
+    words[abi::INTS + 7] = experts;
+    let mut size = std::mem::size_of_val(&words);
+    let mut extra: [*mut u8; 5] = [
+        std::ptr::without_provenance_mut::<u8>(1),
+        words.as_mut_ptr().cast(),
+        std::ptr::without_provenance_mut::<u8>(2),
+        (&mut size as *mut usize).cast(),
+        std::ptr::null_mut(),
+    ];
+    let mut f = std::ptr::null_mut();
+    let blocks = ((experts * 32 + BLOCK - 1) / BLOCK) as u32;
+    let (stream, params) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let extra = extra.as_mut_ptr();
+    // SAFETY: the caller's promise, and a kernel of the loaded module.
+    unsafe {
+        assert_eq!((gpu.get_fn)(&mut f, gpu.module, c"k_expert_picks".as_ptr().cast()), 0);
+        let r = (gpu.launch)(f, blocks, 1, 1, BLOCK as u32, 1, 1, 0, stream, params, extra);
+        assert_eq!(r, 0, "launching k_expert_picks");
+    }
+}
+
+/// Purpose: This function makes room in VRAM for the lists `k_expert_picks`
+/// writes for the expert matmul `words` describes, filled with ones so that a
+/// word it leaves unwritten shows, and puts their address in int 5.
+///
+/// # Safety
+/// The caller frees the address given back once no kernel uses it.
+unsafe fn pick_lists(gpu: &Gpu, words: &mut [i64; abi::WORDS]) -> u64 {
+    let (experts, tokens) = (words[abi::tensor(0) + 2], words[abi::tensor(2) + 1]);
+    let filler = vec![0xFFu8; (experts * (tokens + 1) * 4) as usize];
+    let mut p = 0u64;
+    // SAFETY: a fresh allocation as long as what is copied into it.
+    unsafe {
+        assert_eq!((gpu.alloc)(&mut p, filler.len()), 0);
+        assert_eq!((gpu.htod)(p, filler.as_ptr(), filler.len()), 0);
+    }
+    words[abi::INTS + 5] = p as i64;
+    p
+}
+
 /// Purpose: This function runs one kernel on the GPU and gives back the
-/// destination.
+/// destination. `k_mul_mm_id` runs after the sort of its picks.
 ///
 /// Inputs:
 /// - `kernel`: its name.
@@ -562,6 +609,10 @@ fn run(
             }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
+        if kernel == "k_mul_mm_id" {
+            bufs.push(pick_lists(gpu, &mut words));
+            sort_picks(gpu, words);
+        }
         let mut size = std::mem::size_of_val(&words);
         let mut extra: [*mut u8; 5] = [
             std::ptr::without_provenance_mut::<u8>(1),
@@ -2199,6 +2250,8 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
     with_gpu(|gpu| {
         let mut rng = Rng(0x51_7CC1_B727_220A);
         let (u, e, rows) = (4i64, 8i64, 70i64);
+        // The tensor cores multiply f16, as in k_mul_mm_tc's check.
+        let rounding = if tiled { 2e-3 } else { 1e-5 };
         for &(ty, name, k) in TYPES {
             let w = weights(&mut rng, ty, [k, rows, e, 1]);
             let ids = expert_ids(&mut rng, u, t, e);
@@ -2210,7 +2263,7 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
                 let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
                 let dst = T::zeros(0, [rows, u, t, 1]);
                 let (kernel, count, per) = if tiled {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
                 } else {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 };
@@ -2236,7 +2289,7 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
                                 &format!("{kernel} {name} b {b} row {r} slot {s} token {tok}"),
                                 out.get([r, s, tok, 0]),
                                 want,
-                                mag * 1e-5 + 1e-6,
+                                mag * rounding + 1e-5,
                             );
                         }
                     }
@@ -2268,7 +2321,7 @@ fn an_expert_matmul_counts_its_picks() {
             let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
             let dst = T::zeros(0, [rows, u, t, 1]);
             let (kernel, count, per) = if tiled {
-                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
             } else {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             };
@@ -2309,7 +2362,7 @@ fn an_expert_matmul_finds_its_experts_through_their_table() {
                 let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
                 let dst = T::zeros(0, [rows, u, t, 1]);
                 let (kernel, count, per) = if tiled {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
                 } else {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 };
@@ -2336,6 +2389,15 @@ fn mul_mat_id_of_many_tokens_matches_the_cpu_for_every_weight_type() {
     check_mul_mat_id(45, true);
     check_mul_mat_id(45, false);
     check_mul_mat_id(2, true);
+}
+
+/// An expert every token picks fills a tile of 64 columns exactly, spills one
+/// column into the next, and takes three tiles.
+#[test]
+fn mul_mm_id_matches_the_cpu_when_an_expert_fills_its_tiles() {
+    for tokens in [64, 65, 150] {
+        check_mul_mat_id(tokens, true);
+    }
 }
 
 /// Every kernel the plan names is one the tests above reach, so a kernel added
@@ -2645,6 +2707,11 @@ fn time_kernel_cells(
             }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
+        let sorts = kernel == "k_mul_mm_id";
+        if sorts {
+            bufs.push(pick_lists(gpu, &mut words));
+        }
+        let launched = words;
         let mut size = std::mem::size_of_val(&words);
         let mut extra: [*mut u8; 5] = [
             std::ptr::without_provenance_mut::<u8>(1),
@@ -2654,6 +2721,9 @@ fn time_kernel_cells(
             std::ptr::null_mut(),
         ];
         let mut go = || {
+            if sorts {
+                sort_picks(gpu, launched);
+            }
             let r = (gpu.launch)(
                 f,
                 blocks as u32,
@@ -2863,7 +2933,7 @@ fn bench_q4k_layouts() {
             let (kernel, count, per) = if t == 1 {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             } else {
-                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
             };
             for host in [false, true] {
                 HOST_SRC0.with(|h| h.set(host));
@@ -2959,7 +3029,7 @@ fn bench_q6k_layouts() {
             let (kernel, count, per) = if t == 1 {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             } else {
-                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
             };
             for host in [false, true] {
                 HOST_SRC0.with(|h| h.set(host));
@@ -3043,7 +3113,7 @@ fn bench_experts_over_pcie() {
                 let (kernel, count, per) = if t == 1 {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 } else {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
                 };
                 let srcs = [Some(&w), Some(&x), Some(&ids), None];
                 let vram = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
@@ -3091,8 +3161,10 @@ fn bench_mul_mat_id() {
     with_gpu(|gpu| {
         let mut rng = Rng(3);
         let (e, u) = (128i64, 8i64);
-        // up or gate, then down.
-        for (ty, k, rows, b) in [(12, 2048, 768, 1), (14, 768, 2048, u)] {
+        // up or gate, then down, then Nemotron 3.5 Lightning's up and down.
+        let shapes =
+            [(12, 2048, 768, 1), (14, 768, 2048, u), (2, 2688, 1856, 1), (2, 1856, 2688, u)];
+        for (ty, k, rows, b) in shapes {
             let w = weights(&mut rng, ty, [k, rows, e, 1]);
             let gb_expert = w.bytes.len() as f64 / e as f64 / 1e9;
             for t in [1i64, 512] {
@@ -3115,7 +3187,7 @@ fn bench_mul_mat_id() {
                 let (kernel, count, per) = if t == 1 {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 } else {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
                 };
                 let us = time_kernel(
                     gpu,

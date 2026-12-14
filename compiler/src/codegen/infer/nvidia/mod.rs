@@ -752,6 +752,14 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_mul_mm_tc is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.mm_tc", Slot::Ptr), f.load_ptr(func));
+            // The sort of a step's picks by expert, before each expert matmul.
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_expert_picks").into()],
+                "the GPU kernel k_expert_picks is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.expert_picks", Slot::Ptr), f.load_ptr(func));
             // And the same for repacked weights, in bytes.
             cx.cu_check(
                 f,
@@ -836,6 +844,27 @@ impl<'ctx> Cx<'ctx> {
                     "VRAM for a batch step's matmuls could not be allocated: ",
                 );
                 f.store(cx.infer_global("jade.cu.q8", Slot::Word(0)), f.load_i64(q8));
+            }
+            // A step's picks as k_expert_picks sorts them: a list for each
+            // expert, of a count and a place for each token of the longest step.
+            let most_experts = cx
+                .plan()
+                .ops
+                .iter()
+                .filter(|r| r[73] == threads::MAT_ID)
+                .map(|r| r[1 + 4])
+                .max()
+                .unwrap_or(0);
+            if most_experts > 0 {
+                let lists = f.var(f.i64(0));
+                let bytes = most_experts * (cx.plan().n_tokens + 1) * 4;
+                cx.cu_check(
+                    f,
+                    "cuMemAlloc_v2",
+                    &[lists.into(), f.i64(bytes).into()],
+                    "VRAM for the step's expert picks could not be allocated: ",
+                );
+                f.store(cx.infer_global("jade.cu.pick_lists", Slot::Word(0)), f.load_i64(lists));
             }
             let stage = f.var(f.null());
             let bytes = cx.cu_stage_layout().bytes;
@@ -1983,14 +2012,40 @@ impl<'ctx> Cx<'ctx> {
                     f.store(count, f.mul(f.mul(rows, cols), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
                 });
                 let tiled = f.bool(false);
-                // A mul_mat_id over more than one token runs as one tile of rows
-                // per expert, but for a batch's, as above.
+                // A mul_mat_id over more than one token runs as one block per
+                // expert and tile of its rows, but for a batch's, as above.
                 let many = f.and(f.sgt(ne(f, 4, 2), f.i64(1)), f.bool(!batched));
                 let tiled_id = f.and(f.eq(rule, f.i64(threads::MAT_ID)), many);
                 f.if_(tiled_id, |f| {
-                    let tile = f.i64(threads::TILE);
-                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
+                    let tile = f.i64(kernels::TC_TILE);
+                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(kernels::TC_TILE - 1)), tile);
                     f.store(count, f.mul(rows, ne(f, 0, 2)));
+                    // Its picks, sorted by expert first, a warp for each.
+                    let lists = f.load_i64(cx.infer_global("jade.cu.pick_lists", Slot::Word(0)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 5)), lists);
+                    let experts = ne(f, 0, 2);
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), experts);
+                    let warps = f.i64(kernels::BLOCK / 32);
+                    let blocks = f.sdiv(f.add(experts, f.i64(kernels::BLOCK / 32 - 1)), warps);
+                    let one = f.i32(1);
+                    checked(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            f.load_ptr(cx.infer_global("jade.cu.expert_picks", Slot::Ptr)).into(),
+                            f.trunc(blocks, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(kernels::BLOCK).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                        "the GPU would not run a kernel of the model's step: ",
+                    );
                 });
                 let count = f.load_i64(count);
                 f.store(f.at_c(params, word_at(abi::INTS + 7)), count);
@@ -2070,7 +2125,7 @@ impl<'ctx> Cx<'ctx> {
                 let blocks = f.select_int(mv, f.sdiv(count, per_block), blocks);
                 let width = f.select_int(
                     tiled,
-                    f.i64(kernels::MM_BLOCK),
+                    f.i64(kernels::TC_THREADS),
                     f.select_int(
                         attention,
                         f.i64(kernels::ATTN_BLOCK),
