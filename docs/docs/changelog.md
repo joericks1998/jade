@@ -4,13 +4,13 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
-## Unreleased
+## v2.0.31
 
-*Expert models read prompts 4.4 times as fast on NVIDIA.* On an RTX 3090, Nemotron 3.5 Lightning 30B-A3B reads 5,607 tokens in 1.8 s rather than 8.0, and 83 in 0.07 s rather than 0.31. A prompt's expert matmuls run on the tensor cores now, as its other matmuls do, and each step sorts its tokens by the experts they picked once, where every block of threads searched them all. Weights in `q4_0`, `q4_1`, `q5_0` and `q8_0`, an expert model's or not, are multiplied in bytes rather than 16-bit floats. A reply to a prompt of more than one token may be worded differently than before.
+*Long prompts are read several times as fast on NVIDIA, and can be kept between runs.* It runs with dovata 3.8.0, and models already added keep working.
 
-*Long prompts spend 30 to 40% less time on attention on NVIDIA.* Each token of a prompt looks back at every one before it, so this part grows faster than the prompt. On an RTX 3090 it fell from 2.1 s to 1.3 for 40,358 tokens of Nemotron 3.5 Lightning. A reply may be worded differently than before.
-
-*A program can keep its long prompts between runs.* With `save_prompts = true` under `[model]` in `jade.toml`, what the model works out of a prompt of more than 2,048 tokens is saved in `.jade-cache` beside the program, and the next run reads only what is new. On an RTX 3090, Nemotron 3.5 Lightning starts its reply to a 35,266-token prompt in 0.3 to 0.5 s rather than 13. The folder holds the prompts' text as token ids, not encrypted, and grows until you delete it. NVIDIA only, for now. See [Prompts saved between runs](dovata.md#prompts-saved-between-runs).
+- *Expert models read prompts 4.4 times as fast on NVIDIA.* On an RTX 3090, Nemotron 3.5 Lightning 30B-A3B reads 5,607 tokens in 1.8 s rather than 8.0, and 83 in 0.07 s rather than 0.31. A prompt's expert matmuls run on the tensor cores now, as its other matmuls do, and each step sorts its tokens by the experts they picked once, where every block of threads searched them all. Weights in `q4_0`, `q4_1`, `q5_0` and `q8_0`, an expert model's or not, are multiplied in bytes rather than 16-bit floats. A reply to a prompt of more than one token may be worded differently than before.
+- *Long prompts spend 30 to 40% less time on attention on NVIDIA.* Each token of a prompt looks back at every one before it, so this part grows faster than the prompt. On an RTX 3090 it fell from 2.1 s to 1.3 for 40,358 tokens of Nemotron 3.5 Lightning. A reply may be worded differently than before.
+- *A program can keep its long prompts between runs.* With `save_prompts = true` under `[model]` in `jade.toml`, what the model works out of a prompt of more than 2,048 tokens is saved in `.jade-cache` beside the program, and the next run reads only what is new. On an RTX 3090, Nemotron 3.5 Lightning starts its reply to a 35,266-token prompt in 0.3 to 0.5 s rather than 13. The folder holds the prompts' text as token ids, not encrypted, and grows until you delete it. NVIDIA only, for now. See [Prompts saved between runs](dovata.md#prompts-saved-between-runs).
 
 ## v2.0.30
 
