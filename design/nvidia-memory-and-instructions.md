@@ -149,9 +149,35 @@ step of 512 tokens takes 195 ms where it took 705.
 - Tiles of 128 rows by 32 columns did no better than 64 by 64, and neither did asking for four
   or five blocks a multiprocessor.
 
-What is left: reading every expert's weights once takes 0.4 ms a launch at the card's speed, and
-a launch takes 1.6. Both kernels still unpack `q4_0` to f16. `k_mul_mm_q8`'s way, in bytes, needs
-a repacked layout for `q4_0`, whose 18-byte blocks are read 2 bytes at a time.
+## As built: blocks of 32 in bytes
+
+Lightning's file has `q4_0`, `q4_1`, `q5_0` and `q8_0` weights, which `k_mul_mm_q8` does not read
+and which went through f16. `k_mul_mm_blocks` and `k_mul_mm_id_blocks` multiply all four in bytes
+as the file has them, so dovata repacks nothing. The same 5,607 tokens, in ms of GPU time:
+
+| | f16 | bytes |
+|---|---|---|
+| expert matmuls | 972 | 718 |
+| other matmuls | 745 | 562 |
+| every kernel | 2,303 | 1,900 |
+
+That is 3.5 billion cycles, and a step of 512 tokens takes 161 ms.
+
+- `K::block_tile` goes 32 values of K at a time, a block of a row, as `tc_tile` does, with a loop
+  for each type. One loop that asked the type at each block took 16% longer on the experts.
+- Teaching `k_mul_mm_q8` to read `q4_0` came first, and experts ran slower than in f16: 1,423 ms
+  in tiles of 64 by 64 and 1,901 in 128 by 32. It holds the next 256 values' loads in registers,
+  which took all 255 and spilled, so 2 blocks fit on a multiprocessor. The new kernels take 79
+  and 126 and spill nothing.
+- A longer step helps experts a little. At 1,024 tokens, 48 columns an expert, `k_mul_mm_id` in
+  f16 took 28% less time a token than at 512; at 2,048 it took no less than at 1,024.
+
+## How reading a prompt grows
+
+Measured on Lightning before the kernels above, over 40,358 tokens. A step's attention took 0.8 ms
+and 1.23 more for each 1,000 cells before it, over 6 layers, and the rest of the step 189 ms
+however long the prompt. So attention is 12% of 40,000 tokens, and by this line would be about
+half of 300,000.
 
 ## As built: the tokenizer's tables
 

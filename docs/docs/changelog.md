@@ -6,7 +6,7 @@ sidebar_label: Changelog
 
 ## Unreleased
 
-*Expert models read prompts 3.6 times as fast on NVIDIA.* On an RTX 3090, Nemotron 3.5 Lightning 30B-A3B reads 5,607 tokens in 2.2 s rather than 8.0, and 83 in 0.09 s rather than 0.31. A prompt's expert matmuls run on the tensor cores now, as its other matmuls do, and each step sorts its tokens by the experts they picked once, where every block of threads searched them all. A reply to a prompt of more than one token may be worded differently than before.
+*Expert models read prompts 4.4 times as fast on NVIDIA.* On an RTX 3090, Nemotron 3.5 Lightning 30B-A3B reads 5,607 tokens in 1.8 s rather than 8.0, and 83 in 0.07 s rather than 0.31. A prompt's expert matmuls run on the tensor cores now, as its other matmuls do, and each step sorts its tokens by the experts they picked once, where every block of threads searched them all. Weights in `q4_0`, `q4_1`, `q5_0` and `q8_0`, an expert model's or not, are multiplied in bytes rather than 16-bit floats. A reply to a prompt of more than one token may be worded differently than before.
 
 ## v2.0.30
 

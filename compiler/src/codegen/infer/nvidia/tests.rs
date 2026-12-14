@@ -610,7 +610,7 @@ fn run(
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
         let then = THEN.with(|t| t.borrow().map(|(name, _, _)| name));
-        if kernel == "k_mul_mm_id" || then == Some("k_mul_mm_id_q4_0") {
+        if kernel == "k_mul_mm_id" || then == Some("k_mul_mm_id_blocks") {
             bufs.push(pick_lists(gpu, &mut words));
             sort_picks(gpu, words);
         }
@@ -988,7 +988,7 @@ fn byte_rounding(row: &[f64], column: &[f64]) -> f64 {
 }
 
 /// A prompt's matmul in bytes, `k_mul_mm_q8` for both repacked layouts and
-/// `k_mul_mm_q4_0`, matches the CPU within the rounding of its columns, with a last tile of rows and of tokens
+/// `k_mul_mm_blocks`, matches the CPU within the rounding of its columns, with a last tile of rows and of tokens
 /// only partly full, and writes nothing past them.
 #[test]
 fn byte_mul_mat_matches_the_cpu_for_every_layout_it_reads() {
@@ -1004,11 +1004,16 @@ fn byte_mul_mat_matches_the_cpu_for_every_layout_it_reads() {
             (2, 1856, 150, 90),
             (2, 2688, 64, 3),
             (2, 64, 16, 65),
+            (3, 1856, 150, 90),
+            (6, 3712, 70, 90),
+            (8, 2688, 150, 90),
+            (8, 32, 64, 2),
         ] {
             let w = weights(&mut rng, ty, [k, rows, 1, 1]);
             let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
             let dst = T::zeros(0, [rows, n, 1, 1]);
-            let kernel = if ty == 2 { "k_mul_mm_q4_0" } else { "k_mul_mm_q8" };
+            let blocks = super::kernels::BLOCKS_OF_32.iter().any(|(t, _)| *t == ty);
+            let kernel = if blocks { "k_mul_mm_blocks" } else { "k_mul_mm_q8" };
             let tiles = ((rows + tall - 1) / tall) * ((n + wide - 1) / wide);
             let groups = n * ((k + 1023) / 1024);
             let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
@@ -2408,15 +2413,15 @@ fn mul_mat_id_of_many_tokens_matches_the_cpu_for_every_weight_type() {
     check_mul_mat_id(2, true);
 }
 
-/// `k_mul_mm_id_q4_0`, a prompt's expert matmul in bytes, matches the CPU within
+/// `k_mul_mm_id_blocks`, a prompt's expert matmul in bytes, matches the CPU within
 /// the rounding of its columns, with a column for each
 /// token and one for each pick, and with tiles exactly full and barely started.
 #[test]
-fn q4_0_mul_mat_id_in_bytes_matches_the_cpu() {
+fn byte_mul_mat_id_matches_the_cpu_for_every_layout_it_reads() {
     with_gpu(|gpu| {
         let mut rng = Rng(89);
         let (u, e, rows) = (4i64, 8i64, 70i64);
-        for (ty, k) in [(2i64, 1856i64), (2, 96), (2, 64)] {
+        for (ty, k) in [(2i64, 1856i64), (2, 32), (3, 1856), (6, 96), (8, 96)] {
             let w = weights(&mut rng, ty, [k, rows, e, 1]);
             for (t, b) in [(2i64, 1i64), (45, u), (64, 1), (65, u), (150, 1)] {
                 let ids = expert_ids(&mut rng, u, t, e);
@@ -2426,7 +2431,7 @@ fn q4_0_mul_mat_id_in_bytes_matches_the_cpu() {
                 let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
                 EXTRA.with(|x| x.borrow_mut().push((5, q8)));
                 let width = super::kernels::TC_THREADS;
-                let then = ("k_mul_mm_id_q4_0", expert_blocks(rows, e), -2000 - width);
+                let then = ("k_mul_mm_id_blocks", expert_blocks(rows, e), -2000 - width);
                 THEN.with(|t| *t.borrow_mut() = Some(then));
                 let srcs = [Some(&w), Some(&x), Some(&ids), None];
                 let threads = b * t * (k / 32);
