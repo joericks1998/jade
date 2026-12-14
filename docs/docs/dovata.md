@@ -41,6 +41,25 @@ Each page is in one of three tiers: VRAM, where the conversation running now is;
 
 The compiler also finds the text every prompt of the program starts with, such as a system prompt written as a literal at the front of each one, and compiles it into the program. When the program sets the model up, it reads that text into the cache and pins its whole pages, the part prompts can share; text shorter than a page pins nothing. `kv.pinned()` says how many tokens are pinned, `kv.slide` never drops them, and `kv.clear()` keeps them. A prompt that does not start with the pinned text still runs, from the start. The compiler sees a prompt's fixed start in a string literal, the literal start of an f-string, and the left side of a `+`; a prompt built by a function call, or a string dereferenced as it is without a fixed start, pins nothing.
 
+### Prompts saved between runs
+
+A program loses its cache when it exits, so it reads a long text again each time it runs. To keep it, set `save_prompts` in `jade.toml`:
+
+```toml
+[model]
+name = "qwen3-14b"
+save_prompts = true
+```
+
+When a reply is over, the whole pages of its prompt go to `.jade-cache`, a folder beside the program, or beside the source file under `jade run`. A later run whose prompt starts with the same text loads those pages and reads only what follows, and `kv.tokens_read()` shows it. Programs in one folder share what they save. Prompts of 2,048 tokens or fewer are not saved, since they are quick to read.
+
+- *It holds your prompts.* The files have each prompt's tokens, which turn back into its text, and they are not encrypted. Only your user can open the folder, and git leaves it out.
+- *It has no size limit.* It takes what the KV cache does: 6 KB a token for Nemotron 3.5 Lightning, about 160 for Qwen3 14B. A model with Mamba layers also saves a state of tens of megabytes every 16,384 tokens. Delete the folder whenever you like.
+- *A full disk is no error.* The program stops saving and goes on.
+- *Another model, page size or version of jade* does not use what this one saved.
+
+Apple's GPU cannot save prompts yet, and a build that asks for it there says so.
+
 ### With no handler: `ContextFull` and `OutOfMemory`
 
 By default, as a signal's default action ends a C program, the dereference raises one of two classes every program has, like `RuntimeError`. A conversation longer than the model or the user allows raises `ContextFull`:

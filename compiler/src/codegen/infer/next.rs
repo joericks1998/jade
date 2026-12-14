@@ -144,6 +144,9 @@ impl<'ctx> Cx<'ctx> {
             let data = f.load_ptr(f.at_c(ids, ARR_DATA));
             let from = cx.claim(f, seq, slot, data, n);
             f.if_(f.slt(from, f.i64(0)), |f| f.ret(f.i64(-3)));
+            // What an earlier run saved of the rest need not be read (saved.rs).
+            f.if_(f.eq(n, prompt_len), |f| f.store(cx.kv_word(f, slot, pages::PROMPT), n));
+            let from = cx.saved_load(f, (seq, slot), data, n, from);
             // A cache spilled to host memory gets memory for the cells this call
             // fills first; none is `kv.MEMORY`, raised by the prelude.
             if p.gpu == crate::infer::plan::Gpu::Nvidia && p.spill.is_some() {
@@ -174,6 +177,7 @@ impl<'ctx> Cx<'ctx> {
                 |f, _| {
                     let at = f.load_i64(pos);
                     let end = f.select_int(f.slt(at, save), save, n);
+                    let end = cx.saved_stop(f, at, end);
                     let left = f.sub(end, at);
                     let cnt = f.select_int(f.sgt(left, f.i64(p.n_tokens)), f.i64(p.n_tokens), left);
                     let first = f.elem(i64t, data, at);
@@ -181,6 +185,7 @@ impl<'ctx> Cx<'ctx> {
                     f.if_(f.err_pending(), |f| f.ret(f.i64(0)));
                     f.store(pos, f.add(at, cnt));
                     cx.rs_next(f);
+                    cx.saved_passed(f, data, from, f.add(at, cnt));
                     if cx.rs_rows() > 0 {
                         f.if_(f.eq(f.add(at, cnt), save), |f| cx.rs_save(f, seq, data, save));
                     }

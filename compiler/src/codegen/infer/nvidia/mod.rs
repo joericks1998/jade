@@ -752,6 +752,14 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_mul_mm_tc is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.mm_tc", Slot::Ptr), f.load_ptr(func));
+            // The sort of a step's picks by expert, before each expert matmul.
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_expert_picks").into()],
+                "the GPU kernel k_expert_picks is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.expert_picks", Slot::Ptr), f.load_ptr(func));
             // And the same for repacked weights, in bytes.
             cx.cu_check(
                 f,
@@ -760,6 +768,20 @@ impl<'ctx> Cx<'ctx> {
                 "the GPU kernel k_mul_mm_q8 is missing from the loaded kernels: ",
             );
             f.store(cx.infer_global("jade.cu.mm_q8", Slot::Ptr), f.load_ptr(func));
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_mul_mm_id_blocks").into()],
+                "the GPU kernel k_mul_mm_id_blocks is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.mm_id_blocks", Slot::Ptr), f.load_ptr(func));
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_mul_mm_blocks").into()],
+                "the GPU kernel k_mul_mm_blocks is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.mm_blocks", Slot::Ptr), f.load_ptr(func));
             cx.cu_check(
                 f,
                 "cuModuleGetFunction",
@@ -821,13 +843,18 @@ impl<'ctx> Cx<'ctx> {
                     .plan()
                     .ops
                     .iter()
-                    .filter(|r| r[73] == threads::MAT)
-                    // Tensor 0's words start at 1: its ne[0], K, is word 3.
-                    .map(|r| r[3])
+                    .filter(|r| r[73] == threads::MAT || r[73] == threads::MAT_ID)
+                    // Tensor 0's words start at 1: its ne[0], K, is word 3. An
+                    // expert matmul may read a column for each expert a token
+                    // picked, the ne[1] of tensor 1.
+                    .map(|r| match r[73] {
+                        threads::MAT_ID => (r[3] + 1023) / 1024 * r[1 + 12 + 3],
+                        _ => (r[3] + 1023) / 1024,
+                    })
                     .max()
                     .unwrap_or(0);
                 let tokens = cx.plan().n_tokens.max(cx.batch_max());
-                let bytes = (widest + 1023) / 1024 * kernels::MVC_GROUP_BYTES * tokens;
+                let bytes = widest * kernels::MVC_GROUP_BYTES * tokens;
                 let q8 = f.var(f.i64(0));
                 cx.cu_check(
                     f,
@@ -836,6 +863,27 @@ impl<'ctx> Cx<'ctx> {
                     "VRAM for a batch step's matmuls could not be allocated: ",
                 );
                 f.store(cx.infer_global("jade.cu.q8", Slot::Word(0)), f.load_i64(q8));
+            }
+            // A step's picks as k_expert_picks sorts them: a list for each
+            // expert, of a count and a place for each token of the longest step.
+            let most_experts = cx
+                .plan()
+                .ops
+                .iter()
+                .filter(|r| r[73] == threads::MAT_ID)
+                .map(|r| r[1 + 4])
+                .max()
+                .unwrap_or(0);
+            if most_experts > 0 {
+                let lists = f.var(f.i64(0));
+                let bytes = most_experts * (cx.plan().n_tokens + 1) * 4;
+                cx.cu_check(
+                    f,
+                    "cuMemAlloc_v2",
+                    &[lists.into(), f.i64(bytes).into()],
+                    "VRAM for the step's expert picks could not be allocated: ",
+                );
+                f.store(cx.infer_global("jade.cu.pick_lists", Slot::Word(0)), f.load_i64(lists));
             }
             let stage = f.var(f.null());
             let bytes = cx.cu_stage_layout().bytes;
@@ -1249,7 +1297,8 @@ impl<'ctx> Cx<'ctx> {
     /// a page of the KV cache moves between tiers (codegen/infer/tiers.rs),
     /// every cache tensor's rows for its cells: VRAM and the spill to host
     /// memory by the GPU's copy engine, and the swap file through a pinned
-    /// staging buffer. Called with the lock held, between steps.
+    /// staging buffer. Either may be -1 for that buffer itself, which saved
+    /// prompts pass through (saved.rs). Called with the lock held, between steps.
     ///
     /// Outputs: 0, or -3 when host memory or the swap file could not take it.
     pub(super) fn cu_page_copy_fn(&self) -> FunctionValue<'ctx> {
@@ -1270,7 +1319,7 @@ impl<'ctx> Cx<'ctx> {
             };
             // A RAM page gets memory before it is written.
             if plan.spill.is_some() {
-                f.if_(f.slt(dst, f.i64(pool)), |f| {
+                f.if_(f.and(f.sge(dst, f.i64(0)), f.slt(dst, f.i64(pool))), |f| {
                     let rc = f.call_int(
                         cx.cu_commit_fn(),
                         &[f.mul(f.add(dst, f.i64(1)), f.i64(page)).into()],
@@ -1279,22 +1328,20 @@ impl<'ctx> Cx<'ctx> {
                 });
             }
             // The pinned buffer a page passes through on its way to or from disk.
-            let stage_at = cx.infer_global("jade.cu.kv_stage", Slot::Ptr);
-            let to_disk = f.sge(dst, f.i64(pool));
-            let from_disk = f.sge(src, f.i64(pool));
-            f.if_(
-                f.and(
-                    f.or(to_disk, from_disk),
-                    f.b.build_is_null(f.load_ptr(stage_at), "").expect("positioned"),
-                ),
-                |f| {
-                    fail(f, "cuMemAllocHost_v2", &[stage_at.into(), f.i64(total).into()]);
-                },
-            );
-            let stage = f.load_ptr(stage_at);
+            let swaps_in = f.sge(src, f.i64(pool));
+            let swaps_out = f.sge(dst, f.i64(pool));
+            let to_disk = f.or(swaps_out, f.slt(dst, f.i64(0)));
+            let from_disk = f.or(swaps_in, f.slt(src, f.i64(0)));
+            let staged = f.var(f.null());
+            f.if_(f.or(to_disk, from_disk), |f| {
+                let stage = cx.cu_page_stage(f);
+                f.if_(f.is_null(stage), |f| f.ret(f.i64(-3)));
+                f.store(staged, stage);
+            });
+            let stage = f.load_ptr(staged);
             let slot_at =
                 |f: &F<'_, 'ctx>, e: IntValue<'ctx>| f.mul(f.sub(e, f.i64(pool)), f.i64(total));
-            f.if_(from_disk, |f| {
+            f.if_(swaps_in, |f| {
                 let ok = cx.kv_swap_io(f, false, stage, f.i64(total), slot_at(f, src));
                 f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
             });
@@ -1374,11 +1421,75 @@ impl<'ctx> Cx<'ctx> {
                 );
             });
             fail(f, "cuStreamSynchronize", &[stream.into()]);
-            f.if_(to_disk, |f| {
+            // From the swap file to the buffer, the bytes are already there.
+            f.if_(f.and(swaps_in, f.slt(dst, f.i64(0))), |f| f.ret(f.i64(0)));
+            f.if_(swaps_out, |f| {
                 let ok = cx.kv_swap_io(f, true, stage, f.i64(total), slot_at(f, dst));
                 f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
             });
             f.ret(f.i64(0));
+        })
+    }
+
+    /// Purpose: This function returns a page-locked buffer kept in global `name`,
+    /// of `bytes`, allocated the first time, or null when it could not be.
+    fn cu_host_buffer(&self, f: &F<'_, 'ctx>, name: &str, bytes: i64) -> PointerValue<'ctx> {
+        let at = self.infer_global(name, Slot::Ptr);
+        f.if_(f.is_null(f.load_ptr(at)), |f| {
+            self.cu_current(f);
+            self.cu_call(f, "cuMemAllocHost_v2", &[at.into(), f.i64(bytes).into()]);
+        });
+        f.load_ptr(at)
+    }
+
+    /// Purpose: This function returns the buffer a page passes through on its way
+    /// to or from disk: every cache tensor's rows for its cells.
+    pub(super) fn cu_page_stage(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        self.cu_host_buffer(f, "jade.cu.kv_stage", self.kv_page_bytes())
+    }
+
+    /// Purpose: This function returns the buffer a row of recurrent state passes
+    /// through on its way to or from disk.
+    pub(super) fn cu_state_stage(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        let bytes = self.plan().state_tensors.iter().map(|(_, row)| row).sum();
+        let stage = self.cu_host_buffer(f, "jade.cu.state_stage", bytes);
+        f.if_(f.is_null(stage), |f| f.fail("page-locked memory to save a prompt's state ran out"));
+        stage
+    }
+
+    /// Purpose: This function returns `jade.cu.state_copy(row, out)`: a row of
+    /// every tensor of recurrent state copies to [`Cx::cu_state_stage`], or with
+    /// `out` 0 from it. Called with the lock held, between steps.
+    pub(super) fn cu_state_copy_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.cu.state_copy", None, &[i64t.into(), i64t.into()], |f| {
+            let cx = f.cx;
+            let (row, out) = (f.param_int(0), f.param_int(1));
+            let stage = cx.cu_state_stage(f);
+            cx.cu_current(f);
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            let mut at = 0;
+            for (tensor, bytes) in cx.plan().state_tensors.clone() {
+                let dev = f.add(cx.cu_dev(f, tensor), f.mul(row, f.i64(bytes)));
+                let host = f.at_c(stage, at);
+                let what = "a prompt's state could not be copied: ";
+                let size = f.i64(bytes);
+                f.if_else(
+                    f.ne(out, f.i64(0)),
+                    |f| {
+                        let args = [host.into(), dev.into(), size.into(), stream.into()];
+                        cx.cu_check(f, "cuMemcpyDtoHAsync_v2", &args, what);
+                    },
+                    |f| {
+                        let args = [dev.into(), host.into(), size.into(), stream.into()];
+                        cx.cu_check(f, "cuMemcpyHtoDAsync_v2", &args, what);
+                    },
+                );
+                at += bytes;
+            }
+            let what = "a prompt's state could not be copied: ";
+            cx.cu_check(f, "cuStreamSynchronize", &[stream.into()], what);
+            f.ret_void();
         })
     }
 
@@ -1983,14 +2094,40 @@ impl<'ctx> Cx<'ctx> {
                     f.store(count, f.mul(f.mul(rows, cols), f.mul(ne(f, 4, 2), ne(f, 4, 3))));
                 });
                 let tiled = f.bool(false);
-                // A mul_mat_id over more than one token runs as one tile of rows
-                // per expert, but for a batch's, as above.
+                // A mul_mat_id over more than one token runs as one block per
+                // expert and tile of its rows, but for a batch's, as above.
                 let many = f.and(f.sgt(ne(f, 4, 2), f.i64(1)), f.bool(!batched));
                 let tiled_id = f.and(f.eq(rule, f.i64(threads::MAT_ID)), many);
                 f.if_(tiled_id, |f| {
-                    let tile = f.i64(threads::TILE);
-                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(threads::TILE - 1)), tile);
+                    let tile = f.i64(kernels::TC_TILE);
+                    let rows = f.sdiv(f.add(ne(f, 4, 0), f.i64(kernels::TC_TILE - 1)), tile);
                     f.store(count, f.mul(rows, ne(f, 0, 2)));
+                    // Its picks, sorted by expert first, a warp for each.
+                    let lists = f.load_i64(cx.infer_global("jade.cu.pick_lists", Slot::Word(0)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 4)), lists);
+                    let experts = ne(f, 0, 2);
+                    f.store(f.at_c(params, word_at(abi::INTS + 7)), experts);
+                    let warps = f.i64(kernels::BLOCK / 32);
+                    let blocks = f.sdiv(f.add(experts, f.i64(kernels::BLOCK / 32 - 1)), warps);
+                    let one = f.i32(1);
+                    checked(
+                        f,
+                        "cuLaunchKernel",
+                        &[
+                            f.load_ptr(cx.infer_global("jade.cu.expert_picks", Slot::Ptr)).into(),
+                            f.trunc(blocks, i32t).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(kernels::BLOCK).into(),
+                            one.into(),
+                            one.into(),
+                            f.i32(0).into(),
+                            stream.into(),
+                            f.null().into(),
+                            extra.into(),
+                        ],
+                        "the GPU would not run a kernel of the model's step: ",
+                    );
                 });
                 let count = f.load_i64(count);
                 f.store(f.at_c(params, word_at(abi::INTS + 7)), count);
@@ -2070,7 +2207,7 @@ impl<'ctx> Cx<'ctx> {
                 let blocks = f.select_int(mv, f.sdiv(count, per_block), blocks);
                 let width = f.select_int(
                     tiled,
-                    f.i64(kernels::MM_BLOCK),
+                    f.i64(kernels::TC_THREADS),
                     f.select_int(
                         attention,
                         f.i64(kernels::ATTN_BLOCK),
@@ -2166,23 +2303,39 @@ impl<'ctx> Cx<'ctx> {
                         .into_pointer_value();
                 // Repacked weights, K whole blocks of 256, packed f32 columns and
                 // sums: the tensor cores take them as bytes.
-                let in_bytes = {
+                // So do weights in blocks of 32, as the file has them, an expert's too, in
+                // the same tiles as any other type.
+                let columns = {
                     let x_addr = f.load_i64(f.at_c(params, word_at(1)));
+                    f.and(
+                        f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
+                        f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
+                    )
+                };
+                let flat = f.eq(f.mul(ne(f, 4, 2), ne(f, 4, 3)), f.i64(1));
+                let in_bytes = {
                     let mut repacked = f.bool(false);
                     for t in kernels::STAGED {
                         repacked = f.or(repacked, f.eq(ne(f, 0, 8), f.i64(t)));
                     }
-                    let columns = f.and(
-                        f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
-                        f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
-                    );
-                    let sums = f.and(
-                        f.and(f.eq(ne(f, 4, 8), f.i64(0)), f.eq(ne(f, 4, 4), f.i64(4))),
-                        f.eq(f.mul(ne(f, 4, 2), ne(f, 4, 3)), f.i64(1)),
-                    );
+                    let sums = f
+                        .and(f.and(f.eq(ne(f, 4, 8), f.i64(0)), f.eq(ne(f, 4, 4), f.i64(4))), flat);
                     let whole = f.eq(f.srem(ne(f, 0, 0), f.i64(256)), f.i64(0));
                     let fits = f.and(f.and(repacked, whole), f.and(columns, sums));
                     f.and(f.and(tensor, f.not(mvc)), fits)
+                };
+                let blocks_of_32 = {
+                    let mut takes = f.bool(false);
+                    for (t, _) in kernels::BLOCKS_OF_32 {
+                        takes = f.or(takes, f.eq(ne(f, 0, 8), f.i64(t)));
+                    }
+                    let whole = f.eq(f.srem(ne(f, 0, 0), f.i64(32)), f.i64(0));
+                    f.and(f.and(takes, whole), columns)
+                };
+                let mm_in_blocks = f.and(f.and(tensor, f.not(mvc)), f.and(blocks_of_32, flat));
+                let id_in_blocks = {
+                    let packed = f.eq(f.mul(ne(f, 1, 1), ne(f, 1, 5)), ne(f, 1, 6));
+                    f.and(tiled_id, f.and(blocks_of_32, packed))
                 };
                 let tiles =
                     |of: IntValue<'ctx>, size: i64| f.sdiv(f.add(of, f.i64(size - 1)), f.i64(size));
@@ -2200,6 +2353,16 @@ impl<'ctx> Cx<'ctx> {
                 let mm_q8 = f.load_ptr(cx.infer_global("jade.cu.mm_q8", Slot::Ptr));
                 let func =
                     f.b.build_select(in_bytes, mm_q8, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let mm_blocks = f.load_ptr(cx.infer_global("jade.cu.mm_blocks", Slot::Ptr));
+                let func =
+                    f.b.build_select(mm_in_blocks, mm_blocks, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let mm_id_blocks = f.load_ptr(cx.infer_global("jade.cu.mm_id_blocks", Slot::Ptr));
+                let func =
+                    f.b.build_select(id_in_blocks, mm_id_blocks, func, "")
                         .expect("positioned")
                         .into_pointer_value();
                 let ap_fn = f.load_ptr(cx.infer_global("jade.cu.ap", Slot::Ptr));
@@ -2262,11 +2425,13 @@ impl<'ctx> Cx<'ctx> {
                 let blocks = f.load_i64(total);
                 // k_mul_mv_cols and k_mul_mm_q8 read their columns as k_mul_mv_q8
                 // readies them.
+                let in_bytes = f.or(in_bytes, f.or(mm_in_blocks, id_in_blocks));
                 let rounds = f.or(reads_columns, f.and(in_bytes, f.sgt(count, f.i64(0))));
                 f.if_(rounds, |f| {
                     let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
-                    let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
+                    let columns = f.select_int(id_in_blocks, f.mul(ne(f, 1, 1), ne(f, 1, 2)), cnt);
+                    let threads = f.mul(columns, f.sdiv(ne(f, 0, 0), f.i64(32)));
                     f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
                     let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
                     let one = f.i32(1);

@@ -274,6 +274,9 @@ fn model_plan(
         crate::project::find_model_section_from(&std::path::absolute(d).ok()?)
     });
     let ours = section.as_ref().is_some_and(|s| named.is_none() || s.name.as_deref() == named);
+    if ours && section.as_ref().is_some_and(|s| s.save_prompts == Some(true)) {
+        plan.saved = Some(crate::infer::saved::model_key(&plan)?);
+    }
     if let Some(e) = section.and_then(|s| s.evict).filter(|_| ours) {
         plan.evict = match e.as_str() {
             "lru" => crate::infer::plan::Evict::Lru,

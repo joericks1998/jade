@@ -313,6 +313,8 @@ pub struct InferPlan {
     pub out_ids: Addr,
     /// The rows of recurrent state a model with Mamba layers has, or `None`.
     pub states: Option<StateRows>,
+    /// Every tensor of recurrent state, with the bytes of one row of it.
+    pub state_tensors: Vec<(Addr, i64)>,
     /// The logits of the last token, `n_vocab` f32 values.
     pub logits: Addr,
     pub n_vocab: i64,
@@ -376,6 +378,12 @@ pub struct InferPlan {
     /// The model's directory in dovata's run directory, where each instance's lock and
     /// claim files are: the parent of `clients`.
     pub lock_dir: String,
+    /// The model's files, with the SHA-256 of each one's header and its size,
+    /// for the key saved prompts are kept under.
+    pub files: Vec<(std::path::PathBuf, String)>,
+    /// The key of the model's saved prompts when the program saves them:
+    /// jade.toml's `save_prompts` ([`super::saved`]).
+    pub saved: Option<[u8; 32]>,
     /// The scripted model's replies, each a needle and a reply as tokens, for
     /// [`Gpu::Scripted`] only.
     pub script: Vec<(Vec<i64>, Vec<i64>)>,
@@ -1327,6 +1335,15 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         v_cells,
         out_ids,
         states,
+        state_tensors: plan
+            .entries
+            .iter()
+            .filter(|e| e.role == Role::State)
+            .map(|e| {
+                let at = Addr { region: i64::from(e.region), offset: e.offset as i64 };
+                (at, e.bytes as i64 / states.map_or(1, |s| s.rows))
+            })
+            .collect(),
         logits: out.addr,
         n_vocab: out.ne[0],
         stops: tok.stops,
@@ -1347,6 +1364,13 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         expert_tensors,
         instances,
         lock_dir,
+        files: held
+            .files
+            .iter()
+            .zip(&plan.model.parts)
+            .map(|(f, p)| (f.path.clone(), format!("{} {}", p.identity.header_sha256, f.bytes)))
+            .collect(),
+        saved: None,
         script: Vec::new(),
         script_ram: 0,
         scratch: 0,

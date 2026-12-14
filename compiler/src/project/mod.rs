@@ -56,6 +56,10 @@ pub struct ModelSection {
     /// `"none"` moves nothing and raises `kv.MEMORY`. See
     /// design/dovata-paged-kv.md.
     pub evict: Option<String>,
+    /// Whether the program saves what it works out of its long prompts in a
+    /// folder beside it, so its next run does not read them again. See
+    /// design/dovata-saved-prompts.md.
+    pub save_prompts: Option<bool>,
 }
 
 /// Purpose: This function gives the `[model]` section of the nearest jade.toml,

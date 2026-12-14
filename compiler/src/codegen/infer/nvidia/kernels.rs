@@ -257,7 +257,7 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
             "k_sum_rows" => k_sum_rows(ctx, &m),
             "k_clamp" => k_clamp(ctx, &m),
             "k_mul_mat_id" => k_mul_mat_id(ctx, &m),
-            "k_mul_mm_id" => k_mul_mm_id(ctx, &m),
+            "k_mul_mm_id" => k_mul_mm_id(ctx, &m, name, false),
             "k_unary" => k_unary(ctx, &m),
             "k_ssm_conv" => k_ssm_conv(ctx, &m),
             "k_ssm_scan" => k_ssm_scan(ctx, &m),
@@ -266,7 +266,10 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
     }
     // NVIDIA's alone, so not in KERNELS, which Metal's library answers too.
     k_flash_attn_tile(ctx, &m);
-    k_mul_mm_tc(ctx, &m);
+    k_mul_mm_tc(ctx, &m, "k_mul_mm_tc", false);
+    k_mul_mm_tc(ctx, &m, "k_mul_mm_blocks", true);
+    k_expert_picks(ctx, &m);
+    k_mul_mm_id(ctx, &m, "k_mul_mm_id_blocks", true);
     k_mul_mm_q8(ctx, &m);
     k_flash_attn_tc(ctx, &m);
     k_attn_part(ctx, &m);
@@ -755,14 +758,6 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         let f = self.intrinsic("llvm.ctpop.i32", i32t.fn_type(&[i32t.into()], false));
         self.call(f, &[v.into()]).expect("a count").into_int_value()
     }
-    /// The place of an i32's lowest set bit, which must have one.
-    fn ctz(&self, v: IntValue<'ctx>) -> IntValue<'ctx> {
-        let i32t = self.i32t();
-        let ty = i32t.fn_type(&[i32t.into(), self.ctx.bool_type().into()], false);
-        let f = self.intrinsic("llvm.cttz.i32", ty);
-        let t = self.ctx.bool_type().const_int(1, false);
-        self.call(f, &[v.into(), t.into()]).expect("a place").into_int_value()
-    }
     /// A mask of the warp's threads before this one.
     fn lanemask_lt(&self) -> IntValue<'ctx> {
         self.narrow(self.sreg("lanemask.lt"))
@@ -860,23 +855,6 @@ impl<'a, 'ctx> K<'a, 'ctx> {
         if self.no_terminator() {
             self.set(v, self.add(i, step));
             self.b.build_unconditional_branch(cond).unwrap();
-        }
-        self.b.position_at_end(end);
-    }
-
-    /// `while (cond()) body()`.
-    fn while_(&self, cond: impl FnOnce(&Self) -> IntValue<'ctx>, body: impl FnOnce(&Self)) {
-        let test = self.ctx.append_basic_block(self.func, "while");
-        let inner = self.ctx.append_basic_block(self.func, "body");
-        let end = self.ctx.append_basic_block(self.func, "done");
-        self.b.build_unconditional_branch(test).unwrap();
-        self.b.position_at_end(test);
-        let c = cond(self);
-        self.b.build_conditional_branch(c, inner, end).unwrap();
-        self.b.position_at_end(inner);
-        body(self);
-        if self.no_terminator() {
-            self.b.build_unconditional_branch(test).unwrap();
         }
         self.b.position_at_end(end);
     }
@@ -1163,6 +1141,12 @@ impl<'a, 'ctx> K<'a, 'ctx> {
             )
             .unwrap();
         });
+    }
+    /// Where expert `e`'s list of picks starts, as [`k_expert_picks`] lays the
+    /// lists out at int 4.
+    fn picks_of(&self, e: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let words = self.add(self.ne(2, 1), self.c(1));
+        self.iptr(4, self.mul(self.mul(e, words), self.c(4)))
     }
     /// Writes element `(i0, i1, i2, i3)` of the destination.
     fn store_t(&self, i: [IntValue<'ctx>; 4], v: FloatValue<'ctx>) {
@@ -3882,26 +3866,410 @@ pub const TC_THREADS: i64 = 128;
 /// reads start in eight different groups of banks.
 const TC_ROW: i64 = 40;
 
+/// A tile of [`TC_TILE`] rows of weights by as many columns that
+/// [`K::tc_tile`] multiplies, as one thread of its block sees it.
+struct TcTile<'ctx> {
+    /// The block's rows and columns in f16, in shared memory.
+    shared: (PointerValue<'ctx>, PointerValue<'ctx>),
+    /// The tile's first row, and its number.
+    w_base: PointerValue<'ctx>,
+    r0: IntValue<'ctx>,
+    /// The column this thread reads, where [`K::tc_column`] gives it one.
+    x: PointerValue<'ctx>,
+    /// The columns the tile has; more than [`TC_TILE`] is all of them.
+    cols: IntValue<'ctx>,
+}
+
+impl<'ctx> K<'_, 'ctx> {
+    /// The first row and the first column, in a [`TcTile`], of the 32 by 32
+    /// this thread's warp multiplies.
+    fn tc_corner(&self) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let warp = self.lshr(self.tid(), self.c(5));
+        let half = self.c(TC_TILE / 32);
+        (self.mul(self.urem(warp, half), self.c(32)), self.mul(self.udiv(warp, half), self.c(32)))
+    }
+    /// The column of a [`TcTile`] this thread reads: the block's second half
+    /// reads one each, and for the first, which reads rows, it is below 0.
+    fn tc_column(&self) -> IntValue<'ctx> {
+        self.sub(self.tid(), self.c(TC_TILE))
+    }
+    /// Purpose: This function multiplies one tile on the tensor cores, over all
+    /// `ne(0, 0)` values of K, by a block of [`TC_THREADS`]. For every 32
+    /// values of K, the block's first threads each decode one row of weights, of
+    /// any type `k_mul_mm` reads, and its last each read one column, into shared
+    /// memory as f16; then each warp multiplies its 32 by 32 of the tile with
+    /// `mma.sync.m16n8k16`, two by four of them per 16 values of K, leaving out
+    /// each 8 columns the tile has none of.
+    ///
+    /// Outputs: the thread's 32 sums, as locals: for each 16 rows of the warp's
+    /// and each 8 columns, rows `lane / 4` and `lane / 4 + 8` by columns
+    /// `2 * (lane % 4)` and the one after it.
+    fn tc_tile(&self, tile: &TcTile<'ctx>) -> Vec<PointerValue<'ctx>> {
+        let k = self;
+        let TcTile { shared: (sa, sb), w_base, r0, x, cols } = *tile;
+        let h16 = k.ctx.f16_type();
+        let (tid, lane, rows) = (k.tid(), k.lane(), k.ne(4, 0));
+        let w = k.at(w_base, k.mul(tid, k.nb(0, 1)));
+        let has_row = k.land(k.lt(tid, k.c(TC_TILE)), k.lt(k.add(r0, tid), rows));
+        let column = k.tc_column();
+        let has_column = k.land(k.ge(column, k.c(0)), k.lt(column, cols));
+        let k_n = k.ne(0, 0);
+        let (wt, xt, wnb, xnb) = (k.ty(0), k.ty(1), k.nb(0, 0), k.nb(1, 0));
+        let row_b = TC_ROW * 2;
+        let (wm, wn) = k.tc_corner();
+        let g = k.lshr(lane, k.c(2));
+        let tg = k.and(lane, k.c(3));
+        let acc: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
+        let half2 = h16.vec_type(2);
+        let half8 = h16.vec_type(8);
+        let f32t = k.f32t();
+        let mma_ty = k.ctx.struct_type(&[f32t.into(); 4], false).fn_type(
+            &[
+                half2.into(),
+                half2.into(),
+                half2.into(),
+                half2.into(),
+                half2.into(),
+                half2.into(),
+                f32t.into(),
+                f32t.into(),
+                f32t.into(),
+                f32t.into(),
+            ],
+            false,
+        );
+        let mma = k.intrinsic("llvm.nvvm.mma.m16n8k16.row.col.f32.f32", mma_ty);
+        // Two f16 values of a shared tile: row `row`, from value `kk` of K.
+        let ld2 =
+            |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, row: IntValue<'ctx>, kk: IntValue<'ctx>| {
+                let off = k.add(k.mul(row, k.c(row_b)), k.mul(kk, k.c(2)));
+                k.load(half2, k.at(base, off), 4)
+            };
+        // Writes a thread's 32 values to its row of a shared tile, as f16, eight
+        // to a 16-byte store.
+        let put = |k: &K<'_, 'ctx>,
+                   base: PointerValue<'ctx>,
+                   row: IntValue<'ctx>,
+                   vals: &[FloatValue<'ctx>]| {
+            let at = k.at(base, k.mul(row, k.c(row_b)));
+            for (q, eight) in vals.chunks(8).enumerate() {
+                let mut v = half8.get_undef();
+                for (x, f) in eight.iter().enumerate() {
+                    let h = k.b.build_float_trunc(*f, h16, "").unwrap();
+                    v = k.b.build_insert_element(v, h, k.c32(x as i64), "").unwrap();
+                }
+                let st = k.b.build_store(k.at(at, k.c(q as i64 * 16)), v).unwrap();
+                st.set_alignment(16).unwrap();
+            }
+        };
+        k.for_(k.c(0), k_n, k.c(32), |k, k0| {
+            let len = k.min(k.sub(k_n, k0), k.c(32));
+            k.if_(has_row, |k| {
+                let vals: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
+                k.if_else(
+                    k.row_ok(w, wt),
+                    |k| {
+                        for (v, d) in vals.iter().zip(k.decode32(w, wt, wnb, k0, len)) {
+                            k.set(*v, d);
+                        }
+                    },
+                    |k| {
+                        for (l, v) in vals.iter().enumerate() {
+                            let l = k.c(l as i64);
+                            k.if_(k.lt(l, len), |k| k.set(*v, k.elem_at(w, wnb, wt, k.add(k0, l))));
+                        }
+                    },
+                );
+                let vals: Vec<FloatValue> = vals.iter().map(|v| k.get_f(*v)).collect();
+                put(k, sa, tid, &vals);
+            });
+            k.if_(has_column, |k| put(k, sb, column, &k.load32(x, xnb, xt, k0, len)));
+            k.barrier();
+            for kk in [0i64, 16] {
+                let lo = k.add(k.c(kk), k.mul(tg, k.c(2)));
+                let hi = k.add(lo, k.c(8));
+                let a: Vec<[BasicValueEnum; 4]> = (0..2i64)
+                    .map(|mt| {
+                        let r = k.add(k.add(wm, k.c(mt * 16)), g);
+                        let r8 = k.add(r, k.c(8));
+                        [
+                            ld2(k, sa, r, lo),
+                            ld2(k, sa, r8, lo),
+                            ld2(k, sa, r, hi),
+                            ld2(k, sa, r8, hi),
+                        ]
+                    })
+                    .collect();
+                for nt in 0..4i64 {
+                    let first = k.add(wn, k.c(nt * 8));
+                    k.if_(k.lt(first, cols), |k| {
+                        let c = k.add(first, g);
+                        let b = [ld2(k, sb, c, lo), ld2(k, sb, c, hi)];
+                        for mt in 0..2usize {
+                            let cs = &acc[(mt * 4 + nt as usize) * 4..][..4];
+                            let mut args: Vec<BasicMetadataValueEnum> =
+                                a[mt].iter().map(|v| (*v).into()).collect();
+                            args.extend(b.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+                            args.extend(
+                                cs.iter().map(|p| BasicMetadataValueEnum::from(k.get_f(*p))),
+                            );
+                            let r = k.b.build_call(mma, &args, "").unwrap();
+                            let r = match r.try_as_basic_value() {
+                                inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
+                                inkwell::values::ValueKind::Instruction(_) => {
+                                    unreachable!("mma returns four floats")
+                                }
+                            };
+                            for (x, p) in cs.iter().enumerate() {
+                                let v =
+                                    k.b.build_extract_value(r, x as u32, "")
+                                        .unwrap()
+                                        .into_float_value();
+                                k.set(*p, v);
+                            }
+                        }
+                    });
+                }
+            }
+            k.barrier();
+        });
+        acc
+    }
+}
+
+/// The weights [`K::block_tile`] multiplies: ggml's types whose block is 32
+/// values with one scale, and what each adds to a value to keep it unsigned.
+pub const BLOCKS_OF_32: [(i64, i64); 4] = [(T_Q4_0, 8), (T_Q4_1, 0), (T_Q5_0, 16), (T_Q8_0, 128)];
+
+/// A row or a column of [`K::block_tile`] in shared memory, for 32 values of K:
+/// the values as bytes; then a row's scale and the amount its values are
+/// lowered by, or a column's scale, its bytes' sum and its values'. 48 bytes put
+/// eight rows' same words in different banks.
+const BLOCK_ROW: i64 = 48;
+
+/// A tile of [`TC_TILE`] rows of [`BLOCKS_OF_32`] by as many rounded columns that
+/// [`K::block_tile`] multiplies, as one thread of its block sees it.
+struct BlockTile<'ctx> {
+    /// The block's rows and columns, in shared memory.
+    shared: (PointerValue<'ctx>, PointerValue<'ctx>),
+    /// The tile's first row, and its number.
+    w_base: PointerValue<'ctx>,
+    r0: IntValue<'ctx>,
+    /// Which column `k_mul_mv_q8` rounded this thread reads, where
+    /// [`K::tc_column`] gives it one.
+    column: IntValue<'ctx>,
+    /// The columns the tile has; more than [`TC_TILE`] is all of them.
+    cols: IntValue<'ctx>,
+}
+
+impl<'ctx> K<'_, 'ctx> {
+    /// Purpose: This function unpacks a block of 32 values of one of
+    /// [`BLOCKS_OF_32`].
+    ///
+    /// Inputs:
+    /// - `row`: the row's first byte.
+    /// - `t`: the type.
+    /// - `chunk`: the block's place in the row.
+    ///
+    /// Outputs: the values, unsigned, four to a word; their scale, and the
+    /// amount each is lowered by once scaled.
+    fn block_bytes(
+        &self,
+        row: PointerValue<'ctx>,
+        t: i64,
+        chunk: IntValue<'ctx>,
+    ) -> ([IntValue<'ctx>; 8], FloatValue<'ctx>, FloatValue<'ctx>) {
+        // A block's bytes, and where its values start.
+        let (size, values) = match t {
+            T_Q4_0 => (18, 2),
+            T_Q4_1 => (20, 4),
+            T_Q5_0 => (22, 6),
+            T_Q8_0 => (34, 2),
+            _ => unreachable!("not a block of 32"),
+        };
+        let block = self.at(row, self.mul(chunk, self.c(size)));
+        // Blocks start on 2 bytes.
+        let half = |at: i64| {
+            let v = self.load(self.ctx.i16_type(), self.at(block, self.c(at)), 2);
+            self.b.build_int_z_extend(v.into_int_value(), self.i32t(), "").unwrap()
+        };
+        let word = |at: i64| self.or(half(at), self.shl(half(at + 2), self.c32(16)));
+        let scale = self.h(block, self.c(0));
+        let zero = self.cf(0.0);
+        if t == T_Q8_0 {
+            // Flipping a signed byte's top bit adds 128.
+            let flip =
+                |i: i64| self.b.build_xor(word(values + i * 4), self.c32(0x8080_8080), "").unwrap();
+            return ([0, 1, 2, 3, 4, 5, 6, 7].map(flip), scale, zero);
+        }
+        // The low nibbles are the first 16 values, the high the rest.
+        let packed = [0, 1, 2, 3].map(|i| word(values + i * 4));
+        let mut out = [0, 1, 2, 3, 4, 5, 6, 7].map(|i: usize| {
+            let nibbles = self.lshr(packed[i % 4], self.c32(i as i64 / 4 * 4));
+            self.and(nibbles, self.c32(0x0F0F_0F0F))
+        });
+        if t == T_Q4_1 {
+            return (out, scale, self.fsub(zero, self.h(block, self.c(2))));
+        }
+        if t == T_Q5_0 {
+            // Each value's fifth bit, in order: four at a time, spread to bytes.
+            let bits = word(2);
+            for (i, v) in out.iter_mut().enumerate() {
+                let four = self.and(self.lshr(bits, self.c32(i as i64 * 4)), self.c32(0xF));
+                let spread = self.and(self.mul(four, self.c32(0x0020_4081)), self.c32(0x0101_0101));
+                *v = self.or(*v, self.shl(spread, self.c32(4)));
+            }
+        }
+        (out, scale, zero)
+    }
+    /// Purpose: This function multiplies one tile of [`BLOCKS_OF_32`] in bytes on the
+    /// tensor cores, over all `ne(0, 0)` values of K, a multiple of 32, by a
+    /// block of [`TC_THREADS`]; the columns are those `k_mul_mv_q8` rounded, at
+    /// int 5. It goes 32 values of K at a time, one block of a row, as
+    /// [`K::tc_tile`] does: half the threads each unpack a row's, the others
+    /// each copy a column's, then each warp multiplies its 32 by 32 with
+    /// `mma.sync.m16n8k32`, whose whole sums take one scale for the block.
+    /// Nothing is loaded ahead, as [`k_mul_mm_q8`] does, so it takes half its
+    /// registers and more blocks run at once.
+    ///
+    /// Outputs: the thread's 32 sums, as [`K::tc_tile`] gives them.
+    fn block_tile(&self, tile: &BlockTile<'ctx>) -> Vec<PointerValue<'ctx>> {
+        let k = self;
+        let BlockTile { shared: (sa, sb), w_base, r0, column, cols } = *tile;
+        let (i32t, tid) = (k.i32t(), k.tid());
+        let row = k.at(w_base, k.mul(tid, k.nb(0, 1)));
+        let has_row = k.land(k.lt(tid, k.c(TC_TILE)), k.lt(k.add(r0, tid), k.ne(4, 0)));
+        let place = k.tc_column();
+        let has_column = k.land(k.ge(place, k.c(0)), k.lt(place, cols));
+        let (wm, wn) = k.tc_corner();
+        let g = k.lshr(k.lane(), k.c(2));
+        let tg = k.and(k.lane(), k.c(3));
+        let acc: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
+        let ps = [BasicMetadataTypeEnum::from(i32t); 10];
+        let ty = k.ctx.struct_type(&[i32t.into(); 4], false).fn_type(&ps, false);
+        let mma = k.intrinsic("llvm.nvvm.mma.m16n8k32.row.col.u8.s8", ty);
+        let store4 =
+            |k: &K<'_, 'ctx>, to: PointerValue<'ctx>, at: i64, words: &[IntValue<'ctx>]| {
+                let mut v = i32t.vec_type(4).get_undef();
+                for (i, w) in words.iter().enumerate() {
+                    v = k.b.build_insert_element(v, *w, k.c32(i as i64), "").unwrap();
+                }
+                k.b.build_store(k.at(to, k.c(at)), v).unwrap().set_alignment(16).unwrap();
+            };
+        let a_row = |k: &K<'_, 'ctx>, r: IntValue<'ctx>| k.at(sa, k.mul(r, k.c(BLOCK_ROW)));
+        let a_column = |k: &K<'_, 'ctx>, c: IntValue<'ctx>| k.at(sb, k.mul(c, k.c(BLOCK_ROW)));
+        let word = |k: &K<'_, 'ctx>, p: PointerValue<'ctx>, at: i64| {
+            k.ld_i32(p, k.add(k.mul(tg, k.c(4)), k.c(at)))
+        };
+        let multiply = |k: &K<'_, 'ctx>, t: i64, bias: i64| {
+            k.for_(k.c(0), k.ne(0, 0), k.c(32), |k, k0| {
+                let chunk = k.lshr(k0, k.c(5));
+                k.if_(has_row, |k| {
+                    let to = a_row(k, tid);
+                    let (values, scale, low) = k.block_bytes(row, t, chunk);
+                    store4(k, to, 0, &values[..4]);
+                    store4(k, to, 16, &values[4..]);
+                    k.st_f(to, k.c(32), scale);
+                    if t == T_Q4_1 {
+                        k.st_f(to, k.c(36), low);
+                    }
+                });
+                k.if_(has_column, |k| {
+                    let from = k.iptr(5, mvc_entry_at(k, column, chunk));
+                    let to = a_column(k, place);
+                    let [first, second, sums] =
+                        [0, 512, 1024].map(|plane| k.words4(from, k.c(plane)));
+                    store4(k, to, 0, &first);
+                    store4(k, to, 16, &second);
+                    let sum = k.add(sums[2], sums[3]);
+                    store4(k, to, 32, &[sums[0], sum, sums[1]]);
+                });
+                k.barrier();
+                let rows: Vec<_> =
+                    (0..4i64).map(|i| a_row(k, k.add(k.add(wm, k.c(i * 8)), g))).collect();
+                let quants: Vec<_> =
+                    rows.iter().map(|r| [word(k, *r, 0), word(k, *r, 16)]).collect();
+                let scales: Vec<_> =
+                    rows.iter().map(|r| (k.f(*r, k.c(32)), k.f(*r, k.c(36)))).collect();
+                for nt in 0..4i64 {
+                    let first = k.add(wn, k.c(nt * 8));
+                    k.if_(k.lt(first, cols), |k| {
+                        let held = a_column(k, k.add(first, g));
+                        let x = [word(k, held, 0), word(k, held, 16)];
+                        let heads = [0, 1].map(|right| {
+                            let c = a_column(k, k.add(k.add(first, k.c(right)), k.mul(tg, k.c(2))));
+                            let added = k.mul(k.ld_i32(c, k.c(36)), k.c32(bias));
+                            (k.f(c, k.c(32)), added, k.f(c, k.c(40)))
+                        });
+                        for mt in 0..2usize {
+                            let (a, b) = (quants[mt * 2], quants[mt * 2 + 1]);
+                            let zero = k.c32(0);
+                            let parts =
+                                [a[0], b[0], a[1], b[1], x[0], x[1], zero, zero, zero, zero];
+                            let args = parts.map(BasicMetadataValueEnum::from);
+                            let r = match k
+                                .b
+                                .build_call(mma, &args, "")
+                                .unwrap()
+                                .try_as_basic_value()
+                            {
+                                inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
+                                inkwell::values::ValueKind::Instruction(_) => {
+                                    unreachable!("mma returns four sums")
+                                }
+                            };
+                            for i in 0..4usize {
+                                let sum = k.b.build_extract_value(r, i as u32, "").unwrap();
+                                let (d, added, total) = heads[i % 2];
+                                let (scale, low) = scales[mt * 2 + i / 2];
+                                let v = k.itof(k.sub(sum.into_int_value(), added));
+                                let at = acc[(mt * 4 + nt as usize) * 4 + i];
+                                let mut value = k.fma(v, k.fmul(scale, d), k.get_f(at));
+                                if t == T_Q4_1 {
+                                    value = k.fma(k.fmul(low, k.cf(-1.0)), total, value);
+                                }
+                                k.set(at, value);
+                            }
+                        }
+                    });
+                }
+                k.barrier();
+            });
+        };
+        // A loop for each type, so that none asks the type as it goes.
+        for (t, bias) in BLOCKS_OF_32 {
+            k.if_(k.eq(k.ty(0), k.c(t)), |k| multiply(k, t, bias));
+        }
+        acc
+    }
+}
+
+/// Purpose: This function adds the shared rows and columns of a kernel whose
+/// blocks multiply a [`TcTile`], or with `bytes` a [`BlockTile`].
+fn tc_shared<'ctx>(
+    ctx: &'ctx Context,
+    m: &Module<'ctx>,
+    name: &str,
+    bytes: bool,
+) -> (PointerValue<'ctx>, PointerValue<'ctx>) {
+    let row_bytes = if bytes { BLOCK_ROW } else { TC_ROW * 2 };
+    let words = TC_TILE * row_bytes / 4;
+    let array = |part: &str| shared_array(m, ctx.i32_type(), words, &format!("{name}_{part}"));
+    (array("rows"), array("columns"))
+}
+
 /// Purpose: This function defines `k_mul_mm_tc`, `mul_mat` for a step of many
 /// tokens on the tensor cores: `k_mul_mm`'s op, as cuBLAS computes a prompt's
 /// matmuls, in f16 with f32 sums. One block of four warps per tile of
-/// [`TC_TILE`] rows of src0 by [`TC_TILE`] columns of src1. For every 32
-/// values of K, threads 0 to 63 each decode one row of weights, of any type
-/// `k_mul_mm` reads, and threads 64 to 127 each read one column, into shared
-/// memory as f16; then each warp multiplies its 32 by 32 quarter of the tile
-/// with `mma.sync.m16n8k16`, two by four of them per 16 values of K.
-fn k_mul_mm_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+/// [`TC_TILE`] rows of src0 by [`TC_TILE`] columns of src1, multiplied as
+/// [`K::tc_tile`] says. `k_mul_mm_blocks`, with `bytes`, does it as
+/// [`K::block_tile`] says instead, for [`BLOCKS_OF_32`] of two dimensions.
+fn k_mul_mm_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, bytes: bool) {
     device_fns(ctx, m);
-    let h16 = ctx.f16_type();
-    let sa = shared_array(m, h16, TC_TILE * TC_ROW, "tc_a");
-    let sb = shared_array(m, h16, TC_TILE * TC_ROW, "tc_b");
-    // A q6_K_r tile's raw bytes for 256 values of K, a row each.
-    let tq = shared_array(m, ctx.i32_type(), TC_TILE * TC_Q_ROW / 4, "tc_q");
-    let k = K::kernel(ctx, m, "k_mul_mm_tc");
+    let (sa, sb) = tc_shared(ctx, m, name, bytes);
+    let k = K::kernel(ctx, m, name);
     let item = k.block_id();
     k.if_(k.ge(item, k.count()), |k| k.ret());
-    let tid = k.tid();
-    let warp = k.udiv(tid, k.c(32));
     let lane = k.lane();
     let rows = k.ne(4, 0);
     let n = k.ne(4, 1);
@@ -3916,156 +4284,24 @@ fn k_mul_mm_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let i3 = k.udiv(rest, k.ne(4, 2));
     let b2 = k.udiv(i2, k.udiv(k.ne(4, 2), k.ne(0, 2)));
     let b3 = k.udiv(i3, k.udiv(k.ne(4, 3), k.ne(0, 3)));
-    // Threads 0 to 63 load a row of weights, 64 to 127 a column of src1.
-    let is_w = k.lt(tid, tile);
-    let idx = k.urem(tid, tile);
-    let mine = k.add(k.sel_i(is_w, r0, c0), idx);
-    let have = k.lt(mine, k.sel_i(is_w, rows, n));
-    let w = k.at(
-        k.tp(0),
-        k.add(k.mul(mine, k.nb(0, 1)), k.add(k.mul(b2, k.nb(0, 2)), k.mul(b3, k.nb(0, 3)))),
-    );
+    let mine = k.add(c0, k.tc_column());
     let x = k.at(
         k.tp(1),
         k.add(k.mul(mine, k.nb(1, 1)), k.add(k.mul(i2, k.nb(1, 2)), k.mul(i3, k.nb(1, 3)))),
     );
-    let k_n = k.ne(0, 0);
-    let (wt, xt, wnb, xnb) = (k.ty(0), k.ty(1), k.nb(0, 0), k.nb(1, 0));
-    let row_b = TC_ROW * 2;
-    let my_row = k.mul(idx, k.c(row_b));
-    // The warp's quarter: rows wm to wm + 31, columns wn to wn + 31.
-    let wm = k.mul(k.and(warp, k.c(1)), k.c(32));
-    let wn = k.mul(k.lshr(warp, k.c(1)), k.c(32));
-    let g = k.lshr(lane, k.c(2));
-    let tg = k.and(lane, k.c(3));
-    let acc: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
-    let half2 = h16.vec_type(2);
-    let half8 = h16.vec_type(8);
-    let f32t = k.f32t();
-    let mma_ty = ctx.struct_type(&[f32t.into(); 4], false).fn_type(
-        &[
-            half2.into(),
-            half2.into(),
-            half2.into(),
-            half2.into(),
-            half2.into(),
-            half2.into(),
-            f32t.into(),
-            f32t.into(),
-            f32t.into(),
-            f32t.into(),
-        ],
-        false,
-    );
-    let mma = k.intrinsic("llvm.nvvm.mma.m16n8k16.row.col.f32.f32", mma_ty);
-    // Two f16 values of a shared tile: row `row`, from value `kk` of K.
-    let ld2 =
-        |k: &K<'_, 'ctx>, base: PointerValue<'ctx>, row: IntValue<'ctx>, kk: IntValue<'ctx>| {
-            let off = k.add(k.mul(row, k.c(row_b)), k.mul(kk, k.c(2)));
-            k.load(half2, k.at(base, off), 4)
-        };
-    // q6_K_r: every 256 values of K, the block's threads copy the tile's raw
-    // bytes into shared memory together, each part of 64 rows as whole runs,
-    // and each row's thread decodes its 32 values a step from there.
-    let is_r = k.lor(k.eq(wt, k.c(T_Q6_K_R)), k.eq(wt, k.c(T_Q4_K_R)));
     let w_base = k.at(
         k.tp(0),
         k.add(k.mul(r0, k.nb(0, 1)), k.add(k.mul(b2, k.nb(0, 2)), k.mul(b3, k.nb(0, 3)))),
     );
-    k.for_(k.c(0), k_n, k.c(32), |k, k0| {
-        let len = k.min(k.sub(k_n, k0), k.c(32));
-        k.if_(k.land(is_r, k.eq(k.urem(k0, k.c(256)), k.c(0))), |k| {
-            k.stage_any(wt, tq, w_base, rows, r0, k.udiv(k0, k.c(256)), TC_TILE, TC_THREADS);
-            k.barrier();
-        });
-        let vals: Vec<PointerValue> = (0..32).map(|_| k.var_f(0.0)).collect();
-        k.if_(have, |k| {
-            k.if_else(
-                is_w,
-                |k| {
-                    k.if_else(
-                        is_r,
-                        |k| {
-                            for (v, d) in vals.iter().zip(k.staged32(wt, tq, idx, k0)) {
-                                k.set(*v, d);
-                            }
-                        },
-                        |k| {
-                            k.if_else(
-                                k.row_ok(w, wt),
-                                |k| {
-                                    for (v, d) in vals.iter().zip(k.decode32(w, wt, wnb, k0, len)) {
-                                        k.set(*v, d);
-                                    }
-                                },
-                                |k| {
-                                    for (l, v) in vals.iter().enumerate() {
-                                        let at = k.add(k0, k.c(l as i64));
-                                        k.if_(k.lt(k.c(l as i64), len), |k| {
-                                            k.set(*v, k.elem_at(w, wnb, wt, at))
-                                        });
-                                    }
-                                },
-                            );
-                        },
-                    );
-                },
-                |k| {
-                    for (v, d) in vals.iter().zip(k.load32(x, xnb, xt, k0, len)) {
-                        k.set(*v, d);
-                    }
-                },
-            );
-        });
-        // This thread's 32 values, as f16, eight to a 16-byte store.
-        let base = k.b.build_select(is_w, sa, sb, "").unwrap().into_pointer_value();
-        for q in 0..4i64 {
-            let mut v = half8.get_undef();
-            for x in 0..8 {
-                let f = k.get_f(vals[(q * 8 + x) as usize]);
-                let h = k.b.build_float_trunc(f, h16, "").unwrap();
-                v = k.b.build_insert_element(v, h, k.c32(x), "").unwrap();
-            }
-            let st = k.b.build_store(k.at(base, k.add(my_row, k.c(q * 16))), v).unwrap();
-            st.set_alignment(16).unwrap();
-        }
-        k.barrier();
-        for kk in [0i64, 16] {
-            let lo = k.add(k.c(kk), k.mul(tg, k.c(2)));
-            let hi = k.add(lo, k.c(8));
-            let a: Vec<[BasicValueEnum; 4]> = (0..2i64)
-                .map(|mt| {
-                    let r = k.add(k.add(wm, k.c(mt * 16)), g);
-                    let r8 = k.add(r, k.c(8));
-                    [ld2(k, sa, r, lo), ld2(k, sa, r8, lo), ld2(k, sa, r, hi), ld2(k, sa, r8, hi)]
-                })
-                .collect();
-            for nt in 0..4i64 {
-                let c = k.add(k.add(wn, k.c(nt * 8)), g);
-                let b = [ld2(k, sb, c, lo), ld2(k, sb, c, hi)];
-                for mt in 0..2usize {
-                    let cs = &acc[(mt * 4 + nt as usize) * 4..][..4];
-                    let mut args: Vec<BasicMetadataValueEnum> =
-                        a[mt].iter().map(|v| (*v).into()).collect();
-                    args.extend(b.iter().map(|v| BasicMetadataValueEnum::from(*v)));
-                    args.extend(cs.iter().map(|p| BasicMetadataValueEnum::from(k.get_f(*p))));
-                    let r = k.b.build_call(mma, &args, "").unwrap();
-                    let r = match r.try_as_basic_value() {
-                        inkwell::values::ValueKind::Basic(v) => v.into_struct_value(),
-                        inkwell::values::ValueKind::Instruction(_) => {
-                            unreachable!("mma returns four floats")
-                        }
-                    };
-                    for (x, p) in cs.iter().enumerate() {
-                        let v =
-                            k.b.build_extract_value(r, x as u32, "").unwrap().into_float_value();
-                        k.set(*p, v);
-                    }
-                }
-            }
-        }
-        k.barrier();
-    });
+    let (wm, wn) = k.tc_corner();
+    let g = k.lshr(lane, k.c(2));
+    let tg = k.and(lane, k.c(3));
+    let cols = k.sub(n, c0);
+    let acc = if bytes {
+        k.block_tile(&BlockTile { shared: (sa, sb), w_base, r0, column: mine, cols })
+    } else {
+        k.tc_tile(&TcTile { shared: (sa, sb), w_base, r0, x, cols })
+    };
     // Each sum's place: rows g and g + 8 of a 16-row tile, columns 2 tg and
     // 2 tg + 1 of an 8-column one.
     for mt in 0..2i64 {
@@ -4612,131 +4848,110 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     k.finish();
 }
 
-/// Purpose: This function defines `k_mul_mm_id`, `mul_mat_id` for a step of
-/// more than one token, as `k_mul_mat_id` computes it. One block of two warps
-/// per expert and tile of 32 of its rows. The block finds the (expert slot,
-/// token) pairs that picked its expert, in order, 32 at a time: warp 0 reads
-/// 32 ids at a time and keeps the matches, a vote saying which threads have
-/// one and a count of the bits below each saying where it goes. Each 32 pairs
-/// are a tile of columns, multiplied as [`K::mm_tile`] says, so each expert's
-/// weights are decoded once per 32 tokens that picked it, and an expert no
-/// token picked is never read.
-fn k_mul_mm_id<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+/// Purpose: This function defines `k_expert_picks`, which sorts a step's picks
+/// by expert for [`k_mul_mm_id`], whose sources it takes, so that none of that
+/// kernel's blocks searches for its own. Int 4 has a list for each expert, of
+/// `T + 1` 32-bit words, T the step's tokens: how many picked it, then each
+/// pick in order, as `u + U * t`. A token picks an expert at most once, so a
+/// list has room. One warp per expert reads every pick, 32 at a time: a vote
+/// says which are its own, and the matches below a thread's where it goes.
+/// Int 7, the count, is the experts.
+fn k_expert_picks<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
-    let sa = shared_array(m, ctx.f32_type(), TILE * (TILE + 1), "mmid_a");
-    let sb = shared_array(m, ctx.f32_type(), TILE * (TILE + 1), "mmid_b");
-    // The tile's pairs, as u + U * t; then how many there are, and where the
-    // search for the next tile's starts.
-    let list = shared_array(m, ctx.i32_type(), TILE, "mmid_list");
-    let tq = shared_array(m, ctx.i32_type(), TILE * TC_Q_ROW / 4, "mmid_q");
-    let state = shared_array(m, ctx.i64_type(), 2, "mmid_state");
-    let k = K::kernel(ctx, m, "k_mul_mm_id");
+    let k = K::kernel(ctx, m, "k_expert_picks");
+    let e = k.lshr(k.gid(), k.c(5));
+    k.if_(k.ge(e, k.count()), |k| k.ret());
+    let lane = k.lane();
+    let used = k.ne(2, 0);
+    let total = k.mul(used, k.ne(2, 1));
+    let list = k.picks_of(e);
+    let found = k.var(k.c(0).into());
+    k.for_(lane, k.add(total, lane), k.c(32), |k, p| {
+        let id = k.var(k.c(-1).into());
+        k.if_(k.lt(p, total), |k| k.set(id, k.index_t(2, k.urem(p, used), k.udiv(p, used))));
+        let hit = k.eq(k.get_i(id), e);
+        let mask = k.ballot(hit);
+        k.if_(hit, |k| {
+            let below = k.wide(k.popc(k.and(mask, k.lanemask_lt())));
+            let place = k.add(k.c(1), k.add(k.get_i(found), below));
+            let at = k.at(list, k.mul(place, k.c(4)));
+            k.b.build_store(at, k.narrow(p)).unwrap().set_alignment(4).unwrap();
+        });
+        k.set(found, k.add(k.get_i(found), k.wide(k.popc(mask))));
+    });
+    k.if_(k.eq(lane, k.c(0)), |k| {
+        let n = k.get_i(found);
+        k.b.build_store(list, k.narrow(n)).unwrap().set_alignment(4).unwrap();
+        k.count_picks(e, n);
+    });
+    k.finish();
+}
+
+/// Purpose: This function defines `k_mul_mm_id`, `mul_mat_id` for a step of
+/// more than one token, as `k_mul_mat_id` computes it, on the tensor cores.
+/// One block per expert and [`TC_TILE`] rows of it, which works every column that
+/// picked the expert, a tile at a time, as [`K::tc_tile`] says. So each
+/// expert's weights are decoded once per tile of tokens that picked it, and an expert no token picked is never read. Int 4 is the picks
+/// [`k_expert_picks`] sorted for the same sources.
+///
+/// `k_mul_mm_id_blocks`, with `bytes`, does it as [`K::block_tile`] says instead,
+/// for [`BLOCKS_OF_32`].
+fn k_mul_mm_id<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, bytes: bool) {
+    device_fns(ctx, m);
+    let (sa, sb) = tc_shared(ctx, m, name, bytes);
+    let k = K::kernel(ctx, m, name);
     let item = k.block_id();
     k.if_(k.ge(item, k.count()), |k| k.ret());
-    let lane = k.lane();
-    let warp = k.udiv(k.tid(), k.c(32));
-    let is_w = k.eq(warp, k.c(0));
-    let col0 = k.mul(warp, k.c(16));
-    let rows = k.ne(4, 0);
-    let row_tiles = k.udiv(k.add(rows, k.c(TILE - 1)), k.c(TILE));
-    let r0 = k.mul(k.urem(item, row_tiles), k.c(TILE));
+    let (lane, rows) = (k.lane(), k.ne(4, 0));
+    let row_tiles = k.udiv(k.add(rows, k.c(TC_TILE - 1)), k.c(TC_TILE));
+    let r0 = k.mul(k.urem(item, row_tiles), k.c(TC_TILE));
     let e = k.udiv(item, row_tiles);
-    let n_used = k.ne(2, 0);
-    let total = k.mul(n_used, k.ne(2, 1));
-    let cursor = k.var(k.c(0).into());
-    let st = |k: &K<'_, 'ctx>, i: i64| k.at(state, k.c(i * 8));
-    let slot = |k: &K<'_, 'ctx>, j: IntValue<'ctx>| k.at(list, k.mul(j, k.c(4)));
-    let pair = |k: &K<'_, 'ctx>, p: IntValue<'ctx>| (k.urem(p, n_used), k.udiv(p, n_used));
-    k.while_(
-        |k| k.lt(k.get_i(cursor), total),
-        |k| {
-            // Warp 0 finds the next tile's pairs.
-            k.if_(is_w, |k| {
-                let cnt = k.var(k.c(0).into());
-                let cur = k.var(k.get_i(cursor).into());
-                k.while_(
-                    |k| k.land(k.lt(k.get_i(cur), total), k.lt(k.get_i(cnt), k.c(TILE))),
-                    |k| {
-                        let p = k.add(k.get_i(cur), lane);
-                        let ok = k.lt(p, total);
-                        let id = k.var(k.c(-1).into());
-                        k.if_(ok, |k| {
-                            let (u, t) = pair(k, p);
-                            k.set(id, k.index_t(2, u, t));
-                        });
-                        let hit = k.land(ok, k.eq(k.get_i(id), e));
-                        let mask = k.ballot(hit);
-                        let rank = k.wide(k.popc(k.and(mask, k.lanemask_lt())));
-                        let room = k.sub(k.c(TILE), k.get_i(cnt));
-                        k.if_(k.land(hit, k.lt(rank, room)), |k| {
-                            let at = slot(k, k.add(k.get_i(cnt), rank));
-                            k.b.build_store(at, k.narrow(p)).unwrap().set_alignment(4).unwrap();
-                        });
-                        let hits = k.wide(k.popc(mask));
-                        // Every thread reaches the second vote, whichever way
-                        // the tile fills.
-                        let over = k.ballot(k.land(hit, k.ge(rank, room)));
-                        k.if_else(
-                            k.ge(room, hits),
-                            |k| {
-                                k.set(cnt, k.add(k.get_i(cnt), hits));
-                                k.set(cur, k.add(k.get_i(cur), k.c(32)));
-                            },
-                            |k| {
-                                // The tile is full: the next search starts at
-                                // the first match it had no room for.
-                                k.set(cnt, k.c(TILE));
-                                k.set(cur, k.add(k.get_i(cur), k.wide(k.ctz(over))));
-                            },
-                        );
-                    },
-                );
-                k.if_(k.eq(lane, k.c(0)), |k| {
-                    k.set(st(k, 0), k.get_i(cnt));
-                    k.set(st(k, 1), k.min(k.get_i(cur), total));
-                });
-            });
-            k.barrier();
-            let cnt = k.load(k.i64t(), st(k, 0), 8).into_int_value();
-            k.set(cursor, k.load(k.i64t(), st(k, 1), 8).into_int_value());
-            // The block of the expert's first rows counts its picks.
-            k.if_(k.land(k.eq(k.tid(), k.c(0)), k.eq(r0, k.c(0))), |k| k.count_picks(e, cnt));
-            k.if_(k.lt(k.c(0), cnt), |k| {
-                // Warp 0's rows of the expert; warp 1's columns, one per pair.
-                let r = k.add(r0, lane);
-                let w = k.expert_row(r, e);
-                let x = k.var(k.tp(1).into());
-                let have_x = k.lt(lane, cnt);
-                let is_x = k.b.build_not(is_w, "").unwrap();
-                k.if_(k.land(is_x, have_x), |k| {
-                    let at = slot(k, lane);
-                    let p = k.wide(k.load(k.i32t(), at, 4).into_int_value());
-                    let (u, t) = pair(k, p);
-                    let col = k.urem(u, k.ne(1, 1));
-                    let off = k.add(k.mul(col, k.nb(1, 1)), k.mul(t, k.nb(1, 2)));
-                    k.set(x, k.at(k.tp(1), off));
-                });
-                let xp = k.b.build_load(k.tp(1).get_type(), x, "").unwrap().into_pointer_value();
-                let mine = k.b.build_select(is_w, w, xp, "").unwrap().into_pointer_value();
-                let have = k.sel_i(is_w, k.lt(r, rows), have_x);
-                let w0 = k.expert_row(r0, e);
-                let acc = k.mm_tile(sa, sb, mine, have, (tq, w0, rows, r0));
-                k.if_(k.lt(r, rows), |k| {
-                    for (j, v) in acc.iter().enumerate() {
-                        let c = k.add(col0, k.c(j as i64));
-                        k.if_(k.lt(c, cnt), |k| {
-                            let at = slot(k, c);
-                            let p = k.wide(k.load(k.i32t(), at, 4).into_int_value());
-                            let (u, t) = pair(k, p);
-                            k.store_t([r, u, t, k.c(0)], k.get_f(*v));
-                        });
+    let list = k.picks_of(e);
+    let picks = k.wide(k.load(k.i32t(), list, 4).into_int_value());
+    let used = k.ne(2, 0);
+    // The slot and the token of pick `j` of the expert's.
+    let pick = |k: &K<'_, 'ctx>, j: IntValue<'ctx>| {
+        let at = k.at(list, k.mul(k.add(j, k.c(1)), k.c(4)));
+        let p = k.wide(k.load(k.i32t(), at, 4).into_int_value());
+        (k.urem(p, used), k.udiv(p, used))
+    };
+    let mine = k.tc_column();
+    let w_base = k.expert_row(r0, e);
+    let (wm, wn) = k.tc_corner();
+    let g = k.lshr(lane, k.c(2));
+    let tg = k.and(lane, k.c(3));
+    k.for_(k.c(0), picks, k.c(TC_TILE), |k, c0| {
+        let cols = k.sub(picks, c0);
+        // The column this thread reads, by its place among every token's.
+        let column = k.var(k.c(0).into());
+        k.if_(k.land(k.ge(mine, k.c(0)), k.lt(mine, cols)), |k| {
+            let (u, t) = pick(k, k.add(c0, mine));
+            k.set(column, k.add(k.urem(u, k.ne(1, 1)), k.mul(t, k.ne(1, 1))));
+        });
+        let column = k.get_i(column);
+        let acc = if bytes {
+            k.block_tile(&BlockTile { shared: (sa, sb), w_base, r0, column, cols })
+        } else {
+            let (u, t) = (k.urem(column, k.ne(1, 1)), k.udiv(column, k.ne(1, 1)));
+            let x = k.at(k.tp(1), k.add(k.mul(u, k.nb(1, 1)), k.mul(t, k.nb(1, 2))));
+            k.tc_tile(&TcTile { shared: (sa, sb), w_base, r0, x, cols })
+        };
+        // Each sum's place, as in k_mul_mm_tc, a column at a time.
+        for nt in 0..4i64 {
+            for right in 0..2i64 {
+                let c = k.add(k.add(wn, k.c(nt * 8 + right)), k.mul(tg, k.c(2)));
+                k.if_(k.lt(c, cols), |k| {
+                    let (u, t) = pick(k, k.add(c0, c));
+                    for half in 0..4i64 {
+                        let r = k.add(k.add(r0, k.add(wm, k.c(half * 8))), g);
+                        let sum = ((half / 2) * 4 + nt) * 4 + (half % 2) * 2 + right;
+                        let v = k.get_f(acc[sum as usize]);
+                        k.if_(k.lt(r, rows), |k| k.store_t([r, u, t, k.c(0)], v));
                     }
                 });
-            });
-            // Every thread is done with the list before warp 0 writes the next.
-            k.barrier();
-        },
-    );
+            }
+        }
+    });
     k.finish();
 }
 

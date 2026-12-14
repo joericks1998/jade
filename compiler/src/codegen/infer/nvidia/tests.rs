@@ -469,8 +469,55 @@ thread_local! {
     static HOST_SRC0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Purpose: This function runs `k_expert_picks` for the expert matmul `words`
+/// describes, as the step does before `k_mul_mm_id`, over the lists at int 4.
+///
+/// # Safety
+/// `words` holds device addresses of live buffers, the lists' among them.
+unsafe fn sort_picks(gpu: &Gpu, mut words: [i64; abi::WORDS]) {
+    let experts = words[abi::tensor(0) + 2];
+    words[abi::INTS + 7] = experts;
+    let mut size = std::mem::size_of_val(&words);
+    let mut extra: [*mut u8; 5] = [
+        std::ptr::without_provenance_mut::<u8>(1),
+        words.as_mut_ptr().cast(),
+        std::ptr::without_provenance_mut::<u8>(2),
+        (&mut size as *mut usize).cast(),
+        std::ptr::null_mut(),
+    ];
+    let mut f = std::ptr::null_mut();
+    let blocks = ((experts * 32 + BLOCK - 1) / BLOCK) as u32;
+    let (stream, params) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let extra = extra.as_mut_ptr();
+    // SAFETY: the caller's promise, and a kernel of the loaded module.
+    unsafe {
+        assert_eq!((gpu.get_fn)(&mut f, gpu.module, c"k_expert_picks".as_ptr().cast()), 0);
+        let r = (gpu.launch)(f, blocks, 1, 1, BLOCK as u32, 1, 1, 0, stream, params, extra);
+        assert_eq!(r, 0, "launching k_expert_picks");
+    }
+}
+
+/// Purpose: This function makes room in VRAM for the lists `k_expert_picks`
+/// writes for the expert matmul `words` describes, filled with ones so that a
+/// word it leaves unwritten shows, and puts their address in int 4.
+///
+/// # Safety
+/// The caller frees the address given back once no kernel uses it.
+unsafe fn pick_lists(gpu: &Gpu, words: &mut [i64; abi::WORDS]) -> u64 {
+    let (experts, tokens) = (words[abi::tensor(0) + 2], words[abi::tensor(2) + 1]);
+    let filler = vec![0xFFu8; (experts * (tokens + 1) * 4) as usize];
+    let mut p = 0u64;
+    // SAFETY: a fresh allocation as long as what is copied into it.
+    unsafe {
+        assert_eq!((gpu.alloc)(&mut p, filler.len()), 0);
+        assert_eq!((gpu.htod)(p, filler.as_ptr(), filler.len()), 0);
+    }
+    words[abi::INTS + 4] = p as i64;
+    p
+}
+
 /// Purpose: This function runs one kernel on the GPU and gives back the
-/// destination.
+/// destination. `k_mul_mm_id` runs after the sort of its picks.
 ///
 /// Inputs:
 /// - `kernel`: its name.
@@ -562,6 +609,11 @@ fn run(
             }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
+        let then = THEN.with(|t| t.borrow().map(|(name, _, _)| name));
+        if kernel == "k_mul_mm_id" || then == Some("k_mul_mm_id_blocks") {
+            bufs.push(pick_lists(gpu, &mut words));
+            sort_picks(gpu, words);
+        }
         let mut size = std::mem::size_of_val(&words);
         let mut extra: [*mut u8; 5] = [
             std::ptr::without_provenance_mut::<u8>(1),
@@ -923,11 +975,23 @@ fn matmuls_in_one_launch_give_the_bits_of_their_own() {
     });
 }
 
-/// `k_mul_mm_q8`, a prompt's matmul in bytes, matches the CPU within the
-/// rounding of its columns for both repacked layouts, with a last tile of rows
-/// and of tokens only partly full, and writes nothing past them.
+/// Purpose: This function gives how far a dot product may be off when
+/// `k_mul_mv_q8` rounds its column: each 32 values to a 127th of their largest,
+/// so each is off by at most half that.
+fn byte_rounding(row: &[f64], column: &[f64]) -> f64 {
+    let mut off = 0.0;
+    for (w, x) in row.chunks(32).zip(column.chunks(32)) {
+        let step = x.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 127.0;
+        off += w.iter().map(|v| v.abs()).sum::<f64>() * step / 2.0;
+    }
+    off
+}
+
+/// A prompt's matmul in bytes, `k_mul_mm_q8` for both repacked layouts and
+/// `k_mul_mm_blocks`, matches the CPU within the rounding of its columns, with a last tile of rows and of tokens
+/// only partly full, and writes nothing past them.
 #[test]
-fn byte_mul_mat_matches_the_cpu_for_both_repacked_layouts() {
+fn byte_mul_mat_matches_the_cpu_for_every_layout_it_reads() {
     with_gpu(|gpu| {
         let mut rng = Rng(83);
         let (tall, wide) = (super::kernels::MMQ_ROWS, super::kernels::MMQ_COLS);
@@ -937,15 +1001,24 @@ fn byte_mul_mat_matches_the_cpu_for_both_repacked_layouts() {
             (Q4_K_R, 256, 64, 2),
             (Q6_K_R, 1280, 150, 90),
             (Q6_K_R, 2304, 16, 65),
+            (2, 1856, 150, 90),
+            (2, 2688, 64, 3),
+            (2, 64, 16, 65),
+            (3, 1856, 150, 90),
+            (6, 3712, 70, 90),
+            (8, 2688, 150, 90),
+            (8, 32, 64, 2),
         ] {
             let w = weights(&mut rng, ty, [k, rows, 1, 1]);
             let x = T::f32s([k, n, 1, 1], &rng.floats(k * n));
             let dst = T::zeros(0, [rows, n, 1, 1]);
+            let blocks = super::kernels::BLOCKS_OF_32.iter().any(|(t, _)| *t == ty);
+            let kernel = if blocks { "k_mul_mm_blocks" } else { "k_mul_mm_q8" };
             let tiles = ((rows + tall - 1) / tall) * ((n + wide - 1) / wide);
             let groups = n * ((k + 1023) / 1024);
             let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
             EXTRA.with(|e| e.borrow_mut().push((5, q8)));
-            THEN.with(|t| *t.borrow_mut() = Some(("k_mul_mm_q8", tiles, -2000 - width)));
+            THEN.with(|t| *t.borrow_mut() = Some((kernel, tiles, -2000 - width)));
             let srcs = [Some(&w), Some(&x), None, None];
             let out = run(gpu, "k_mul_mv_q8", srcs, &dst, [0.0; 8], [0; 6], n * (k / 32), 1, 0);
             for r in 0..rows {
@@ -954,13 +1027,7 @@ fn byte_mul_mat_matches_the_cpu_for_both_repacked_layouts() {
                     let xr = x.row(c, 0, 0);
                     let want: f64 = wr.iter().zip(&xr).map(|(a, b)| a * b).sum();
                     let mag: f64 = wr.iter().zip(&xr).map(|(a, b)| (a * b).abs()).sum();
-                    // Each 32 values of the column are rounded to a 127th of
-                    // their largest, so each is off by at most half that.
-                    let mut rounding = 0.0;
-                    for (w, x) in wr.chunks(32).zip(xr.chunks(32)) {
-                        let step = x.iter().fold(0.0f64, |m, v| m.max(v.abs())) / 127.0;
-                        rounding += w.iter().map(|v| v.abs()).sum::<f64>() * step / 2.0;
-                    }
+                    let rounding = byte_rounding(&wr, &xr);
                     close(
                         &format!("type {ty} k {k} row {r} token {c}"),
                         out.get([r, c, 0, 0]),
@@ -2191,6 +2258,12 @@ fn expert_ids(rng: &mut Rng, u: i64, t: i64, e: i64) -> T {
     ids
 }
 
+/// Purpose: This function gives the blocks `k_mul_mm_id` runs for `e` experts of
+/// `rows` rows.
+fn expert_blocks(rows: i64, e: i64) -> i64 {
+    (rows as u64).div_ceil(super::kernels::TC_TILE as u64) as i64 * e
+}
+
 /// Purpose: This function checks `mul_mat_id` of each weight type against the
 /// CPU, for `t` tokens, with b's columns shared by every expert slot (`b` 1,
 /// as the up and gate projections read) or one per slot (`b` `u`, as the down
@@ -2199,6 +2272,8 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
     with_gpu(|gpu| {
         let mut rng = Rng(0x51_7CC1_B727_220A);
         let (u, e, rows) = (4i64, 8i64, 70i64);
+        // The tensor cores multiply f16, as in k_mul_mm_tc's check.
+        let rounding = if tiled { 2e-3 } else { 1e-5 };
         for &(ty, name, k) in TYPES {
             let w = weights(&mut rng, ty, [k, rows, e, 1]);
             let ids = expert_ids(&mut rng, u, t, e);
@@ -2210,7 +2285,7 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
                 let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
                 let dst = T::zeros(0, [rows, u, t, 1]);
                 let (kernel, count, per) = if tiled {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 } else {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 };
@@ -2236,7 +2311,7 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
                                 &format!("{kernel} {name} b {b} row {r} slot {s} token {tok}"),
                                 out.get([r, s, tok, 0]),
                                 want,
-                                mag * 1e-5 + 1e-6,
+                                mag * rounding + 1e-5,
                             );
                         }
                     }
@@ -2268,7 +2343,7 @@ fn an_expert_matmul_counts_its_picks() {
             let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
             let dst = T::zeros(0, [rows, u, t, 1]);
             let (kernel, count, per) = if tiled {
-                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                ("k_mul_mm_id", expert_blocks(rows, e), -3)
             } else {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             };
@@ -2309,7 +2384,7 @@ fn an_expert_matmul_finds_its_experts_through_their_table() {
                 let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
                 let dst = T::zeros(0, [rows, u, t, 1]);
                 let (kernel, count, per) = if tiled {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 } else {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 };
@@ -2336,6 +2411,59 @@ fn mul_mat_id_of_many_tokens_matches_the_cpu_for_every_weight_type() {
     check_mul_mat_id(45, true);
     check_mul_mat_id(45, false);
     check_mul_mat_id(2, true);
+}
+
+/// `k_mul_mm_id_blocks`, a prompt's expert matmul in bytes, matches the CPU within
+/// the rounding of its columns, with a column for each
+/// token and one for each pick, and with tiles exactly full and barely started.
+#[test]
+fn byte_mul_mat_id_matches_the_cpu_for_every_layout_it_reads() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(89);
+        let (u, e, rows) = (4i64, 8i64, 70i64);
+        for (ty, k) in [(2i64, 1856i64), (2, 32), (3, 1856), (6, 96), (8, 96)] {
+            let w = weights(&mut rng, ty, [k, rows, e, 1]);
+            for (t, b) in [(2i64, 1i64), (45, u), (64, 1), (65, u), (150, 1)] {
+                let ids = expert_ids(&mut rng, u, t, e);
+                let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
+                let dst = T::zeros(0, [rows, u, t, 1]);
+                let groups = b * t * ((k + 1023) / 1024);
+                let q8 = T::zeros(0, [groups * super::kernels::MVC_GROUP_BYTES / 4, 1, 1, 1]);
+                EXTRA.with(|x| x.borrow_mut().push((5, q8)));
+                let width = super::kernels::TC_THREADS;
+                let then = ("k_mul_mm_id_blocks", expert_blocks(rows, e), -2000 - width);
+                THEN.with(|t| *t.borrow_mut() = Some(then));
+                let srcs = [Some(&w), Some(&x), Some(&ids), None];
+                let threads = b * t * (k / 32);
+                let out = run(gpu, "k_mul_mv_q8", srcs, &dst, [0.0; 8], [0; 6], threads, 1, 0);
+                for (tok, s) in (0..t).flat_map(|tok| (0..u).map(move |s| (tok, s))) {
+                    let off = (s * ids.nb[0] + tok * ids.nb[1]) as usize;
+                    let id = i32::from_le_bytes(ids.bytes[off..off + 4].try_into().unwrap());
+                    let xr = x.row(s % b, tok, 0);
+                    for r in 0..rows {
+                        let wr = w.row(r, i64::from(id), 0);
+                        let want: f64 = wr.iter().zip(&xr).map(|(a, c)| a * c).sum();
+                        let mag: f64 = wr.iter().zip(&xr).map(|(a, c)| (a * c).abs()).sum();
+                        close(
+                            &format!("type {ty} k {k} row {r} slot {s} token {tok} of {t}"),
+                            out.get([r, s, tok, 0]),
+                            want,
+                            byte_rounding(&wr, &xr) * 1.01 + mag * 1e-5 + 1e-6,
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// An expert every token picks fills a tile of 64 columns exactly, spills one
+/// column into the next, and takes three tiles.
+#[test]
+fn mul_mm_id_matches_the_cpu_when_an_expert_fills_its_tiles() {
+    for tokens in [64, 65, 150] {
+        check_mul_mat_id(tokens, true);
+    }
 }
 
 /// Every kernel the plan names is one the tests above reach, so a kernel added
@@ -2645,6 +2773,11 @@ fn time_kernel_cells(
             }
             _ => ((count * per + BLOCK - 1) / BLOCK, BLOCK),
         };
+        let sorts = kernel == "k_mul_mm_id";
+        if sorts {
+            bufs.push(pick_lists(gpu, &mut words));
+        }
+        let launched = words;
         let mut size = std::mem::size_of_val(&words);
         let mut extra: [*mut u8; 5] = [
             std::ptr::without_provenance_mut::<u8>(1),
@@ -2654,6 +2787,9 @@ fn time_kernel_cells(
             std::ptr::null_mut(),
         ];
         let mut go = || {
+            if sorts {
+                sort_picks(gpu, launched);
+            }
             let r = (gpu.launch)(
                 f,
                 blocks as u32,
@@ -2863,7 +2999,7 @@ fn bench_q4k_layouts() {
             let (kernel, count, per) = if t == 1 {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             } else {
-                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                ("k_mul_mm_id", expert_blocks(rows, e), -3)
             };
             for host in [false, true] {
                 HOST_SRC0.with(|h| h.set(host));
@@ -2959,7 +3095,7 @@ fn bench_q6k_layouts() {
             let (kernel, count, per) = if t == 1 {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             } else {
-                ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                ("k_mul_mm_id", expert_blocks(rows, e), -3)
             };
             for host in [false, true] {
                 HOST_SRC0.with(|h| h.set(host));
@@ -3043,7 +3179,7 @@ fn bench_experts_over_pcie() {
                 let (kernel, count, per) = if t == 1 {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 } else {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 };
                 let srcs = [Some(&w), Some(&x), Some(&ids), None];
                 let vram = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
@@ -3091,8 +3227,17 @@ fn bench_mul_mat_id() {
     with_gpu(|gpu| {
         let mut rng = Rng(3);
         let (e, u) = (128i64, 8i64);
-        // up or gate, then down.
-        for (ty, k, rows, b) in [(12, 2048, 768, 1), (14, 768, 2048, u)] {
+        // up or gate, then down, as files have them and repacked, then Nemotron
+        // 3.5 Lightning's up and down.
+        let shapes = [
+            (12, 2048, 768, 1),
+            (Q4_K_R, 2048, 768, 1),
+            (14, 768, 2048, u),
+            (Q6_K_R, 768, 2048, u),
+            (2, 2688, 1856, 1),
+            (2, 1856, 2688, u),
+        ];
+        for (ty, k, rows, b) in shapes {
             let w = weights(&mut rng, ty, [k, rows, e, 1]);
             let gb_expert = w.bytes.len() as f64 / e as f64 / 1e9;
             for t in [1i64, 512] {
@@ -3115,7 +3260,7 @@ fn bench_mul_mat_id() {
                 let (kernel, count, per) = if t == 1 {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 } else {
-                    ("k_mul_mm_id", ((rows + 31) / 32) * e, 0)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 };
                 let us = time_kernel(
                     gpu,

@@ -421,6 +421,7 @@ The build reads the model's plan from dovata, so dovata must be running and hold
 [model]
 name = "qwen3-0.6b"   # the model's name, as `dovata status` lists it
 evict = "lru"         # or "none"; see the dovata library
+save_prompts = true   # keep long prompts between runs; off unless set
 ```
 
 With no `name`, it runs the model dovata added first; when dovata holds several, a note on standard error says which. See [The dovata library](dovata) for the KV cache, `evict`, and what `dovata add` takes.
