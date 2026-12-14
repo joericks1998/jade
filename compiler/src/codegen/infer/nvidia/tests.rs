@@ -450,6 +450,11 @@ thread_local! {
     /// Buffers the next `run` copies to the GPU and passes as int `i` of the op,
     /// each its device address.
     static EXTRA: std::cell::RefCell<Vec<(usize, T)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The second kernel `run` last launched, its parameters and its blocks, which
+    /// `JADE_KERNEL_TIME` times with the first.
+    static KEPT: std::cell::Cell<Option<(*mut u8, [i64; abi::WORDS], u32)>> = const { std::cell::Cell::new(None) };
+    /// The pieces the next `run`'s second kernel joins, its int 0, or 0.
+    static JOINS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     /// Where the next `run`'s matmuls past the first write, for a
     /// `k_mul_mv_cols` launch of several: the slot of each one's weights, its
     /// byte offset in the destination, and the bytes of one of its columns.
@@ -468,6 +473,10 @@ thread_local! {
     /// reads over PCIe, as it reads experts dovata offloads.
     static HOST_SRC0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// How many launches `JADE_KERNEL_TIME` times: enough for the GPU to reach the
+/// clock it holds at its power limit, which a few launches do not.
+const TIMED_LAUNCHES: i32 = 400;
 
 /// Purpose: This function runs `k_expert_picks` for the expert matmul `words`
 /// describes, as the step does before `k_mul_mm_id`, over the lists at int 4.
@@ -648,6 +657,10 @@ fn run(
             };
             let mut words2 = words;
             words2[abi::INTS + 7] = count;
+            let joins = JOINS.with(|j| j.take());
+            if joins > 0 {
+                words2[abi::INTS] = joins;
+            }
             let mut size2 = std::mem::size_of_val(&words2);
             let mut extra2: [*mut u8; 5] = [
                 std::ptr::without_provenance_mut::<u8>(1),
@@ -671,10 +684,28 @@ fn run(
             );
             assert_eq!(r, 0, "launching {second}");
             assert_eq!((gpu.sync)(), 0, "running {second}");
+            KEPT.with(|k| k.set(Some((g, words2, blocks as u32))));
         }
         if std::env::var_os("JADE_KERNEL_TIME").is_some() {
+            let joined =
+                kernel.starts_with("k_flash_attn_tc").then(|| KEPT.with(|k| k.take())).flatten();
             let t = std::time::Instant::now();
-            for _ in 0..5 {
+            for _ in 0..TIMED_LAUNCHES {
+                if let Some((g, mut words, blocks)) = joined {
+                    let mut size = std::mem::size_of_val(&words);
+                    let mut extra: [*mut u8; 5] = [
+                        std::ptr::without_provenance_mut::<u8>(1),
+                        words.as_mut_ptr().cast(),
+                        std::ptr::without_provenance_mut::<u8>(2),
+                        (&mut size as *mut usize).cast(),
+                        std::ptr::null_mut(),
+                    ];
+                    let (stream, none) = (std::ptr::null_mut(), std::ptr::null_mut());
+                    let extra = extra.as_mut_ptr();
+                    let wide = super::kernels::SPLIT_THREADS as u32;
+                    let r = (gpu.launch)(g, blocks, 1, 1, wide, 1, 1, 0, stream, none, extra);
+                    assert_eq!(r, 0);
+                }
                 let r = (gpu.launch)(
                     f,
                     blocks as u32,
@@ -693,7 +724,7 @@ fn run(
             assert_eq!((gpu.sync)(), 0);
             eprintln!(
                 "{kernel}: {:.3} ms a launch, {blocks} blocks of {width}",
-                t.elapsed().as_secs_f64() * 200.0
+                t.elapsed().as_secs_f64() * 1e3 / f64::from(TIMED_LAUNCHES)
             );
         }
         if let Some(i) = READ_INT.with(|r| r.take()) {
@@ -1459,11 +1490,20 @@ fn tiled_flash_attention_matches_a_softmax_on_the_cpu() {
             let m = positions(tokens, |t| 39 + t);
             let dst = T::zeros(0, [d, heads, tokens, 1]);
             let scale = 1.0 / (d as f32).sqrt();
-            for (kernel, per_block, per, tol) in [
-                ("k_flash_attn_tile", super::kernels::FA_TOKENS, -2, 1e-4),
-                ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3),
+            // The last cut leaves a piece with no cells.
+            for (kernel, per_block, per, tol, pieces) in [
+                ("k_flash_attn_tile", super::kernels::FA_TOKENS, -2, 1e-4, 1),
+                ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3, 1),
+                ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3, 2),
+                ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3, 5),
+                ("k_flash_attn_tc_128", super::kernels::FAT_TOKENS, -4, 3e-3, 1),
+                ("k_flash_attn_tc_128", super::kernels::FAT_TOKENS, -4, 3e-3, 2),
             ] {
+                if kernel.ends_with("_128") && d != 128 {
+                    continue;
+                }
                 let tiles = (tokens + per_block - 1) / per_block;
+                join_pieces(pieces, heads, tokens, d);
                 let out = run(
                     gpu,
                     kernel,
@@ -1471,7 +1511,7 @@ fn tiled_flash_attention_matches_a_softmax_on_the_cpu() {
                     &dst,
                     [scale, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                     [0; 6],
-                    heads * tiles,
+                    heads * tiles * pieces,
                     per,
                     used,
                 );
@@ -1865,6 +1905,18 @@ fn page_table(rows: &[(Vec<i32>, i64)]) -> T {
         words.extend(pages);
     }
     T::i32s([words.len() as i64, 1, 1, 1], &words)
+}
+
+/// Purpose: This function makes the next `run`, of `k_flash_attn_tc` over a cache
+/// cut into `pieces`, join them after, as the step does; nothing for one piece.
+fn join_pieces(pieces: i64, heads: i64, tokens: i64, dv: i64) {
+    if pieces == 1 {
+        return;
+    }
+    let n = heads * tokens * pieces * (dv + 2);
+    EXTRA.with(|e| e.borrow_mut().push((5, T::zeros(0, [n, 1, 1, 1]))));
+    JOINS.with(|j| j.set(pieces));
+    THEN.with(|t| *t.borrow_mut() = Some(("k_flash_attn_join", heads * tokens, -5)));
 }
 
 fn split_then(kernel: &str, heads: i64, tokens: i64, dv: i64) {
@@ -3311,6 +3363,44 @@ fn time_one_token_attention() {
             split_then("k_attn_part", heads, 1, d);
             THEN.with(|t| t.borrow_mut().take());
             run(gpu, "k_attn_merge", srcs, &dst, fl, [0; 6], heads, -5, cells);
+        }
+    });
+}
+
+/// Times a prompt step's attention for the head counts that show its rounds:
+/// 2 blocks fit on a multiprocessor of an RTX 3090, so 164 run at once. Lightning
+/// has 32 heads over 2 key heads and Qwen3 14B 40 over 8. The rate is what the
+/// card's tensor cores reach, f16 into f32, at 1,840 MHz, where this kernel
+/// meets the card's 350 W:
+/// `JADE_KERNEL_TIME=1 cargo test --release time_attention_rounds -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn time_attention_rounds() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(37);
+        let (d, tokens) = (128i64, 512i64);
+        for (heads, kv_heads, cells) in
+            [(20i64, 1i64, 8192i64), (32, 2, 2048), (32, 2, 8192), (40, 8, 8192), (32, 2, 32768)]
+        {
+            let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+            let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let m = positions(tokens, |_| cells - 1);
+            let dst = T::zeros(0, [d, heads, tokens, 1]);
+            let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let products = (tokens * cells * heads * 2 * d) as f64;
+            let rate = products / (82.0 * 256.0 * 1.84e9) * 1e3;
+            eprint!("{heads} heads, {cells} cells, {rate:.3} ms at the card's rate: ");
+            let srcs = [Some(&q), Some(&k), Some(&v), Some(&m)];
+            let blocks = heads * tokens / super::kernels::FAT_TOKENS;
+            eprintln!();
+            for pieces in 1..=super::kernels::FAT_PIECES {
+                join_pieces(pieces, heads, tokens, d);
+                eprint!("  {pieces} pieces: ");
+                let blocks = blocks * pieces;
+                run(gpu, "k_flash_attn_tc_128", srcs, &dst, fl, [0; 6], blocks, -4, cells);
+            }
         }
     });
 }

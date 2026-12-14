@@ -46,6 +46,7 @@ const CACHE_COLS: usize = 6;
 const DRIVER: &[&str] = &[
     "cuInit",
     "cuDeviceGetByPCIBusId",
+    "cuDeviceGetAttribute",
     "cuDevicePrimaryCtxRetain",
     "cuDevicePrimaryCtxSetFlags_v2",
     "cuCtxSetCurrent",
@@ -82,6 +83,8 @@ const STREAM_NON_BLOCKING: i64 = 1;
 
 /// `CU_CTX_SCHED_BLOCKING_SYNC`: a wait for the GPU blocks the thread.
 const SCHED_BLOCKING_SYNC: i64 = 4;
+/// `cuDeviceGetAttribute`'s number for the GPU's multiprocessors.
+const MULTIPROCESSOR_COUNT: i64 = 16;
 
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`: capturing the step's stream stops
 /// no other thread from calling the driver.
@@ -262,6 +265,7 @@ impl<'ctx> Cx<'ctx> {
         let ps: Vec<BasicMetadataTypeEnum> = match name {
             "cuInit" => vec![i32t.into()],
             "cuDeviceGetByPCIBusId" => vec![ptr.into(), ptr.into()],
+            "cuDeviceGetAttribute" => vec![ptr.into(), i32t.into(), i32t.into()],
             "cuDevicePrimaryCtxRetain" => vec![ptr.into(), i32t.into()],
             "cuDevicePrimaryCtxSetFlags_v2" => vec![i32t.into(), i32t.into()],
             "cuCtxSetCurrent" => vec![ptr.into()],
@@ -466,6 +470,9 @@ impl<'ctx> Cx<'ctx> {
             // A context something else in the program made first may refuse, and
             // then the thread spins.
             cx.cu_call(f, "cuDevicePrimaryCtxSetFlags_v2", &[d.into(), f.i32(SCHED_BLOCKING_SYNC).into()]);
+            let sms = f.var(f.i32(0));
+            cx.cu_call(f, "cuDeviceGetAttribute", &[sms.into(), f.i32(MULTIPROCESSOR_COUNT).into(), d.into()]);
+            f.store(cx.infer_global("jade.cu.sms", Slot::Word(0)), f.sext(f.load_i32(sms), cx.i64t()));
             cx.cu_check(f, "cuDevicePrimaryCtxRetain", &[ctx.into(), d.into()], "the GPU's context could not be made: ");
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
@@ -804,7 +811,12 @@ impl<'ctx> Cx<'ctx> {
             }
             // A step of one token's attention, split along the cache, and the
             // pass that adds up its pieces.
-            for (name, global) in [("k_attn_part", "jade.cu.ap"), ("k_attn_merge", "jade.cu.am")] {
+            for (name, global) in [
+                ("k_attn_part", "jade.cu.ap"),
+                ("k_attn_merge", "jade.cu.am"),
+                ("k_flash_attn_join", "jade.cu.fa_join"),
+                ("k_flash_attn_tc_128", "jade.cu.fa_tc_128"),
+            ] {
                 cx.cu_check(
                     f,
                     "cuModuleGetFunction",
@@ -835,6 +847,16 @@ impl<'ctx> Cx<'ctx> {
                 "VRAM for the step's attention could not be allocated: ",
             );
             f.store(cx.infer_global("jade.cu.scratch", Slot::Word(0)), f.load_i64(scratch));
+            // And a prompt's, for the longest step: FAT_PIECES of them.
+            let cut = f.var(f.i64(0));
+            let bytes = parts * kernels::FAT_PIECES * 4 * cx.plan().n_tokens;
+            cx.cu_check(
+                f,
+                "cuMemAlloc_v2",
+                &[cut.into(), f.i64(bytes.max(256)).into()],
+                "VRAM for a prompt's attention could not be allocated: ",
+            );
+            f.store(cx.infer_global("jade.cu.fa_cut", Slot::Word(0)), f.load_i64(cut));
             // A step's columns as k_mul_mv_q8 readies them for k_mul_mv_cols
             // and k_mul_mm_q8: an entry for each 32 values of the widest
             // matmul, for each token of the longest step.
@@ -1670,6 +1692,41 @@ impl<'ctx> Cx<'ctx> {
         self.cu_table("jade.cu.followers", 1, &rows)
     }
 
+    /// Purpose: This function gives the pieces a prompt step cuts the cache into
+    /// for `k_flash_attn_tc`, so its blocks fill the GPU evenly. So many run at
+    /// once, and a last round of a few takes as long as a full one. Each piece
+    /// count costs its rounds times the cells of a piece and what a block costs
+    /// to start, and this is the cheapest.
+    ///
+    /// Inputs:
+    /// - `blocks`: the blocks for a cache in one piece.
+    /// - `cells`: the cells the step reads.
+    fn cu_attention_pieces(
+        &self,
+        f: &F<'_, 'ctx>,
+        blocks: IntValue<'ctx>,
+        cells: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let sms = f.load_i64(self.infer_global("jade.cu.sms", Slot::Word(0)));
+        let at_once = f.mul(sms, f.i64(kernels::FAT_BLOCKS_PER_SM));
+        // A driver that does not say how many leaves the cache whole.
+        let known = f.sgt(at_once, f.i64(0));
+        let at_once = f.select_int(known, at_once, f.i64(1));
+        let (best, least) = (f.var(f.i64(1)), f.var(f.i64(i64::MAX)));
+        for pieces in 1..=kernels::FAT_PIECES {
+            let all = f.mul(blocks, f.i64(pieces));
+            let rounds = f.sdiv(f.add(all, f.sub(at_once, f.i64(1))), at_once);
+            let each = f.add(f.sdiv(cells, f.i64(pieces)), f.i64(kernels::FAT_START_CELLS));
+            let cost = f.mul(rounds, each);
+            let better = f.and(known, f.slt(cost, f.load_i64(least)));
+            f.if_(better, |f| {
+                f.store(least, cost);
+                f.store(best, f.i64(pieces));
+            });
+        }
+        f.load_i64(best)
+    }
+
     /// Purpose: This function returns `jade.infer.step(tokens, n, pos)` on an
     /// NVIDIA GPU: one forward step over `n` tokens, whose ids are `tokens`,
     /// an array of ints, at positions `pos` onward.
@@ -2045,6 +2102,8 @@ impl<'ctx> Cx<'ctx> {
                         f.and(packed, on16(f, f.load_i64(f.at_c(params, word_at(abi::INTS + i)))));
                 }
                 let fa_tc = f.and(fa_tile, packed);
+                // The pieces it cuts the cache into.
+                let pieces = f.var(f.i64(1));
                 // Attention for one token over the same cache, heads at most
                 // SPLIT_MAX_HEAD wide, runs split along the cache: k_attn_part,
                 // a block for every KV head, group of query heads and piece,
@@ -2079,7 +2138,11 @@ impl<'ctx> Cx<'ctx> {
                         f.add(ne(f, 0, 1), f.i64(kernels::FAT_TOKENS - 1)),
                         f.i64(kernels::FAT_TOKENS),
                     );
-                    f.store(count, f.mul(ne(f, 0, 2), tiles));
+                    let blocks = f.mul(ne(f, 0, 2), tiles);
+                    f.store(pieces, cx.cu_attention_pieces(f, blocks, hi));
+                    f.store(count, f.mul(blocks, f.load_i64(pieces)));
+                    let cut = f.load_i64(cx.infer_global("jade.cu.fa_cut", Slot::Word(0)));
+                    f.store(f.at_c(params, word_at(abi::INTS + 5)), cut);
                 });
                 // A mul_mat over more than one token runs on the tensor cores,
                 // in tiles of TC_TILE rows by TC_TILE tokens. A batch step's runs
@@ -2296,7 +2359,12 @@ impl<'ctx> Cx<'ctx> {
                     f.b.build_select(fa_tile, tile_fn, func, "")
                         .expect("positioned")
                         .into_pointer_value();
-                let fa_tc_fn = f.load_ptr(cx.infer_global("jade.cu.fa_tc", Slot::Ptr));
+                // Built for heads 128 wide, as most models' are, or for any.
+                let any = f.load_ptr(cx.infer_global("jade.cu.fa_tc", Slot::Ptr));
+                let wide = f.load_ptr(cx.infer_global("jade.cu.fa_tc_128", Slot::Ptr));
+                let is_128 = f.eq(ne(f, 0, 0), f.i64(128));
+                let fa_tc_fn = f.b.build_select(is_128, wide, any, "").expect("positioned");
+                let fa_tc_fn = fa_tc_fn.into_pointer_value();
                 let func =
                     f.b.build_select(fa_tc, fa_tc_fn, func, "")
                         .expect("positioned")
@@ -2511,9 +2579,16 @@ impl<'ctx> Cx<'ctx> {
                         });
                     });
                 }
-                // The split attention's second half: a block for every query
-                // head of every token.
-                f.if_(split_attn, |f| {
+                // The split attention's second half, and a prompt's when its cache
+                // was cut: a block for every query head of every token.
+                let was_cut = f.sgt(f.load_i64(pieces), f.i64(1));
+                f.if_(was_cut, |f| {
+                    f.store(f.at_c(params, word_at(abi::INTS)), f.load_i64(pieces));
+                });
+                f.if_(f.or(split_attn, was_cut), |f| {
+                    let join = f.load_ptr(cx.infer_global("jade.cu.fa_join", Slot::Ptr));
+                    let merge = f.load_ptr(cx.infer_global("jade.cu.am", Slot::Ptr));
+                    let second = f.b.build_select(was_cut, join, merge, "").expect("positioned");
                     let heads = f.mul(ne(f, 0, 2), ne(f, 0, 1));
                     f.store(f.at_c(params, word_at(abi::INTS + 7)), heads);
                     let one = f.i32(1);
@@ -2521,7 +2596,7 @@ impl<'ctx> Cx<'ctx> {
                         f,
                         "cuLaunchKernel",
                         &[
-                            f.load_ptr(cx.infer_global("jade.cu.am", Slot::Ptr)).into(),
+                            second.into(),
                             f.trunc(heads, i32t).into(),
                             one.into(),
                             one.into(),
