@@ -771,6 +771,20 @@ impl<'ctx> Cx<'ctx> {
             cx.cu_check(
                 f,
                 "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_mul_mm_id_q4_0").into()],
+                "the GPU kernel k_mul_mm_id_q4_0 is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.mm_id_q4_0", Slot::Ptr), f.load_ptr(func));
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
+                &[func.into(), m.into(), cx.cstr("k_mul_mm_q4_0").into()],
+                "the GPU kernel k_mul_mm_q4_0 is missing from the loaded kernels: ",
+            );
+            f.store(cx.infer_global("jade.cu.mm_q4_0", Slot::Ptr), f.load_ptr(func));
+            cx.cu_check(
+                f,
+                "cuModuleGetFunction",
                 &[func.into(), m.into(), cx.cstr("k_flash_attn_tc").into()],
                 "the GPU kernel k_flash_attn_tc is missing from the loaded kernels: ",
             );
@@ -829,13 +843,18 @@ impl<'ctx> Cx<'ctx> {
                     .plan()
                     .ops
                     .iter()
-                    .filter(|r| r[73] == threads::MAT)
-                    // Tensor 0's words start at 1: its ne[0], K, is word 3.
-                    .map(|r| r[3])
+                    .filter(|r| r[73] == threads::MAT || r[73] == threads::MAT_ID)
+                    // Tensor 0's words start at 1: its ne[0], K, is word 3. An
+                    // expert matmul may read a column for each expert a token
+                    // picked, the ne[1] of tensor 1.
+                    .map(|r| match r[73] {
+                        threads::MAT_ID => (r[3] + 1023) / 1024 * r[1 + 12 + 3],
+                        _ => (r[3] + 1023) / 1024,
+                    })
                     .max()
                     .unwrap_or(0);
                 let tokens = cx.plan().n_tokens.max(cx.batch_max());
-                let bytes = (widest + 1023) / 1024 * kernels::MVC_GROUP_BYTES * tokens;
+                let bytes = widest * kernels::MVC_GROUP_BYTES * tokens;
                 let q8 = f.var(f.i64(0));
                 cx.cu_check(
                     f,
@@ -2022,7 +2041,7 @@ impl<'ctx> Cx<'ctx> {
                     f.store(count, f.mul(rows, ne(f, 0, 2)));
                     // Its picks, sorted by expert first, a warp for each.
                     let lists = f.load_i64(cx.infer_global("jade.cu.pick_lists", Slot::Word(0)));
-                    f.store(f.at_c(params, word_at(abi::INTS + 5)), lists);
+                    f.store(f.at_c(params, word_at(abi::INTS + 4)), lists);
                     let experts = ne(f, 0, 2);
                     f.store(f.at_c(params, word_at(abi::INTS + 7)), experts);
                     let warps = f.i64(kernels::BLOCK / 32);
@@ -2221,23 +2240,35 @@ impl<'ctx> Cx<'ctx> {
                         .into_pointer_value();
                 // Repacked weights, K whole blocks of 256, packed f32 columns and
                 // sums: the tensor cores take them as bytes.
-                let in_bytes = {
+                // So do q4_0 weights as the file has them, an expert's too, in
+                // the same tiles as any other type.
+                let columns = {
                     let x_addr = f.load_i64(f.at_c(params, word_at(1)));
+                    f.and(
+                        f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
+                        f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
+                    )
+                };
+                let flat = f.eq(f.mul(ne(f, 4, 2), ne(f, 4, 3)), f.i64(1));
+                let in_bytes = {
                     let mut repacked = f.bool(false);
                     for t in kernels::STAGED {
                         repacked = f.or(repacked, f.eq(ne(f, 0, 8), f.i64(t)));
                     }
-                    let columns = f.and(
-                        f.and(f.eq(ne(f, 1, 8), f.i64(0)), f.eq(ne(f, 1, 4), f.i64(4))),
-                        f.eq(f.and(f.or(x_addr, ne(f, 1, 5)), f.i64(15)), f.i64(0)),
-                    );
-                    let sums = f.and(
-                        f.and(f.eq(ne(f, 4, 8), f.i64(0)), f.eq(ne(f, 4, 4), f.i64(4))),
-                        f.eq(f.mul(ne(f, 4, 2), ne(f, 4, 3)), f.i64(1)),
-                    );
+                    let sums = f
+                        .and(f.and(f.eq(ne(f, 4, 8), f.i64(0)), f.eq(ne(f, 4, 4), f.i64(4))), flat);
                     let whole = f.eq(f.srem(ne(f, 0, 0), f.i64(256)), f.i64(0));
                     let fits = f.and(f.and(repacked, whole), f.and(columns, sums));
                     f.and(f.and(tensor, f.not(mvc)), fits)
+                };
+                let q4_0 = {
+                    let whole = f.eq(f.srem(ne(f, 0, 0), f.i64(32)), f.i64(0));
+                    f.and(f.and(f.eq(ne(f, 0, 8), f.i64(2)), whole), columns)
+                };
+                let mm_in_q4_0 = f.and(f.and(tensor, f.not(mvc)), f.and(q4_0, flat));
+                let id_in_q4_0 = {
+                    let packed = f.eq(f.mul(ne(f, 1, 1), ne(f, 1, 5)), ne(f, 1, 6));
+                    f.and(tiled_id, f.and(q4_0, packed))
                 };
                 let tiles =
                     |of: IntValue<'ctx>, size: i64| f.sdiv(f.add(of, f.i64(size - 1)), f.i64(size));
@@ -2255,6 +2286,16 @@ impl<'ctx> Cx<'ctx> {
                 let mm_q8 = f.load_ptr(cx.infer_global("jade.cu.mm_q8", Slot::Ptr));
                 let func =
                     f.b.build_select(in_bytes, mm_q8, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let mm_q4_0 = f.load_ptr(cx.infer_global("jade.cu.mm_q4_0", Slot::Ptr));
+                let func =
+                    f.b.build_select(mm_in_q4_0, mm_q4_0, func, "")
+                        .expect("positioned")
+                        .into_pointer_value();
+                let mm_id_q4_0 = f.load_ptr(cx.infer_global("jade.cu.mm_id_q4_0", Slot::Ptr));
+                let func =
+                    f.b.build_select(id_in_q4_0, mm_id_q4_0, func, "")
                         .expect("positioned")
                         .into_pointer_value();
                 let ap_fn = f.load_ptr(cx.infer_global("jade.cu.ap", Slot::Ptr));
@@ -2317,11 +2358,13 @@ impl<'ctx> Cx<'ctx> {
                 let blocks = f.load_i64(total);
                 // k_mul_mv_cols and k_mul_mm_q8 read their columns as k_mul_mv_q8
                 // readies them.
+                let in_bytes = f.or(in_bytes, f.or(mm_in_q4_0, id_in_q4_0));
                 let rounds = f.or(reads_columns, f.and(in_bytes, f.sgt(count, f.i64(0))));
                 f.if_(rounds, |f| {
                     let q8 = f.load_i64(cx.infer_global("jade.cu.q8", Slot::Word(0)));
                     f.store(f.at_c(params, word_at(abi::INTS + 5)), q8);
-                    let threads = f.mul(cnt, f.sdiv(ne(f, 0, 0), f.i64(32)));
+                    let columns = f.select_int(id_in_q4_0, f.mul(ne(f, 1, 1), ne(f, 1, 2)), cnt);
+                    let threads = f.mul(columns, f.sdiv(ne(f, 0, 0), f.i64(32)));
                     f.store(f.at_c(params, word_at(abi::INTS + 7)), threads);
                     let q8_blocks = f.sdiv(f.add(threads, f.i64(255)), f.i64(256));
                     let one = f.i32(1);
