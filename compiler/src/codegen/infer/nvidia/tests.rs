@@ -3315,6 +3315,37 @@ fn time_one_token_attention() {
     });
 }
 
+/// Times a prompt step's attention for the head counts that show its rounds:
+/// 2 blocks fit on a multiprocessor of an RTX 3090, so 164 run at once. Lightning
+/// has 32 heads over 2 key heads and Qwen3 14B 40 over 8. The rate is what the
+/// card's tensor cores reach, f16 into f32, at 1,950 MHz:
+/// `JADE_KERNEL_TIME=1 cargo test --release time_attention_rounds -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn time_attention_rounds() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(37);
+        let (d, tokens) = (128i64, 512i64);
+        for (heads, kv_heads, cells) in
+            [(20i64, 1i64, 8192i64), (32, 2, 2048), (32, 2, 8192), (40, 8, 8192), (32, 2, 32768)]
+        {
+            let q = T::f32s([d, tokens, heads, 1], &rng.floats(d * tokens * heads));
+            let k = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let v = T::floats(1, [d, cells, kv_heads, 1], &rng.floats(d * cells * kv_heads));
+            let m = positions(tokens, |_| cells - 1);
+            let dst = T::zeros(0, [d, heads, tokens, 1]);
+            let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let products = (tokens * cells * heads * 2 * d) as f64;
+            let rate = products / (82.0 * 256.0 * 1.95e9) * 1e3;
+            eprint!("{heads} heads, {cells} cells, {rate:.3} ms at the card's rate: ");
+            let srcs = [Some(&q), Some(&k), Some(&v), Some(&m)];
+            let blocks = heads * tokens / super::kernels::FAT_TOKENS;
+            run(gpu, "k_flash_attn_tc", srcs, &dst, fl, [0; 6], blocks, -4, cells);
+        }
+    });
+}
+
 /// Times attention and the prompt-step matmul at the sizes a long prompt
 /// reaches. Run with JADE_KERNEL_TIME=1 and --ignored.
 #[test]
