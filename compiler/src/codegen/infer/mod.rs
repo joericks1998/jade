@@ -45,6 +45,7 @@ mod nvidia;
 mod owners;
 mod pages;
 mod recurrent;
+mod saved;
 mod scripted;
 mod slide;
 mod tables;
@@ -394,6 +395,7 @@ impl<'ctx> Cx<'ctx> {
                         f.if_(f.eq(op, f.i64(8)), |f| {
                             f.if_(f.and(f.sge(held, a), f.sge(pure, a)), |f| {
                                 cx.kv_set(f, slot, SeqWord::Pinned, a);
+                                cx.saved_store(f, slot);
                                 f.store(cx.kv_pin(), h);
                             });
                             f.ret(cx.kv_get(f, slot, SeqWord::Pinned));
@@ -406,6 +408,7 @@ impl<'ctx> Cx<'ctx> {
                             // Its reply is over: no batch waits for it.
                             f.store(cx.kv_word(f, slot, pages::BATCH), f.i64(0));
                             cx.rs_rest(f, h);
+                            cx.saved_store(f, slot);
                             f.if_(f.not(cx.owned(f, h)), |f| cx.kv_end(f, h));
                             f.ret(f.i64(0));
                         });

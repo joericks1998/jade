@@ -27,17 +27,17 @@ use crate::codegen::{Cx, F};
 pub(super) const SEQS: i64 = 128;
 
 /// A sequence's words before its page table.
-const HDR: i64 = 9;
+const HDR: i64 = 10;
 /// Word 0: 0 free, 1 live, 2 ended (its pages cached for others).
 pub(super) const STATE: i64 = 0;
 /// Word 1: the generation its handle carries, so a stale handle is caught.
 const GEN: i64 = 1;
 /// Word 2: how many of its cells hold tokens.
-const LEN: i64 = 2;
+pub(super) const LEN: i64 = 2;
 /// Word 3: how many of its first cells are pure: worked out from exactly the
 /// ids before them, as cells a slide moved in place are not. Only pure pages
 /// are shared.
-const PURE: i64 = 3;
+pub(super) const PURE: i64 = 3;
 /// Word 4: how many of its first cells are the pinned prefix.
 const PINNED: i64 = 4;
 /// Word 5: the tick it last ran at.
@@ -50,6 +50,9 @@ pub(super) const RESIDENT: i64 = 7;
 /// waits for it, and [`IN_BATCH`] while it is in the batch being run
 /// (batch.rs).
 pub(super) const BATCH: i64 = 8;
+/// Word 9: the tokens of the prompt it last started to read, until they are
+/// saved (saved.rs).
+pub(super) const PROMPT: i64 = 9;
 /// [`BATCH`]'s value for a member of the batch being run: making room for
 /// another member never moves or takes back its pages.
 pub(super) const IN_BATCH: i64 = 2;
@@ -238,7 +241,7 @@ impl<'ctx> Cx<'ctx> {
             f.store(gen_at, generation);
             f.store(cx.kv_word(f, s, STATE), f.i64(LIVE));
             f.store(cx.kv_word(f, s, GEN), generation);
-            for k in [LEN, PURE, PINNED, NPAGES, BATCH] {
+            for k in [LEN, PURE, PINNED, NPAGES, BATCH, PROMPT] {
                 f.store(cx.kv_word(f, s, k), f.i64(0));
             }
             f.store(cx.kv_word(f, s, LAST), cx.kv_tick(f));

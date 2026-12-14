@@ -1297,7 +1297,8 @@ impl<'ctx> Cx<'ctx> {
     /// a page of the KV cache moves between tiers (codegen/infer/tiers.rs),
     /// every cache tensor's rows for its cells: VRAM and the spill to host
     /// memory by the GPU's copy engine, and the swap file through a pinned
-    /// staging buffer. Called with the lock held, between steps.
+    /// staging buffer. Either may be -1 for that buffer itself, which saved
+    /// prompts pass through (saved.rs). Called with the lock held, between steps.
     ///
     /// Outputs: 0, or -3 when host memory or the swap file could not take it.
     pub(super) fn cu_page_copy_fn(&self) -> FunctionValue<'ctx> {
@@ -1318,7 +1319,7 @@ impl<'ctx> Cx<'ctx> {
             };
             // A RAM page gets memory before it is written.
             if plan.spill.is_some() {
-                f.if_(f.slt(dst, f.i64(pool)), |f| {
+                f.if_(f.and(f.sge(dst, f.i64(0)), f.slt(dst, f.i64(pool))), |f| {
                     let rc = f.call_int(
                         cx.cu_commit_fn(),
                         &[f.mul(f.add(dst, f.i64(1)), f.i64(page)).into()],
@@ -1327,22 +1328,20 @@ impl<'ctx> Cx<'ctx> {
                 });
             }
             // The pinned buffer a page passes through on its way to or from disk.
-            let stage_at = cx.infer_global("jade.cu.kv_stage", Slot::Ptr);
-            let to_disk = f.sge(dst, f.i64(pool));
-            let from_disk = f.sge(src, f.i64(pool));
-            f.if_(
-                f.and(
-                    f.or(to_disk, from_disk),
-                    f.b.build_is_null(f.load_ptr(stage_at), "").expect("positioned"),
-                ),
-                |f| {
-                    fail(f, "cuMemAllocHost_v2", &[stage_at.into(), f.i64(total).into()]);
-                },
-            );
-            let stage = f.load_ptr(stage_at);
+            let swaps_in = f.sge(src, f.i64(pool));
+            let swaps_out = f.sge(dst, f.i64(pool));
+            let to_disk = f.or(swaps_out, f.slt(dst, f.i64(0)));
+            let from_disk = f.or(swaps_in, f.slt(src, f.i64(0)));
+            let staged = f.var(f.null());
+            f.if_(f.or(to_disk, from_disk), |f| {
+                let stage = cx.cu_page_stage(f);
+                f.if_(f.is_null(stage), |f| f.ret(f.i64(-3)));
+                f.store(staged, stage);
+            });
+            let stage = f.load_ptr(staged);
             let slot_at =
                 |f: &F<'_, 'ctx>, e: IntValue<'ctx>| f.mul(f.sub(e, f.i64(pool)), f.i64(total));
-            f.if_(from_disk, |f| {
+            f.if_(swaps_in, |f| {
                 let ok = cx.kv_swap_io(f, false, stage, f.i64(total), slot_at(f, src));
                 f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
             });
@@ -1422,11 +1421,75 @@ impl<'ctx> Cx<'ctx> {
                 );
             });
             fail(f, "cuStreamSynchronize", &[stream.into()]);
-            f.if_(to_disk, |f| {
+            // From the swap file to the buffer, the bytes are already there.
+            f.if_(f.and(swaps_in, f.slt(dst, f.i64(0))), |f| f.ret(f.i64(0)));
+            f.if_(swaps_out, |f| {
                 let ok = cx.kv_swap_io(f, true, stage, f.i64(total), slot_at(f, dst));
                 f.if_(f.not(ok), |f| f.ret(f.i64(-3)));
             });
             f.ret(f.i64(0));
+        })
+    }
+
+    /// Purpose: This function returns a page-locked buffer kept in global `name`,
+    /// of `bytes`, allocated the first time, or null when it could not be.
+    fn cu_host_buffer(&self, f: &F<'_, 'ctx>, name: &str, bytes: i64) -> PointerValue<'ctx> {
+        let at = self.infer_global(name, Slot::Ptr);
+        f.if_(f.is_null(f.load_ptr(at)), |f| {
+            self.cu_current(f);
+            self.cu_call(f, "cuMemAllocHost_v2", &[at.into(), f.i64(bytes).into()]);
+        });
+        f.load_ptr(at)
+    }
+
+    /// Purpose: This function returns the buffer a page passes through on its way
+    /// to or from disk: every cache tensor's rows for its cells.
+    pub(super) fn cu_page_stage(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        self.cu_host_buffer(f, "jade.cu.kv_stage", self.kv_page_bytes())
+    }
+
+    /// Purpose: This function returns the buffer a row of recurrent state passes
+    /// through on its way to or from disk.
+    pub(super) fn cu_state_stage(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        let bytes = self.plan().state_tensors.iter().map(|(_, row)| row).sum();
+        let stage = self.cu_host_buffer(f, "jade.cu.state_stage", bytes);
+        f.if_(f.is_null(stage), |f| f.fail("page-locked memory to save a prompt's state ran out"));
+        stage
+    }
+
+    /// Purpose: This function returns `jade.cu.state_copy(row, out)`: a row of
+    /// every tensor of recurrent state copies to [`Cx::cu_state_stage`], or with
+    /// `out` 0 from it. Called with the lock held, between steps.
+    pub(super) fn cu_state_copy_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.cu.state_copy", None, &[i64t.into(), i64t.into()], |f| {
+            let cx = f.cx;
+            let (row, out) = (f.param_int(0), f.param_int(1));
+            let stage = cx.cu_state_stage(f);
+            cx.cu_current(f);
+            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            let mut at = 0;
+            for (tensor, bytes) in cx.plan().state_tensors.clone() {
+                let dev = f.add(cx.cu_dev(f, tensor), f.mul(row, f.i64(bytes)));
+                let host = f.at_c(stage, at);
+                let what = "a prompt's state could not be copied: ";
+                let size = f.i64(bytes);
+                f.if_else(
+                    f.ne(out, f.i64(0)),
+                    |f| {
+                        let args = [host.into(), dev.into(), size.into(), stream.into()];
+                        cx.cu_check(f, "cuMemcpyDtoHAsync_v2", &args, what);
+                    },
+                    |f| {
+                        let args = [dev.into(), host.into(), size.into(), stream.into()];
+                        cx.cu_check(f, "cuMemcpyHtoDAsync_v2", &args, what);
+                    },
+                );
+                at += bytes;
+            }
+            let what = "a prompt's state could not be copied: ";
+            cx.cu_check(f, "cuStreamSynchronize", &[stream.into()], what);
+            f.ret_void();
         })
     }
 

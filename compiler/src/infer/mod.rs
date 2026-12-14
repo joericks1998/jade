@@ -26,6 +26,7 @@
 pub mod grammar;
 pub mod plan;
 pub mod rewrite;
+pub mod saved;
 pub mod scripted;
 pub mod unicode;
 pub mod vocabulary;

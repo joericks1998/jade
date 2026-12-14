@@ -1,7 +1,7 @@
 # Saved prompts: a KV cache that outlives the program
 
-Status: proposed 2026-12-14, not built. Joe asked for it, and for it to live in a small folder
-beside the built program. The questions at the end are his to settle.
+Status: decided 2026-12-14 with Joe, being built: in a small folder beside the built program, and
+with no limit on its size.
 
 ## The problem
 
@@ -51,8 +51,8 @@ chat                          the program
   sample. Kernels change how a prompt rounds, hence the version.
 - *Page key:* a hash of the key of the page before it and this page's 256 ids. So a key stands for
   every token up to there, and prompts that start alike share files up to where they part.
-- *The ids in a file are compared with the prompt's* before its rows are used, as the paged cache
-  does now. A wrong match is then not possible, whatever the hash does.
+- *The hash is SHA-256,* and the ids in a file are compared with the prompt's page too. The pages
+  before it are known only by the key, so a wrong match would take two texts with one SHA-256.
 
 ## Reading
 
@@ -72,7 +72,7 @@ A file that is short, or whose ids or checksum differ, counts as missing.
 - *What:* a prompt's whole pages that are pure, as sharing between sequences asks now. Replies are
   not saved at first.
 - *When it is long enough:* 2,048 tokens or more. A shorter one reads in under a second.
-- *When:* after the prompt's first token is out, so the first read is not slower to answer. Each
+- *When:* once the reply is over, so the first read is not slower to answer. Each
   file is written under another name and then renamed, so a program killed part way leaves no
   broken file, and two programs may write at once.
 - *States:* at the prompt's last whole page, where one is kept already, and every 16,384 tokens,
@@ -80,7 +80,8 @@ A file that is short, or whose ids or checksum differ, counts as missing.
   0.95 GB more.
 
 For 300,000 tokens of Lightning that is about 2.8 GB, or 4 s at the 662 MB/s this disk writes. A
-state copied off the GPU every 16,384 tokens must wait in RAM until then.
+state saved every 16,384 tokens is written as the prompt is read, since the next step writes over
+it: about 75 ms each, against 5 s or so to read that many tokens.
 
 ## Privacy
 
@@ -91,19 +92,19 @@ any other, so the person who writes the program must be the one to turn this on.
 
 ## Size
 
-Past its limit, the folder loses the files used least recently. Loading a file marks it used. The
-last pages of a chain go before its first, since a page is no use without those before it. A
-prompt that would not fit in the limit on its own is not saved.
+There is no limit, as Joe decided: disk is the cheap place for this, and keeping it is part of what
+running a model costs. The folder grows until someone deletes it. When a write fails, as on a full
+disk, the program removes the part file, saves nothing more and goes on.
 
 ## Control
 
 ```toml
 [model]
 name = "nvidia-nemotron-3.5-lightning-30b-a3b"
-cache = "10G"      # save long prompts beside the program, at most this much
+save_prompts = true      # save long prompts beside the program
 ```
 
-- Without `cache`, nothing is written to disk.
+- Without `save_prompts`, nothing is saved.
 - `kv.tokens_read()` already shows the saving: a loaded token is not read.
 - `jade cache clean` is for the compiler's cache and would not touch this one. Deleting the folder
   is safe at any time.
@@ -112,17 +113,16 @@ cache = "10G"      # save long prompts beside the program, at most this much
 
 Each is its own commit, tested before the next.
 
-1. `jade.toml`'s `cache`, the model key and the folder.
+1. `jade.toml`'s `save_prompts`, the model key and the folder.
 2. Pages saved and loaded on the scripted model, whose pages are only ids, so CI covers the keys,
-   the limit, broken files and two programs at once.
+   broken files and two programs at once.
 3. NVIDIA: K and V rows, checked by asking again after a restart and getting the same reply.
 4. Rows of Mamba state, with the saves every 16,384 tokens.
 5. Apple: the same, straight from shared memory. It needs a run on a Mac.
 
-## Questions
+## Decided
 
-1. *On by default, or only with `cache` in `jade.toml`?* Proposed: only with it, for the reason
-   under Privacy.
-2. *Is a size limit enough,* or should files also go after some days? Proposed: the limit only.
-3. *Save replies too?* A chat that goes on after a restart would then read only its new turn.
-   Proposed: not at first.
+1. *Only with `save_prompts` in `jade.toml`,* for the reason under Privacy.
+2. *No size limit.*
+3. *A reply is not saved by itself.* One that is part of the next prompt, as in a chat, is saved
+   with that prompt.

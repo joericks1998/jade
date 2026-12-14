@@ -1,5 +1,7 @@
 use std::{fs, path::Path, process};
 
+use crate::infer::saved::FOLDER_ENV;
+
 // ── Project-aware run ─────────────────────────────────────────────────────────
 
 /// `jade run` with no argument: find project root and run its entry file.
@@ -98,7 +100,13 @@ pub fn run_file(path: &str, args: &[String]) {
     let bin = scratch.join(&stem);
     super::build::compile_file(path, &bin, crate::build::Emit::Binary);
 
-    let status = process::Command::new(&bin).args(args).status();
+    let mut program = process::Command::new(&bin);
+    // The scratch directory goes, so prompts the program saves go by its source.
+    let folder = Path::new(path).parent().and_then(|d| std::path::absolute(d.join(".")).ok());
+    if let Some(d) = folder.filter(|_| std::env::var_os(FOLDER_ENV).is_none()) {
+        program.env(FOLDER_ENV, d);
+    }
+    let status = program.args(args).status();
     let _ = fs::remove_dir_all(&scratch);
     let status = match status {
         Ok(s) => s,

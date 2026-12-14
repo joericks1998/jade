@@ -408,6 +408,39 @@ impl<'ctx> Cx<'ctx> {
         });
     }
 
+    /// Purpose: This function gives sequence `handle` a row to go on from that
+    /// has read the first `n` of `ids`, once the caller has put that state in it
+    /// (saved.rs), and makes it the one the last claim starts from.
+    pub(super) fn rs_adopt(
+        &self,
+        f: &F<'_, 'ctx>,
+        handle: IntValue<'ctx>,
+        ids: PointerValue<'ctx>,
+        n: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let row = f.call_int(self.rs_take_fn(), &[handle.into(), f.i64(-1).into()]);
+        let held = self.rs_ids(f, row);
+        f.memcpy(held, ids, f.mul(n, f.i64(8)));
+        f.store(self.rs_len(f, row), n);
+        f.store(self.rs_last(f, row), self.kv_tick(f));
+        f.store(self.rs_start(), row);
+        row
+    }
+
+    /// Purpose: This function gives the row that has read exactly the first `n`
+    /// of `ids`, or -1.
+    pub(super) fn rs_holding(
+        &self,
+        f: &F<'_, 'ctx>,
+        ids: PointerValue<'ctx>,
+        n: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let row = f.call_int(self.rs_best_fn(), &[f.i64(-1).into(), ids.into(), n.into()]);
+        let at = f.select_int(f.slt(row, f.i64(0)), f.i64(0), row);
+        let exact = f.eq(f.load_i64(self.rs_len(f, at)), n);
+        f.select_int(exact, row, f.i64(-1))
+    }
+
     /// Purpose: This function forgets what every row holds, when another
     /// program used the model's instance.
     pub(super) fn rs_forget_all(&self, f: &F<'_, 'ctx>) {
