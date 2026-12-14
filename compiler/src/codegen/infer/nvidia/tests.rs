@@ -474,6 +474,10 @@ thread_local! {
     static HOST_SRC0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How many launches `JADE_KERNEL_TIME` times: enough for the GPU to reach the
+/// clock it holds at its power limit, which a few launches do not.
+const TIMED_LAUNCHES: i32 = 400;
+
 /// Purpose: This function runs `k_expert_picks` for the expert matmul `words`
 /// describes, as the step does before `k_mul_mm_id`, over the lists at int 4.
 ///
@@ -683,9 +687,10 @@ fn run(
             KEPT.with(|k| k.set(Some((g, words2, blocks as u32))));
         }
         if std::env::var_os("JADE_KERNEL_TIME").is_some() {
-            let joined = (kernel == "k_flash_attn_tc").then(|| KEPT.with(|k| k.take())).flatten();
+            let joined =
+                kernel.starts_with("k_flash_attn_tc").then(|| KEPT.with(|k| k.take())).flatten();
             let t = std::time::Instant::now();
-            for _ in 0..5 {
+            for _ in 0..TIMED_LAUNCHES {
                 if let Some((g, mut words, blocks)) = joined {
                     let mut size = std::mem::size_of_val(&words);
                     let mut extra: [*mut u8; 5] = [
@@ -719,7 +724,7 @@ fn run(
             assert_eq!((gpu.sync)(), 0);
             eprintln!(
                 "{kernel}: {:.3} ms a launch, {blocks} blocks of {width}",
-                t.elapsed().as_secs_f64() * 200.0
+                t.elapsed().as_secs_f64() * 1e3 / f64::from(TIMED_LAUNCHES)
             );
         }
         if let Some(i) = READ_INT.with(|r| r.take()) {
@@ -1491,7 +1496,12 @@ fn tiled_flash_attention_matches_a_softmax_on_the_cpu() {
                 ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3, 1),
                 ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3, 2),
                 ("k_flash_attn_tc", super::kernels::FAT_TOKENS, -4, 3e-3, 5),
+                ("k_flash_attn_tc_128", super::kernels::FAT_TOKENS, -4, 3e-3, 1),
+                ("k_flash_attn_tc_128", super::kernels::FAT_TOKENS, -4, 3e-3, 2),
             ] {
+                if kernel.ends_with("_128") && d != 128 {
+                    continue;
+                }
                 let tiles = (tokens + per_block - 1) / per_block;
                 join_pieces(pieces, heads, tokens, d);
                 let out = run(
@@ -3360,7 +3370,8 @@ fn time_one_token_attention() {
 /// Times a prompt step's attention for the head counts that show its rounds:
 /// 2 blocks fit on a multiprocessor of an RTX 3090, so 164 run at once. Lightning
 /// has 32 heads over 2 key heads and Qwen3 14B 40 over 8. The rate is what the
-/// card's tensor cores reach, f16 into f32, at 1,950 MHz:
+/// card's tensor cores reach, f16 into f32, at 1,840 MHz, where this kernel
+/// meets the card's 350 W:
 /// `JADE_KERNEL_TIME=1 cargo test --release time_attention_rounds -- --ignored
 /// --nocapture`.
 #[test]
@@ -3379,7 +3390,7 @@ fn time_attention_rounds() {
             let dst = T::zeros(0, [d, heads, tokens, 1]);
             let fl = [0.088, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             let products = (tokens * cells * heads * 2 * d) as f64;
-            let rate = products / (82.0 * 256.0 * 1.95e9) * 1e3;
+            let rate = products / (82.0 * 256.0 * 1.84e9) * 1e3;
             eprint!("{heads} heads, {cells} cells, {rate:.3} ms at the card's rate: ");
             let srcs = [Some(&q), Some(&k), Some(&v), Some(&m)];
             let blocks = heads * tokens / super::kernels::FAT_TOKENS;
@@ -3388,7 +3399,7 @@ fn time_attention_rounds() {
                 join_pieces(pieces, heads, tokens, d);
                 eprint!("  {pieces} pieces: ");
                 let blocks = blocks * pieces;
-                run(gpu, "k_flash_attn_tc", srcs, &dst, fl, [0; 6], blocks, -4, cells);
+                run(gpu, "k_flash_attn_tc_128", srcs, &dst, fl, [0; 6], blocks, -4, cells);
             }
         }
     });

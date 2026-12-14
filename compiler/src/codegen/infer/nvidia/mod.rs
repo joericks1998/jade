@@ -815,6 +815,7 @@ impl<'ctx> Cx<'ctx> {
                 ("k_attn_part", "jade.cu.ap"),
                 ("k_attn_merge", "jade.cu.am"),
                 ("k_flash_attn_join", "jade.cu.fa_join"),
+                ("k_flash_attn_tc_128", "jade.cu.fa_tc_128"),
             ] {
                 cx.cu_check(
                     f,
@@ -2358,7 +2359,12 @@ impl<'ctx> Cx<'ctx> {
                     f.b.build_select(fa_tile, tile_fn, func, "")
                         .expect("positioned")
                         .into_pointer_value();
-                let fa_tc_fn = f.load_ptr(cx.infer_global("jade.cu.fa_tc", Slot::Ptr));
+                // Built for heads 128 wide, as most models' are, or for any.
+                let any = f.load_ptr(cx.infer_global("jade.cu.fa_tc", Slot::Ptr));
+                let wide = f.load_ptr(cx.infer_global("jade.cu.fa_tc_128", Slot::Ptr));
+                let is_128 = f.eq(ne(f, 0, 0), f.i64(128));
+                let fa_tc_fn = f.b.build_select(is_128, wide, any, "").expect("positioned");
+                let fa_tc_fn = fa_tc_fn.into_pointer_value();
                 let func =
                     f.b.build_select(fa_tc, fa_tc_fn, func, "")
                         .expect("positioned")

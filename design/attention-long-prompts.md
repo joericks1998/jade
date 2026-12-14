@@ -1,6 +1,7 @@
 # Attention over long prompts: lowering the curve
 
-Status: proposed 2026-12-14, not built. Joe asked for a plan before any code.
+Status: steps 1 to 3 built 2026-12-14; see "As built", which also says where the plan was wrong.
+Joe asked for the plan before any code, and chose Nemotron 3.5 Lightning as the model to favor.
 
 ## The problem
 
@@ -103,8 +104,43 @@ compiler says their attention "does not see every cell".
 - The reply's attention, `k_attn_part`: it is bound by memory, so it is another problem.
 - A cache that does not fit in VRAM, and Apple's GPU.
 
-## Questions for Joe
+## As built
 
-1. Is a small change in rounding fine, as it was for the matmuls? Steps 1 and 3 need it.
-2. Which model matters most? Lightning gains most from step 1, and a model with attention in every
-   layer from steps 2 and 3.
+GPU time of attention in reading one prompt:
+
+| | before | now |
+|---|---|---|
+| Lightning 30B-A3B, 40,358 tokens | 2,115 ms | 1,293 ms |
+| Qwen3 0.6B, 19,628 tokens | 1,193 ms | 836 ms |
+
+By the same line, 300,000 tokens of Lightning would take about 66 s of attention, from 108. Lightning
+got the same ten of twelve recall questions right, and Qwen3 0.6B six where it got five.
+
+For 32 heads, in ms a step, each change on top of the last. The first three rows were timed over 5
+launches, and the last two over 400:
+
+| | 8,192 cells | 32,768 cells |
+|---|---|---|
+| before | 1.90 | 6.47 |
+| the cache in pieces | 1.68 | 5.46 |
+| a kernel for heads 128 wide, and no look at who sees what where all do | 1.61 | 5.24 |
+| wide loads | 1.35 | 4.84 |
+| the values' sums in f16 | 1.24 | 4.41 |
+
+- *Pieces.* Each round costs its cells and about 350 more to start, so the step tries 1 to 5 pieces
+  and takes the cheapest. A short prompt stays whole.
+- *The plan was wrong about waiting.* Loading behind the arithmetic gained 2 to 5% and then, with
+  wide loads, lost it. Passes of 32 cells were slower. What cost the time was shared memory: with the
+  `mma`s taken out, the loop still took most of its time.
+- *Wide loads.* A dot product may take its values in any order, so keys, queries and values are laid
+  out for a thread's pieces to lie side by side. A pass went from 256 loads of 4 bytes to 64 of 16,
+  and from 72 stores to 16.
+- *The values' sums in f16* are of weights divided by 64, so none is larger than the largest value.
+  *The scores' sums stayed in f32:* they gained about 2%, not worth the rounding.
+- *The card is at its 350 W limit* in this kernel and holds about 1,840 MHz, not the 1,950 the first
+  version of this note assumed, so the shares of the rate above are some 6% too low. Moving fewer
+  bytes saves power too.
+
+What is left: 32 heads over 32,768 cells reach about 81% of the card's rate for f16 into f32, though
+half the products now run at twice that. Step 4, keys in bytes, is the next large one, and it needs
+Joe's decision.

@@ -14,7 +14,7 @@ Each file is the design for one large change to the language, the compiler or do
 - `v2-simplify.md`: built as 2.0.6 to 2.0.9; TIR removed, `toDict` and `toString` in place of `std::json`, the std library written in Jade, and type-independent library code cached in a `.a`.
 - `v2-gpu-targets.md`: proposed, partly built; one folder per GPU vendor under `codegen/infer/`, with dovata holding VRAM and handing regions to a program.
 - `v2-pipe-fns-and-processes.md`: decided for 2.0.23; the `decorator fn` and `pipe fn` kinds, processes, one `print`, promptkit, and several models in one program.
-- `attention-long-prompts.md`: proposed, not built; where a long prompt's attention spends its time on an RTX 3090, and the steps to lower it.
+- `attention-long-prompts.md`: steps 1 to 3 built; where a long prompt's attention spends its time on an RTX 3090, and the steps to lower it.
 - `dovata-vram-cache.md`: decided, not built; dovata managing VRAM as a cache over RAM on discrete GPUs, with MoE experts offloaded to RAM by a per-model priority order as the first build.
 - `dovata-kv-cache.md`: phases 1 and 2 built; a KV cache that grows with the conversation, overflows from VRAM to RAM, and stops inference at a full cache for the program to decide through `dovata::kv`.
 - `dovata-paged-kv.md`: built for 2.0.25; a paged KV cache with one sequence per prompt, freed with the prompt and handed over when the prompt moves.
