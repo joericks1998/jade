@@ -95,8 +95,8 @@ everything. Those layers cost the same however long the prompt is. It is a prope
 put on one trained without it, a window changes the answers, so Jade does not add one.
 
 Where a model has one, Jade should use it: a layer's attention should read only the cells in its
-window. dovata's layouts know Llama 4's chunked layers, and its step still plans them over the
-whole cache (`n_kv_swa`). Whether the kernel skips what those layers cannot see is to be checked.
+window. Today it refuses such a model: dovata's layouts know Llama 4's chunked layers, and the
+compiler says their attention "does not see every cell".
 
 ## Left out
 

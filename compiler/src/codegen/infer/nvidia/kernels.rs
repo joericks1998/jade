@@ -280,7 +280,8 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
         k_mul_mv_cols(ctx, &m, name, cols);
     }
     k_mul_mv_q8(ctx, &m);
-    k_attn_merge(ctx, &m);
+    k_attn_merge(ctx, &m, "k_attn_merge", ATTN_PARTS);
+    k_attn_merge(ctx, &m, "k_flash_attn_join", FAT_PIECES);
     k_pick(ctx, &m);
     m.verify().map_err(|e| format!("internal compiler error: the NVIDIA kernels: {e}"))?;
     Ok((m, tm))
@@ -4533,6 +4534,13 @@ fn k_mul_mm_q8<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// The query tokens one block of [`k_flash_attn_tc`] attends for, sixteen to
 /// each of its four warps, and the cache cells it reads at a time.
 pub const FAT_TOKENS: i64 = 64;
+/// The most pieces a step cuts the cache into for [`k_flash_attn_tc`].
+pub const FAT_PIECES: i64 = 5;
+/// The blocks of [`k_flash_attn_tc`] that fit on a multiprocessor, by their
+/// registers, and how many cells' work starting a block and joining its piece
+/// costs: measured with `time_attention_rounds`.
+pub const FAT_BLOCKS_PER_SM: i64 = 2;
+pub const FAT_START_CELLS: i64 = 350;
 pub const FAT_THREADS: i64 = 128;
 const FAT_CELLS: i64 = 64;
 /// Its shared rows: a cell's keys, 128 values and 8 more, and a value's 64
@@ -4559,6 +4567,10 @@ const FAT_V_SIZE: i64 = FA_MAX_HEAD * FAT_V_ROW + FA_MAX_HEAD / 8 * FAT_V_SKEW;
 /// memory. For an f16 cache packed along each cell, its rows on 16 bytes, and
 /// heads a multiple of 16 values wide, at most 128, keys and values alike;
 /// [`k_flash_attn_tile`] runs any other.
+///
+/// The step may cut the cache into pieces, at most [`FAT_PIECES`], with a block
+/// for each of every head and tile, so that the blocks fill the GPU evenly.
+/// Each then leaves a partial softmax at int 5, as [`k_attn_part`] does.
 fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     device_fns(ctx, m);
     let h16 = ctx.f16_type();
@@ -4579,6 +4591,10 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let tg = k.and(lane, k.c(3));
     let tokens = k.ne(0, 1);
     let tiles = k.udiv(k.add(tokens, k.c(FAT_TOKENS - 1)), k.c(FAT_TOKENS));
+    // The count says how many pieces the step cut the cache into.
+    let whole = k.mul(k.ne(0, 2), tiles);
+    let (cuts, piece) = (k.udiv(k.count(), whole), k.udiv(item, whole));
+    let item = k.urem(item, whole);
     let h = k.udiv(item, tiles);
     let t0 = k.add(k.mul(k.urem(item, tiles), k.c(FAT_TOKENS)), k.mul(warp, k.c(16)));
     // This thread's two tokens: rows g and g + 8 of its warp's sixteen.
@@ -4591,6 +4607,11 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let cells = k.load(k.i64t(), cells_at, 8).into_int_value();
     let n_kv = k.min(k.ne(1, 1), cells);
     let hkv = k.udiv(h, k.udiv(k.ne(0, 2), k.ne(1, 2)));
+    // This piece's cells, whole passes of them.
+    let passes_all = k.udiv(k.add(n_kv, k.c(FAT_CELLS - 1)), k.c(FAT_CELLS));
+    let each = k.udiv(k.add(passes_all, k.sub(cuts, k.c(1))), cuts);
+    let first_cell = k.mul(k.mul(piece, each), k.c(FAT_CELLS));
+    let end_cell = k.min(k.add(first_cell, k.mul(each, k.c(FAT_CELLS))), n_kv);
     let scale = k.fparam(0);
     let half2 = h16.vec_type(2);
     let half8 = h16.vec_type(8);
@@ -4727,7 +4748,7 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
             });
         }
     };
-    k.for_(k.c(0), n_kv, k.c(FAT_CELLS), |k, c0| {
+    k.for_(first_cell, end_cell, k.c(FAT_CELLS), |k, c0| {
         load_cells(k, c0);
         k.barrier();
         // Keys as they are, values turned: eight f16 values at a time.
@@ -4832,6 +4853,32 @@ fn k_flash_attn_tc<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
                 });
             }
         }
+    });
+    // A piece leaves each token's largest score, its sum and its weighted values
+    // for `k_flash_attn_join`.
+    k.if_(k.lt(k.c(1), cuts), |k| {
+        let heads = k.ne(0, 2);
+        let record = |k: &K<'_, 'ctx>, t: IntValue<'ctx>| {
+            let at = k.mul(k.add(k.mul(t, heads), h), cuts);
+            k.iptr(5, k.mul(k.mul(k.add(at, piece), k.add(d, k.c(2))), k.c(4)))
+        };
+        for (t, live, mx, sm) in [(ta, live_a, max_a, sum_a), (tb, live_b, max_b, sum_b)] {
+            k.if_(k.land(live, k.eq(tg, k.c(0))), |k| {
+                let to = record(k, t);
+                k.st_f(to, k.c(0), k.get_f(mx));
+                k.st_f(to, k.c(4), k.get_f(sm));
+            });
+        }
+        for (nd, od) in o.iter().enumerate() {
+            for x in 0..4usize {
+                let e = k.add(k.c(nd as i64 * 8 + (x % 2) as i64), k.mul(tg, k.c(2)));
+                let (t, live) = if x < 2 { (ta, live_a) } else { (tb, live_b) };
+                k.if_(k.land(live, k.lt(e, d)), |k| {
+                    k.st_f(record(k, t), k.mul(k.add(e, k.c(2)), k.c(4)), k.get_f(od[x]));
+                });
+            }
+        }
+        k.ret();
     });
     // Each output value: token a or b, head value 2 tg or 2 tg + 1 of its tile.
     for (nd, od) in o.iter().enumerate() {
@@ -5518,10 +5565,11 @@ fn k_attn_part<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
 /// of one token's attention: one block per query head and token adds up the
 /// [`ATTN_PARTS`] partial softmaxes `k_attn_part` left at int 5, each scaled
 /// by how far its largest score is below theirs, and thread `e` writes value
-/// `e` of the head's output.
-fn k_attn_merge<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+/// `e` of the head's output. `k_flash_attn_join` does it for the pieces
+/// [`k_flash_attn_tc`] left, of which there are int 0, at most `most`.
+fn k_attn_merge<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>, name: &str, most: i64) {
     device_fns(ctx, m);
-    let k = K::kernel(ctx, m, "k_attn_merge");
+    let k = K::kernel(ctx, m, name);
     let item = k.block_id();
     k.if_(k.ge(item, k.count()), |k| k.ret());
     let tid = k.tid();
@@ -5531,16 +5579,21 @@ fn k_attn_merge<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
     let t = k.udiv(item, heads);
     let four = k.c(4);
     let rec = k.mul(k.add(dv, k.c(2)), four);
-    let first = k.mul(k.mul(k.add(k.mul(t, heads), h), k.c(ATTN_PARTS)), rec);
+    let fixed = name == "k_attn_merge";
+    let pieces = if fixed { k.c(most) } else { k.iparam(0) };
+    let first = k.mul(k.mul(k.add(k.mul(t, heads), h), pieces), rec);
     let base = k.iptr(5, first);
     k.if_(k.lt(tid, dv), |k| {
         // Every piece's score, sum and value first, so their loads are in
         // flight together, then the arithmetic.
         let val = k.mul(k.add(tid, k.c(2)), four);
-        let parts: Vec<[FloatValue; 3]> = (0..ATTN_PARTS)
+        let parts: Vec<[FloatValue; 3]> = (0..most)
             .map(|p| {
-                let at = k.mul(k.c(p), rec);
-                [k.f(base, at), k.f(base, k.add(at, four)), k.f(base, k.add(at, val))]
+                // A piece past the last reads the first, and counts for nothing.
+                let there = if fixed { k.eq(k.c(0), k.c(0)) } else { k.lt(k.c(p), pieces) };
+                let at = k.mul(k.sel_i(there, k.c(p), k.c(0)), rec);
+                let score = k.sel_f(there, k.f(base, at), k.cf(f64::NEG_INFINITY));
+                [score, k.f(base, k.add(at, four)), k.f(base, k.add(at, val))]
             })
             .collect();
         let mut top = k.cf(f64::NEG_INFINITY);
