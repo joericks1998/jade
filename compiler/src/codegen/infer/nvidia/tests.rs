@@ -2242,6 +2242,12 @@ fn expert_ids(rng: &mut Rng, u: i64, t: i64, e: i64) -> T {
     ids
 }
 
+/// Purpose: This function gives the blocks `k_mul_mm_id` runs for `e` experts of
+/// `rows` rows.
+fn expert_blocks(rows: i64, e: i64) -> i64 {
+    (rows as u64).div_ceil(super::kernels::TC_TILE as u64) as i64 * e
+}
+
 /// Purpose: This function checks `mul_mat_id` of each weight type against the
 /// CPU, for `t` tokens, with b's columns shared by every expert slot (`b` 1,
 /// as the up and gate projections read) or one per slot (`b` `u`, as the down
@@ -2263,7 +2269,7 @@ fn check_mul_mat_id(t: i64, tiled: bool) {
                 let x = T::f32s([k, b, t, 1], &rng.floats(k * b * t));
                 let dst = T::zeros(0, [rows, u, t, 1]);
                 let (kernel, count, per) = if tiled {
-                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 } else {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 };
@@ -2321,7 +2327,7 @@ fn an_expert_matmul_counts_its_picks() {
             let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
             let dst = T::zeros(0, [rows, u, t, 1]);
             let (kernel, count, per) = if tiled {
-                ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                ("k_mul_mm_id", expert_blocks(rows, e), -3)
             } else {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             };
@@ -2362,7 +2368,7 @@ fn an_expert_matmul_finds_its_experts_through_their_table() {
                 let x = T::f32s([k, 1, t, 1], &rng.floats(k * t));
                 let dst = T::zeros(0, [rows, u, t, 1]);
                 let (kernel, count, per) = if tiled {
-                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 } else {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 };
@@ -2933,7 +2939,7 @@ fn bench_q4k_layouts() {
             let (kernel, count, per) = if t == 1 {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             } else {
-                ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                ("k_mul_mm_id", expert_blocks(rows, e), -3)
             };
             for host in [false, true] {
                 HOST_SRC0.with(|h| h.set(host));
@@ -3029,7 +3035,7 @@ fn bench_q6k_layouts() {
             let (kernel, count, per) = if t == 1 {
                 ("k_mul_mat_id", rows * u * t, threads::GROUP)
             } else {
-                ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                ("k_mul_mm_id", expert_blocks(rows, e), -3)
             };
             for host in [false, true] {
                 HOST_SRC0.with(|h| h.set(host));
@@ -3113,7 +3119,7 @@ fn bench_experts_over_pcie() {
                 let (kernel, count, per) = if t == 1 {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 } else {
-                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 };
                 let srcs = [Some(&w), Some(&x), Some(&ids), None];
                 let vram = time_kernel(gpu, kernel, srcs, &dst, count, per, 5);
@@ -3161,9 +3167,16 @@ fn bench_mul_mat_id() {
     with_gpu(|gpu| {
         let mut rng = Rng(3);
         let (e, u) = (128i64, 8i64);
-        // up or gate, then down, then Nemotron 3.5 Lightning's up and down.
-        let shapes =
-            [(12, 2048, 768, 1), (14, 768, 2048, u), (2, 2688, 1856, 1), (2, 1856, 2688, u)];
+        // up or gate, then down, as files have them and repacked, then Nemotron
+        // 3.5 Lightning's up and down.
+        let shapes = [
+            (12, 2048, 768, 1),
+            (Q4_K_R, 2048, 768, 1),
+            (14, 768, 2048, u),
+            (Q6_K_R, 768, 2048, u),
+            (2, 2688, 1856, 1),
+            (2, 1856, 2688, u),
+        ];
         for (ty, k, rows, b) in shapes {
             let w = weights(&mut rng, ty, [k, rows, e, 1]);
             let gb_expert = w.bytes.len() as f64 / e as f64 / 1e9;
@@ -3187,7 +3200,7 @@ fn bench_mul_mat_id() {
                 let (kernel, count, per) = if t == 1 {
                     ("k_mul_mat_id", rows * u * t, threads::GROUP)
                 } else {
-                    ("k_mul_mm_id", ((rows + 63) / 64) * e, -3)
+                    ("k_mul_mm_id", expert_blocks(rows, e), -3)
                 };
                 let us = time_kernel(
                     gpu,

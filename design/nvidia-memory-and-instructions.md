@@ -36,8 +36,8 @@ ms of a token. They take 5.76, and the token 7.31.
 | kernel | when | loads of weights |
 |---|---|---|
 | `k_mul_mv_c1` to `c8` | a reply, alone or in a batch | `q4_K_r`: 16 bytes of quants and a 16-byte header for 32 values. `q6_K_r`: 16, 8, 2 and 2 bytes |
-| `k_mul_mm_tc` | a prompt | 16-byte pieces into shared memory for 256 values at a time, then unpacked to f16 in shared memory |
-| `k_mul_mat_id`, `k_mul_mm_id` | experts | by one row, or staged as a prompt's |
+| `k_mul_mm_tc`, `k_mul_mm_id` | a prompt's other matmuls, and its experts | each thread one row, unpacked to f16 in shared memory |
+| `k_mul_mat_id` | a reply's experts | by one row |
 | `k_mul_mv_r*`, `k_mul_mat` | float weights, odd shapes | 2 or 4 bytes a value |
 | `k_get_rows` | the embedding | one value at a time |
 
@@ -121,6 +121,37 @@ it took 1.7.
 - Replies: nine of twelve chat answers were the same word for word as before, and the others
   worded differently. On five plain prompts llama.cpp's greedy reply matched two of the new
   ones and one of the old.
+
+## As built: a prompt's experts
+
+Measured 2026-12-14 on Nemotron 3.5 Lightning 30B-A3B, Q4_0: 128 experts, 6 picked for each
+token, so a step of 512 tokens gives an expert 24 columns on average. Reading 5,607 tokens, the
+GPU's time by kernel, in ms:
+
+| kernel | before | now |
+|---|---|---|
+| `k_mul_mm_id` | 7,118 | 972 |
+| `k_expert_picks` | | 20 |
+| `k_mul_mm_tc` | 764 | 745 |
+| `k_ssm_scan` | 228 | 231 |
+| every kernel | 8,440 | 2,303 |
+
+At the 1,845 MHz the card runs at, that is 15.6 billion cycles before and 4.2 billion now. A
+step of 512 tokens takes 195 ms where it took 705.
+
+- `k_mul_mm_id` multiplied 32 by 32 tiles in f32 with `fma`, all 32 columns however few an
+  expert had, and each of its blocks searched every pick of the step for its own.
+- `k_expert_picks` now sorts the picks by expert first, one warp an expert, and `k_mul_mm_id`
+  shares `k_mul_mm_tc`'s loop, which leaves out each 8 columns a tile has none of.
+- Both kernels copied a repacked tile's raw rows into 15 KB of shared memory first, which every
+  block paid for, whatever its weights. Without it more blocks fit on a multiprocessor: other
+  layouts take 11 to 21% less time, and repacked ones 6 to 10% more.
+- Tiles of 128 rows by 32 columns did no better than 64 by 64, and neither did asking for four
+  or five blocks a multiprocessor.
+
+What is left: reading every expert's weights once takes 0.4 ms a launch at the card's speed, and
+a launch takes 1.6. Both kernels still unpack `q4_0` to f16. `k_mul_mm_q8`'s way, in bytes, needs
+a repacked layout for `q4_0`, whose 18-byte blocks are read 2 bytes at a time.
 
 ## As built: the tokenizer's tables
 
