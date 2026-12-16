@@ -20,6 +20,23 @@ use crate::infer::plan::{Addr, StateRows};
 const STOP: i64 = 256;
 
 impl<'ctx> Cx<'ctx> {
+    /// Purpose: This function returns `jade.infer.scripted.grow(cells, states) ->
+    /// int`: the scripted model's memory grows as an NVIDIA GPU's does, by its
+    /// counts alone, up to what the replies file says there is; 0, or -3.
+    pub(super) fn scripted_grow_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        let params = [i64t.into(), i64t.into()];
+        self.support("jade.infer.scripted.grow", Some(i64t.into()), &params, |f| {
+            let cx = f.cx;
+            let (cells, states) = (f.param_int(0), f.param_int(1));
+            let most = cx.plan().grows.map_or(0, |g| g.most_cells);
+            f.if_(f.sgt(cells, f.i64(most)), |f| f.ret(f.i64(-3)));
+            f.store(cx.grown_cells(), cells);
+            f.store(cx.grown_states(), states);
+            f.ret(f.i64(0));
+        })
+    }
+
     /// Purpose: This function returns where the scripted model keeps input
     /// or output `a`: in host memory of the program's own.
     pub(super) fn scripted_addr(&self, f: &F<'_, 'ctx>, a: Addr) -> PointerValue<'ctx> {

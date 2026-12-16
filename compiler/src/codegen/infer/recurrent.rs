@@ -201,6 +201,15 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let (handle, keep) = (f.param_int(0), f.param_int(1));
             f.for_range(f.i64(0), f.i64(cx.rs_rows()), |f, row, _| {
+                if cx.plan().grows.is_some() {
+                    // The rows before this one are all taken, and it has no memory
+                    // yet: there is one to spare if it gets some.
+                    let have = f.load_i64(cx.grown_states());
+                    f.if_(f.sge(row, have), |f| {
+                        let to = f.add(have, f.i64(1));
+                        f.ret(cx.grow(f, f.load_i64(cx.grown_cells()), to));
+                    });
+                }
                 f.if_(f.ne(row, keep), |f| {
                     let owner = f.load_i64(cx.rs_owner(f, row));
                     let empty = f.eq(f.load_i64(cx.rs_len(f, row)), f.i64(0));
@@ -299,6 +308,10 @@ impl<'ctx> Cx<'ctx> {
                     });
                 });
                 f.if_(f.eq(row, keep), |f| f.store(cost, f.i64(i64::MAX)));
+                if cx.plan().grows.is_some() {
+                    let no_memory = f.sge(row, f.load_i64(cx.grown_states()));
+                    f.if_(no_memory, |f| f.store(cost, f.i64(i64::MAX)));
+                }
                 f.if_(f.slt(f.load_i64(cost), f.load_i64(least)), |f| {
                     f.store(least, f.load_i64(cost));
                     f.store(pick, row);

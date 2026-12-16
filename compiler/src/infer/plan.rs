@@ -166,6 +166,9 @@ pub struct RegionOpen {
     /// `cuIpcOpenMemHandle`. Empty for host memory.
     pub device: String,
     pub handle: Vec<u8>,
+    /// For VRAM that grows, whose `bytes` are addresses to reserve: the socket
+    /// dovata hands its memory over (codegen/infer/nvidia/grow.rs).
+    pub pieces: Option<String>,
 }
 
 /// Purpose: This struct holds what sliding the KV cache in place needs: each
@@ -385,9 +388,25 @@ pub struct InferPlan {
     /// The pages of the RAM tier the scripted machine has memory for, so a
     /// test can run out of it.
     pub script_ram: i64,
+    /// What the cache and the recurrent states start with when they are added with
+    /// less memory than they can have, and grow as conversations need it.
+    pub grows: Option<Grows>,
     /// The bytes of host memory the scripted model's step inputs and logits
     /// take, 0 on a GPU.
     pub scratch: i64,
+}
+
+/// Purpose: This struct holds how the memory of a KV cache and recurrent states
+/// grows. On an NVIDIA GPU the program learns all of it from dovata as it runs, so
+/// these are 0; the scripted model has no dovata to ask.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Grows {
+    /// The cells that have memory at first.
+    pub cells: i64,
+    /// The rows of state that have memory at first.
+    pub states: i64,
+    /// The most cells there is memory for.
+    pub most_cells: i64,
 }
 
 /// Purpose: This struct holds the rows of recurrent state of a model with Mamba
@@ -619,6 +638,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_nsec: f.modified_nsec,
                     device: String::new(),
                     handle: Vec::new(),
+                    pieces: None,
                 }
             }
             Open::Shared { name } => RegionOpen {
@@ -632,7 +652,30 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 modified_nsec: 0,
                 device: String::new(),
                 handle: Vec::new(),
+                pieces: None,
             },
+            // VRAM that grows, which the program asks dovata for a piece at a time.
+            Open::Pieces { device, socket, .. } => {
+                let Some(socket) = carried_path(socket) else {
+                    return Err(format!(
+                        "{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR",
+                        socket.display()
+                    ));
+                };
+                RegionOpen {
+                    name: format!("VRAM region {i} on the GPU at {device}"),
+                    shared: false,
+                    offset: r.offset as i64,
+                    bytes: r.bytes as i64,
+                    writable: r.writable,
+                    file_bytes: 0,
+                    modified_sec: 0,
+                    modified_nsec: 0,
+                    device: device.clone(),
+                    handle: Vec::new(),
+                    pieces: Some(socket),
+                }
+            }
             // VRAM dovata shares by IPC handle, which the program opens itself.
             Open::Vram { device, handle } => {
                 let Some(handle) = hex(handle) else {
@@ -652,6 +695,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_nsec: 0,
                     device: device.clone(),
                     handle,
+                    pieces: None,
                 }
             }
         };
@@ -866,7 +910,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let vram = regions.iter().any(|r| !r.handle.is_empty());
     let gpu = if !vram {
         Gpu::Apple
-    } else if regions.iter().all(|r| !r.handle.is_empty() || r.shared) {
+    } else if regions.iter().all(|r| !r.device.is_empty() || r.shared) {
         Gpu::Nvidia
     } else {
         return Err(fail(
@@ -1370,6 +1414,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         saved: None,
         script: Vec::new(),
         script_ram: 0,
+        grows: plan.regions.iter().any(|r| r.start.is_some()).then(Grows::default),
         scratch: 0,
     })
 }

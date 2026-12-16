@@ -27,7 +27,9 @@
 //! comes from: `trained` (the default), `user` or `memory`. See
 //! design/dovata-context-limits.md. `states=S` gives it S rows of recurrent
 //! state, as a model with Mamba layers has, each a hash of the tokens read into
-//! it: a step that starts from a row of other tokens than its own fails. A prompt no line matches gets its own text
+//! it: a step that starts from a row of other tokens than its own fails.
+//! `start=N` gives the VRAM tier memory for N cells at first, and one row of state,
+//! and more as conversations need it, up to `most=M` cells (default all). A prompt no line matches gets its own text
 //! back, without its special tokens: the echo shows what the program sent the
 //! model.
 //!
@@ -36,7 +38,7 @@
 
 use dovata::memplan::ContextBound;
 
-use super::plan::{Addr, Gpu, InferPlan};
+use super::plan::{Addr, Gpu, Grows, InferPlan};
 
 /// The environment variable that turns the scripted model on.
 pub const ENV: &str = "JADE_SCRIPTED_MODEL";
@@ -170,6 +172,10 @@ struct KvSizes {
     bound: ContextBound,
     /// The rows of recurrent state, 0 for none.
     states: i64,
+    /// The cells that have memory at first, when the cache grows.
+    start: Option<i64>,
+    /// The most cells there is memory for then.
+    most: Option<i64>,
 }
 
 impl Default for KvSizes {
@@ -181,6 +187,8 @@ impl Default for KvSizes {
             ram: N_CTX,
             bound: ContextBound::Trained,
             states: 0,
+            start: None,
+            most: None,
         }
     }
 }
@@ -226,9 +234,11 @@ fn kv_sizes(text: &str) -> Result<KvSizes, String> {
             "vram" => vram = Some(n),
             "disk" => disk = Some(n),
             "ram" => ram = Some(n),
+            "start" => k.start = Some(n),
+            "most" => k.most = Some(n),
             _ => {
                 return Err(format!(
-                    "{ENV}: @kv takes ctx (64 or more), vram, ram, disk and bound, not {word}"
+                    "{ENV}: @kv takes ctx (64 or more), vram, ram, disk, start, most and bound, not {word}"
                 ));
             }
         }
@@ -345,6 +355,11 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         saved: None,
         script,
         script_ram: sizes.ram / page,
+        grows: sizes.start.map(|cells| Grows {
+            cells,
+            states: sizes.states.min(1),
+            most_cells: sizes.most.unwrap_or(sizes.vram),
+        }),
         scratch: at,
     })
 }
