@@ -2,6 +2,13 @@
 
 Status: decided with Joe 2026-12-16; "Order" says what is built. NVIDIA first.
 
+## Changed since
+
+Joe decided later the same day that the KV cache is not taken whole. `add` takes 2 GiB of it, or the
+window when that is less, and a program asks for more: [`dovata-shared-pool.md`](dovata-shared-pool.md).
+The rule below holds for everything else. Where this note says the KV cache is allocated whole, in
+VRAM or in RAM, that one replaces it, and a model fits in VRAM when its weights and 2 GiB of cache do.
+
 ## The rule
 
 *Every byte a model will use has a physical page when `dovata add` returns, in VRAM and in RAM,
