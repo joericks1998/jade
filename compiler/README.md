@@ -26,7 +26,7 @@ compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code ge
 - [`src/`](src/README.md): `main.rs`, the `jade` binary's command-line definition, `lib.rs`, the library the binary and the tests use, and one folder per compiler stage or `std` package.
 - [`fuzz/`](fuzz/README.md): the cargo-fuzz target for `jade check` and the crashes it found.
 - [`ld/`](ld/README.md): the linker a release ships beside `jade`, LLD with only its ELF and Mach-O drivers, and the script that builds it.
-- `tests/`: end-to-end tests that run the real `jade` binary in a sandbox: `cli.rs`, `cli_fuzz.rs`, which fuzzes command lines, `saved_prompts.rs`, which restarts programs that save their prompts, `growing_cache.rs`, whose caches start small, `common/`, the sandbox, and `cli_help/`, the recorded help text of each subcommand.
+- `tests/`: end-to-end tests that run the real `jade` binary in a sandbox: `cli.rs`, `cli_fuzz.rs`, which fuzzes command lines, `saved_prompts.rs`, which restarts programs that save their prompts, `growing_cache.rs`, whose caches start small, `shared_model.rs`, which runs programs at once on one model, `common/`, the sandbox, and `cli_help/`, the recorded help text of each subcommand.
 
 ## Build and test
 

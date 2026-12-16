@@ -29,7 +29,9 @@
 //! state, as a model with Mamba layers has, each a hash of the tokens read into
 //! it: a step that starts from a row of other tokens than its own fails.
 //! `start=N` gives the VRAM tier memory for N cells at first, and one row of state,
-//! and more as conversations need it, up to `most=M` cells (default all). A prompt no line matches gets its own text
+//! and more as conversations need it, up to `most=M` cells (default all).
+//! `share=DIR` has the programs built with it take turns, as programs on one
+//! model of dovata's do, through the lock file in folder DIR. A prompt no line matches gets its own text
 //! back, without its special tokens: the echo shows what the program sent the
 //! model.
 //!
@@ -176,6 +178,8 @@ struct KvSizes {
     start: Option<i64>,
     /// The most cells there is memory for then.
     most: Option<i64>,
+    /// The folder of the lock programs take turns with, empty for none.
+    share: String,
 }
 
 impl Default for KvSizes {
@@ -189,6 +193,7 @@ impl Default for KvSizes {
             states: 0,
             start: None,
             most: None,
+            share: String::new(),
         }
     }
 }
@@ -216,6 +221,10 @@ fn kv_sizes(text: &str) -> Result<KvSizes, String> {
                     return Err(format!("{ENV}: @kv bound takes trained, user or memory, not {v}"));
                 }
             };
+            continue;
+        }
+        if key == "share" {
+            k.share = v.to_string();
             continue;
         }
         if key == "states" {
@@ -350,7 +359,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         expert_picks: (0, 0),
         expert_tensors: Vec::new(),
         instances: Vec::new(),
-        lock_dir: String::new(),
+        lock_dir: sizes.share,
         files: Vec::new(),
         saved: None,
         script,
