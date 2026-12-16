@@ -1,7 +1,6 @@
 # dovata: one pool of conversations, which grows
 
-Status: the default size and growing on request decided with Joe 2026-12-16. "Questions for Joe"
-lists what is open. Nothing here is built. NVIDIA first.
+Status: decided with Joe 2026-12-16. Nothing here is built. NVIDIA first.
 
 It builds on [`dovata-reserve-at-add.md`](dovata-reserve-at-add.md), which takes a model's fixed
 memory at `dovata add`, and [`dovata-paged-kv.md`](dovata-paged-kv.md), whose pages and sequences
@@ -31,7 +30,21 @@ stay as they are.
 | CUDA context | 256 MiB | a program |
 | program buffers and graphs | 14 MiB, and host memory | a program |
 
-Only the last two are new for each program.
+*The rule:* only a conversation's memory grows, its KV cache and its Mamba state, and it grows in one
+way, by a program asking dovata for a piece. Everything else is allocated once, at `dovata add`,
+and used again by every request and every program:
+
+- *What a step needs* is used by one step at a time, since one program at a time has the turn:
+  scratch, the expert staging buffers, and the buffers for attention, matmuls, picks and the page
+  table that each program allocates for itself today. A batch step needs no more of it, since it is
+  sized for a prompt step of 512 tokens.
+- *The expert slots* hold weights, the same for every program. The table of what is in them moves
+  to shared memory, changed only by the program that has the turn.
+- *The tables of token ids* in each program's RAM, about 85 MB for Lightning as it is added by
+  default, become the pool's record.
+
+What cannot be shared is the driver's: 256 MiB of VRAM for each program's CUDA context, and the
+graphs, in RAM, which belong to the process that built them.
 
 ## Size
 
@@ -59,6 +72,10 @@ kernel and no recorded graph does.
 
 - *A piece is 2 MiB of every cache tensor.* For Lightning's 12 tensors that is 24 MiB and 4,096
   tokens; for Qwen3 14B's 80, 160 MiB and 1,024 tokens.
+- *Mamba state grows a conversation at a time.* Lightning keeps 2 MiB in each of 23 tensors for a
+  conversation, one smallest piece of each, and 72 KiB in 23 more, small enough to take for every
+  row at once. Today `add` takes 36 rows, 1.7 GiB, for conversations that may never come. It would
+  take 8, and a program asks for another when every row has a conversation.
 - *dovata takes the memory,* clears it, waits for the GPU to finish clearing it, and only then
   hands it out. Without the wait, 4 runs of 60 in a test read a piece before it was cleared.
 - *It hands a piece over as a file descriptor,* through a Unix socket in its run directory, where
@@ -90,7 +107,9 @@ with the ids each has read.
 
 - *Taking turns costs no reading.* A program that gets the turn back finds its pages as it left
   them.
-- *Text is read once,* when one program may start from pages another has read.
+- *Text is read once.* A program may start from pages another program of the same user has read, so
+  programs that begin with the same system prompt read it once. They are not walled off from each
+  other, though each can already map the same VRAM.
 - *`--instances` goes.* It gave each program a cache of its own, so as not to lose it.
 
 ### When a program dies
@@ -139,9 +158,3 @@ Each is its own pull request.
 - *Dying:* programs killed at random while others run. The others' replies do not change, and no
   page is lost.
 - *Speed:* tokens a second for 1, 2, 4 and 8 programs, against as many replies in one.
-
-## Questions for Joe
-
-1. *May a program start from text another one read?* Proposed: yes, for programs of the same user.
-   Programs that begin with the same system prompt read it once. They are then not walled off from
-   each other, though each can already map the same VRAM.
