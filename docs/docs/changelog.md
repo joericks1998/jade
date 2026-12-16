@@ -7,6 +7,7 @@ sidebar_label: Changelog
 ## Unreleased
 
 - *`dovata add` gives a conversation up to 299,520 tokens,* or the length the model was trained for when that is shorter. A model trained for a million used to get a cache that long, which took VRAM from its weights. `--ctx` still sets any length up to the trained one.
+- *`dovata add` takes all the memory a model will use on an NVIDIA GPU,* in RAM as in VRAM, and locks the RAM in place. The part of the KV cache in RAM used to be taken during a reply, and weights there could be swapped out between programs. A model the machine has no room for is refused when it is added. A model whose cache is partly in RAM must be added again.
 - *`dovata plan` counts the VRAM a model can have now,* as `dovata add` does: what is free and what dovata's models hold, less 1 GiB for each program. It used to plan for the size the card is sold as.
 
 ## v2.0.31

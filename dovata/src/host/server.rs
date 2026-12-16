@@ -22,7 +22,7 @@ use crate::quantize::Ftype;
 use crate::target::{RegionKind, Target, PROGRAM_VRAM};
 
 use super::client::{self, LeaseFile};
-use super::cuda::{self, Gpu, Vram};
+use super::cuda::{self, Gpu, Locked, Vram};
 use super::memory::{self, Map};
 use super::signal::{Wake, Wakeup};
 use super::state::{self, Op, ProcessRecord, FORMAT};
@@ -41,6 +41,9 @@ const ADDS_WAIT: Duration = Duration::from_secs(10);
 
 /// The page-locked buffer weights are read into on their way to VRAM, in bytes.
 const STAGE_BYTES: usize = 64 << 20;
+
+/// The RAM a model leaves the rest of the machine when it is added.
+const RAM_KEPT: u64 = 1 << 30;
 
 /// Purpose: This struct holds one part file of a model, open and mapped whole.
 struct Part {
@@ -61,11 +64,15 @@ enum Alloc {
         name: String,
         /// The object, kept open while the process holds the model.
         _fd: OwnedFd,
+        /// What keeps its pages in place on a machine whose GPU reads them over PCIe.
+        /// Before `map`, so it is dropped first.
+        _lock: Option<Locked>,
         /// The object, mapped read-write.
         map: Map,
-        /// Whether it holds only the KV cache and recurrent state, which take memory
-        /// as a conversation fills them: such a region is not touched at load, and
-        /// counts against the machine only as it is used.
+        /// Whether it holds only the KV cache and recurrent state of a model that is not
+        /// on an NVIDIA GPU. Those take memory as a conversation fills them: such a
+        /// region is not touched at load, and counts against the machine only as it is
+        /// used.
         grows: bool,
     },
     /// VRAM, freed when the model is dropped.
@@ -867,7 +874,12 @@ fn held_region(
             (Open::Shared { name }, 0, !holds(&m.plan, r.id).contains(&Holds::Weights))
         }
     };
-    HeldRegion { id: r.id, kind: r.kind, holds: holds(&m.plan, r.id), open, offset, bytes: r.bytes, align: r.align, writable }
+    let reserved = match &m.held.allocs[usize::from(r.id)] {
+        Some(Alloc::Shared { grows, .. }) => !grows,
+        Some(Alloc::Vram { .. }) => true,
+        None => false,
+    };
+    HeldRegion { id: r.id, kind: r.kind, holds: holds(&m.plan, r.id), open, offset, bytes: r.bytes, align: r.align, writable, reserved }
 }
 
 /// Purpose: This function plans a model for this machine.
@@ -1043,6 +1055,7 @@ impl Held {
             parts.push(Part { file, map, record });
         }
         let gpu = vram_gpu(server, plan)?;
+        ram_room(plan)?;
         let page = memory::page_size() as u64;
         let maps_files = plan.regions.iter().any(|r| r.kind == RegionKind::Mmap);
         let mut held = Held { parts, allocs: Vec::new(), maps_files };
@@ -1067,12 +1080,10 @@ impl Held {
                     let name = state::shared_name(dir, name, &plan.table_hash, r.id);
                     let io = |e: io::Error| HostError::Io(format!("shared memory {name} of {len} bytes for region {}: {e}", r.id));
                     // A failure removes the names made so far, this one included.
-                    // The KV cache an NVIDIA GPU spills to host memory takes memory
-                    // as a conversation reaches it: the program commits it a piece
-                    // at a time.
                     let what = holds(plan, r.id);
-                    let grows = !what.is_empty() && what.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
-                    let made = memory::create_shared(&name, len, !(grows && matches!(plan.target, Target::Cuda { .. })));
+                    let is_cache = !what.is_empty() && what.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
+                    let grows = is_cache && !matches!(plan.target, Target::Cuda { .. });
+                    let made = memory::create_shared(&name, len);
                     let fd = match made {
                         Ok(fd) => fd,
                         Err(e) => {
@@ -1083,7 +1094,15 @@ impl Held {
                     match Map::new(fd.as_fd(), 0, len as usize, true) {
                         Ok(map) => {
                             super::huge::advise(map.as_ptr().as_ptr(), len as usize);
-                            Some(Alloc::Shared { name, _fd: fd, map, grows })
+                            let lock = match gpu.as_ref().map(|g| g.lock(&map)).transpose() {
+                                Ok(lock) => lock,
+                                Err(e) => {
+                                    memory::unlink_shared(&name);
+                                    held.unlink();
+                                    return Err(HostError::Io(format!("locking {len} bytes of RAM for region {} in place: {e}", r.id)));
+                                }
+                            };
+                            Some(Alloc::Shared { name, _fd: fd, _lock: lock, map, grows })
                         }
                         Err(e) => {
                             memory::unlink_shared(&name);
@@ -1377,6 +1396,30 @@ fn read_weight(
 ) -> Result<(), String>
 {
     p.file.read_exact_at(to, at).map_err(|err| format!("{}: reading {}: {err}", p.record.path.display(), e.tensor))
+}
+
+/// Purpose: This function checks that a CUDA plan's regions in host memory fit in the RAM
+/// the machine has to give now. They are taken and locked when the model is added, so one
+/// too large would push other programs out, or have the system end one.
+///
+/// Inputs:
+/// - `plan`: the plan.
+///
+/// Outputs: `Ok(())`, or a [`HostError`] saying how much is missing.
+pub(super) fn ram_room(plan: &Plan) -> Result<(), HostError>
+{
+    let need: u64 = plan.regions.iter().filter(|r| r.kind == RegionKind::Host).map(|r| r.bytes).sum();
+    if need == 0 || !matches!(plan.target, Target::Cuda { .. }) {
+        return Ok(());
+    }
+    let Ok(usage) = crate::machine::usage(None) else { return Ok(()) };
+    let free = usage.memory.available_bytes.saturating_sub(RAM_KEPT);
+    if need > free {
+        return Err(HostError::Refused(format!(
+            "the model needs {need} bytes of RAM, and this machine has {free} to give; give it less to keep there with a shorter --ctx or less in --offload-experts, or close other programs"
+        )));
+    }
+    Ok(())
 }
 
 /// Purpose: This function opens the GPU for a plan with VRAM regions and checks they fit

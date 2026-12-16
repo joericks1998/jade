@@ -914,14 +914,12 @@ pub fn place_with(
         }
         Target::Cuda { vram_bytes, ram_bytes } => {
             let vram = totals.allocated.get(kind_name(RegionKind::Vram)).copied().unwrap_or(0) + reserved;
-            // The cache's cells past VRAM take memory only as a conversation reaches them.
-            let holds_weights = |r: &Region| entries.iter().any(|e| e.role == Role::Weight && e.region == r.id);
-            let host: u64 = regions.iter().filter(|r| r.kind == RegionKind::Host && holds_weights(r)).map(|r| r.bytes).sum();
+            let host = totals.allocated.get(kind_name(RegionKind::Host)).copied().unwrap_or(0);
             if vram > vram_bytes {
                 return Err(PlanError::DoesNotFitVram { need: vram, have: vram_bytes, ram: ram_bytes });
             }
             if host > ram_bytes {
-                return Err(PlanError::DoesNotFit { need: host, have: ram_bytes, what: "host memory for the weights that do not fit in VRAM" });
+                return Err(PlanError::DoesNotFit { need: host, have: ram_bytes, what: "host memory for what does not fit in VRAM" });
             }
             let spilled: u64 = entries.iter().filter(|e| e.role == Role::Weight && e.experts.is_none() && regions[usize::from(e.region)].kind == RegionKind::Host).map(|e| e.bytes).sum();
             if spilled > 0 {
@@ -934,9 +932,8 @@ pub fn place_with(
             }
             if let Some(sp) = entries.iter().find_map(|e| e.spill) {
                 notes.push(format!(
-                    "the KV cache holds {} tokens in VRAM and the rest in host memory, which takes \
-                     memory as a conversation reaches it; past {} tokens the GPU reads cache cells \
-                     over PCIe, which is slower",
+                    "the KV cache holds {} tokens in VRAM and the rest in host memory; past {} tokens \
+                     the GPU reads cache cells over PCIe, which is slower",
                     sp.cells, sp.cells
                 ));
             }
@@ -1331,23 +1328,6 @@ impl Plan {
         Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Purpose: This function says whether a region takes memory only as a conversation
-    /// fills it: on CUDA, the KV cache's cells past VRAM.
-    ///
-    /// Inputs:
-    /// - `r`: one of the plan's regions.
-    ///
-    /// Outputs: `true` when its bytes are reserved, not taken when the model is added.
-    pub fn grows(
-        &self,
-        r: &Region,
-    ) -> bool
-    {
-        let host = r.kind == RegionKind::Host && r.backing == Backing::Alloc;
-        let weights = self.entries.iter().any(|e| e.role == Role::Weight && e.region == r.id);
-        matches!(self.target, Target::Cuda { .. }) && host && !weights
-    }
-
     /// Purpose: This function finds one tensor's entry in the plan by name.
     ///
     /// Inputs:
@@ -1681,9 +1661,10 @@ mod tests {
         assert!(p.entry("cache_k_l0").unwrap().spill.unwrap().cells <= 1);
         p.check(&m).unwrap();
 
-        // The host memory must hold those weights; the cache's cells past VRAM are only
-        // reserved, so less memory than they could take changes nothing.
-        place(&m, &others(), &Target::cuda(vram, 1)).unwrap();
+        // The host memory must hold the cache's cells past VRAM, which are taken when the
+        // model is added, and the weights.
+        let no_room = place(&m, &others(), &Target::cuda(vram, 1)).unwrap_err();
+        assert!(matches!(no_room, PlanError::DoesNotFit { have: 1, .. }), "{no_room:?}");
         let short = place(&m, &others(), &Target::cuda(tight, 4096)).unwrap_err();
         assert!(matches!(short, PlanError::DoesNotFit { .. }), "{short:?}");
     }

@@ -44,10 +44,8 @@ options:
   --vram SIZE   on an NVIDIA GPU, the most VRAM the model may use, such as 8G
   --json        print the model's status as JSON once it is loaded
 
-The model and step options of `dovata plan` apply too: --quant, --allow-requantize,
---layout, --tokenizer, --ctx, --tokens, --outputs, --kv, --kv-k and --kv-v, and for a
-mixture of experts --offload-experts and --expert-order, --instances, and the KV
-cache's tiers, --kv-vram, --kv-page and --kv-disk. See `dovata plan --help`.
+All the memory the model will use, in VRAM and RAM, is taken now and stays in place until
+the model is removed, or the model is refused.
 ";
 
 /// The help text for `dovata remove`.
@@ -192,7 +190,7 @@ pub(crate) fn add(
 ) -> Result<(), Fail>
 {
     if args.is_empty() || wants_help(args) {
-        out(ADD_HELP);
+        out(&format!("{ADD_HELP}\n{}", super::plan::OPTIONS));
         return Ok(());
     }
     let o = parse_add(args).map_err(|msg| Fail::Usage(format!("{msg}\n\nRun `dovata add --help` for the options.")))?;
@@ -683,7 +681,7 @@ pub(crate) fn model_text(
     t += &format!("  model      {} ({}{ftype})\n", m.model.name.as_deref().unwrap_or("unnamed model"), m.model.architecture);
     for r in &m.regions {
         let out = if r.kind == RegionKind::Mmap { r.bytes.saturating_sub(r.resident_bytes) } else { 0 };
-        let bytes = if m.grows(r) { format!("{} of at most {}", size(r.resident_bytes), size(r.bytes)) } else { size(r.bytes) };
+        let bytes = size(r.bytes);
         t += &format!("  {:<10} {bytes} {}{}\n", holds_text(&r.holds), place(r.kind), paged_out(out));
     }
     for f in &m.files {
@@ -876,7 +874,7 @@ mod tests {
         spilled.models[0].target = Target::cuda(8 << 30, 32 << 30);
         spilled.models[0].regions[1] = RegionUse { id: 1, kind: RegionKind::Host, holds: vec![Holds::KvCache], bytes: 576 << 20, resident_bytes: 64 << 20 };
         let t = status_text(&spilled, 1000 + 60);
-        assert!(t.contains("  KV cache   64.0 MiB of at most 576.0 MiB in RAM\n"), "{t}");
+        assert!(t.contains("  KV cache   576.0 MiB in RAM\n"), "{t}");
         let empty = Status { models: vec![], ..s };
         assert!(status_text(&empty, 1000).contains("No models. Add one with `dovata add <model>`."));
         assert!(usage_lines(&empty).contains("no models"));

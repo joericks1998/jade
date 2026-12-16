@@ -9,6 +9,8 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::memory::Map;
+
 /// The bytes in a CUDA IPC memory handle: `CU_IPC_HANDLE_SIZE` in `cuda.h`.
 pub(crate) const HANDLE_BYTES: usize = 64;
 
@@ -67,6 +69,10 @@ struct Driver {
     free: unsafe extern "C" fn(DevicePtr) -> c_int,
     /// `cuMemAllocHost_v2`.
     alloc_host: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
+    /// `cuMemHostRegister_v2`.
+    register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int,
+    /// `cuMemHostUnregister`.
+    unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
     /// `cuMemFreeHost`.
     free_host: unsafe extern "C" fn(*mut c_void) -> c_int,
     /// `cuMemcpyHtoD_v2`.
@@ -147,6 +153,8 @@ fn open_driver() -> Result<Driver, String>
             alloc: symbol(lib, &[c"cuMemAlloc_v2"])?,
             free: symbol(lib, &[c"cuMemFree_v2"])?,
             alloc_host: symbol(lib, &[c"cuMemAllocHost_v2"])?,
+            register: symbol(lib, &[c"cuMemHostRegister_v2"])?,
+            unregister: symbol(lib, &[c"cuMemHostUnregister"])?,
             free_host: symbol(lib, &[c"cuMemFreeHost"])?,
             to_device: symbol(lib, &[c"cuMemcpyHtoD_v2"])?,
             to_host: symbol(lib, &[c"cuMemcpyDtoH_v2"])?,
@@ -451,6 +459,27 @@ impl Gpu {
         Ok(Pinned { gpu: Arc::clone(self), ptr, len })
     }
 
+    /// Purpose: This function locks mapped memory in place, so the system can neither swap
+    /// it out nor move it, through the driver: `mlock` is limited to a few megabytes for
+    /// most users.
+    ///
+    /// Inputs:
+    /// - `map`: the mapping, read-write and whole pages.
+    ///
+    /// Outputs: the lock, which must go before the mapping does, or the driver's error.
+    pub(crate) fn lock(
+        self: &Arc<Self>,
+        map: &Map,
+    ) -> Result<Locked, String>
+    {
+        self.bind()?;
+        let ptr = map.as_ptr();
+        // SAFETY: the mapping is `len` bytes of this process's memory, and the caller
+        // keeps it mapped until the lock is dropped.
+        check(self.driver, unsafe { (self.driver.register)(ptr.as_ptr().cast(), map.len(), 0) }, "cuMemHostRegister")?;
+        Ok(Locked { gpu: Arc::clone(self), at: ptr.as_ptr() as usize })
+    }
+
     /// Purpose: This function opens VRAM another process shared, by its IPC handle.
     ///
     /// Inputs:
@@ -637,6 +666,29 @@ impl Vram {
             return Err(format!("{} bytes at {offset} run past the end of a {}-byte VRAM allocation", from.len(), self.len));
         }
         self.gpu.copy_in(self.ptr + offset, from)
+    }
+}
+
+/// Purpose: This struct holds a lock on mapped memory, which lets it go when dropped.
+pub(crate) struct Locked {
+    /// The GPU whose driver locked it.
+    gpu: Arc<Gpu>,
+    /// The address of the mapping's first byte, the driver's name for the lock.
+    at: usize,
+}
+
+impl Drop for Locked {
+    /// Purpose: This function lets the memory go.
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs: none.
+    fn drop(&mut self)
+    {
+        if self.gpu.bind().is_ok() {
+            // SAFETY: the pointer was registered by `Gpu::lock` and is let go once, here.
+            unsafe { (self.gpu.driver.unregister)(self.at as *mut c_void) };
+        }
     }
 }
 

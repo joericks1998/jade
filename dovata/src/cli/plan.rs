@@ -15,18 +15,9 @@ use dovata::tokenize::{self, TokenizerPlan};
 
 use super::{json, out, parse_size, size, target_text, Fail};
 
-/// The help text for `dovata plan`.
-pub(crate) const HELP: &str = "\
-usage: dovata plan <model> [options]
-
-Place every tensor of a model in memory for one machine, and print where each one goes.
-
-<model> is a GGUF file, or a Hugging Face link to a repo or to one file in it, such as
-https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF
-
-<model> may also be the name of a model dovata holds, as `dovata status` lists it. Then
-dovata prints the plan it made when the model was added, and takes no option but --json.
-
+/// The options that say which model and how its step and memory are laid out, which
+/// `dovata add` and `dovata plan` both take.
+pub(crate) const OPTIONS: &str = "\
 model:
   --quant TYPE         the quantization to plan, such as Q4_K_M. A repo's file of that
                        type is downloaded. When the repo has none, or the model is a local
@@ -37,19 +28,6 @@ model:
   --tokenizer FILE     the model's tokenizer.json. By default dovata looks beside the
                        model file, then rebuilds it from a local GGUF's own tokenizer,
                        then looks in its Hub repo, then in its base model's repo
-
-machine (default: this machine, as `dovata machine target` shows it):
-  --target KIND        apple, cpu or cuda
-  --memory SIZE        the memory the plan may use, such as 64G, to plan for another
-                       machine; it needs --target
-  --max-buffer SIZE    the largest GPU buffer; needed with --target apple --memory
-  --page SIZE          the page size with --memory, default 16K for apple and 4K for cpu
-  --ram SIZE           with --target cuda --memory, the host memory the weights that do
-                       not fit in VRAM may go in; default this machine's RAM
-  --vram-only          on an NVIDIA GPU, keep every weight in VRAM and refuse a model
-                       that does not fit, rather than putting the rest in RAM
-  --vram SIZE          on an NVIDIA GPU, the most VRAM the model may use, such as 8G;
-                       the weights and KV cache that do not fit go in RAM
 
 experts (a mixture-of-experts model on an NVIDIA GPU):
   --offload-experts P  keep every expert in RAM and only the share 1 - P of each
@@ -86,6 +64,34 @@ step:
                        q4_0, default f16
   --kv-k TYPE          the K cache type alone
   --kv-v TYPE          the V cache type alone
+";
+
+/// The help text for `dovata plan`.
+pub(crate) const HELP: &str = "\
+usage: dovata plan <model> [options]
+
+A debugging tool: print where every tensor of a model would go in one machine's memory.
+Nothing is loaded or reserved; `dovata add` does that, and the Jade compiler reads the plan
+dovata made then through the library, not from here.
+
+<model> is a GGUF file, or a Hugging Face link to a repo or to one file in it, such as
+https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF
+
+<model> may also be the name of a model dovata holds, as `dovata status` lists it. Then
+dovata prints the plan it made when the model was added, and takes no option but --json.
+
+machine (default: this machine, as `dovata machine target` shows it):
+  --target KIND        apple, cpu or cuda
+  --memory SIZE        the memory the plan may use, such as 64G, to plan for another
+                       machine; it needs --target
+  --max-buffer SIZE    the largest GPU buffer; needed with --target apple --memory
+  --page SIZE          the page size with --memory, default 16K for apple and 4K for cpu
+  --ram SIZE           with --target cuda --memory, the host memory the weights that do
+                       not fit in VRAM may go in; default this machine's RAM
+  --vram-only          on an NVIDIA GPU, keep every weight in VRAM and refuse a model
+                       that does not fit, rather than putting the rest in RAM
+  --vram SIZE          on an NVIDIA GPU, the most VRAM the model may use, such as 8G;
+                       the weights and KV cache that do not fit go in RAM
 
 output:
   --json               print the whole plan as JSON, with every tensor's region and offset
@@ -157,7 +163,7 @@ pub(crate) fn main(
 ) -> Result<(), Fail>
 {
     if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "help" | "--help" | "-h")) {
-        out(HELP);
+        out(&format!("{HELP}\n{OPTIONS}"));
         return Ok(());
     }
     let opts = parse(args).map_err(|msg| Fail::Usage(format!("{msg}\n\nRun `dovata plan --help` for the options.")))?;
@@ -748,12 +754,10 @@ fn summary(
     }
     s += "  memory\n";
     for r in &plan.regions {
-        let when = if plan.grows(r) { ", at most, as conversations reach it" } else { "" };
-        s += &format!("    {:>10}  {}, {}{when}\n", size(r.bytes), super::host::place(r.kind), holds(plan, r));
+        s += &format!("    {:>10}  {}, {}\n", size(r.bytes), super::host::place(r.kind), holds(plan, r));
     }
     let allocated: u64 = plan.totals.allocated.values().sum();
-    let later: u64 = plan.regions.iter().filter(|r| plan.grows(r)).map(|r| r.bytes).sum();
-    s += &format!("  total      {}\n", size(plan.totals.mapped + allocated - later));
+    s += &format!("  total      {}\n", size(plan.totals.mapped + allocated));
     for note in &plan.notes {
         s += &format!("  note       {note}\n");
     }

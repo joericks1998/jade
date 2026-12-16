@@ -192,17 +192,14 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function says whether the machine has memory for page `e`
-    /// of the RAM tier, getting it when it was not had yet. The tier is as long
-    /// as a conversation may be, which can be more than the machine holds.
+    /// of the RAM tier. The scripted model's may have less than the tier is long,
+    /// for tests of running out.
     fn kv_has_memory(&self, f: &F<'_, 'ctx>, e: IntValue<'ctx>) -> IntValue<'ctx> {
         let p = self.plan();
         match p.gpu {
-            Gpu::Nvidia => {
-                let cells = f.mul(f.add(e, f.i64(1)), f.i64(p.page));
-                f.eq(f.call_int(self.cu_commit_fn(), &[cells.into()]), f.i64(0))
-            }
             Gpu::Scripted => f.slt(e, f.i64(p.vram_pages + p.script_ram)),
-            Gpu::Apple => f.bool(true),
+            // dovata took all of it when the model was added.
+            Gpu::Nvidia | Gpu::Apple => f.bool(true),
         }
     }
 

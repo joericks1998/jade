@@ -153,11 +153,9 @@ fn context(
 }
 
 /// Purpose: This function plans a model with a KV cache as long as the user's limit,
-/// `opts.n_ctx`, or the model's trained length up to [`DEFAULT_CTX_MOST`] when that is 0. On CUDA with host memory
-/// the cache's cells past VRAM take memory only as a conversation reaches them, so the
-/// cache is that long whatever the machine has. Elsewhere the cache takes its memory when
-/// the model is added, so one that does not fit is the longest multiple of 256 cells that
-/// does, the plan's notes say so, and [`ContextBound::Memory`] says filling it is running
+/// `opts.n_ctx`, or the model's trained length up to [`DEFAULT_CTX_MOST`] when
+/// that is 0. On CUDA with host memory a cache that does not fit is an error, for the user to
+/// say what goes where. Elsewhere it is the longest multiple of 256 cells that does fit, the plan's notes say so, and [`ContextBound::Memory`] says filling it is running
 /// out of memory.
 ///
 /// Inputs:
@@ -198,8 +196,8 @@ pub fn plan_to_fit_with(
     let opts = &BindOptions { n_tokens, n_outputs: opts.n_outputs.min(n_tokens), ..*opts };
     let at = |n: u32| plan_with(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer, placement);
     let whole = at(cap);
-    let grows = matches!(target, Target::Cuda { ram_bytes, .. } if *ram_bytes > 0);
-    if grows || whole.is_ok() {
+    let has_ram = matches!(target, Target::Cuda { ram_bytes, .. } if *ram_bytes > 0);
+    if has_ram || whole.is_ok() {
         return whole;
     }
     let floor = opts.n_tokens.max(1).min(cap);
@@ -562,14 +560,10 @@ mod tests {
         assert!(sp.cells > 0 && sp.cells < 4096, "{sp:?}");
         spilled.check(&model).unwrap();
 
-        // Those cells take memory as a conversation reaches them, so a machine with less
-        // RAM than the cache could take gets the same plan.
-        let little = plan_to_fit(&model, &layout, &o, &Target::cuda(full_vram - half_cache, 4096), None).unwrap();
-        assert_eq!((n_ctx(&little), bound(&little)), (4096, ContextBound::Trained));
-        assert_eq!(little.entries, spilled.entries);
-        let reserved = little.regions.iter().filter(|r| little.grows(r)).map(|r| r.bytes).sum::<u64>();
-        assert!(reserved > 4096, "{reserved}");
-        little.check(&model).unwrap();
+        // Those cells are taken when the model is added, so a machine without the RAM for
+        // them refuses it rather than give a shorter cache than the one asked for.
+        let little = plan_to_fit(&model, &layout, &o, &Target::cuda(full_vram - half_cache, 4096), None);
+        assert!(matches!(little, Err(PlanError::DoesNotFit { have: 4096, .. })), "{little:?}");
 
         let none = plan_to_fit(&model, &layout, &o, &Target::cpu(1024), None);
         assert!(none.is_err(), "too small for even one step's cache");

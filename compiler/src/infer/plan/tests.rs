@@ -97,6 +97,7 @@ fn held() -> HeldModel {
                 bytes: 64,
                 align: 32,
                 writable: false,
+                reserved: false,
             },
             HeldRegion {
                 id: 1,
@@ -107,6 +108,7 @@ fn held() -> HeldModel {
                 bytes: 8192,
                 align: 16384,
                 writable: true,
+                reserved: true,
             },
         ],
         tokenizer: None,
@@ -175,6 +177,20 @@ fn an_nvidia_gpu_reads_weights_that_do_not_fit_from_host_memory() {
     filed.regions[1].open = vram;
     let e = read(&filed, &p, Path::new("/c")).unwrap_err();
     assert!(e.contains("model file"), "{e}");
+}
+
+#[test]
+fn a_cache_an_older_dovata_left_untaken_in_ram_is_refused() {
+    let mut p = plan(json!([]), Vec::new());
+    p.target = dovata::target::Target::cuda(1 << 30, 1 << 30);
+    let mut old = held();
+    old.regions[0].open = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    old.regions[0].kind = RegionKind::Vram;
+    old.regions[1].kind = RegionKind::Host;
+    assert!(read(&old, &p, Path::new("/c")).is_ok());
+    old.regions[1].reserved = false;
+    let e = read(&old, &p, Path::new("/c")).unwrap_err();
+    assert!(e.contains("dovata upgrade"), "{e}");
 }
 
 #[test]

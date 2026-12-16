@@ -124,16 +124,6 @@ fn gib_text(bytes: i64) -> String {
     format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
 }
 
-/// The cells of every cache tensor's spill a program commits and registers
-/// with the driver at a time.
-const SPILL_CHUNK: i64 = 1024;
-
-/// The bytes of memory the KV cache leaves the machine when it takes more.
-const RAM_KEPT: i64 = 512 << 20;
-
-/// CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED.
-const ERROR_ALREADY_REGISTERED: i64 = 712;
-
 /// The most of dovata's record a program reads back to check it.
 const RECORD_BYTES: i64 = 1 << 20;
 
@@ -591,15 +581,6 @@ impl<'ctx> Cx<'ctx> {
         );
         let failed = f.eq(f.b.build_ptr_to_int(p, i64t, "").expect("positioned"), f.i64(-1));
         f.fail_if(failed, &format!("could not map the model's memory ({})", r.name));
-        if r.grows {
-            // The KV cache spilled to host memory takes memory as a conversation
-            // reaches it: `jade.cu.commit` commits and registers it a piece at a
-            // time, through the object, which stays open. Registered host memory
-            // has the same address on the GPU as here.
-            f.store(self.infer_global("jade.cu.spill_fd", Slot::Word(-1)), f.sext(fd, i64t));
-            f.store(f.elem(ptr, self.infer_regions("base"), f.i64(id as i64)), f.at(p, delta));
-            return;
-        }
         f.call(self.libc("close"), &[fd.into()]);
         let register =
             HOST_REGISTER_DEVICEMAP | if r.writable { 0 } else { HOST_REGISTER_READ_ONLY };
@@ -1216,105 +1197,6 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
-    /// Purpose: This function returns `jade.cu.mem_available() -> bytes`: the
-    /// memory Linux says new work can take without swapping, `MemAvailable` in
-    /// `/proc/meminfo`, or the largest int when it cannot be read.
-    fn cu_mem_available_fn(&self) -> FunctionValue<'ctx> {
-        const TEXT: u64 = 4096;
-        const KEY: &str = "MemAvailable:";
-        let i64t = self.i64t();
-        self.support("jade.cu.mem_available", Some(i64t.into()), &[], |f| {
-            let cx = f.cx;
-            let (ptr, i32t) = (cx.ptrt(), cx.i32t());
-            let unknown = f.i64(i64::MAX);
-            let open = cx.ext("open", i32t.fn_type(&[ptr.into(), i32t.into()], true));
-            let read = cx.ext("read", i64t.fn_type(&[i32t.into(), ptr.into(), i64t.into()], false));
-            let close = cx.ext("close", i32t.fn_type(&[i32t.into()], false));
-            let strstr = cx.ext("strstr", ptr.fn_type(&[ptr.into(), ptr.into()], false));
-            let strtoll =
-                cx.ext("strtoll", i64t.fn_type(&[ptr.into(), ptr.into(), i32t.into()], false));
-            let fd = f.call_int(open, &[cx.cstr("/proc/meminfo").into(), f.i32(0).into()]);
-            f.if_(f.slt(fd, f.i32(0)), |f| f.ret(unknown));
-            let text = f.alloca(cx.i8t().array_type(TEXT as u32));
-            let n = f.call_int(read, &[fd.into(), text.into(), f.i64(TEXT as i64 - 1).into()]);
-            f.call(close, &[fd.into()]);
-            f.if_(f.sle(n, f.i64(0)), |f| f.ret(unknown));
-            f.store(f.at(text, n), cx.i8t().const_zero());
-            let at = f.call_ptr(strstr, &[text.into(), cx.cstr(KEY).into()]);
-            f.if_(f.is_null(at), |f| f.ret(unknown));
-            let digits = f.at_c(at, KEY.len() as i64);
-            let kib = f.call_int(strtoll, &[digits.into(), f.null().into(), f.i32(10).into()]);
-            f.ret(f.mul(kib, f.i64(1024)));
-        })
-    }
-
-    /// Purpose: This function returns `jade.cu.commit(cells)`: it makes sure
-    /// the KV cache spilled to host memory has memory for its first `cells`
-    /// cells, committing and registering the next pieces of every cache
-    /// tensor's spill, [`SPILL_CHUNK`] cells at a time, as pages of them are
-    /// taken. Called with the lock held. A piece that fails part way is tried
-    /// again whole by a later call, so one the driver already has is fine.
-    ///
-    /// Outputs: 0, or -3 when the machine has no memory for them, which the
-    /// prelude raises as `kv.MEMORY` once no conversation can make room.
-    pub(super) fn cu_commit_fn(&self) -> FunctionValue<'ctx> {
-        let i64t = self.i64t();
-        self.support("jade.cu.commit", Some(i64t.into()), &[i64t.into()], |f| {
-            let cx = f.cx;
-            let plan = cx.plan().clone();
-            let Some(sp) = plan.spill.clone() else {
-                f.ret(f.i64(0));
-                return;
-            };
-            let cells = f.param_int(0);
-            let committed = cx.infer_global("jade.cu.spill_cells", Slot::Word(0));
-            let need = f.sub(cells, f.i64(sp.cells));
-            f.if_(f.sle(need, f.load_i64(committed)), |f| f.ret(f.i64(0)));
-            let most = plan.n_ctx - sp.cells;
-            cx.cu_current(f);
-            let fd =
-                f.trunc(f.load_i64(cx.infer_global("jade.cu.spill_fd", Slot::Word(-1))), cx.i32t());
-            let region = &plan.regions[sp.region as usize];
-            let base = f.load_ptr(f.elem(cx.ptrt(), cx.infer_regions("base"), f.i64(sp.region)));
-            let fallocate = cx.ext(
-                "posix_fallocate",
-                cx.i32t().fn_type(&[cx.i32t().into(), i64t.into(), i64t.into()], false),
-            );
-            let cell_bytes: i64 = sp.tensors.iter().map(|(_, row)| row).sum();
-            f.while_(
-                |f| f.slt(f.load_i64(committed), need),
-                |f, _| {
-                    let have = f.load_i64(committed);
-                    let up = f.add(have, f.i64(SPILL_CHUNK));
-                    let next = f.select_int(f.slt(up, f.i64(most)), up, f.i64(most));
-                    let count = f.sub(next, have);
-                    // Linux grants more than it has, then kills a process.
-                    let left = f.call_int(cx.cu_mem_available_fn(), &[]);
-                    let takes = f.add(f.mul(count, f.i64(cell_bytes)), f.i64(RAM_KEPT));
-                    f.if_(f.slt(left, takes), |f| f.ret(f.i64(-3)));
-                    for (off, row) in &sp.tensors {
-                        let at = f.add(f.i64(*off), f.mul(have, f.i64(*row)));
-                        let len = f.mul(count, f.i64(*row));
-                        let at = f.add(at, f.i64(region.offset));
-                        let rc = f.call_int(fallocate, &[fd.into(), at.into(), len.into()]);
-                        f.if_(f.ne(rc, f.i32(0)), |f| f.ret(f.i64(-3)));
-                    }
-                    for (off, row) in &sp.tensors {
-                        let at = f.at(base, f.add(f.i64(*off), f.mul(have, f.i64(*row))));
-                        let len = f.mul(count, f.i64(*row));
-                        let flags = f.i32(HOST_REGISTER_DEVICEMAP);
-                        let args = [at.into(), len.into(), flags.into()];
-                        let r = cx.cu_call(f, "cuMemHostRegister_v2", &args);
-                        let had = f.eq(r, f.i32(ERROR_ALREADY_REGISTERED));
-                        f.if_(f.not(f.or(f.eq(r, f.i32(0)), had)), |f| f.ret(f.i64(-3)));
-                    }
-                    f.store(committed, next);
-                },
-            );
-            f.ret(f.i64(0));
-        })
-    }
-
     /// Purpose: This function returns `jade.cu.page_copy(src, dst) -> int`:
     /// a page of the KV cache moves between tiers (codegen/infer/tiers.rs),
     /// every cache tensor's rows for its cells: VRAM and the spill to host
@@ -1339,16 +1221,6 @@ impl<'ctx> Cx<'ctx> {
                 let r = cx.cu_call(f, name, args);
                 f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(-3)));
             };
-            // A RAM page gets memory before it is written.
-            if plan.spill.is_some() {
-                f.if_(f.and(f.sge(dst, f.i64(0)), f.slt(dst, f.i64(pool))), |f| {
-                    let rc = f.call_int(
-                        cx.cu_commit_fn(),
-                        &[f.mul(f.add(dst, f.i64(1)), f.i64(page)).into()],
-                    );
-                    f.if_(f.ne(rc, f.i64(0)), |f| f.ret(f.i64(-3)));
-                });
-            }
             // The pinned buffer a page passes through on its way to or from disk.
             let swaps_in = f.sge(src, f.i64(pool));
             let swaps_out = f.sge(dst, f.i64(pool));
@@ -1529,13 +1401,6 @@ impl<'ctx> Cx<'ctx> {
             let split = plan.spill.as_ref().map_or(0, |s| s.cells);
             cx.cu_current(f);
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
-            if plan.spill.is_some() {
-                let hi = f.add(f.select_int(f.sgt(src, dst), src, dst), count);
-                let rc = f.call_int(cx.cu_commit_fn(), &[hi.into()]);
-                f.if_(f.ne(rc, f.i64(0)), |f| {
-                    f.fail("the KV cache could not get host memory to slide")
-                });
-            }
             let table = cx.cu_cache_table();
             f.for_range(f.i64(0), f.i64(plan.cache.len() as i64), |f, ti, _| {
                 let col = |f: &F<'_, 'ctx>, c: usize| cx.cu_cell(f, table, CACHE_COLS, ti, c);

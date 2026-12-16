@@ -111,7 +111,11 @@ Each is its own pull request.
 
 1. Built: the window's default, and `dovata plan` counting the card's free memory as `add` does.
    It planned for the size the card is sold as.
-2. KV cache in RAM allocated and pinned at `add`, and weights in RAM pinned.
+2. Built: KV cache in RAM allocated and pinned at `add`, and weights in RAM pinned. With Qwen3
+   0.6B and 1.7 GiB of its cache in RAM, a 400-token reply to a prompt of about 8,000 tokens made
+   448 calls for memory before and none after, and the reply is the one it gives from VRAM. A
+   program still takes about 1,200 small page faults of its own as a prompt ends, and one or
+   two a second after that: its own memory, not the model's.
 3. A program's buffers, then the expert slots and staging, as regions of dovata's. The room
    left for a program falls from 1 GiB to what its context takes.
 4. The refusal with splits that fit, and `--offload-kv`.

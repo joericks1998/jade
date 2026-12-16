@@ -400,6 +400,11 @@ pub struct HeldRegion {
     pub align: u64,
     /// Whether a program may write it: allocated regions yes, weights never.
     pub writable: bool,
+    /// Whether every page of it was taken when the model was added, and stays in place
+    /// until it is removed. A dovata before 3.9 left the KV cache in host memory for
+    /// programs to take, and its records do not say.
+    #[serde(default)]
+    pub reserved: bool,
 }
 
 /// Purpose: This enum lists where a region's memory can be.
@@ -484,31 +489,15 @@ impl Status {
 }
 
 impl ModelStatus {
-    /// Purpose: This function says whether a region takes memory only as conversations
-    /// fill it: on CUDA, the KV cache's cells past VRAM.
-    ///
-    /// Inputs:
-    /// - `r`: one of the model's regions.
-    ///
-    /// Outputs: `true` when `bytes` is the most it may take.
-    pub fn grows(
-        &self,
-        r: &RegionUse,
-    ) -> bool
-    {
-        let cache = r.holds.iter().all(|h| matches!(h, Holds::KvCache | Holds::State));
-        matches!(self.target, Target::Cuda { .. }) && r.kind == RegionKind::Host && cache
-    }
-
     /// Purpose: This function adds up the memory the model holds: every part file it
-    /// maps once, and every allocated region, one that grows at what it has taken so far.
+    /// maps once, and every allocated region.
     ///
     /// Inputs: none.
     ///
     /// Outputs: the total in bytes.
     pub fn bytes(&self) -> u64
     {
-        self.mapped_files().map(|f| f.bytes).sum::<u64>() + self.allocated().map(|r| if self.grows(r) { r.resident_bytes } else { r.bytes }).sum::<u64>()
+        self.mapped_files().map(|f| f.bytes).sum::<u64>() + self.allocated().map(|r| r.bytes).sum::<u64>()
     }
 
     /// Purpose: This function adds up the memory the model holds that is in physical
@@ -1431,7 +1420,7 @@ mod pure_tests {
         // The two windows overlap in the file, so the file counts once.
         assert_eq!((model.bytes(), model.resident_bytes()), (110, 98));
         let spilled = ModelStatus { target: Target::cuda(1 << 30, 1 << 30), ..model.clone() };
-        assert_eq!(spilled.bytes(), 108, "a KV cache past VRAM counts what it has taken");
+        assert_eq!(spilled.bytes(), 110, "a KV cache past VRAM counts whole, since all of it is taken");
         let other = ModelStatus { name: "n".into(), ..model.clone() };
         let status = Status { pid: 7, version: "3.1.0".into(), started_unix: 3, models: vec![model, other] };
         assert_eq!((status.bytes(), status.resident_bytes()), (220, 196));
@@ -1451,7 +1440,7 @@ mod pure_tests {
             table_hash: "ab".into(),
             files: vec![HeldFile { path: PathBuf::from("/m.gguf"), bytes: 100, modified_sec: 1_700_000_000, modified_nsec: 5 }],
             regions: vec![
-                HeldRegion { id: 0, kind: RegionKind::Mmap, holds: vec![Holds::Weights], open: Open::File { part: 0 }, offset: 0, bytes: 60, align: 32, writable: false },
+                HeldRegion { id: 0, kind: RegionKind::Mmap, holds: vec![Holds::Weights], open: Open::File { part: 0 }, offset: 0, bytes: 60, align: 32, writable: false, reserved: false },
                 HeldRegion {
                     id: 1,
                     kind: RegionKind::Host,
@@ -1461,6 +1450,7 @@ mod pure_tests {
                     bytes: 10,
                     align: 64,
                     writable: true,
+                    reserved: true,
                 },
             ],
             tokenizer: None,

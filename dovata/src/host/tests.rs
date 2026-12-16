@@ -312,11 +312,11 @@ fn a_second_process_is_refused_and_a_killed_ones_memory_is_cleared()
     std::fs::create_dir_all(state::model_dir(&dir.path, "left")).unwrap();
     std::fs::write(state::record_path(&dir.path, "left"), record).unwrap();
     for n in &names {
-        drop(memory::create_shared(n, 4096, true).unwrap());
+        drop(memory::create_shared(n, 4096).unwrap());
     }
     // A record this dovata cannot read whole still gives its names.
     let junk = format!("/dovata.{:016x}.9", std::process::id());
-    drop(memory::create_shared(&junk, 4096, true).unwrap());
+    drop(memory::create_shared(&junk, 4096).unwrap());
     std::fs::create_dir_all(state::model_dir(&dir.path, "junk")).unwrap();
     let odd = format!(r#"{{"format":99,"regions":[{{"open":{{"kind":"shared","name":"{junk}"}}}}]}}"#);
     std::fs::write(state::record_path(&dir.path, "junk"), odd).unwrap();
@@ -382,7 +382,7 @@ fn shared_memory_open_to_others_is_not_dovatas()
 {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     let mine = format!("/dovata.{:016x}.7", u64::from(std::process::id()) << 8);
-    let fd = memory::create_shared(&mine, 4096, true).unwrap();
+    let fd = memory::create_shared(&mine, 4096).unwrap();
     assert!(memory::private_to_me(fd.as_fd()).unwrap(), "dovata's own memory is this user's alone");
     memory::unlink_shared(&mine);
 
@@ -446,4 +446,22 @@ fn a_model_changed_on_disk_is_not_handed_out()
     let refused = r.process.map("changed", &m.table_hash);
     assert!(matches!(&refused, Err(HostError::Refused(e)) if e.contains("changed on disk")), "{refused:?}");
     stop(r);
+}
+
+#[test]
+fn a_model_that_needs_more_ram_than_the_machine_has_is_refused()
+{
+    let dir = fixture::TempDir::new();
+    let file = dir.path.join("m.gguf");
+    fixture::write_llama(&file);
+    let gguf = crate::load::Model::open(&file).unwrap();
+    let layout = crate::layout::for_model(&gguf, None).unwrap();
+    let plan = |target: &Target| crate::memplan::plan(&gguf, &layout, &opts("x").step, target, None).unwrap();
+    let mut spilled = plan(&Target::cuda(1 << 40, 1 << 40));
+    assert!(super::server::ram_room(&spilled).is_ok(), "nothing of it is in RAM");
+    spilled.regions[0].kind = RegionKind::Host;
+    assert!(super::server::ram_room(&spilled).is_ok());
+    spilled.regions[0].bytes = 1 << 50;
+    let e = super::server::ram_room(&spilled).unwrap_err().to_string();
+    assert!(e.contains("bytes of RAM") && e.contains("--ctx"), "{e}");
 }
