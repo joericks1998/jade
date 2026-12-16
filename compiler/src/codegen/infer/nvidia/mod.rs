@@ -66,6 +66,7 @@ const DRIVER: &[&str] = &[
     "cuStreamBeginCapture_v2",
     "cuStreamEndCapture",
     "cuGraphInstantiateWithFlags",
+    "cuGraphUpload",
     "cuGraphLaunch",
     "cuMemHostRegister_v2",
     "cuMemHostGetDevicePointer_v2",
@@ -286,7 +287,7 @@ impl<'ctx> Cx<'ctx> {
             "cuStreamBeginCapture_v2" => vec![ptr.into(), i32t.into()],
             "cuStreamEndCapture" => vec![ptr.into(), ptr.into()],
             "cuGraphInstantiateWithFlags" => vec![ptr.into(), ptr.into(), i64t.into()],
-            "cuGraphLaunch" => vec![ptr.into(), ptr.into()],
+            "cuGraphLaunch" | "cuGraphUpload" => vec![ptr.into(), ptr.into()],
             "cuMemHostRegister_v2" => vec![ptr.into(), i64t.into(), i32t.into()],
             "cuMemHostGetDevicePointer_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
             "cuMemcpyDtoDAsync_v2" => vec![i64t.into(), i64t.into(), i64t.into(), ptr.into()],
@@ -999,9 +1000,33 @@ impl<'ctx> Cx<'ctx> {
             // A mixture of experts' VRAM slots, and where every expert is.
             let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
             cx.cu_experts_setup(f, stream);
+            cx.cu_record_steps(f);
+            cx.infer_take_tables(f);
             f.store(cx.infer_ready(), f.i64(1));
             f.ret_void();
         })
+    }
+
+    /// Purpose: This function records the step of one token as the CUDA graph a
+    /// reply replays, and in a program that has tasks a batch step of every size,
+    /// at the end of the model's setup. The driver takes memory as it builds a
+    /// graph, which would otherwise be in the middle of a reply. Nothing of the
+    /// steps runs.
+    fn cu_record_steps(&self, f: &F<'_, 'ctx>) {
+        let recording = self.infer_global("jade.cu.recording", Slot::Word(0));
+        f.store(recording, f.i64(1));
+        let token = f.var(f.i64(0));
+        f.call(self.cu_step_fn(), &[token.into(), f.i64(1).into(), f.i64(0).into()]);
+        if self.batch_max() > 1 {
+            let has_tasks = f.ne(f.load_i64(self.infer_has_tasks()), f.i64(0));
+            f.if_(has_tasks, |f| {
+                f.for_range(f.i64(2), f.i64(self.batch_max() + 1), |f, n, _| {
+                    let args = [f.null().into(), n.into(), f.i64(0).into()];
+                    f.call(self.cu_batch_step_fn(), &args);
+                });
+            });
+        }
+        f.store(recording, f.i64(0));
     }
 
     /// Purpose: This function copies the experts' pick counts from VRAM to
@@ -1599,9 +1624,9 @@ impl<'ctx> Cx<'ctx> {
     /// A step of one token, which is every token of a reply after the first,
     /// launches the same kernels with the same parameters at every position:
     /// the position reaches the GPU only through the inputs, and attention
-    /// reads the cells in use from VRAM. So the first such step is captured as
-    /// a CUDA graph, the inputs' copies, every kernel and the logits' copy, and
-    /// every later one replays it with one call, rather than making some 650
+    /// reads the cells in use from VRAM. So the model's setup captures one as a
+    /// CUDA graph, the inputs' copies, every kernel and the logits' copy, and
+    /// every such step replays it with one call, rather than making some 650
     /// launches. A step of more tokens, reading a prompt, launches each kernel
     /// itself.
     pub(super) fn cu_step_fn(&self) -> FunctionValue<'ctx> {
@@ -2537,6 +2562,17 @@ impl<'ctx> Cx<'ctx> {
                 );
                 let e = f.load_ptr(exec);
                 f.store(graph_at, e);
+                let recording = cx.infer_global("jade.cu.recording", Slot::Word(0));
+                f.if_(f.ne(f.load_i64(recording), f.i64(0)), |f| {
+                    cx.cu_check(
+                        f,
+                        "cuGraphUpload",
+                        &[e.into(), stream.into()],
+                        "the recorded step could not be sent to the GPU: ",
+                    );
+                    sync(f);
+                    f.ret_void();
+                });
                 cx.cu_check(
                     f,
                     "cuGraphLaunch",

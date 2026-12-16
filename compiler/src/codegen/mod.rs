@@ -670,11 +670,14 @@ fn emit_c_main<'ctx>(cx: &Cx<'ctx>, top: FunctionValue<'ctx>) {
     // one: tasks, a producer's channel, or a library object's use of either.
     // Zeroed memory is an unlocked mutex on Linux but not on macOS, where
     // locking one that was never initialized fails and locks nothing.
-    if cx.module.get_global("jade.task.mutex").is_some() || cx.exported("jade.task.mutex") {
+    let has_tasks =
+        cx.module.get_global("jade.task.mutex").is_some() || cx.exported("jade.task.mutex");
+    if has_tasks {
         f.call(cx.task_init_fn(), &[]);
     }
     // So is the model's, when the program runs one.
     if cx.infer.is_some() {
+        f.store(cx.infer_has_tasks(), f.i64(i64::from(has_tasks)));
         for i in 0..=cx.more.len() {
             cx.model.set(i);
             f.call(cx.inference_fn(|cx| cx.infer_init_fn()), &[]);

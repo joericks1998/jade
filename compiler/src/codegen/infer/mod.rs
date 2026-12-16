@@ -680,6 +680,31 @@ impl<'ctx> Cx<'ctx> {
         self.state(name, State::aligned(slot)).as_pointer_value()
     }
 
+    /// Purpose: This function returns whether the program has tasks, 1 or 0, which
+    /// `main` writes: the inference module is compiled apart from the program, and
+    /// is the same whatever it does.
+    pub(crate) fn infer_has_tasks(&self) -> PointerValue<'ctx> {
+        self.state("jade.infer.has_tasks", State::aligned(Slot::Word(0))).as_pointer_value()
+    }
+
+    /// Purpose: This function takes every page of the tables of token ids, whose
+    /// sizes the compiler knows, at the end of the model's setup, so that none is
+    /// taken as a reply fills them. They hold nothing yet.
+    fn infer_take_tables(&self, f: &F<'_, 'ctx>) {
+        const PAGE_WORDS: i64 = 4096 / 8;
+        let p = self.plan();
+        let cells = self.kv_entries() * p.page;
+        let mut tables = vec![(self.kv_ids(), cells)];
+        if self.rs_rows() > 0 {
+            tables.push((self.rs_ids(f, f.i64(0)), self.rs_rows() * p.n_ctx));
+        }
+        for (table, words) in tables {
+            f.for_range(f.i64(0), f.i64((words + PAGE_WORDS - 1) / PAGE_WORDS), |f, i, _| {
+                f.store(f.elem(self.i64t(), table, f.mul(i, f.i64(PAGE_WORDS))), f.i64(0));
+            });
+        }
+    }
+
     fn infer_mutex(&self) -> PointerValue<'ctx> {
         self.infer_global("jade.infer.mutex", Slot::Bytes(64))
     }

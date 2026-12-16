@@ -113,9 +113,13 @@ Each is its own pull request.
    It planned for the size the card is sold as.
 2. Built: KV cache in RAM allocated and pinned at `add`, and weights in RAM pinned. With Qwen3
    0.6B and 1.7 GiB of its cache in RAM, a 400-token reply to a prompt of about 8,000 tokens made
-   448 calls for memory before and none after, and the reply is the one it gives from VRAM. A
-   program still takes about 1,200 small page faults of its own as a prompt ends, and one or
-   two a second after that: its own memory, not the model's.
+   448 calls for memory before and none after, and the reply is the one it gives from VRAM.
+   Built too: a program records its CUDA graphs and takes its tables of token ids as it starts,
+   not at a reply's first token. A graph belongs to the process that built it, so `add` cannot
+   build it. On Lightning, with a prompt of about 5,900 tokens and 300 of reply, the page faults
+   after a program's start fell from 2,446 to 15. Up to 12 of those are pages of a ring the driver
+   keeps for each graph and writes a little of at each launch. Going round it beforehand took
+   260 ms, and a fault costs about 2 µs, so they stay.
 3. A program's buffers, then the expert slots and staging, as regions of dovata's. The room
    left for a program falls from 1 GiB to what its context takes.
 4. The refusal with splits that fit, and `--offload-kv`.
