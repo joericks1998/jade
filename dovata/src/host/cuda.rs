@@ -6,6 +6,7 @@
 //! all in this file.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -38,6 +39,47 @@ type Context = *mut c_void;
 struct IpcHandle {
     /// The handle's bytes.
     reserved: [c_char; HANDLE_BYTES],
+}
+
+/// `CU_MEM_ALLOCATION_TYPE_PINNED`, `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`,
+/// `CU_MEM_LOCATION_TYPE_DEVICE` and `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
+const PINNED: c_int = 1;
+const AS_FD: c_int = 1;
+const ON_DEVICE: c_int = 1;
+const READ_WRITE: c_int = 3;
+
+/// Purpose: This struct holds which GPU memory is on, `CUmemLocation`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Location {
+    /// [`ON_DEVICE`].
+    kind: c_int,
+    /// The GPU's ordinal.
+    id: c_int,
+}
+
+/// Purpose: This struct holds what kind of memory to make, `CUmemAllocationProp`.
+#[repr(C)]
+struct Kind {
+    /// [`PINNED`].
+    kind: c_int,
+    /// [`AS_FD`].
+    handles: c_int,
+    /// Where it is.
+    at: Location,
+    /// For Windows, null.
+    windows: *mut c_void,
+    /// `allocFlags`, all 0: no compression, RDMA or special use.
+    flags: [u8; 8],
+}
+
+/// Purpose: This struct holds who may use mapped memory, `CUmemAccessDesc`.
+#[repr(C)]
+struct Access {
+    /// The GPU that may.
+    at: Location,
+    /// [`READ_WRITE`].
+    flags: c_int,
 }
 
 /// Purpose: This struct holds the driver functions dovata calls, found in `libcuda.so.1`
@@ -73,6 +115,22 @@ struct Driver {
     register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int,
     /// `cuMemHostUnregister`.
     unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
+    /// `cuMemAddressReserve`.
+    reserve: unsafe extern "C" fn(*mut DevicePtr, usize, usize, DevicePtr, u64) -> c_int,
+    /// `cuMemAddressFree`.
+    unreserve: unsafe extern "C" fn(DevicePtr, usize) -> c_int,
+    /// `cuMemCreate`.
+    create: unsafe extern "C" fn(*mut u64, usize, *const Kind, u64) -> c_int,
+    /// `cuMemRelease`.
+    release: unsafe extern "C" fn(u64) -> c_int,
+    /// `cuMemMap`.
+    map: unsafe extern "C" fn(DevicePtr, usize, usize, u64, u64) -> c_int,
+    /// `cuMemUnmap`.
+    unmap: unsafe extern "C" fn(DevicePtr, usize) -> c_int,
+    /// `cuMemSetAccess`.
+    set_access: unsafe extern "C" fn(DevicePtr, usize, *const Access, usize) -> c_int,
+    /// `cuMemExportToShareableHandle`.
+    export: unsafe extern "C" fn(*mut c_void, u64, c_int, u64) -> c_int,
     /// `cuMemFreeHost`.
     free_host: unsafe extern "C" fn(*mut c_void) -> c_int,
     /// `cuMemcpyHtoD_v2`.
@@ -156,6 +214,14 @@ fn open_driver() -> Result<Driver, String>
             register: symbol(lib, &[c"cuMemHostRegister_v2"])?,
             unregister: symbol(lib, &[c"cuMemHostUnregister"])?,
             free_host: symbol(lib, &[c"cuMemFreeHost"])?,
+            reserve: symbol(lib, &[c"cuMemAddressReserve"])?,
+            unreserve: symbol(lib, &[c"cuMemAddressFree"])?,
+            create: symbol(lib, &[c"cuMemCreate"])?,
+            release: symbol(lib, &[c"cuMemRelease"])?,
+            map: symbol(lib, &[c"cuMemMap"])?,
+            unmap: symbol(lib, &[c"cuMemUnmap"])?,
+            set_access: symbol(lib, &[c"cuMemSetAccess"])?,
+            export: symbol(lib, &[c"cuMemExportToShareableHandle"])?,
             to_device: symbol(lib, &[c"cuMemcpyHtoD_v2"])?,
             to_host: symbol(lib, &[c"cuMemcpyDtoH_v2"])?,
             set_bytes: symbol(lib, &[c"cuMemsetD8_v2"])?,
@@ -426,6 +492,26 @@ impl Gpu {
         Ok(Vram { gpu: Arc::clone(self), ptr, len })
     }
 
+    /// Purpose: This function reserves addresses for VRAM that grows, with no memory behind
+    /// them.
+    ///
+    /// Inputs:
+    /// - `len`: the bytes, a multiple of [`ALLOC_GRAIN`].
+    ///
+    /// Outputs: the addresses, or the driver's error.
+    pub(crate) fn reserve(
+        self: &Arc<Self>,
+        len: u64,
+    ) -> Result<Span, String>
+    {
+        let size = usize::try_from(len).map_err(|_| format!("{len} bytes of VRAM do not fit in this program's address space"))?;
+        self.bind()?;
+        let mut base: DevicePtr = 0;
+        // SAFETY: the driver writes one device pointer.
+        check(self.driver, unsafe { (self.driver.reserve)(&mut base, size, 0, 0, 0) }, "cuMemAddressReserve")?;
+        Ok(Span { gpu: Arc::clone(self), base, len: size, pieces: Vec::new() })
+    }
+
     /// Purpose: This function waits until the GPU has finished everything this program
     /// asked of it, such as a memset, which returns before it is done.
     ///
@@ -666,6 +752,162 @@ impl Vram {
             return Err(format!("{} bytes at {offset} run past the end of a {}-byte VRAM allocation", from.len(), self.len));
         }
         self.gpu.copy_in(self.ptr + offset, from)
+    }
+}
+
+/// Purpose: This struct holds addresses reserved for VRAM that grows, and the pieces of
+/// memory behind them. Dropping it frees both.
+pub(crate) struct Span {
+    /// The GPU it is on.
+    gpu: Arc<Gpu>,
+    /// Its first address in this process.
+    base: DevicePtr,
+    /// Its bytes of addresses.
+    len: usize,
+    /// The memory behind it, in the order it was added.
+    pieces: Vec<Mapped>,
+}
+
+/// Purpose: This struct holds one piece of a [`Span`]'s memory.
+struct Mapped {
+    /// Where it is in the span.
+    offset: u64,
+    /// Its bytes.
+    bytes: usize,
+    /// The driver's handle for the memory.
+    memory: u64,
+}
+
+impl Span {
+    /// Purpose: This function puts new memory behind some of the addresses.
+    ///
+    /// Inputs:
+    /// - `offset`: where it goes, a multiple of [`ALLOC_GRAIN`], with no memory yet.
+    /// - `bytes`: how much, also a multiple.
+    ///
+    /// Outputs: `Ok(())`, or the driver's error, and then nothing was added.
+    pub(crate) fn add(
+        &mut self,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), String>
+    {
+        let size = usize::try_from(bytes).map_err(|_| "the piece is larger than this program's address space".to_string())?;
+        if offset.checked_add(bytes).is_none_or(|end| end > self.len as u64) {
+            return Err(format!("{bytes} bytes at {offset} run past the {} reserved", self.len));
+        }
+        self.gpu.bind()?;
+        let d = self.gpu.driver;
+        let at = Location { kind: ON_DEVICE, id: self.gpu.device };
+        let kind = Kind { kind: PINNED, handles: AS_FD, at, windows: std::ptr::null_mut(), flags: [0; 8] };
+        let mut memory = 0u64;
+        // SAFETY: the driver reads `kind` and writes one handle.
+        check(d, unsafe { (d.create)(&mut memory, size, &kind, 0) }, "cuMemCreate")?;
+        // SAFETY: the range is inside the reserved addresses, checked above, and the handle
+        // is `size` bytes.
+        let mapped = check(d, unsafe { (d.map)(self.base + offset, size, 0, memory, 0) }, "cuMemMap");
+        if let Err(e) = mapped {
+            // SAFETY: the handle came from `cuMemCreate` and is mapped nowhere.
+            unsafe { (d.release)(memory) };
+            return Err(e);
+        }
+        self.pieces.push(Mapped { offset, bytes: size, memory });
+        let access = Access { at, flags: READ_WRITE };
+        // SAFETY: the range was just mapped, and the driver reads one `access`.
+        let allowed = check(d, unsafe { (d.set_access)(self.base + offset, size, &access, 1) }, "cuMemSetAccess");
+        if allowed.is_err() {
+            self.truncate(self.pieces.len() - 1);
+        }
+        allowed
+    }
+
+    /// Purpose: This function clears the pieces from the `first` on, and waits until the GPU
+    /// has.
+    pub(crate) fn clear_from(
+        &self,
+        first: usize,
+    ) -> Result<(), String>
+    {
+        self.gpu.bind()?;
+        for p in &self.pieces[first..] {
+            // SAFETY: the range is exactly the piece, which is mapped.
+            check(self.gpu.driver, unsafe { (self.gpu.driver.set_bytes)(self.base + p.offset, 0, p.bytes) }, "cuMemsetD8")?;
+        }
+        self.gpu.synchronize()
+    }
+
+    /// Purpose: This function takes back the pieces past the first `keep`, which no other
+    /// program has.
+    pub(crate) fn truncate(
+        &mut self,
+        keep: usize,
+    )
+    {
+        if self.gpu.bind().is_err() {
+            return;
+        }
+        for p in self.pieces.drain(keep..) {
+            // SAFETY: the piece is mapped at this address, once, and its handle is let go once.
+            unsafe {
+                (self.gpu.driver.unmap)(self.base + p.offset, p.bytes);
+                (self.gpu.driver.release)(p.memory);
+            }
+        }
+    }
+
+    /// Purpose: This function gives how many pieces it has.
+    pub(crate) fn count(&self) -> usize
+    {
+        self.pieces.len()
+    }
+
+    /// Purpose: This function gives the bytes of memory it has.
+    pub(crate) fn taken(&self) -> u64
+    {
+        self.pieces.iter().map(|p| p.bytes as u64).sum()
+    }
+
+    /// Purpose: This function gives where piece `i` is, and its bytes.
+    pub(crate) fn extent(
+        &self,
+        i: usize,
+    ) -> (u64, u64)
+    {
+        (self.pieces[i].offset, self.pieces[i].bytes as u64)
+    }
+
+    /// Purpose: This function gives piece `i` as a file descriptor another process can map it
+    /// from.
+    ///
+    /// Outputs: the descriptor, or the driver's error.
+    pub(crate) fn export(
+        &self,
+        i: usize,
+    ) -> Result<OwnedFd, String>
+    {
+        self.gpu.bind()?;
+        let mut fd: c_int = -1;
+        let out: *mut c_int = &mut fd;
+        // SAFETY: for `AS_FD` the driver writes one descriptor, which this process then owns.
+        check(self.gpu.driver, unsafe { (self.gpu.driver.export)(out.cast(), self.pieces[i].memory, AS_FD, 0) }, "cuMemExportToShareableHandle")?;
+        // SAFETY: the driver made the descriptor for this call, and nothing else has it.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+impl Drop for Span {
+    /// Purpose: This function frees the memory, then the addresses.
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs: none.
+    fn drop(&mut self)
+    {
+        self.truncate(0);
+        if self.gpu.bind().is_ok() {
+            // SAFETY: the addresses came from `cuMemAddressReserve`, and nothing is mapped there.
+            unsafe { (self.gpu.driver.unreserve)(self.base, self.len) };
+        }
     }
 }
 

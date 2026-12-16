@@ -168,7 +168,7 @@ fn a_program_starts_dovata_adds_a_model_maps_it_and_kills_dovata()
         .into_iter()
         .filter_map(|r| match r.open {
             Open::Shared { name } => Some(name),
-            Open::File { .. } | Open::Vram { .. } => None,
+            Open::File { .. } | Open::Vram { .. } | Open::Pieces { .. } => None,
         })
         .collect();
     assert!(!names.is_empty() && names.iter().all(|n| shared_exists(n)), "{names:?}");

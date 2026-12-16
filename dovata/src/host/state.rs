@@ -26,6 +26,10 @@ use super::{check_name, run_dir, HeldModel, HostError, Process};
 /// misreading each other.
 pub const FORMAT: u32 = 2;
 
+/// The format of a model's record with a region that grows, [`super::Open::Pieces`], which
+/// programs that read only [`FORMAT`] cannot open.
+pub const FORMAT_PIECES: u32 = 3;
+
 /// How long a program waits for the process's record when the process holds its lock
 /// with no record: it writes the record just after taking the lock, and removes it just
 /// before giving the lock back.
@@ -202,6 +206,21 @@ pub(crate) fn clients_dir(
 ) -> PathBuf
 {
     model_dir(dir, name).join("clients")
+}
+
+/// Purpose: This function gives the directory of the sockets programs ask growing regions for
+/// memory through. A socket's path must be short, so they are not in their models'.
+///
+/// Inputs:
+/// - `dir`: the run directory.
+///
+/// Outputs: the path.
+#[cfg(all(feature = "host", unix))]
+pub(crate) fn pools_dir(
+    dir: &Path,
+) -> PathBuf
+{
+    dir.join("pools")
 }
 
 /// Purpose: This function gives the directory programs leave requests in.
@@ -504,7 +523,7 @@ fn checked(
     m: HeldModel,
 ) -> Result<HeldModel, HostError>
 {
-    if m.format != FORMAT {
+    if !matches!(m.format, FORMAT | FORMAT_PIECES) {
         return Err(HostError::Record(format!(
             "the record of {} is in format {}, and this program reads format {FORMAT}; use the same dovata version",
             m.name, m.format

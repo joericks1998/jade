@@ -4,6 +4,8 @@
 
 pub mod address;
 pub mod graph;
+pub mod grow;
 
 pub use address::{place, place_with, AddressEntry, Backing, ExpertSplit, Experts, InstanceRegions, KvTiers, Piece, Placement, Plan, PlanError, PlanTensor, Region, Role, Source, Spill};
+pub use grow::{Extent, Grown, KV_START, PIECE, STATES_START};
 pub use graph::{plan, plan_graph, plan_graph_with, plan_to_fit, plan_to_fit_with, plan_with, trained_ctx, ContextBound, DEFAULT_CTX_MOST, Step, StepOp};

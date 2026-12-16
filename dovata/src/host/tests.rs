@@ -130,7 +130,7 @@ fn shared_names(
         .iter()
         .filter_map(|r| match &r.open {
             Open::Shared { name } => Some(name.clone()),
-            Open::File { .. } | Open::Vram { .. } => None,
+            Open::File { .. } | Open::Vram { .. } | Open::Pieces { .. } => None,
         })
         .collect()
 }
