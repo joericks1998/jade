@@ -27,7 +27,9 @@
 //! comes from: `trained` (the default), `user` or `memory`. See
 //! design/dovata-context-limits.md. `states=S` gives it S rows of recurrent
 //! state, as a model with Mamba layers has, each a hash of the tokens read into
-//! it: a step that starts from a row of other tokens than its own fails. A prompt no line matches gets its own text
+//! it: a step that starts from a row of other tokens than its own fails.
+//! `share=DIR` has the programs built with it take turns, as programs on one
+//! model of dovata's do, through the lock file in folder DIR. A prompt no line matches gets its own text
 //! back, without its special tokens: the echo shows what the program sent the
 //! model.
 //!
@@ -170,6 +172,8 @@ struct KvSizes {
     bound: ContextBound,
     /// The rows of recurrent state, 0 for none.
     states: i64,
+    /// The folder of the lock programs take turns with, empty for none.
+    share: String,
 }
 
 impl Default for KvSizes {
@@ -181,6 +185,7 @@ impl Default for KvSizes {
             ram: N_CTX,
             bound: ContextBound::Trained,
             states: 0,
+            share: String::new(),
         }
     }
 }
@@ -208,6 +213,10 @@ fn kv_sizes(text: &str) -> Result<KvSizes, String> {
                     return Err(format!("{ENV}: @kv bound takes trained, user or memory, not {v}"));
                 }
             };
+            continue;
+        }
+        if key == "share" {
+            k.share = v.to_string();
             continue;
         }
         if key == "states" {
@@ -340,7 +349,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         expert_picks: (0, 0),
         expert_tensors: Vec::new(),
         instances: Vec::new(),
-        lock_dir: String::new(),
+        lock_dir: sizes.share,
         files: Vec::new(),
         saved: None,
         script,

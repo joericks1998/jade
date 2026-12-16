@@ -203,6 +203,13 @@ impl<'ctx> Cx<'ctx> {
                         // Its memory is the program's own.
                         Gpu::Scripted => None,
                     };
+                    let scripted = f.cx.plan().gpu == Gpu::Scripted;
+                    if scripted && !f.cx.plan().lock_dir.is_empty() {
+                        let fd = f.cx.infer_global("jade.infer.lock_fd", Slot::Word(-1));
+                        f.if_(f.slt(f.load_i64(fd), f.i64(0)), |f| {
+                            f.cx.infer_claim_instance(f);
+                        });
+                    }
                     if let Some(body) = body {
                         f.call(body, &[]);
                     }
@@ -432,9 +439,21 @@ impl<'ctx> Cx<'ctx> {
                     });
                 let params = [i64t, i64t, i64t, i64t];
                 let fun = self.infer_locked_fn("kv", Some(i64t), &params, |f, ps| {
-                    f.cx.infer_turn_begin(f);
+                    // 7, 16 and 18 move the cache's cells, so they need the
+                    // turn; the rest only look, and 14 ends a reply.
+                    let op = ps[0].into_int_value();
+                    let moves = f.or(f.eq(op, f.i64(7)), f.eq(op, f.i64(16)));
+                    f.if_(f.or(moves, f.eq(op, f.i64(18))), |f| {
+                        f.cx.infer_turn_begin(f);
+                        let r = f.call_int(inner, ps);
+                        f.cx.infer_turn_end(f);
+                        f.ret(r);
+                    });
+                    let held = f.cx.infer_look_begin(f);
                     let r = f.call_int(inner, ps);
-                    f.cx.infer_turn_end(f);
+                    let others = f.cx.replies_going(f);
+                    let over = f.and(f.eq(op, f.i64(14)), f.eq(others, f.i64(0)));
+                    f.cx.infer_look_end(f, held, over);
                     f.ret(r);
                 });
                 f.callv(fun, args)

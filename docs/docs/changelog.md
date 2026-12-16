@@ -6,6 +6,8 @@ sidebar_label: Changelog
 
 ## Unreleased
 
+- *Programs that ask the same model at once no longer stall.* Programs on one model share its KV cache, and passed it back and forth at every token, each reading its whole prompt again every time. With long prompts neither seemed to move. Now a program keeps its turn for a reply, unless it goes quiet or another has waited long enough. On an RTX 3090, two programs that each ask Nemotron 3.5 Lightning about 2,956 tokens finish in 3 s, where each token took about 4.5.
+- *Any `--ctx` builds.* `dovata add` took a window such as `--ctx 300000`, and then no program could be built on it. The window is now cut into whole pages, and a last part page goes unused: 300,000 tokens becomes 299,520, which `kv.capacity()` gives.
 - *`dovata add` gives a conversation up to 299,520 tokens,* or the length the model was trained for when that is shorter. A model trained for a million used to get a cache that long, which took VRAM from its weights. `--ctx` still sets any length up to the trained one.
 - *`dovata add` takes all the memory a model will use on an NVIDIA GPU,* in RAM as in VRAM, and locks the RAM in place. The part of the KV cache in RAM used to be taken during a reply, and weights there could be swapped out between programs. A model the machine has no room for is refused when it is added. A model whose cache is partly in RAM must be added again.
 - *A program prepares its replies as it starts on NVIDIA.* It recorded the GPU's work for a token when a reply first needed it, between the prompt and the first word, and for each size of batch when one first ran. Now it records them once, at the start, and the batches only in a program with tasks.

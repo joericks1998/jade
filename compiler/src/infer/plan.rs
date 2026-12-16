@@ -1292,15 +1292,20 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         return Err(fail(format!("its logits, {out_name}, are not f32")));
     }
 
-    let fewest = (n_ctx.max(1) as u64).div_ceil(MAX_PAGES as u64).next_power_of_two() as i64;
-    let page = page_cells(n_ctx, plan.kv.page.map_or(fewest.max(256), |p| p as i64));
-    if n_ctx / page > MAX_PAGES {
+    let page = match plan.kv.page {
+        Some(asked) => page_cells(n_ctx, asked as i64),
+        None => fitting_page(n_ctx),
+    };
+    let pages = n_ctx / page;
+    if pages > MAX_PAGES {
         return Err(format!(
             "its KV cache of {n_ctx} cells cuts into more than {MAX_PAGES} pages; add the model \
-             with a --ctx that is a multiple of 256, or a larger --kv-page"
+             with a --kv-page of {} or more, or without one",
+            fitting_page(n_ctx)
         ));
     }
-    let pages = n_ctx / page;
+    // What a conversation may hold: the cells in whole pages.
+    let n_ctx = pages * page;
     let vram_pages = spill.as_ref().map_or(pages, |s| s.cells / page);
     let page_bytes: i64 = cache.iter().map(|t| t.row * page).sum();
     let disk_pages = match plan.kv.disk {
@@ -1847,13 +1852,22 @@ pub const MAX_PAGES: i64 = 1024;
 
 /// Purpose: This function gives a KV cache's page size: the largest power of
 /// two up to `most` that divides `n_ctx`, so the pages tile the cache and a
-/// kernel finds a cell's page with a shift. Attention looks each cell up on
-/// its own, so a page may be smaller than a kernel's tile. See
-/// design/dovata-paged-kv.md.
+/// kernel finds a cell's page with a shift; or `most` itself when those pages
+/// would be more than [`MAX_PAGES`], and the cells past the last whole page go
+/// unused. Attention looks each cell up on its own, so a page may be smaller
+/// than a kernel's tile. See design/dovata-paged-kv.md.
 pub fn page_cells(n_ctx: i64, most: i64) -> i64 {
-    let mut p = most.max(1);
+    let most = most.max(1);
+    let mut p = most;
     while p > 1 && n_ctx % p != 0 {
         p /= 2;
     }
-    p
+    if n_ctx / p > MAX_PAGES { most } else { p }
+}
+
+/// Purpose: This function gives the page size of a cache added without one:
+/// 256 cells, or the fewest that cut `n_ctx` into [`MAX_PAGES`] pages or less.
+fn fitting_page(n_ctx: i64) -> i64 {
+    let fewest = (n_ctx.max(1) as u64).div_ceil(MAX_PAGES as u64).next_power_of_two() as i64;
+    page_cells(n_ctx, fewest.max(256))
 }
