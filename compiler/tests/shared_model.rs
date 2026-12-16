@@ -70,10 +70,31 @@ impl Shared {
             c.env("JADE_SCRIPTED_MODEL", shared.sb.path("replies"));
             Run::of(c).ok();
         }
-        // A run leaves when its turn began in the lock file.
-        shared.ask();
-        shared.clock = (shared.word(2), Instant::now());
+        shared.clock = shared.read_clock();
         shared
+    }
+
+    /// Reads the programs' clock from one that waits for its turn: it writes the
+    /// time in the lock file every few milliseconds.
+    fn read_clock(&self) -> (i64, Instant) {
+        for _ in 0..20 {
+            // A run leaves when its turn began, late by as long as it ran. Another
+            // program's turn from then on is waited for, unless the run was slow.
+            self.ask();
+            let began = self.word(2);
+            self.other_has_turn(began, began, 600 * SECOND);
+            let mut waiting = self.program("ask").stdout(Stdio::null()).spawn().unwrap();
+            while waiting.try_wait().unwrap().is_none() {
+                let waited = self.word(4);
+                if waited != 0 {
+                    let clock = (waited, Instant::now());
+                    self.other_has_turn(0, 0, 0);
+                    waiting.wait().unwrap();
+                    return clock;
+                }
+            }
+        }
+        panic!("no program waited for its turn");
     }
 
     /// Word `k` of the lock file.
@@ -84,7 +105,7 @@ impl Shared {
         i64::from_ne_bytes(bytes)
     }
 
-    /// The programs' clock, a run of `ask` behind at most.
+    /// The programs' clock.
     fn now(&self) -> i64 {
         self.clock.0 + self.clock.1.elapsed().as_nanos() as i64
     }
