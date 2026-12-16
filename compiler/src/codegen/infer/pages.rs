@@ -89,6 +89,36 @@ impl<'ctx> Cx<'ctx> {
         self.infer_global("jade.infer.kv.wanted", Slot::Word(0))
     }
 
+    /// Purpose: This function asks for memory the replies going on will need soon,
+    /// without waiting for it: a page for each and one more.
+    ///
+    /// The pages of conversations that are over count as free: a new page takes
+    /// one of theirs first.
+    fn kv_ask_ahead(&self, f: &F<'_, 'ctx>) {
+        let page = self.plan().page;
+        let most = f.i64(self.plan().vram_pages.clamp(0, self.kv_pages()) * page);
+        let have = f.load_i64(self.grown_cells());
+        let used = f.var(f.i64(0));
+        f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            let live = f.eq(f.load_i64(self.kv_word(f, s, STATE)), f.i64(LIVE));
+            f.if_(live, |f| {
+                let pages = f.load_i64(self.kv_word(f, s, NPAGES));
+                f.store(used, f.add(f.load_i64(used), pages));
+            });
+        });
+        let free = f.sub(f.sdiv(have, f.i64(page)), f.load_i64(used));
+        let want = f.add(self.batch_decoding(f), f.i64(1));
+        f.if_(f.and(f.slt(free, want), f.slt(have, most)), |f| {
+            let to = f.add(have, f.mul(f.sub(want, free), f.i64(page)));
+            let to = f.select_int(f.slt(to, most), to, most);
+            if self.plan().gpu == Gpu::Nvidia {
+                f.call(self.cu_grow_ahead_fn(), &[to.into()]);
+                return;
+            }
+            self.grow(f, to, f.load_i64(self.grown_states()));
+        });
+    }
+
     /// Purpose: This function asks that the cache's first `cells` cells and
     /// `states` rows of state have memory, and gives whether they do, 1 or 0.
     pub(super) fn grow(
@@ -378,6 +408,7 @@ impl<'ctx> Cx<'ctx> {
             // Pages for the rest.
             let need = f.udiv(f.add(n, f.i64(page - 1)), f.i64(page));
             let np = cx.kv_word(f, slot, NPAGES);
+            let takes = f.slt(f.load_i64(np), need);
             f.while_(
                 |f| f.slt(f.load_i64(np), need),
                 |f, _| {
@@ -390,6 +421,9 @@ impl<'ctx> Cx<'ctx> {
                     f.store(np, f.add(k, f.i64(1)));
                 },
             );
+            if cx.plan().grows.is_some() {
+                f.if_(takes, |f| cx.kv_ask_ahead(f));
+            }
             // Its pages in the swap file come back, and its RAM pages up to
             // VRAM where there is room (tiers.rs).
             let rc = f.call_int(cx.kv_promote_fn(), &[slot.into()]);

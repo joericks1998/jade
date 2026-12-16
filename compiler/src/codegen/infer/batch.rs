@@ -199,7 +199,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function gives how many sequences are generating a
     /// reply: the ones a gather waits for.
-    fn batch_decoding(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+    pub(super) fn batch_decoding(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
         let n = f.var(f.i64(0));
         f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
             f.if_(f.sgt(f.load_i64(self.kv_word(f, s, BATCH)), f.i64(0)), |f| {
