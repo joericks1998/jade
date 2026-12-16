@@ -19,7 +19,7 @@ use crate::layout::{self, Layout};
 use crate::load::Model as GgufModel;
 use crate::memplan::{Backing, Piece, Plan};
 use crate::quantize::Ftype;
-use crate::target::{RegionKind, Target};
+use crate::target::{RegionKind, Target, PROGRAM_VRAM};
 
 use super::client::{self, LeaseFile};
 use super::cuda::{self, Gpu, Vram};
@@ -41,11 +41,6 @@ const ADDS_WAIT: Duration = Duration::from_secs(10);
 
 /// The page-locked buffer weights are read into on their way to VRAM, in bytes.
 const STAGE_BYTES: usize = 64 << 20;
-
-/// The VRAM a CUDA plan leaves free beside what the GPU has free when the model is
-/// added: room for the CUDA context, kernels and staging buffer of the program that runs
-/// the model.
-const VRAM_RESERVE: u64 = 1 << 30;
 
 /// Purpose: This struct holds one part file of a model, open and mapped whole.
 struct Part {
@@ -914,7 +909,7 @@ fn plan(
         }
         // Room for each instance's program: its CUDA context, kernels and buffers.
         if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
-            *vram_bytes = (*vram_bytes).min(free.saturating_sub(VRAM_RESERVE * u64::from(spec.instances.max(1))));
+            *vram_bytes = (*vram_bytes).min(free.saturating_sub(PROGRAM_VRAM * u64::from(spec.instances.max(1))));
         }
     }
     let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;

@@ -40,7 +40,7 @@ pub enum ContextBound {
     /// The length the model was trained for.
     #[default]
     Trained,
-    /// The user's `--ctx`, below the trained length.
+    /// The user's `--ctx`, or [`DEFAULT_CTX_MOST`] without one, below the trained length.
     User,
     /// The machine's memory, on a target whose cache takes all of its memory when the
     /// model is added.
@@ -125,8 +125,13 @@ pub fn trained_ctx(
         .filter(|n| *n > 0)
 }
 
+/// The longest conversation a model is given room for when the user sets no limit. Most of
+/// a longer one's cost is the KV cache's memory, reserved whether a conversation gets there
+/// or not. Whole pages of 512 cells.
+pub const DEFAULT_CTX_MOST: u32 = 299_520;
+
 /// Purpose: This function gives the most tokens a conversation may hold: the user's limit,
-/// or the model's trained length.
+/// or the model's trained length up to [`DEFAULT_CTX_MOST`].
 ///
 /// Inputs:
 /// - `model`: the model.
@@ -141,14 +146,14 @@ fn context(
 {
     match trained_ctx(model) {
         Some(trained) if asked > trained => Err(PlanError::PastTrainedLength { asked, trained }),
-        Some(trained) if asked == 0 => Ok(trained),
+        Some(trained) if asked == 0 => Ok(trained.min(DEFAULT_CTX_MOST)),
         None if asked == 0 => Err(PlanError::NoTrainedLength),
         _ => Ok(asked),
     }
 }
 
 /// Purpose: This function plans a model with a KV cache as long as the user's limit,
-/// `opts.n_ctx`, or the model's trained length when that is 0. On CUDA with host memory
+/// `opts.n_ctx`, or the model's trained length up to [`DEFAULT_CTX_MOST`] when that is 0. On CUDA with host memory
 /// the cache's cells past VRAM take memory only as a conversation reaches them, so the
 /// cache is that long whatever the machine has. Elsewhere the cache takes its memory when
 /// the model is added, so one that does not fit is the longest multiple of 256 cells that
@@ -568,6 +573,20 @@ mod tests {
 
         let none = plan_to_fit(&model, &layout, &o, &Target::cpu(1024), None);
         assert!(none.is_err(), "too small for even one step's cache");
+    }
+
+    #[test]
+    fn a_model_trained_for_a_very_long_context_gets_less_unless_asked()
+    {
+        let mut h = qwen3moe(&SMALL, F16, false);
+        h.remove("context_length").u32("context_length", 1 << 20);
+        let model = h.model();
+        let layout = builtin("qwen3moe").unwrap();
+        let o = BindOptions { n_ctx: 0, ..opts(KvType::F16) };
+        let roomy = Target::cpu(1 << 44);
+        let step = |n: u32| plan_to_fit(&model, &layout, &BindOptions { n_ctx: n, ..o }, &roomy, None).unwrap().step.unwrap();
+        assert_eq!((step(0).options.n_ctx, step(0).context), (DEFAULT_CTX_MOST, ContextBound::User));
+        assert_eq!((step(1 << 20).options.n_ctx, step(1 << 20).context), (1 << 20, ContextBound::Trained));
     }
 
     #[test]

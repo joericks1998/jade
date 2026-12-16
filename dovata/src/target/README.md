@@ -10,7 +10,7 @@ target describes the machine a plan is for, as `Target`: Apple Silicon with its 
 
 ## Files
 
-- `mod.rs`: `Target` and its builders `apple`, `cpu` and `cuda`; `Target::site`, which gives the `ExecSite` the program runs the ops on; and `RegionKind`, the kinds of memory a plan's regions can be, whose `alloc_align` is 256 bytes for `vram` and `unified`, 64 for `host` and 1 for `mmap`.
+- `mod.rs`: `Target` and its builders `apple`, `cpu` and `cuda`; `Target::site`, which gives the `ExecSite` the program runs the ops on; `PROGRAM_VRAM`, the VRAM left free for each program that runs a model; and `RegionKind`, the kinds of memory a plan's regions can be, whose `alloc_align` is 256 bytes for `vram` and `unified`, 64 for `host` and 1 for `mmap`.
 
 ## Build and test
 

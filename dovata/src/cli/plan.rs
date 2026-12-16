@@ -10,7 +10,7 @@ use dovata::layout::{self, BindOptions, Layout};
 use dovata::load::{KvType, Model};
 use dovata::memplan::{Backing, Plan, Role};
 use dovata::quantize::{self, Ftype, QuantError, QuantSpec};
-use dovata::target::Target;
+use dovata::target::{RegionKind, Target, PROGRAM_VRAM};
 use dovata::tokenize::{self, TokenizerPlan};
 
 use super::{json, out, parse_size, size, target_text, Fail};
@@ -78,7 +78,7 @@ running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
 
 step:
   --ctx N              the most tokens one conversation may hold, up to the length the
-                       model was trained for, which is the default
+                       model was trained for, which is the default up to 299,520
   --tokens N           tokens in one step, default 512
   --outputs N          tokens whose logits a step returns, so the replies a program
                        batches into one step; default 32, at most half of --tokens
@@ -547,6 +547,9 @@ fn described(
         });
     }
     let m = dovata::machine::current().map_err(|e| format!("{e}. Describe the machine with --target and --memory instead"))?;
+    if let (None | Some(Kind::Cuda), Target::Cuda { ram_bytes, .. }) = (o.kind, m.target(false)) {
+        return Ok(Target::Cuda { vram_bytes: card_room(&m.nvidia[0], o.instances), ram_bytes });
+    }
     match o.kind {
         None => Ok(m.target(false)),
         Some(Kind::Cpu) => Ok(m.target(true)),
@@ -559,6 +562,26 @@ fn described(
             None => Err("this machine has no NVIDIA GPU; describe one with --target cuda --memory SIZE".into()),
         },
     }
+}
+
+/// Purpose: This function gives the VRAM a model added to this machine could take: what is
+/// free now and what the models dovata holds take, less room for each program that runs
+/// the model. `dovata add` counts the same, without the models held.
+///
+/// Inputs:
+/// - `gpu`: the GPU.
+/// - `instances`: the programs that may run the model at once.
+///
+/// Outputs: the bytes, or all the GPU's memory when the driver does not say what is free.
+fn card_room(
+    gpu: &dovata::machine::Gpu,
+    instances: u32,
+) -> u64
+{
+    let Some(free) = gpu.memory_free_bytes else { return gpu.memory_total_bytes };
+    let models = dovata::host::connect().and_then(|p| p.models()).unwrap_or_default();
+    let held: u64 = models.iter().flat_map(|m| &m.regions).filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum();
+    (free + held).saturating_sub(PROGRAM_VRAM * u64::from(instances.max(1)))
 }
 
 /// Purpose: This function gets the model's files on disk: it downloads them for a Hub

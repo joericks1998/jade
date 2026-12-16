@@ -1,7 +1,6 @@
 # dovata: all of a model's memory, reserved when it is added
 
-Status: proposed 2026-12-16. Joe set the rule and when a split is asked for; "Questions for
-Joe" lists what is open. Nothing here is built. NVIDIA first.
+Status: decided with Joe 2026-12-16; "Order" says what is built. NVIDIA first.
 
 ## The rule
 
@@ -32,13 +31,11 @@ VRAM does not fault. `cuMemAlloc` takes physical memory at once: 1 GiB allocated
 touched lowers the card's free memory by 1 GiB. Only CUDA's managed memory is paged in as it is
 touched, and neither dovata nor a program uses it.
 
-What the plan leaves out matters as much. Measured on the RTX 3090:
-
-- *The card gives less than its size.* It is sold as 24 GiB, 24,576 MiB, and the driver reports
-  24,115. The plan counts 24,576.
-- *A program costs 270 MiB that no plan counts.* 256 of it is the CUDA context, which the driver
-  takes for any process. About 14 is the program's own buffers.
-- *The desktop and other programs* hold VRAM too.
+`add` plans for the VRAM free at that moment, less 1 GiB for each program that may run the
+model, and the expert slots count in the plan. What it lacks is a hold on them: until a program
+starts, another process may take that memory, and then the program fails. The 1 GiB is a guess.
+Measured on the RTX 3090, a program takes 270 MiB beside its slots and staging: 256 for the CUDA
+context, which the driver takes for any process, and about 14 for its own buffers.
 
 ## `dovata add`
 
@@ -49,12 +46,12 @@ dovata add lightning.gguf
 ```
 
 No flag is needed. All of it goes in VRAM, with a program's buffers and context counted. The
-window, the most tokens a conversation may hold, is the trained length, or the longest that
-fits when that does not. `add` says which, and the window is fixed from then on.
+window, the most tokens a conversation may hold, is the trained length, up to 299,520 tokens. A
+model fits when its weights and that whole window do, so the window is never shortened without
+the user asking. `--ctx` sets another one, up to the trained length.
 
-For Lightning on the 3090 as it is now, by arithmetic: 23,052 MiB for the model, less 18,173 of
-weights, 1,714 of state, 76 of scratch and 14 of buffers, leaves about 3,075 for the KV cache.
-At 6 KiB a token that is a window of about 520,000 tokens. The trained length is 1,048,576.
+For Lightning on the 3090 with a desktop running, `dovata plan` counts 21.8 GiB for the model
+and 21.2 for its weights, state, scratch and a window of 299,520 tokens, so it fits.
 
 ### It does not
 
@@ -98,8 +95,8 @@ Every block is dovata's. One set per instance, but for the weights, which all pr
 ## What this replaces
 
 `dovata-context-limits.md` decided that dovata sets no window but the trained length, and that
-memory is taken as a conversation grows. Here a window that does not fit is shortened or refused
-at `add`, and `OutOfMemory` can no longer be raised by a KV cache that could not grow.
+memory is taken as a conversation grows. Here the window is at most 299,520 tokens unless the
+user asks for more, one that does not fit is refused at `add`, and `OutOfMemory` can no longer be raised by a KV cache that could not grow.
 
 ## Not covered
 
@@ -112,11 +109,12 @@ at `add`, and `OutOfMemory` can no longer be raised by a KV cache that could not
 
 Each is its own pull request.
 
-1. Count what is really there: the driver's total, the context, and a program's buffers. `add`
-   checks the whole sum.
+1. Built: the window's default, and `dovata plan` counting the card's free memory as `add` does.
+   It planned for the size the card is sold as.
 2. KV cache in RAM allocated and pinned at `add`, and weights in RAM pinned.
-3. A program's buffers, then the expert slots and staging, as regions of dovata's.
-4. The refusal with splits that fit, `--offload-kv`, and the window that fits without flags.
+3. A program's buffers, then the expert slots and staging, as regions of dovata's. The room
+   left for a program falls from 1 GiB to what its context takes.
+4. The refusal with splits that fit, and `--offload-kv`.
    `jade-dovata-boot` in JadeOS adds models at sign-in and must handle a refusal.
 5. Pages of 2 MiB, if measuring shows they pay.
 
@@ -127,9 +125,3 @@ Each is its own pull request.
 - *No late failure:* a model added to within a few MiB of the card's size runs a full window.
 - *The heap:* fragmentation inside and between blocks, for each split.
 - *Speed:* time to the first token and time per token, before and after each step.
-
-## Questions for Joe
-
-1. *When is a window too short to count as fitting?* With weights that nearly fill the card, what
-   is left may hold only a few hundred tokens. Proposed: under 32,768 tokens, or the trained
-   length when that is shorter, `add` treats the model as not fitting and asks for a split.

@@ -15,7 +15,7 @@ The dovata library is how a program that runs a model reaches the model's memory
 
 ## `dovata::kv`
 
-A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the length the model was trained for. dovata sets no shorter limit: `dovata add --ctx N` is how you set one, and it must be below the trained length. Memory is dovata's to find, and a conversation that finds none left raises an error as the program runs. `dovata plan` shows the cache's length and `dovata status` the memory it has taken; `dovata plan NAME`, with the name `dovata status` gives a model dovata holds, prints the plan dovata made for it, and `--json` every tensor's place.
+A model reads a conversation, the prompt and then the reply it writes, through its KV cache: one cell per token. The cache grows with the conversation, up to the length the model was trained for or 299,520 tokens, whichever is less. `dovata add --ctx N` sets another limit, shorter or longer, up to the trained length. Memory is dovata's to find, and a conversation that finds none left raises an error as the program runs. `dovata plan` shows the cache's length and `dovata status` the memory it has taken; `dovata plan NAME`, with the name `dovata status` gives a model dovata holds, prints the plan dovata made for it, and `--json` every tensor's place.
 
 When a conversation needs more cells than the cache has, inference stops at once, wherever it is: before a prompt that does not fit runs, or in the middle of a reply. What happens next is the program's decision. `dovata::kv` works the way Unix signals do in C: the cache raises a signal, and a handler the program installed, as `signal(2)` installs one, says what happens next.
 
@@ -68,7 +68,7 @@ By default, as a signal's default action ends a C program, the dereference raise
 |-------|-------|
 | `held` | The tokens the conversation needed |
 | `capacity` | The tokens the cache can hold |
-| `reason` | `"trained"` for the length the model was trained for, `"limit"` for the `--ctx` it was added with |
+| `reason` | `"trained"` for the length the model was trained for, `"limit"` for the `--ctx` it was added with, or the 299,520 tokens it gets without one |
 | `partial` | The reply so far, `""` when the prompt alone did not fit |
 
 A conversation the machine has no memory left for raises `OutOfMemory`, once every idle conversation has made what room it can:
