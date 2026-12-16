@@ -4,6 +4,11 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
+## Unreleased
+
+- *Programs that ask the same model at once no longer stall.* Programs on one model share its KV cache, and passed it back and forth at every token, each reading its whole prompt again every time. With long prompts neither seemed to move. Now a program keeps its turn for a reply, unless it goes quiet or another has waited long enough. On an RTX 3090, two programs that each ask Nemotron 3.5 Lightning about 2,956 tokens finish in 3 s, where each token took about 4.5.
+- *Any `--ctx` builds.* `dovata add` took a window such as `--ctx 300000`, and then no program could be built on it. The window is now cut into whole pages, and a last part page goes unused: 300,000 tokens becomes 299,520, which `kv.capacity()` gives.
+
 ## v2.0.31
 
 *Long prompts are read several times as fast on NVIDIA, and can be kept between runs.* It runs with dovata 3.8.0, and models already added keep working.
