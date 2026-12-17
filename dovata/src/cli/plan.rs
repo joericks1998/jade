@@ -49,6 +49,8 @@ running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
   --kv-vram SIZE       on an NVIDIA GPU, the most VRAM each instance's KV cache may
                        take, such as 2G; the rest of it goes in RAM. 0 keeps all but
                        one page in RAM. Default what the weights leave
+  --kv-start SIZE      on an NVIDIA GPU, the KV cache the model is added with, which
+                       grows as conversations need it, up to --ctx for each. Default 2G
   --kv-page CELLS      the cells in one page of the cache, a power of two of at least
                        16. Default 256, or more for a cache of over 1024 pages
   --kv-disk SIZE       the most a program's swap file may take, in the model's
@@ -302,6 +304,7 @@ pub(crate) fn parse(
                 o.kv_tiers.page = Some(n);
             }
             "--kv-disk" => o.kv_tiers.disk = Some(parse_size(value()?)?),
+            "--kv-start" => o.kv_tiers.start = Some(parse_size(value()?)?),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
             f if f.starts_with("--") => return Err(format!("unknown option {f:?}")),
             m => {
@@ -754,7 +757,8 @@ fn summary(
     }
     s += "  memory\n";
     for r in &plan.regions {
-        s += &format!("    {:>10}  {}, {}\n", size(r.bytes), super::host::place(r.kind), holds(plan, r));
+        let grows = if r.start.is_some() { format!(", which can grow to {}", size(r.bytes)) } else { String::new() };
+        s += &format!("    {:>10}  {}, {}{grows}\n", size(plan.taken_at_add(r)), super::host::place(r.kind), holds(plan, r));
     }
     let allocated: u64 = plan.totals.allocated.values().sum();
     s += &format!("  total      {}\n", size(plan.totals.mapped + allocated));

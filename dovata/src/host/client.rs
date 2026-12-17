@@ -367,8 +367,10 @@ fn region_use(
         Open::Shared { name } => memory::open_shared(name, false).ok().and_then(|fd| map_object(fd.as_fd(), len)).and_then(|x| x.resident(0, len).ok()),
         // VRAM is in the GPU's memory from the moment it is allocated.
         Open::Vram { .. } => Some(r.bytes),
+        Open::Pieces { taken, .. } => Some(*taken),
     };
-    RegionUse { id: r.id, kind: r.kind, holds: r.holds.clone(), bytes: r.bytes, resident_bytes: resident.unwrap_or(0) }
+    let bytes = if let Open::Pieces { taken, .. } = &r.open { *taken } else { r.bytes };
+    RegionUse { id: r.id, kind: r.kind, holds: r.holds.clone(), bytes, resident_bytes: resident.unwrap_or(0) }
 }
 
 /// Purpose: This function maps a whole file read-only, to count its pages in memory.
@@ -575,7 +577,7 @@ pub(crate) fn map(
     // dovata sees the lease, or this program sees the record gone and opens nothing.
     // Shared memory and files outlive the process anyway, so a program that cannot write
     // its lease still maps them.
-    let vram = m.regions.iter().any(|r| matches!(r.open, Open::Vram { .. }));
+    let vram = m.regions.iter().any(|r| matches!(r.open, Open::Vram { .. } | Open::Pieces { .. }));
     let removed = || HostError::Refused(format!("dovata removed {name} while this program opened it; add it again"));
     let lease = match Lease::take(&p.dir, name) {
         Ok(l) => Some(l),
@@ -622,6 +624,10 @@ pub(crate) fn map(
                     return Err(HostError::Io(format!("region {} was opened at {:#x}, which is not aligned to {}", r.id, mem.device_ptr(), r.align)));
                 }
                 regions.push(MappedRegion { id: r.id, kind: r.kind, len, writable: r.writable, memory: Memory::Device(mem) });
+                continue;
+            }
+            Open::Pieces { .. } => {
+                regions.push(MappedRegion { id: r.id, kind: r.kind, len, writable: r.writable, memory: Memory::Pieces });
                 continue;
             }
             Open::File { part } => files.get(*part).ok_or_else(|| HostError::Record(format!("region {} names part {part}, of {}", r.id, files.len())))?.as_fd(),

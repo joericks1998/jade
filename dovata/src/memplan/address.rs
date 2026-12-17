@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::graph::Step;
+use super::grow::{self, Grown, KV_START, PIECE, STATES_START};
 use crate::arena;
 use crate::layout::LayoutError;
 use crate::load::{Model, PartIdentity};
@@ -124,6 +125,10 @@ pub struct Region {
     pub bytes: u64,
     /// The alignment its base must have. The program checks this at startup.
     pub align: u64,
+    /// For a region that grows, what has memory when the model is added: `bytes` is then
+    /// the addresses it spans. `None` for one whose memory is all there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Grown>,
 }
 
 /// Purpose: This enum lists where a tensor's starting bytes come from.
@@ -232,6 +237,10 @@ pub struct KvTiers {
     /// default it may hold as much as the cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<u64>,
+    /// The KV cache a model on an NVIDIA GPU is added with, in bytes, which grows as
+    /// programs ask: `--kv-start`. By default [`KV_START`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u64>,
 }
 
 impl KvTiers {
@@ -549,6 +558,8 @@ pub fn place_with(
 
     // VRAM a CUDA plan keeps free for the program's expert slots.
     let mut reserved = 0u64;
+    // The KV cache and states a CUDA plan starts with, when they can grow past them.
+    let start = start_of(others, target, &placement.kv);
 
     // ── Weights ──────────────────────────────────────────────────────────────────
     let mut weights = Vec::new();
@@ -582,6 +593,7 @@ pub fn place_with(
                     backing: Backing::File { part: part16, file_start: w.file_start },
                     bytes: w.bytes,
                     align: page_bytes,
+                    start: None,
                 });
             }
             for ((t, b), w) in mine.iter().zip(&which) {
@@ -632,7 +644,7 @@ pub fn place_with(
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
         // With host memory, weights keep VRAM first and the KV cache takes what they
         // leave; without, the cache must fit in VRAM beside them.
-        let rest = instances * cuda_state_bytes(others, align, ram_bytes == 0) + reserved;
+        let rest = instances * cuda_state_bytes(others, align, ram_bytes == 0, start) + reserved;
         let mut host = Vec::new();
         if ram_bytes > 0 && packed_weight_bytes(&ordered, align) + rest > vram_bytes {
             // The token embedding goes first when the output has its own weight: a step
@@ -666,7 +678,7 @@ pub fn place_with(
                 entries.push(weight_entry(t, *b, id, at, a));
                 at += b;
             }
-            regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align });
+            regions.push(Region { id, kind, backing: Backing::Alloc, bytes: at, align, start: None });
         }
         for e in entries.iter_mut().filter(|e| e.role == Role::Weight) {
             if let Some(layout) = weights.iter().find(|(t, _)| t.info.name == e.tensor).and_then(|(t, _)| repacks(t)) {
@@ -708,21 +720,23 @@ pub fn place_with(
 
     // On CUDA with host memory, the KV cache keeps the VRAM the weights leave: each
     // cache tensor's first `vram_cells` cells, and its later ones in one host region.
-    let kv_cells = kv_split(&regions, others, target, align, reserved, instances, &placement.kv);
+    let kv_cells = kv_split(&regions, others, target, align, reserved, instances, &placement.kv, start);
     let mut spill_region: Option<u16> = None;
     let page = 4096u64;
     // Persistent tensors, packed in layout order, which is layer order. On Apple a
     // region is one Metal buffer, so a new one starts when the next tensor would not fit.
     let mut current: Option<(u16, u64)> = None;
+    // One that grows has each tensor on a piece of VRAM of its own.
+    let kept_align = if start.is_some() { PIECE } else { align };
     for t in others.iter().filter(|t| t.role.persists()) {
         if let (Some(vram_cells), Role::Kv) = (kv_cells, &t.role) {
             let cells = *t.dims.last().unwrap_or(&1);
             let row = t.bytes / cells.max(1);
             let (id, at) = match current {
-                Some((id, used)) => (id, align_up(used, align)),
+                Some((id, used)) => (id, align_up(used, kept_align)),
                 None => {
                     let id = next_id(&regions)?;
-                    regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: 0, align });
+                    regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: 0, align: kept_align, start });
                     (id, 0)
                 }
             };
@@ -730,7 +744,7 @@ pub fn place_with(
                 Some(sid) => sid,
                 None => {
                     let sid = next_id(&regions)?;
-                    regions.push(Region { id: sid, kind: RegionKind::Host, backing: Backing::Alloc, bytes: 0, align: page });
+                    regions.push(Region { id: sid, kind: RegionKind::Host, backing: Backing::Alloc, bytes: 0, align: page, start: None });
                     spill_region = Some(sid);
                     sid
                 }
@@ -743,7 +757,7 @@ pub fn place_with(
                 region: id,
                 offset: at,
                 bytes: vram_cells * row,
-                align,
+                align: kept_align,
                 ggml_type: t.ggml_type,
                 dims: t.dims.clone(),
                 source: Source::None,
@@ -759,10 +773,10 @@ pub fn place_with(
             return Err(PlanError::TooLargeForBuffer { tensor: t.name.clone(), bytes: t.bytes, limit: buffer_limit });
         }
         let (id, at) = match current {
-            Some((id, used)) if align_up(used, align) + t.bytes <= buffer_limit => (id, align_up(used, align)),
+            Some((id, used)) if align_up(used, kept_align) + t.bytes <= buffer_limit => (id, align_up(used, kept_align)),
             _ => {
                 let id = next_id(&regions)?;
-                regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: 0, align });
+                regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: 0, align: kept_align, start });
                 (id, 0)
             }
         };
@@ -772,7 +786,7 @@ pub fn place_with(
             region: id,
             offset: at,
             bytes: t.bytes,
-            align,
+            align: kept_align,
             ggml_type: t.ggml_type,
             dims: t.dims.clone(),
             source: Source::None,
@@ -782,6 +796,11 @@ pub fn place_with(
         });
         regions[usize::from(id)].bytes = at + t.bytes;
         current = Some((id, at + t.bytes));
+    }
+    if let (Some(to), Some((id, _))) = (start, current) {
+        let r = &mut regions[usize::from(id)];
+        r.start = Some(grow::whole(&entries, id, to));
+        r.bytes = align_up(r.bytes, PIECE);
     }
 
     // Per-step tensors share one arena.
@@ -797,7 +816,7 @@ pub fn place_with(
             return Err(PlanError::TooLargeForBuffer { tensor: "the scratch arena".into(), bytes: placed.size, limit: buffer_limit });
         }
         let id = next_id(&regions)?;
-        regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: placed.size, align });
+        regions.push(Region { id, kind: alloc_kind, backing: Backing::Alloc, bytes: placed.size, align, start: None });
         for (t, off) in step.iter().zip(&placed.offsets) {
             entries.push(AddressEntry {
                 tensor: t.name.clone(),
@@ -888,7 +907,7 @@ pub fn place_with(
 
     // ── Totals and fit ───────────────────────────────────────────────────────────
     for r in regions.iter().filter(|r| r.backing == Backing::Alloc) {
-        *totals.allocated.entry(kind_name(r.kind).to_owned()).or_insert(0) += r.bytes;
+        *totals.allocated.entry(kind_name(r.kind).to_owned()).or_insert(0) += taken_at_add(&entries, &first_of(r, &copies));
     }
     let allocated: u64 = totals.allocated.values().sum();
     match *target {
@@ -1063,6 +1082,62 @@ fn part_file(
     }
 }
 
+/// Purpose: This function gives the region whose entries say what is in `r`: itself, or for
+/// one a later instance uses, the first instance's it stands for.
+fn first_of(
+    r: &Region,
+    copies: &[InstanceRegions],
+) -> Region
+{
+    let of = copies.iter().flat_map(|c| &c.regions).find(|(_, copy)| *copy == r.id).map_or(r.id, |(of, _)| *of);
+    Region { id: of, ..r.clone() }
+}
+
+/// Purpose: This function gives the bytes a region has when the model is added: all of it,
+/// or the pieces one that grows starts with.
+fn taken_at_add(
+    entries: &[AddressEntry],
+    r: &Region,
+) -> u64
+{
+    match r.start {
+        Some(start) => grow::extents(entries, r.id, Grown::default(), start).iter().map(|e| e.bytes).sum(),
+        None => r.bytes,
+    }
+}
+
+/// Purpose: This function says what a CUDA plan's KV cache and recurrent state start with
+/// when they are larger than that, so programs grow them as they need.
+///
+/// Inputs:
+/// - `others`: the layout's non-weight tensors.
+/// - `target`: the machine.
+/// - `tiers`: `--kv-start`.
+///
+/// Outputs: the cells and states, or `None` when all of both is taken at once: not on CUDA,
+/// the whole is no larger, or the tensors do not all have the same rows.
+fn start_of(
+    others: &[PlanTensor],
+    target: &Target,
+    tiers: &KvTiers,
+) -> Option<Grown>
+{
+    if !matches!(target, Target::Cuda { .. }) {
+        return None;
+    }
+    let rows = |role: Role| {
+        let of: Vec<&PlanTensor> = others.iter().filter(|t| t.role == role).collect();
+        let most = of.first().and_then(|t| t.dims.last().copied()).unwrap_or(0);
+        let even = of.iter().all(|t| t.dims.last() == Some(&most) && most > 0 && t.bytes % most == 0);
+        even.then(|| (most, of.iter().map(|t| t.bytes / most.max(1)).sum::<u64>()))
+    };
+    let (cells, cell) = rows(Role::Kv)?;
+    let (states, _) = rows(Role::State)?;
+    let fit = tiers.start.unwrap_or(KV_START) / cell.max(1);
+    let start = Grown { cells: fit.max(tiers.page.unwrap_or(256)).min(cells), states: STATES_START.min(states) };
+    (start != Grown { cells, states }).then_some(start)
+}
+
 /// Purpose: This function gives the VRAM a CUDA plan's tensors other than weights take:
 /// the persistent ones packed in one region, and the scratch arena, as [`place`] lays them
 /// out.
@@ -1071,18 +1146,23 @@ fn part_file(
 /// - `others`: the layout's non-weight tensors.
 /// - `align`: the alignment of each tensor's offset.
 /// - `kv`: count the KV cache; leave it out to give what the rest takes.
+/// - `start`: what the persistent ones start with, when they grow.
 ///
 /// Outputs: the bytes.
 fn cuda_state_bytes(
     others: &[PlanTensor],
     align: u64,
     kv: bool,
+    start: Option<Grown>,
 ) -> u64
 {
-    let persistent = others
-        .iter()
-        .filter(|t| t.role.persists() && (kv || t.role != Role::Kv))
-        .fold(0u64, |at, t| align_up(at, align) + t.bytes);
+    let persistent = others.iter().filter(|t| t.role.persists() && (kv || t.role != Role::Kv)).fold(0u64, |at, t| match start {
+        Some(start) => {
+            let rows = if t.role == Role::Kv { start.cells } else { start.states };
+            at + grow::piece_bytes(rows, t.bytes / t.dims.last().copied().unwrap_or(1).max(1))
+        }
+        None => align_up(at, align) + t.bytes,
+    });
     let requests: Vec<arena::Request> = others
         .iter()
         .filter(|t| t.role.per_step())
@@ -1125,10 +1205,13 @@ fn packed_kv_bytes(
 /// - `instances`: the instances of the model, each with a cache of its own.
 /// - `tiers`: `--kv-vram` caps the VRAM each cache takes, and `--kv-page` is the page
 ///   that always stays there, since a split of 0 cells means no split.
+/// - `start`: what the cache and states start with, when they grow. VRAM holds the cells
+///   there is room for now, though it does not take them yet.
 ///
 /// Outputs: the cells VRAM holds of every cache tensor, or `None` when the whole cache
 /// goes in VRAM: it fits, the target is not CUDA or gives no host memory, or the cache
 /// tensors do not all have the same cells.
+#[allow(clippy::too_many_arguments)]
 fn kv_split(
     regions: &[Region],
     others: &[PlanTensor],
@@ -1137,6 +1220,7 @@ fn kv_split(
     reserved: u64,
     instances: u64,
     tiers: &KvTiers,
+    start: Option<Grown>,
 ) -> Option<u64>
 {
     let Target::Cuda { vram_bytes, ram_bytes } = *target else { return None };
@@ -1151,9 +1235,12 @@ fn kv_split(
     let weights: u64 = regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum::<u64>() + reserved;
     // Each instance has the other state and a cache of its own, so each cache gets its
     // share of what the weights and the others' state leave.
-    let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, false)) / instances.max(1);
+    let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, false, start)) / instances.max(1);
     let room = tiers.vram.map_or(room, |cap| room.min(cap));
-    let packed = |n: u64| packed_kv_bytes(&kv, align, cells, n);
+    let packed = |n: u64| match start {
+        Some(_) => kv.iter().map(|t| grow::piece_bytes(n, t.bytes / cells)).sum(),
+        None => packed_kv_bytes(&kv, align, cells, n),
+    };
     if packed(cells) <= room {
         return None;
     }
@@ -1326,6 +1413,49 @@ impl Plan {
         copy.table_hash = String::new();
         let bytes = serde_json::to_vec(&copy).expect("a plan always serializes");
         Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Purpose: This function gives the entries' region that says what is in region `id`: the
+    /// region itself, or the first instance's when `id` is a later instance's.
+    fn laid_out_by(
+        &self,
+        id: u16,
+    ) -> u16
+    {
+        self.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == id).map_or(id, |(of, _)| *of)
+    }
+
+    /// Purpose: This function gives the bytes a region has when the model is added: all of
+    /// it, or the pieces one that grows starts with.
+    pub fn taken_at_add(
+        &self,
+        r: &Region,
+    ) -> u64
+    {
+        taken_at_add(&self.entries, &Region { id: self.laid_out_by(r.id), ..r.clone() })
+    }
+
+    /// Purpose: This function gives the addresses of a growing region that get memory when
+    /// it grows from `from` to `to` (see [`grow::extents`]).
+    pub fn extents(
+        &self,
+        id: u16,
+        from: Grown,
+        to: Grown,
+    ) -> Vec<grow::Extent>
+    {
+        grow::extents(&self.entries, self.laid_out_by(id), from, to)
+    }
+
+    /// Purpose: This function gives what a growing region holds with the memory `to` takes
+    /// (see [`grow::whole`]).
+    pub fn whole(
+        &self,
+        id: u16,
+        to: Grown,
+    ) -> Grown
+    {
+        grow::whole(&self.entries, self.laid_out_by(id), to)
     }
 
     /// Purpose: This function finds one tensor's entry in the plan by name.
@@ -1600,7 +1730,7 @@ mod tests {
         // --kv-vram caps it; a page of 4 cells stays there even at 0.
         let m = model(4, 1024);
         let target = Target::cuda(1 << 30, 1 << 30);
-        let kv = |vram: u64| KvTiers { vram: Some(vram), page: Some(4), disk: None };
+        let kv = |vram: u64| KvTiers { vram: Some(vram), page: Some(4), disk: None, start: None };
         let capped = place_with(&m, &others(), &target, &Placement { kv: kv(2 * 8 * 256), ..Placement::default() }).unwrap();
         let sp = capped.entry("cache_k_l0").unwrap().spill.expect("the cache spills under the cap");
         assert_eq!(sp.cells, 8, "half of each tensor's cells in VRAM: {sp:?}");
@@ -1667,6 +1797,36 @@ mod tests {
         assert!(matches!(no_room, PlanError::DoesNotFit { have: 1, .. }), "{no_room:?}");
         let short = place(&m, &others(), &Target::cuda(tight, 4096)).unwrap_err();
         assert!(matches!(short, PlanError::DoesNotFit { .. }), "{short:?}");
+    }
+
+    #[test]
+    fn a_cache_larger_than_it_starts_with_is_laid_out_whole_and_taken_in_part()
+    {
+        let m = model(2, 1024);
+        let gib = 1u64 << 30;
+        // Two cache tensors of 4 GiB, a million cells of 4 KiB, and 36 states of 2 MiB.
+        let grown = |name: &str, role: Role, row: u64, rows: u64| PlanTensor { dims: vec![row / 2, rows], ..t(name, role, row * rows, 0, 0) };
+        let mut ts: Vec<PlanTensor> = others().into_iter().filter(|t| !t.role.persists()).collect();
+        ts.push(grown("cache_k_l0", Role::Kv, 4096, 1 << 20));
+        ts.push(grown("cache_v_l0", Role::Kv, 4096, 1 << 20));
+        ts.push(grown("cache_s_l1", Role::State, PIECE, 36));
+        let big = Target::cuda(24 * gib, 64 * gib);
+        let p = place(&m, &ts, &big).unwrap();
+        p.check(&m).unwrap();
+        let r = p.regions.iter().find(|r| r.start.is_some()).expect("a region that grows");
+        assert_eq!(r.start, Some(Grown { cells: 1 << 18, states: 8 }), "2 GiB of cache and 8 states");
+        assert_eq!(r.bytes, 8 * gib + 36 * PIECE, "addresses for all of it");
+        assert_eq!(p.taken_at_add(r), 2 * gib + 8 * PIECE);
+        assert!(p.entries.iter().filter(|e| e.region == r.id).all(|e| e.offset % PIECE == 0), "each tensor on a piece of its own");
+        // It fits where the whole would not, and only what it starts with counts.
+        let small = Target::cuda(9 * gib, 0);
+        assert!(place(&m, &ts, &small).unwrap().totals.allocated["vram"] < 3 * gib);
+        // --kv-start sets another size; as much as the whole, with few states, leaves nothing to grow.
+        let with = |start: u64, ts: &[PlanTensor]| place_with(&m, ts, &big, &Placement { kv: KvTiers { start: Some(start), ..KvTiers::default() }, ..Placement::default() }).unwrap();
+        assert_eq!(with(gib, &ts).regions.iter().find_map(|r| r.start).unwrap().cells, 1 << 17);
+        ts.pop();
+        assert!(with(8 * gib, &ts).regions.iter().all(|r| r.start.is_none()));
+        assert!(place(&m, &ts, &Target::cpu(64 * gib)).unwrap().regions.iter().all(|r| r.start.is_none()), "only on CUDA");
     }
 
     #[test]

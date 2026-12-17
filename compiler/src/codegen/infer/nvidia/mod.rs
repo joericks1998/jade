@@ -22,6 +22,7 @@
 //! their own, so every entry point makes the model's context current first.
 
 mod experts;
+mod grow;
 pub(crate) mod kernels;
 #[cfg(test)]
 mod tests;
@@ -69,6 +70,10 @@ const DRIVER: &[&str] = &[
     "cuGraphUpload",
     "cuGraphLaunch",
     "cuMemHostRegister_v2",
+    "cuMemAddressReserve",
+    "cuMemImportFromShareableHandle",
+    "cuMemMap",
+    "cuMemSetAccess",
     "cuMemHostGetDevicePointer_v2",
     "cuMemcpyDtoDAsync_v2",
     "cuMemsetD32_v2",
@@ -289,6 +294,12 @@ impl<'ctx> Cx<'ctx> {
             "cuGraphInstantiateWithFlags" => vec![ptr.into(), ptr.into(), i64t.into()],
             "cuGraphLaunch" | "cuGraphUpload" => vec![ptr.into(), ptr.into()],
             "cuMemHostRegister_v2" => vec![ptr.into(), i64t.into(), i32t.into()],
+            "cuMemAddressReserve" => {
+                vec![ptr.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()]
+            }
+            "cuMemImportFromShareableHandle" => vec![ptr.into(), ptr.into(), i32t.into()],
+            "cuMemMap" => vec![i64t.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()],
+            "cuMemSetAccess" => vec![i64t.into(), i64t.into(), ptr.into(), i64t.into()],
             "cuMemHostGetDevicePointer_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
             "cuMemcpyDtoDAsync_v2" => vec![i64t.into(), i64t.into(), i64t.into(), ptr.into()],
             other => panic!("inference calls no driver function named {other}"),
@@ -477,6 +488,11 @@ impl<'ctx> Cx<'ctx> {
             // of its shared memory.
             let dptr = f.var(f.i64(0));
             let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
+                if let Some(socket) = &r.pieces {
+                    let ordinal = f.sext(f.load_i32(dev), i64t);
+                    cx.cu_map_growing(f, id, (r.bytes, socket), ordinal);
+                    return;
+                }
                 if r.handle.is_empty() {
                     cx.cu_map_host(f, id, r);
                     return;

@@ -19,6 +19,7 @@ memplan, short for memory plan, takes a model, its bound layout, the size of one
 ## Files
 
 - `address.rs`: `place` and `place_with`, which build the regions and entries for a target and check them; the `Plan` types, including `Placement`, `Experts`, `KvTiers`, `InstanceRegions`, `Spill` and `Piece`; `Plan::check` and `Plan::weight_pieces`.
+- `grow.rs`: the KV cache and recurrent state as rows with memory behind the first of them: `Grown`, how many, and the addresses that get memory when it grows.
 - `graph.rs`: `plan`, `plan_with`, `plan_graph` and `plan_graph_with`, which turn a bound layout into tensors with lifetimes and put the step and tokenizer in the plan; `plan_to_fit` and `plan_to_fit_with`, which size the KV cache to the user's `n_ctx`, or the model's trained length up to `DEFAULT_CTX_MOST`, and only on a target whose cache cannot grow into host memory to the longest multiple of 256 cells that fits; `Step`, `StepOp`, `trained_ctx` and `ContextBound`, what the cache's length comes from.
 - `mod.rs`: re-exports.
 

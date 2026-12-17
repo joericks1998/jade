@@ -428,6 +428,58 @@ fn parse_started(
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+/// Purpose: This function sends one message over a Unix socket, with a file descriptor the
+/// other process gets a copy of.
+///
+/// Inputs:
+/// - `socket`: the connected socket.
+/// - `bytes`: the message, short enough for the system to take at once.
+/// - `fd`: the descriptor to send with it, or `None`.
+///
+/// Outputs: `Ok(())`, or the system's error.
+pub(crate) fn send_with_fd(
+    socket: BorrowedFd<'_>,
+    bytes: &[u8],
+    fd: Option<BorrowedFd<'_>>,
+) -> io::Result<()>
+{
+    let mut part = libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+    // Eight-byte words, as a control message's header is aligned; more than one needs.
+    let mut control = [0u64; 8];
+    // SAFETY: a message header of zeros is a valid empty one.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    if let Some(fd) = fd {
+        let size = std::mem::size_of::<libc::c_int>() as libc::c_uint;
+        message.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: these compute sizes only.
+        message.msg_controllen = unsafe { libc::CMSG_SPACE(size) } as _;
+        // SAFETY: `msg_control` is 64 aligned bytes, room for the header and one descriptor,
+        // so the first header and its data are inside it.
+        unsafe {
+            let head = libc::CMSG_FIRSTHDR(&message);
+            (*head).cmsg_level = libc::SOL_SOCKET;
+            (*head).cmsg_type = libc::SCM_RIGHTS;
+            (*head).cmsg_len = libc::CMSG_LEN(size) as _;
+            libc::CMSG_DATA(head).cast::<libc::c_int>().write_unaligned(fd.as_raw_fd());
+        }
+    }
+    // SAFETY: the header names the message and the control bytes, which live past the call.
+    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &message, NO_SIGNAL) };
+    match usize::try_from(sent) {
+        Ok(n) if n == bytes.len() => Ok(()),
+        Ok(n) => Err(io::Error::new(io::ErrorKind::WriteZero, format!("sent {n} of {} bytes", bytes.len()))),
+        Err(_) => Err(io::Error::last_os_error()),
+    }
+}
+
+/// A program that goes away while dovata answers it is an error, not a SIGPIPE.
+#[cfg(not(target_os = "macos"))]
+const NO_SIGNAL: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(target_os = "macos")]
+const NO_SIGNAL: libc::c_int = 0;
+
 /// Purpose: This function says whether the process a lease names still runs.
 ///
 /// Inputs:

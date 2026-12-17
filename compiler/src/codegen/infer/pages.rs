@@ -21,6 +21,7 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
+use crate::infer::plan::Gpu;
 
 /// The most sequences one model holds at once. Past it, the one used least
 /// recently is taken back.
@@ -66,6 +67,43 @@ impl<'ctx> Cx<'ctx> {
     pub(super) fn kv_pages(&self) -> i64 {
         let p = self.plan();
         p.n_ctx / p.page
+    }
+
+    /// Purpose: This function returns how many of the cache's first cells have
+    /// memory, in a plan whose memory grows.
+    pub(super) fn grown_cells(&self) -> PointerValue<'ctx> {
+        let start = self.plan().grows.map_or(0, |g| g.cells);
+        self.infer_global("jade.infer.grown.cells", Slot::Word(start))
+    }
+
+    /// Purpose: This function returns how many rows of recurrent state have
+    /// memory, in a plan whose memory grows.
+    pub(super) fn grown_states(&self) -> PointerValue<'ctx> {
+        let start = self.plan().grows.map_or(0, |g| g.states);
+        self.infer_global("jade.infer.grown.states", Slot::Word(start))
+    }
+
+    /// Purpose: This function returns how many pages the sequence being claimed
+    /// still needs, so the cache grows for all of them at once.
+    pub(super) fn kv_wanted(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.kv.wanted", Slot::Word(0))
+    }
+
+    /// Purpose: This function asks that the cache's first `cells` cells and
+    /// `states` rows of state have memory, and gives whether they do, 1 or 0.
+    pub(super) fn grow(
+        &self,
+        f: &F<'_, 'ctx>,
+        cells: IntValue<'ctx>,
+        states: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let ask = match self.plan().gpu {
+            Gpu::Nvidia => self.cu_grow_fn(),
+            Gpu::Scripted => self.scripted_grow_fn(),
+            Gpu::Apple => return f.i64(0),
+        };
+        let rc = f.call_int(ask, &[cells.into(), states.into()]);
+        f.zext(f.eq(rc, f.i64(0)), self.i64t())
     }
 
     /// Purpose: This function returns the table of sequences.
@@ -343,6 +381,7 @@ impl<'ctx> Cx<'ctx> {
             f.while_(
                 |f| f.slt(f.load_i64(np), need),
                 |f, _| {
+                    f.store(cx.kv_wanted(), f.sub(need, f.load_i64(np)));
                     let pg = f.call_int(cx.kv_page_fn(), &[slot.into()]);
                     f.if_(f.slt(pg, f.i64(0)), |f| f.ret(f.i64(-1)));
                     let k = f.load_i64(np);

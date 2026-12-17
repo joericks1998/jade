@@ -1,6 +1,6 @@
 # dovata: one pool of conversations, which grows
 
-Status: decided with Joe 2026-12-16. Nothing here is built. NVIDIA first.
+Status: decided with Joe 2026-12-16. "Order" says what is built. NVIDIA first.
 
 It builds on [`dovata-reserve-at-add.md`](dovata-reserve-at-add.md), which takes a model's fixed
 memory at `dovata add`, and [`dovata-paged-kv.md`](dovata-paged-kv.md), whose pages and sequences
@@ -96,7 +96,8 @@ The compiler writes the requests into the program. What is known, and when:
 The last is what the prompt type gives. A prompt owns its sequence for as long as its text lives,
 so the program knows when cells are free without being told.
 
-When the card has no more, in order: pages of conversations that are over, then idle ones to RAM,
+A conversation that is over gives its pages up before the cache grows, so the cache grows only for
+conversations that are going on. When the card has no more, idle ones move to RAM or the swap file,
 then `OutOfMemory`. Most of these come before a prompt is read, rather than in a reply.
 
 ## One pool
@@ -143,8 +144,17 @@ take about 11 s rather than 21.
 
 Each is its own pull request.
 
-1. The pool in pieces: dovata takes 2 GiB, a program reserves the window's addresses, and one
-   program grows it. The part of the cache in RAM grows the same way, in pieces dovata locks.
+1. The pool in pieces. Built: dovata takes 2 GiB and 8 states, a program reserves the window's
+   addresses, and it grows the pool for a whole prompt before reading it, or for the next token of
+   a reply. Programs map pieces another asked for when they next ask themselves. dovata keeps
+   512 MiB of the card free, and a program that was refused does not ask for as much again for half
+   a second. Nothing shrinks: what the pool has grown to stays until the model is removed. Left:
+   the part of the cache in RAM, which is still taken whole.
+
+   Checked on the RTX 3090. Qwen3 0.6B from 64 MiB of cache, through two prompts of 6,000 tokens
+   and 1,500-token replies, and Nemotron 3 Nano 4B with 14 replies at once from 8 states, gave the
+   replies of a cache taken whole. A card with no room gave `OutOfMemory` before the prompt was
+   read. A step of growth over 56 tensors took 12 to 17 ms, which a reply waits for until step 2.
 2. Requests where the table above puts them.
 3. The record in shared memory, with what happens when a program dies. `--instances` goes.
 4. Batching across programs.

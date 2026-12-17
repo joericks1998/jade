@@ -27,6 +27,8 @@ pub mod huge;
 #[cfg(all(feature = "host", unix))]
 mod memory;
 #[cfg(all(feature = "host", unix))]
+mod pool;
+#[cfg(all(feature = "host", unix))]
 mod server;
 #[cfg(all(feature = "host", unix))]
 mod signal;
@@ -430,6 +432,17 @@ pub enum Open {
         /// The 64-byte IPC handle, as 128 lowercase hex digits.
         handle: String,
     },
+    /// VRAM that grows: the region's `bytes` are the addresses a program reserves for it, and
+    /// the process hands the memory behind them over a socket, a piece at a time
+    /// (design/dovata-shared-pool.md).
+    Pieces {
+        /// The GPU's PCI bus id, as for [`Open::Vram`].
+        device: String,
+        /// The Unix socket.
+        socket: PathBuf,
+        /// The bytes that have memory now.
+        taken: u64,
+    },
 }
 
 impl HeldModel {
@@ -446,7 +459,7 @@ impl HeldModel {
     {
         match region.open {
             Open::File { part } => self.files.get(part),
-            Open::Shared { .. } | Open::Vram { .. } => None,
+            Open::Shared { .. } | Open::Vram { .. } | Open::Pieces { .. } => None,
         }
     }
 }
@@ -581,6 +594,9 @@ enum Memory {
     },
     /// VRAM the dovata process shares, opened by its IPC handle.
     Device(cuda::Imported),
+    /// VRAM that grows, which a compiled program asks for itself and this library does not
+    /// open.
+    Pieces,
 }
 
 // SAFETY: a `MappedRegion` owns its mapping and hands out only raw pointers into it, so
@@ -693,7 +709,7 @@ impl MappedRegion {
     {
         match &self.memory {
             Memory::Host { base, .. } => Some(base.as_ptr().cast_const()),
-            Memory::Device(_) => None,
+            Memory::Device(_) | Memory::Pieces => None,
         }
     }
 
@@ -721,7 +737,7 @@ impl MappedRegion {
     {
         match &self.memory {
             Memory::Device(d) => Some(d.device_ptr()),
-            Memory::Host { .. } => None,
+            Memory::Host { .. } | Memory::Pieces => None,
         }
     }
 
@@ -761,6 +777,7 @@ impl MappedRegion {
                 d.read(offset as u64, &mut out).ok()?;
                 Some(out)
             }
+            Memory::Pieces => None,
         }
     }
 
@@ -793,6 +810,7 @@ impl MappedRegion {
                 true
             }
             Memory::Device(d) => d.write(offset as u64, bytes).is_ok(),
+            Memory::Pieces => false,
         }
     }
 }
@@ -1482,7 +1500,7 @@ mod pure_tests {
             offload_experts: 0.25,
             expert_order: Some(PathBuf::from("/m/order.json")),
             instances: 2,
-            kv: crate::memplan::KvTiers { vram: Some(1 << 30), page: Some(64), disk: Some(0) },
+            kv: crate::memplan::KvTiers { vram: Some(1 << 30), page: Some(64), disk: Some(0), start: None },
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

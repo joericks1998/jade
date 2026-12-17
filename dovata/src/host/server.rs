@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,8 +25,9 @@ use crate::target::{RegionKind, Target, PROGRAM_VRAM};
 use super::client::{self, LeaseFile};
 use super::cuda::{self, Gpu, Locked, Vram};
 use super::memory::{self, Map};
+use super::pool::Pool;
 use super::signal::{Wake, Wakeup};
-use super::state::{self, Op, ProcessRecord, FORMAT};
+use super::state::{self, Op, ProcessRecord, FORMAT, FORMAT_PIECES};
 use super::{check_name, fits, holds, run_dir, HeldFile, Holds, HeldModel, HeldRegion, HostError, ModelInfo, Open, Ready, Spec, State, TokenizerUse};
 
 /// How long the process waits for a signal before it looks for requests anyway, in case
@@ -84,6 +86,8 @@ enum Alloc {
         /// The allocation's IPC handle, as hex.
         handle: String,
     },
+    /// VRAM that grows, freed when the model is dropped.
+    Pool(Pool),
 }
 
 impl Alloc {
@@ -97,6 +101,7 @@ impl Alloc {
         match self {
             Alloc::Shared { map, .. } => map.len() as u64,
             Alloc::Vram { mem, .. } => mem.len(),
+            Alloc::Pool(pool) => pool.taken(),
         }
     }
 }
@@ -220,6 +225,7 @@ impl Drop for Claim {
         }
         let _ = std::fs::remove_file(state::process_path(&self.dir));
         let _ = std::fs::remove_dir_all(state::models_dir(&self.dir));
+        let _ = std::fs::remove_dir_all(state::pools_dir(&self.dir));
     }
 }
 
@@ -485,9 +491,10 @@ fn add(
         };
         let written = match refused {
             Some(e) => Err(e),
-            None => write_files(&server.dir, &model),
+            None => open_pools(server, &model).and_then(|()| write_files(&server.dir, &model)),
         };
         if let Err(e) = written {
+            model.cancelled.store(true, Ordering::Release);
             model.held.unlink();
             clear_dir(&server.dir, &t, &model.name);
             return Err(e);
@@ -498,6 +505,61 @@ fn add(
     let server = Arc::clone(server);
     std::thread::spawn(move || load_model(server, model));
     Ok(())
+}
+
+/// Purpose: This function opens the socket of each of a model's growing regions, and starts
+/// a thread for each that answers the programs asking there, until the model is removed.
+///
+/// Inputs:
+/// - `server`: the process's state.
+/// - `model`: the model, not yet in the table.
+///
+/// Outputs: `Ok(())`, or a [`HostError::Io`] for a socket that cannot be made.
+fn open_pools(
+    server: &Arc<Server>,
+    model: &Arc<Hosted>,
+) -> Result<(), HostError>
+{
+    for (i, pool) in model.held.pools().enumerate() {
+        let _ = std::fs::remove_file(pool.socket());
+        let listener = UnixListener::bind(pool.socket())
+            .map_err(|e| HostError::Io(format!("{}, where programs ask for memory: {e}; a shorter DOVATA_RUN_DIR may be needed", pool.socket().display())))?;
+        let (server, model) = (Arc::clone(server), Arc::clone(model));
+        std::thread::spawn(move || answer_programs(&server, &model, i, &listener));
+    }
+    Ok(())
+}
+
+/// Purpose: This function answers the programs that ask one growing region for memory, one
+/// after another, until the model is removed.
+///
+/// Inputs:
+/// - `server`: the process's state.
+/// - `model`: the model.
+/// - `which`: the region's place among the model's that grow.
+/// - `listener`: its socket.
+///
+/// Outputs: none.
+fn answer_programs(
+    server: &Server,
+    model: &Arc<Hosted>,
+    which: usize,
+    listener: &UnixListener,
+)
+{
+    let Some(pool) = model.held.pools().nth(which) else { return };
+    for program in listener.incoming() {
+        if model.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut program) = program else { continue };
+        match pool.answer(&model.plan, &mut program) {
+            Ok(true) => rewrite_record(server, model),
+            Ok(false) => {}
+            // It went away, or sent something else; the next one is not its concern.
+            Err(e) => eprintln!("dovata: a program asking for memory for {}: {e}", model.name),
+        }
+    }
 }
 
 /// Purpose: This function loads an added model, on a thread of its own, and removes it
@@ -837,7 +899,7 @@ fn record(
     };
     let regions = m.plan.regions.iter().map(|r| held_region(dir, m, r)).collect();
     HeldModel {
-        format: FORMAT,
+        format: if m.held.pools().next().is_some() { FORMAT_PIECES } else { FORMAT },
         name: m.name.clone(),
         added_unix: m.added,
         state,
@@ -866,6 +928,7 @@ fn held_region(
 {
     let (open, offset, writable) = match (r.backing, m.held.allocs.get(usize::from(r.id))) {
         (Backing::File { part, file_start }, _) => (Open::File { part: usize::from(part) }, file_start, false),
+        (Backing::Alloc, Some(Some(Alloc::Pool(p)))) => (Open::Pieces { device: p.device().to_owned(), socket: p.socket().to_path_buf(), taken: p.taken() }, 0, true),
         (Backing::Alloc, Some(Some(Alloc::Vram { device, handle, .. }))) => (Open::Vram { device: device.clone(), handle: handle.clone() }, 0, true),
         // Weights in host memory, which only an NVIDIA GPU's plans have, are
         // read-only to programs like weights in a file.
@@ -876,7 +939,7 @@ fn held_region(
     };
     let reserved = match &m.held.allocs[usize::from(r.id)] {
         Some(Alloc::Shared { grows, .. }) => !grows,
-        Some(Alloc::Vram { .. }) => true,
+        Some(Alloc::Vram { .. } | Alloc::Pool(_)) => true,
         None => false,
     };
     HeldRegion { id: r.id, kind: r.kind, holds: holds(&m.plan, r.id), open, offset, bytes: r.bytes, align: r.align, writable, reserved }
@@ -1012,7 +1075,8 @@ fn claim(
     let claim = Claim { dir: dir.to_path_buf(), _lock: lock };
     let _ = std::fs::remove_dir_all(state::models_dir(dir));
     let _ = std::fs::remove_dir_all(state::requests_dir(dir));
-    for d in [state::models_dir(dir), state::requests_dir(dir)] {
+    let _ = std::fs::remove_dir_all(state::pools_dir(dir));
+    for d in [state::models_dir(dir), state::requests_dir(dir), state::pools_dir(dir)] {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&d).map_err(|e| io(e, &d))?;
     }
     Ok(claim)
@@ -1111,6 +1175,13 @@ impl Held {
                         }
                     }
                 }
+                (Backing::Alloc, RegionKind::Vram) if r.start.is_some() => {
+                    let Some(gpu) = &gpu else { return Err(bad("it is VRAM, and no GPU was opened".into())) };
+                    let object = state::shared_name(dir, name, &plan.table_hash, r.id);
+                    let socket = state::pools_dir(dir).join(object.trim_start_matches("/dovata."));
+                    let pool = Pool::new(gpu, plan, r, socket).map_err(|e| HostError::Io(format!("VRAM for region {} on {}: {e}", r.id, gpu.name)))?;
+                    Some(Alloc::Pool(pool))
+                }
                 (Backing::Alloc, RegionKind::Vram) => {
                     // `vram_gpu` opened the GPU, since the plan has VRAM. A failure frees
                     // the VRAM allocated so far when `held` is dropped; no program has a
@@ -1147,6 +1218,15 @@ impl Held {
         files + self.allocs.iter().flatten().filter(|a| !matches!(a, Alloc::Shared { grows: true, .. })).map(Alloc::len).sum::<u64>()
     }
 
+    /// Purpose: This function gives the model's regions that grow.
+    fn pools(&self) -> impl Iterator<Item = &Pool>
+    {
+        self.allocs.iter().flatten().filter_map(|a| match a {
+            Alloc::Pool(pool) => Some(pool),
+            Alloc::Shared { .. } | Alloc::Vram { .. } => None,
+        })
+    }
+
     /// Purpose: This function says whether any of the model's memory is VRAM.
     ///
     /// Inputs: none.
@@ -1154,7 +1234,7 @@ impl Held {
     /// Outputs: `true` when a region is VRAM.
     fn has_vram(&self) -> bool
     {
-        self.allocs.iter().flatten().any(|a| matches!(a, Alloc::Vram { .. }))
+        self.allocs.iter().flatten().any(|a| matches!(a, Alloc::Vram { .. } | Alloc::Pool(_)))
     }
 
     /// Purpose: This function removes the names of the model's shared memory, so no
@@ -1166,8 +1246,14 @@ impl Held {
     fn unlink(&self)
     {
         for a in self.allocs.iter().flatten() {
-            if let Alloc::Shared { name, .. } = a {
-                memory::unlink_shared(name);
+            match a {
+                Alloc::Shared { name, .. } => memory::unlink_shared(name),
+                Alloc::Vram { .. } => {}
+                Alloc::Pool(pool) => {
+                    // Wakes the thread that answers programs, which then ends.
+                    let _ = UnixStream::connect(pool.socket());
+                    let _ = std::fs::remove_file(pool.socket());
+                }
             }
         }
     }
@@ -1436,7 +1522,7 @@ fn vram_gpu(
     plan: &Plan,
 ) -> Result<Option<Arc<Gpu>>, HostError>
 {
-    let need: u64 = plan.regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes.max(1).div_ceil(cuda::ALLOC_GRAIN) * cuda::ALLOC_GRAIN).sum();
+    let need: u64 = plan.regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| plan.taken_at_add(r).max(1).div_ceil(cuda::ALLOC_GRAIN) * cuda::ALLOC_GRAIN).sum();
     if need == 0 {
         return Ok(None);
     }

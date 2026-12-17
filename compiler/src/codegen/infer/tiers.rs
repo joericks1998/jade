@@ -10,6 +10,8 @@
 //!
 //! Room in a tier is made the same way at every level. A free page first.
 //! Then an ended sequence's pages, which are only a cache for others, let go.
+//! Then, in VRAM where the model was added with less than its addresses are
+//! for, more memory from dovata (nvidia/grow.rs).
 //! Then, unless the program said `evict = "none"`, the page of the live
 //! sequence that ran least recently moves down a tier, which makes room
 //! there in turn. Only when the tier below has none, or there is none, is a
@@ -191,16 +193,42 @@ impl<'ctx> Cx<'ctx> {
         f.if_(f.eq(s, pin), |f| f.store(self.kv_pin(), f.i64(0)));
     }
 
-    /// Purpose: This function says whether the machine has memory for page `e`
-    /// of the RAM tier. The scripted model's may have less than the tier is long,
-    /// for tests of running out.
-    fn kv_has_memory(&self, f: &F<'_, 'ctx>, e: IntValue<'ctx>) -> IntValue<'ctx> {
+    /// Purpose: This function says whether page `e` of tier `t` has memory. VRAM's
+    /// may have less than the tier is long, where it grows; so may the scripted
+    /// model's RAM, for tests of running out.
+    fn kv_has_memory(&self, f: &F<'_, 'ctx>, t: i64, e: IntValue<'ctx>) -> IntValue<'ctx> {
         let p = self.plan();
-        match p.gpu {
-            Gpu::Scripted => f.slt(e, f.i64(p.vram_pages + p.script_ram)),
-            // dovata took all of it when the model was added.
-            Gpu::Nvidia | Gpu::Apple => f.bool(true),
+        if t == VRAM && p.grows.is_some() {
+            let end = f.mul(f.add(e, f.i64(1)), f.i64(p.page));
+            return f.sle(end, f.load_i64(self.grown_cells()));
         }
+        if t == RAM && p.gpu == Gpu::Scripted {
+            return f.slt(e, f.i64(p.vram_pages + p.script_ram));
+        }
+        f.bool(true)
+    }
+
+    /// Purpose: This function grows VRAM's part of the cache by the pages the
+    /// sequence being claimed still needs, or by one when there is not memory for
+    /// them all, and gives whether it did, 1 or 0.
+    fn kv_grow(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+        let page = self.plan().page;
+        let (_, pv) = self.kv_tier_range(VRAM);
+        let most = f.i64(pv * page);
+        let have = f.load_i64(self.grown_cells());
+        let grew = f.var(f.i64(0));
+        f.if_(f.slt(have, most), |f| {
+            let wanted = f.load_i64(self.kv_wanted());
+            let wanted = f.select_int(f.slt(wanted, f.i64(1)), f.i64(1), wanted);
+            for pages in [wanted, f.i64(1)] {
+                f.if_(f.eq(f.load_i64(grew), f.i64(0)), |f| {
+                    let to = f.add(have, f.mul(pages, f.i64(page)));
+                    let to = f.select_int(f.slt(to, most), to, most);
+                    f.store(grew, self.grow(f, to, f.load_i64(self.grown_states())));
+                });
+            }
+        });
+        f.load_i64(grew)
     }
 
     /// Purpose: This function returns `jade.infer.kv.room.<t>(me, discard) ->
@@ -229,11 +257,9 @@ impl<'ctx> Cx<'ctx> {
                 |f, _| {
                     f.for_range(f.i64(lo), f.i64(hi), |f, e, done| {
                         f.if_(f.eq(f.load_i64(f.elem(i64t, refs, e)), f.i64(0)), |f| {
-                            if t == RAM {
-                                // Memory is had from the tier's start on, so
-                                // past a page without it there is none.
-                                f.if_(f.not(cx.kv_has_memory(f, e)), |f| f.br(done));
-                            }
+                            // Memory is had from the tier's start on, so past a
+                            // page without it there is none.
+                            f.if_(f.not(cx.kv_has_memory(f, t, e)), |f| f.br(done));
                             f.ret(e);
                         });
                     });
@@ -242,26 +268,32 @@ impl<'ctx> Cx<'ctx> {
                         f.sge(ended, f.i64(0)),
                         |f| cx.kv_let_go(f, ended),
                         |f| {
-                            if !lru {
-                                f.ret(f.i64(-1));
-                                return;
-                            }
-                            if let Some(n) = next {
-                                let (v, e) = cx.kv_pick(f, me, t, Pick::Move);
-                                f.if_(f.sge(v, f.i64(0)), |f| {
-                                    let room = cx.kv_room_fn(n);
-                                    let dst = f.call_int(room, &[me.into(), discard.into()]);
-                                    f.if_(f.sge(dst, f.i64(0)), |f| {
-                                        let rc =
-                                            f.call_int(cx.kv_move_fn(), &[e.into(), dst.into()]);
-                                        f.if_(f.eq(rc, f.i64(0)), |f| f.ret(e));
+                            let grew = match t == VRAM && cx.plan().grows.is_some() {
+                                true => cx.kv_grow(f),
+                                false => f.i64(0),
+                            };
+                            f.if_(f.eq(grew, f.i64(0)), |f| {
+                                if !lru {
+                                    f.ret(f.i64(-1));
+                                    return;
+                                }
+                                if let Some(n) = next {
+                                    let (v, e) = cx.kv_pick(f, me, t, Pick::Move);
+                                    f.if_(f.sge(v, f.i64(0)), |f| {
+                                        let room = cx.kv_room_fn(n);
+                                        let dst = f.call_int(room, &[me.into(), discard.into()]);
+                                        f.if_(f.sge(dst, f.i64(0)), |f| {
+                                            let rc = f
+                                                .call_int(cx.kv_move_fn(), &[e.into(), dst.into()]);
+                                            f.if_(f.eq(rc, f.i64(0)), |f| f.ret(e));
+                                        });
                                     });
-                                });
-                            }
-                            f.if_(f.eq(discard, f.i64(0)), |f| f.ret(f.i64(-1)));
-                            let (v, _) = cx.kv_pick(f, me, t, Pick::Discard);
-                            f.if_(f.slt(v, f.i64(0)), |f| f.ret(f.i64(-1)));
-                            cx.kv_let_go(f, v);
+                                }
+                                f.if_(f.eq(discard, f.i64(0)), |f| f.ret(f.i64(-1)));
+                                let (v, _) = cx.kv_pick(f, me, t, Pick::Discard);
+                                f.if_(f.slt(v, f.i64(0)), |f| f.ret(f.i64(-1)));
+                                cx.kv_let_go(f, v);
+                            });
                         },
                     );
                 },
