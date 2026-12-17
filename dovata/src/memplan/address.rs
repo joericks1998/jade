@@ -8,6 +8,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::experts::{self, ExpertPool, LayerExperts, MOST_EXPERTS};
 use super::graph::Step;
 use super::grow::{self, Grown, KV_RAM, KV_START, KV_VRAM, PIECE, SPLIT_CELLS, STATES_START};
 use crate::arena;
@@ -285,20 +286,24 @@ pub struct InstanceRegions {
 pub const EXPERT_ALIGN: u64 = 65536;
 
 /// Purpose: This struct holds how a MoE expert tensor's experts are kept on CUDA when some
-/// are offloaded: the tensor is whole in host memory, its entry's region, and the program
-/// keeps `resident` of its experts in VRAM slots of its own, which the plan leaves VRAM
-/// for. It starts with the first `resident` of `order` there, then follows how often
-/// tokens pick each expert as it runs; a token that picks one not in VRAM reads it over
-/// PCIe.
+/// are offloaded: the tensor is whole in host memory, its entry's region, and `resident` of
+/// its experts are in pages of the plan's [`ExpertPool`]. The first `resident` of `order`
+/// are there when the model is added, and then the ones tokens pick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpertSplit {
     /// The layer's expert ids, most picked first, by the model's order or in id order
     /// when it gave none: the program's first choice of what to keep in VRAM.
     pub order: Vec<u16>,
-    /// How many of the experts the program keeps in VRAM.
+    /// How many of the experts are in VRAM at a time.
     pub resident: u32,
     /// The bytes of one expert: the tensor's bytes over its experts.
     pub stride: u64,
+    /// Its layer's place in [`ExpertPool::layers`].
+    #[serde(default)]
+    pub row: u16,
+    /// Where its part of an expert starts in a page.
+    #[serde(default)]
+    pub page_at: u64,
 }
 
 /// Purpose: This struct holds how to place a MoE model's experts on CUDA: the share of each
@@ -415,6 +420,10 @@ pub struct Plan {
     /// `--kv-disk`, which the compiler reads.
     #[serde(default, skip_serializing_if = "KvTiers::is_default")]
     pub kv: KvTiers,
+    /// The VRAM the offloaded experts of a MoE model are paged through on CUDA, when some
+    /// are: `--offload-experts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experts: Option<ExpertPool>,
     /// SHA-256 over everything above, in lowercase hex. Two plans with the same hash
     /// give the compiler the same constants.
     pub table_hash: String,
@@ -584,8 +593,8 @@ pub fn place_with(
     let mut notes: Vec<String> = Vec::new();
     let mut totals = Totals::default();
 
-    // VRAM a CUDA plan keeps free for the program's expert slots.
-    let mut reserved = 0u64;
+    // The VRAM a CUDA plan's offloaded experts are paged through.
+    let mut pool: Option<ExpertPool> = None;
     // The KV cache and states a CUDA plan starts with, when they can grow past them.
     let start = start_of(others, target, &placement.kv);
 
@@ -648,9 +657,7 @@ pub fn place_with(
         let weights: Vec<(crate::load::TensorRef<'_>, u64)> =
             weights.iter().map(|(t, b)| (*t, copied_weight_bytes(t, *b, &viewed))).collect();
         // A MoE expert tensor with experts offloaded is whole in host memory: the copy each
-        // expert is read from, or brought into VRAM from. The program keeps `resident` of
-        // its experts in VRAM slots of its own, which it fills and refills as their use
-        // changes; the plan keeps VRAM free for them.
+        // expert is brought into the pool's pages from.
         let mut splits: Vec<(&crate::load::TensorRef<'_>, u64, Vec<u16>, u32, u64)> = Vec::new();
         let mut ordered: Vec<&(crate::load::TensorRef<'_>, u64)> = Vec::new();
         for w in &weights {
@@ -659,15 +666,6 @@ pub fn place_with(
                 None => ordered.push(w),
             }
         }
-        // The slots, and two buffers a step of more than one token stages a layer's other
-        // experts in, each the most any layer's take, every expert on 64 KB.
-        let mut stage: BTreeMap<&str, u64> = BTreeMap::new();
-        for s in &splits {
-            let layer = s.0.info.name.split('.').nth(1).unwrap_or("");
-            *stage.entry(layer).or_default() += (s.2.len() as u64 - u64::from(s.3)) * align_up(s.4, EXPERT_ALIGN);
-        }
-        // Each instance's program keeps slots and staging buffers of its own.
-        reserved = instances * (splits.iter().map(|s| align_up(u64::from(s.3) * s.4, align)).sum::<u64>() + 2 * stage.values().copied().max().unwrap_or(0));
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
         let split_weights: Vec<(crate::load::TensorRef<'_>, u64)> = splits.iter().map(|s| (*s.0, s.1)).collect();
         let mut host: Vec<&(crate::load::TensorRef<'_>, u64)> = split_weights.iter().collect();
@@ -693,21 +691,38 @@ pub fn place_with(
                 e.ggml_type = layout;
             }
         }
-        let mut offloaded = 0u64;
-        for (t, _, order, resident, stride) in splits {
-            offloaded += (order.len() as u64 - u64::from(resident)) * stride;
-            let e = entries.iter_mut().find(|e| e.tensor == t.info.name).expect("every weight has an entry");
-            e.experts = Some(ExpertSplit { order, resident, stride });
-        }
-        if reserved > 0 {
+        if !splits.is_empty() {
+            let mut layers: BTreeMap<u32, LayerExperts> = BTreeMap::new();
+            for (t, _, order, pages, stride) in &splits {
+                let layer = layer_of(&t.info.name).expect("an expert tensor names its layer");
+                let l = layers.entry(layer).or_insert_with(|| LayerExperts { layer, experts: order.len() as u32, pages: *pages, strides: Vec::new() });
+                if l.experts as usize != order.len() {
+                    return Err(PlanError::Invariant(format!("the expert tensors of layer {layer} have different numbers of experts")));
+                }
+                l.strides.push(*stride);
+            }
+            let layers: Vec<LayerExperts> = layers.into_values().collect();
+            let id = next_id(&regions)?;
+            let (laid, bytes, tensors_at) = experts::lay_out(id, &layers);
+            let mut placed = vec![0; layers.len()];
+            let mut offloaded = 0u64;
+            for (t, _, order, resident, stride) in splits {
+                let layer = layer_of(&t.info.name).expect("checked above");
+                let row = layers.iter().position(|l| l.layer == layer).expect("every layer is laid out");
+                offloaded += (order.len() as u64 - u64::from(resident)) * stride;
+                let e = entries.iter_mut().find(|e| e.tensor == t.info.name).expect("every weight has an entry");
+                e.experts = Some(ExpertSplit { order, resident, stride, row: row as u16, page_at: tensors_at[row][placed[row]] });
+                placed[row] += 1;
+            }
+            regions.push(Region { id, kind: RegionKind::Vram, backing: Backing::Alloc, bytes, align: EXPERT_ALIGN, start: None });
             notes.push(format!(
-                "every MoE expert is in host memory, and the program keeps the {:.0}% of each layer's \
-                 picked most in VRAM ({}), by how often tokens pick them as it runs; the other {} \
-                 are read over PCIe when a token picks one",
-                (1.0 - experts.map_or(0.0, |x| x.offload)) * 100.0,
-                gib(reserved),
+                "every MoE expert is in host memory, and {} of VRAM holds {:.0}% of each layer's: half of those \
+                 tokens pick most, half the ones picked last; the other {} cross PCIe when a token picks them",
+                gib(bytes),
+                (1.0 - placement.experts.as_ref().map_or(0.0, |x| x.offload)) * 100.0,
                 gib(offloaded)
             ));
+            pool = Some(laid);
         }
     }
 
@@ -728,6 +743,7 @@ pub fn place_with(
 
     // On CUDA with host memory, the KV cache keeps the VRAM the weights leave: each
     // cache tensor's first `vram_cells` cells, and its later ones in one host region.
+    let reserved = pool.as_ref().map_or(0, |p| (instances - 1) * regions[usize::from(p.region)].bytes);
     let kv_cells = kv_split(&regions, others, target, align, reserved, instances, &placement.kv, start);
     let mut spill_region: Option<u16> = None;
     let page = 4096u64;
@@ -947,7 +963,7 @@ pub fn place_with(
             }
         }
         Target::Cuda { vram_bytes, ram_bytes } => {
-            let vram = totals.allocated.get(kind_name(RegionKind::Vram)).copied().unwrap_or(0) + reserved;
+            let vram = totals.allocated.get(kind_name(RegionKind::Vram)).copied().unwrap_or(0);
             let host = totals.allocated.get(kind_name(RegionKind::Host)).copied().unwrap_or(0);
             if vram > vram_bytes {
                 return Err(PlanError::DoesNotFitVram { need: vram, have: vram_bytes, ram: ram_bytes, offload: None });
@@ -998,6 +1014,7 @@ pub fn place_with(
         tokenizer: None,
         instances: copies,
         kv: placement.kv,
+        experts: pool,
         table_hash: String::new(),
     };
     plan.seal(model)?;
@@ -1062,7 +1079,16 @@ fn expert_split(
     let x = experts.filter(|x| x.offload > 0.0 && ram_bytes > 0)?;
     let order = x.order_of(&t.info.name, &t.info.dims)?;
     let n = order.len() as u64;
-    b.is_multiple_of(n).then(|| (order, x.resident(n as u32), b / n))
+    let resident = x.resident(n as u32);
+    // The kernel that copies an expert into a page moves 16 bytes at a time.
+    let pages = b.is_multiple_of(16 * n) && n <= MOST_EXPERTS && u64::from(resident) < n;
+    pages.then(|| (order, resident, b / n))
+}
+
+/// Purpose: This function gives the layer a tensor's name says it is in: `blk.<layer>.`.
+fn layer_of(name: &str) -> Option<u32>
+{
+    name.strip_prefix("blk.")?.split_once('.')?.0.parse().ok()
 }
 
 /// Purpose: This function names one part file of the model a plan is made for.
@@ -1195,11 +1221,11 @@ fn packed_kv_bytes(
 /// leave, shared out a row of every cache tensor at a time.
 ///
 /// Inputs:
-/// - `regions`: the regions so far, the weights'.
+/// - `regions`: the regions so far, the weights' and the expert pool's.
 /// - `others`: the layout's non-weight tensors.
 /// - `target`: the machine.
 /// - `align`: the alignment of each tensor's offset in VRAM.
-/// - `reserved`: VRAM kept free for the programs' expert slots.
+/// - `reserved`: the VRAM the expert pools of the instances after the first take.
 /// - `instances`: the instances of the model, each with a cache of its own.
 /// - `tiers`: `--kv-vram` caps the VRAM each cache takes, and `--kv-page` is the page
 ///   that always stays there, since a split of 0 cells means no split.
@@ -1454,7 +1480,7 @@ impl Plan {
 
     /// Purpose: This function gives the entries' region that says what is in region `id`: the
     /// region itself, or the first instance's when `id` is a later instance's.
-    fn laid_out_by(
+    pub(crate) fn laid_out_by(
         &self,
         id: u16,
     ) -> u16
@@ -1563,7 +1589,9 @@ impl Plan {
                 let n = e.dims.get(2).copied().unwrap_or(0);
                 let mut seen = vec![false; n as usize];
                 let whole = x.order.len() as u64 == n && x.order.iter().all(|id| (u64::from(*id) < n) && !std::mem::replace(&mut seen[usize::from(*id)], true));
-                if e.role != Role::Weight || !whole || u64::from(x.resident) >= n || r.kind != RegionKind::Host || x.stride * n != e.bytes {
+                let paged = self.experts.as_ref().and_then(|p| p.layers.get(usize::from(x.row)));
+                let fits = paged.is_some_and(|l| u64::from(l.experts) == n && l.pages == x.resident && x.page_at + x.stride <= l.page_bytes);
+                if !fits || e.role != Role::Weight || !whole || u64::from(x.resident) >= n || r.kind != RegionKind::Host || x.stride * n != e.bytes {
                     return Err(format!("{} keeps its experts badly", e.tensor));
                 }
             }
@@ -2013,10 +2041,9 @@ mod tests {
     }
 
     #[test]
-    fn offloaded_experts_stay_whole_in_host_memory_and_leave_vram_for_the_programs_slots()
+    fn offloaded_experts_stay_whole_in_host_memory_and_are_paged_through_a_region()
     {
         let m = moe_model();
-        let all = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
         let experts = Experts { order: vec![vec![2, 0, 3, 1], vec![1, 2, 3, 0]], offload: 0.5 };
         let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() }).unwrap();
         let gate = p.entry("blk.0.ffn_gate_exps.weight").unwrap();
@@ -2025,12 +2052,25 @@ mod tests {
         assert_eq!(p.regions[usize::from(gate.region)].kind, RegionKind::Host, "the whole tensor, in host memory");
         assert!(p.entry("output_norm.weight").unwrap().experts.is_none(), "an ordinary weight is as it was");
         assert!(p.notes.iter().any(|n| n.contains("MoE expert")), "{:?}", p.notes);
-        // The VRAM the slots take is kept free: six tensors of two 64-byte experts.
-        let vram = |p: &Plan| p.totals.allocated.get("vram").copied().unwrap_or(0);
-        let slots = 6 * align_up(128, RegionKind::Vram.alloc_align());
-        assert!(vram(&p) + slots <= vram(&all), "{} + {slots} against {}", vram(&p), vram(&all));
-        let tight = place_with(&m, &others(), &Target::cuda(vram(&p) + slots - 1, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() });
-        assert!(!matches!(tight, Ok(ref t) if t.entries.iter().all(|e| e.spill.is_none())), "the slots count against VRAM");
+        // The VRAM they are paged through is a region of the plan, a layer's pages after
+        // another's, a page for an expert's 64 bytes of each of three tensors.
+        let pool = p.experts.as_ref().expect("the plan has a pool");
+        assert_eq!(pool.layers.iter().map(|l| (l.layer, l.experts, l.pages)).collect::<Vec<_>>(), [(0, 4, 2), (1, 4, 2)]);
+        let up = p.entry("blk.1.ffn_up_exps.weight").unwrap().experts.as_ref().unwrap();
+        assert_eq!((up.row, pool.layers[1].page_bytes), (1, 3 * 256));
+        let parts: std::collections::BTreeSet<u64> =
+            p.entries.iter().filter_map(|e| e.experts.as_ref()).filter(|x| x.row == 1).map(|x| x.page_at).collect();
+        assert_eq!(parts.into_iter().collect::<Vec<_>>(), [0, 256, 512], "each tensor has its place in a page");
+        let region = &p.regions[usize::from(pool.region)];
+        assert_eq!((region.kind, region.bytes), (RegionKind::Vram, pool.stages[1] + 6 * EXPERT_ALIGN));
+        assert_eq!(p.totals.allocated["vram"], p.regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum::<u64>());
+        let vram = p.totals.allocated["vram"];
+        let tight = place_with(&m, &others(), &Target::cuda(vram - 1, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() });
+        assert!(!matches!(tight, Ok(ref t) if t.entries.iter().all(|e| e.spill.is_none())), "the pool counts against VRAM");
+        // Each instance has a pool of its own.
+        let two = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 2, ..Placement::default() }).unwrap();
+        let copy = two.instances[0].regions.iter().find(|(of, _)| *of == pool.region).expect("a second pool").1;
+        assert_eq!(two.laid_out_by(copy), pool.region);
 
         // No order: the program starts from id order.
         let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(Experts { order: Vec::new(), offload: 0.25 }.clone()), instances: 1, ..Placement::default() }).unwrap();

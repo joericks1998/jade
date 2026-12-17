@@ -325,6 +325,9 @@ pub enum Holds {
     State,
     /// One step's inputs, scratch and outputs.
     Step,
+    /// The experts of a MoE model that are in VRAM now, and the buffers prompts stage the
+    /// others in.
+    Experts,
 }
 
 /// Purpose: This struct holds one program that mapped a model's memory.
@@ -1339,6 +1342,9 @@ pub fn holds(
     }
     // Another instance's copy of a region holds what instance 0's does.
     let region = plan.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == region).map_or(region, |(of, _)| *of);
+    if plan.experts.as_ref().is_some_and(|p| p.region == region) {
+        return vec![Holds::Experts];
+    }
     let mut out = Vec::new();
     for e in plan.entries.iter().filter(|e| e.region == region || matches!(e.spill, Some(s) if s.region == region)) {
         let h = match e.role {

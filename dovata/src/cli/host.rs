@@ -744,6 +744,7 @@ fn holds_word(
         Holds::KvCache => "KV cache",
         Holds::State => "state",
         Holds::Step => "scratch",
+        Holds::Experts => "experts",
     }
 }
 

@@ -274,6 +274,52 @@ puts offloaded expert tensors on 64 KB in host memory.
 What is left of a long prompt is the tile kernel itself, slow from VRAM too:
 `design/weight-layouts.md`.
 
+### Pages filled on the GPU (built 2026-12-17)
+
+Joe's design, which replaces the ranking every 16 tokens above: a fixed pool with a buffer in
+it, so that an expert a token needs always has somewhere to go, and the popular ones stay.
+
+*What the picks say.* Qwen3-30B-A3B's picks were recorded for 1,500 reply tokens of five kinds of
+text, each token's 384, and replayed against several policies:
+
+| share of picks not in VRAM | 30% of experts there | 50% |
+|---|---|---|
+| ranking by use, every 16 tokens | 29.7% | 12.4% |
+| a buffer of 48 pages for all layers | 30.3% | 11.8% |
+| half of each layer's pages a buffer | 14.7% | 4.7% |
+
+Of a token's picks, 49% were picked by the token before and 88% by one of the last 16. So a pick is
+the best sign of the next one, and a buffer smaller than one token's misses keeps nothing. Filling
+the pages again by score after each prompt cost more copies than it saved, so a prompt leaves them.
+
+*How it works.*
+
+- The plan has a region for the pool (`dovata::memplan::ExpertPool`): each layer's pages, tables of
+  what is in them, and the two staging buffers. One page holds one expert, all its tensors side by
+  side, at its exact size, so none of the pool is lost to rounding. `dovata add` fills it.
+- Before a layer's first expert matmul, `k_expert_swap` scores the layer's experts and gives each one
+  picked a page. The best half by score stay, and a missing one takes the page of the one picked
+  longest ago among the rest. Nothing is written back, since RAM has every expert.
+- `k_expert_fetch` then copies the missing ones in: 4,096 threads, 16 bytes at a time. It reads RAM at
+  24.6 GB/s for one expert, against 25.4 for the copy engine and 15 to 16 for a matmul reading it
+  where it is. The CPU does nothing, and a token is still one CUDA graph.
+- With more experts picked than a layer has pages, the rest are read where they are.
+
+*A program that is killed.* The pages to fill are listed in the region before the tables name their
+new experts, and the list is cleared as the step ends. The next step fills what is listed. Killed
+at eight moments of a reply, programs left up to 179 pages listed, every other page matched its
+expert in RAM, and the next program's replies were the same.
+
+*What it costs.* With nothing missing the two kernels take about 10 µs a layer, half a millisecond a
+token for 48 layers. Measured beside another model, with 4 GiB of VRAM free:
+
+| Qwen3-30B-A3B, 300-token replies | before | now |
+|---|---|---|
+| 9 of each layer's 128 experts in VRAM | 38 ms a token | 30 to 35 |
+| none | not measured | 53 |
+
+The shares that matter, 30 to 50%, need the card to themselves and are still to be timed.
+
 ### Phase B: cache slots filled on the GPU (the first proposal, not built)
 
 Each layer gets `C` slots in VRAM beside its resident experts. A cold expert picked by a

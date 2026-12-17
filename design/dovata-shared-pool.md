@@ -23,7 +23,7 @@ stay as they are.
 | memory | Lightning | belongs to |
 |---|---|---|
 | weights | 17.7 GiB | the model |
-| expert slots and staging, half the experts offloaded | 8.8 GiB | the model |
+| expert pages and staging, half the experts offloaded | 8.8 GiB | the model |
 | scratch | 76 MiB | the step that is running |
 | Mamba state | 48 MiB | a conversation |
 | KV cache | 6 KiB a token | a conversation |
@@ -35,11 +35,12 @@ way, by a program asking dovata for a piece. Everything else is allocated once, 
 and used again by every request and every program:
 
 - *What a step needs* is used by one step at a time, since one program at a time has the turn:
-  scratch, the expert staging buffers, and the buffers for attention, matmuls, picks and the page
+  scratch, the expert staging buffers, which are dovata's, and the buffers for attention, matmuls, picks and the page
   table that each program allocates for itself today. A batch step needs no more of it, since it is
   sized for a prompt step of 512 tokens.
-- *The expert slots* hold weights, the same for every program. The table of what is in them moves
-  to shared memory, changed only by the program that has the turn.
+- *The expert pages* hold weights, the same for every program. The table of what is in them is in
+  the same region, changed only by the program that has the turn. Built:
+  `design/dovata-vram-cache.md`.
 - *The tables of token ids* in each program's RAM, about 85 MB for Lightning as it is added by
   default, become the pool's record.
 
@@ -218,7 +219,7 @@ Each is its own pull request.
    without growing. A program waits for a request under way before it exits.
 3. The record in shared memory, with what happens when a program dies. `--instances` goes.
 4. Batching across programs.
-5. Batching with experts offloaded, once their slots are dovata's.
+5. Batching with experts offloaded, now that their pages are dovata's.
 
 ## How it is checked
 

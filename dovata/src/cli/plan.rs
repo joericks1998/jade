@@ -31,9 +31,9 @@ model:
 
 experts (a mixture-of-experts model on an NVIDIA GPU):
   --offload-experts P  keep every expert in RAM and only the share 1 - P of each
-                       layer's in VRAM, from 0 to 1: the program keeps there the experts
-                       its tokens pick most, as it runs, and reads the others over PCIe
-                       when a token picks one. Default 0, all in VRAM
+                       layer's in VRAM, from 0 to 1: half of those the ones tokens pick
+                       most, half the ones picked last. One a token picks that is not
+                       there is copied in over PCIe. Default 0, all in VRAM
   --expert-order FILE  where the program starts: each layer's expert ids, most picked
                        first, as JSON with n_layers, n_experts and expert_order, such as
                        dovata::experts writes. By default it starts from id order
@@ -803,6 +803,9 @@ fn holds(
 {
     if let Backing::File { part, file_start } = r.backing {
         return format!("weights, part {} from byte {file_start}", part + 1);
+    }
+    if plan.experts.as_ref().is_some_and(|p| p.region == r.id) {
+        return "experts, paged in from RAM".to_owned();
     }
     let mut what: Vec<&str> = Vec::new();
     for e in plan.entries.iter().filter(|e| e.region == r.id || matches!(e.spill, Some(s) if s.region == r.id)) {
