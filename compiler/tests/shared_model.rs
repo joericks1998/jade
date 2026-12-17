@@ -212,7 +212,10 @@ fn a_turn_that_is_over_is_not_waited_for() {
 fn a_program_that_never_stops_gives_up_its_turn() {
     let s = Shared::new("spent");
     let since = s.now();
-    s.other_has_turn(since, since, 0);
+    // Its longest step was a quarter of a second, so this thread may be held up that long
+    // before it looks idle, and its turn is still the shortest there is.
+    let longest = SECOND / 4;
+    s.other_has_turn(since, since, longest);
     let done = std::sync::atomic::AtomicBool::new(false);
     let waited = std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -221,7 +224,7 @@ fn a_program_that_never_stops_gives_up_its_turn() {
                 if s.word(0) != 77 {
                     return;
                 }
-                s.other_has_turn(s.now(), since, 0);
+                s.other_has_turn(s.now(), since, longest);
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
