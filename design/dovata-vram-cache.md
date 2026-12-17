@@ -311,14 +311,18 @@ at eight moments of a reply, programs left up to 179 pages listed, every other p
 expert in RAM, and the next program's replies were the same.
 
 *What it costs.* With nothing missing the two kernels take about 10 µs a layer, half a millisecond a
-token for 48 layers. Measured beside another model, with 4 GiB of VRAM free:
+token for 48 layers. On an RTX 3090, the mean of three 300-token replies, which are the same in
+every row:
 
-| Qwen3-30B-A3B, 300-token replies | before | now |
-|---|---|---|
-| 9 of each layer's 128 experts in VRAM | 38 ms a token | 30 to 35 |
-| none | not measured | 53 |
+| ms a token | Qwen3-30B-A3B before | now | Lightning before | now |
+|---|---|---|---|---|
+| every expert in VRAM | 11.2 | | 8.1 | |
+| 50% | 15.7 | 13.5 | 16.6 | 13.3 |
+| 30% | 21.5 | 17.4 | 22.1 | 17.3 |
+| 7%, 9 of each layer's 128 | 38.1 | 32.1 | | |
 
-The shares that matter, 30 to 50%, need the card to themselves and are still to be timed.
+Lightning spends about 5 ms a token on PCIe at 50% where Qwen3 spends 2: its experts are twice the
+size, and by that time about one pick in six misses.
 
 ### Phase B: cache slots filled on the GPU (the first proposal, not built)
 
