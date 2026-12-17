@@ -115,6 +115,12 @@ impl<'ctx> Cx<'ctx> {
         );
     }
 
+    /// Purpose: This function gives the cells in VRAM dovata was last asked for and did
+    /// not have, 0 for none.
+    pub(in crate::codegen::infer) fn cu_refused_cells(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+        f.load_i64(self.pool_global(false, "refused.cells", Slot::Word(0)))
+    }
+
     /// Purpose: This function returns the lock a request to dovata is made under.
     fn pool_mutex(&self) -> PointerValue<'ctx> {
         self.infer_global("jade.cu.pool.mutex", Slot::Bytes(64))

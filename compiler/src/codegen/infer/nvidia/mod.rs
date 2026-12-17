@@ -954,6 +954,15 @@ impl<'ctx> Cx<'ctx> {
                 "a stream for the model's steps could not be made: ",
             );
             f.store(cx.infer_global("jade.cu.stream", Slot::Ptr), f.load_ptr(stream));
+            if cx.kv_copies_ahead() {
+                cx.cu_check(
+                    f,
+                    "cuStreamCreate",
+                    &[stream.into(), f.i32(STREAM_NON_BLOCKING).into()],
+                    "a stream for copies of the KV cache could not be made: ",
+                );
+                f.store(cx.cu_copy_stream(), f.load_ptr(stream));
+            }
             // The cache cells in use, on the GPU, where attention reads them.
             let cells = f.var(f.i64(0));
             cx.cu_check(
@@ -1270,17 +1279,36 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
-    /// Purpose: This function returns `jade.cu.page_copy(src, dst) -> int`:
+    /// Purpose: This function returns the stream pages are copied on beside a step.
+    fn cu_copy_stream(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.cu.copy_stream", Slot::Ptr)
+    }
+
+    /// Purpose: This function waits for the pages being copied beside a step.
+    pub(super) fn cu_copies_done(&self, f: &F<'_, 'ctx>) {
+        let copying = self.infer_global("jade.cu.copying", Slot::Word(0));
+        f.if_(f.ne(f.load_i64(copying), f.i64(0)), |f| {
+            f.store(copying, f.i64(0));
+            let stream = f.load_ptr(self.cu_copy_stream());
+            let what = "a page of the KV cache could not be copied to RAM: ";
+            self.cu_check(f, "cuStreamSynchronize", &[stream.into()], what);
+        });
+    }
+
+    /// Purpose: This function returns `jade.cu.page_copy(src, dst, beside) -> int`:
     /// a page of the KV cache moves between tiers (codegen/infer/tiers.rs),
     /// every cache tensor's rows for its cells: VRAM and the spill to host
     /// memory by the GPU's copy engine, and the swap file through a pinned
     /// staging buffer. Either may be -1 for that buffer itself, which saved
-    /// prompts pass through (saved.rs). Called with the lock held, between steps.
+    /// prompts pass through (saved.rs). Called with the lock held, between steps. With
+    /// `beside` 1, for pages of the pool, the copy runs beside the next step, until
+    /// [`Cx::cu_copies_done`].
     ///
     /// Outputs: 0, or -3 when host memory or the swap file could not take it.
     pub(super) fn cu_page_copy_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
-        self.support("jade.cu.page_copy", Some(i64t.into()), &[i64t.into(), i64t.into()], |f| {
+        let params = [i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.cu.page_copy", Some(i64t.into()), &params, |f| {
             let cx = f.cx;
             let plan = cx.plan().clone();
             let (src, dst) = (f.param_int(0), f.param_int(1));
@@ -1288,8 +1316,14 @@ impl<'ctx> Cx<'ctx> {
             let pool = cx.kv_pages();
             let split = plan.spill.as_ref().map_or(0, |s| s.cells);
             let total = cx.kv_page_bytes();
+            let beside = f.ne(f.param_int(2), f.i64(0));
             cx.cu_current(f);
-            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
+            let chosen = f.var(f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr)));
+            f.if_(beside, |f| {
+                f.store(cx.infer_global("jade.cu.copying", Slot::Word(0)), f.i64(1));
+                f.store(chosen, f.load_ptr(cx.cu_copy_stream()));
+            });
+            let stream = f.load_ptr(chosen);
             let fail = |f: &F<'_, 'ctx>, name: &str, args: &[BasicMetadataValueEnum<'ctx>]| {
                 let r = cx.cu_call(f, name, args);
                 f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(-3)));
@@ -1387,6 +1421,7 @@ impl<'ctx> Cx<'ctx> {
                     },
                 );
             });
+            f.if_(beside, |f| f.ret(f.i64(0)));
             fail(f, "cuStreamSynchronize", &[stream.into()]);
             // From the swap file to the buffer, the bytes are already there.
             f.if_(f.and(swaps_in, f.slt(dst, f.i64(0))), |f| f.ret(f.i64(0)));

@@ -30,8 +30,8 @@ use crate::codegen::{Cx, F};
 const LIVE_COST: i64 = 1 << 40;
 
 /// How long, in nanoseconds, the model must do nothing before a waiting prompt
-/// takes a row from a reply.
-const IDLE_NS: i64 = 100_000_000;
+/// takes a row or pages from a reply.
+pub(super) const IDLE_NS: i64 = 100_000_000;
 
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function gives how many rows of state the model has, 0
