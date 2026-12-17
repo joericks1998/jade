@@ -233,3 +233,19 @@ fn programs_may_save_at_once() {
     let (_, read) = p.ask(200, "Why?");
     assert!(read < PAGE + 16, "read {read} of {whole}");
 }
+
+/// A stage that stops a reply early ends it, so its prompt is saved as any other.
+#[test]
+fn a_prompt_whose_reply_is_stopped_early_is_saved() {
+    let p = Project::new("stopped", false, "save_prompts = true");
+    let stopped = ASK.replace("print(toString(?p))", "?p |> first |> print\nprint(\"\")");
+    let first =
+        "pipe fn first(src) {\n    for x in src {\n        yield x\n        return\n    }\n}\n";
+    p.sb.write("ask.jde", stopped.replacen("let text", &format!("{first}let text"), 1));
+    p.jade(&["build", "ask.jde"]).ok();
+    let mut ask = Command::new(p.sb.path("ask"));
+    ask.args(["20", "Why?"]).env_remove("JADE_PROMPT_CACHE");
+    Run::of(ask).ok();
+    let whole = text(20).len() + 4;
+    assert_eq!(p.files().len(), (whole - 1) / PAGE);
+}

@@ -1,0 +1,53 @@
+// A stage that has enough ends the pipe, and what the stages before it hold is freed
+// there and then, before the next statement, rather than when the function returns.
+
+class Held {
+    @public name
+    fn drop() { print(f"freed {self.name}") }
+}
+
+pipe fn numbers(name = "") {
+    let held = Held { name: name }
+    let i = 0
+    while (i < 5) {
+        yield i
+        i = i + 1
+    }
+    print(f"{held.name} gave every number")
+}
+
+// Returns once it has passed `n` pieces on.
+pipe fn first(src, n = 1) {
+    let k = 0
+    for x in src {
+        yield x
+        k = k + 1
+        if (k == n) {
+            return
+        }
+    }
+}
+
+// Breaks out of its loop, and goes on after it.
+pipe fn sum_to(src, last = 0) {
+    let sum = 0
+    for x in src {
+        sum = sum + x
+        if (x == last) {
+            break
+        }
+    }
+    print("summed")
+    yield sum
+}
+
+fn run() {
+    numbers(name = "a") |> first(n = 2) |> print
+    print("next")
+    numbers(name = "b") |> sum_to(last = 3) |> print
+    print("next")
+    numbers(name = "c") |> first(n = 9) |> print
+    print("returning")
+}
+
+run()

@@ -273,7 +273,7 @@ Reading `a.balance` here is refused: `field 'balance' is private to Account; mar
 
 ### Destructors
 
-A member `fn drop()` runs when the last reference to an instance goes: when its function returns, when a variable is given a new value, when a loop's pass ends, and for globals when the program ends. It takes no arguments, and calling it directly is refused. A child's `drop` runs before its parents'.
+A member `fn drop()` runs when the last reference to an instance goes: when its function returns, when a variable is given a new value, when a loop's pass ends, when the pipe whose stage holds it ends, and for globals when the program ends. It takes no arguments, and calling it directly is refused. A child's `drop` runs before its parents'.
 
 ```jade
 class Resource {

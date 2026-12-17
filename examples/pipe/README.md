@@ -13,6 +13,7 @@ The fixtures for `|>`, which since 2.0.4 calls each stage once per piece of a va
 
 - `pipe.jde`, `pipe.expected`: plain values, each one piece, piped into a function, a chain, a stage with arguments, and `print`.
 - `per_piece/per_piece.jde`, `per_piece.expected`: generators and streams, with output that shows each value going through every stage before the next is made, and a raise in a stage passing the generator's own `try`.
+- `early_end/early_end.jde`, `early_end.expected`: a stage that returns or breaks early, and what the stages before it hold being freed there.
 - `handles/handles.jde`, `handles.expected`: an `async pipe fn` running ahead on its own thread, read through `?h`, with a raise arriving at the consumer and `h.stop()`.
 - `returned_handle/returned_handle.jde`, `returned_handle.expected`: a plain function that returns a pipe's output, read with `?`.
 - `multi_source/multi_source.jde`, `multi_source.expected`: several sources on one pipe, `?a, ?b |> f`, read by an `async pipe fn` with one parameter per source.

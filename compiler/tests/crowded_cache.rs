@@ -8,18 +8,23 @@ use std::process::Command;
 
 use common::{Run, Sandbox};
 
-/// Reads prompt `b` in the middle of `a`'s reply, and says where each is.
+/// Reads prompt `b` in the middle of `a`'s reply, in a stage the reply goes through, and says
+/// where each is.
 const IN_THE_MIDDLE: &str = r#"use dovata::kv
 prompt a = "Alpha: a prompt long enough to take five pages of the cache, or so."
 prompt b = "Bravo: a prompt long enough to take five pages of the cache, or so."
-let pieces = 0
-for piece in (?a |> first(n = 3)) {
-    pieces = pieces + 1
-    if (pieces == 2) {
-        print(?b)
-        print(f"{kv.tier(a)} {kv.tier(b)}")
+pipe fn meanwhile(src) {
+    let pieces = 0
+    for piece in src {
+        pieces = pieces + 1
+        if (pieces == 2) {
+            yield ?b
+            yield f" {kv.tier(a)} {kv.tier(b)} "
+        }
+        yield piece
     }
 }
+?a |> meanwhile |> print
 "#;
 
 /// As above, with an idle conversation that starts with the same text as `a`.
@@ -30,15 +35,19 @@ fn text(name) {
 prompt idle = text("Idle asks first, and then says nothing more at all.")
 prompt a = text("Alpha")
 prompt b = "Bravo: a prompt long enough to take five pages of the cache, or so."
-print(?idle)
-let pieces = 0
-for piece in (?a |> first(n = 3)) {
-    pieces = pieces + 1
-    if (pieces == 2) {
-        print(?b)
-        print(f"{kv.tier(a)} {kv.tier(idle)}")
+pipe fn meanwhile(src) {
+    let pieces = 0
+    for piece in src {
+        pieces = pieces + 1
+        if (pieces == 2) {
+            yield ?b
+            yield f" {kv.tier(a)} {kv.tier(idle)} "
+        }
+        yield piece
     }
 }
+print(?idle)
+?a |> meanwhile |> print
 "#;
 
 /// Keeps its argument's number of conversations going in turn, and prints every reply, then the
@@ -81,6 +90,15 @@ for j in jobs {
 print(kv.tokens_read())
 "#;
 
+/// Stops a reply early, then reads a prompt that needs its pages.
+const STOPPED: &str = r#"use dovata::kv
+prompt a = "Alpha: a prompt long enough to take five pages of the cache, or so."
+prompt b = "Bravo: a prompt long enough to take five pages of the cache, or so."
+?a |> first(n = 2) |> print
+print(?b)
+print(f"{kv.tier(a)} {kv.tier(b)}")
+"#;
+
 const FIRST: &str = r#"pipe fn first(src, n = 1) {
     let k = 0
     for piece in src {
@@ -98,7 +116,8 @@ fn run(tag: &str, kv: &str, source: &str, args: &[&str]) -> String {
     let sb = Sandbox::new(tag);
     sb.write("jade.toml", "[model]\nname = \"m\"\n");
     sb.write("p.jde", source);
-    let replies = "Bravo: => two\nIdle => ok\nWhy? => Because the tide turns twice a day.\n => one of many\n";
+    let replies =
+        "Bravo: => two\nIdle => ok\nWhy? => Because the tide turns twice a day.\n => one of many\n";
     sb.write("replies", format!("@kv {kv}\n{replies}"));
     let mut build = sb.cmd(["build", "p.jde"]);
     build.env("JADE_SCRIPTED_MODEL", sb.path("replies"));
@@ -110,20 +129,31 @@ fn run(tag: &str, kv: &str, source: &str, args: &[&str]) -> String {
 
 #[test]
 fn a_reply_under_way_stays_in_vram_when_another_prompt_is_read() {
-    let out = run("middle", "ctx=256 vram=128", &format!("{FIRST}{IN_THE_MIDDLE}"), &[]);
-    assert_eq!(out, "two\n0 1\n");
+    let out = run("middle", "ctx=256 vram=128", IN_THE_MIDDLE, &[]);
+    assert_eq!(out, "otwo 0 1 ne of many\n");
+}
+
+#[test]
+fn a_reply_stopped_early_makes_room() {
+    let out = run("stopped", "ctx=256 vram=128", &format!("{FIRST}{STOPPED}"), &[]);
+    assert!(out.ends_with("two\n1 0\n"), "{out}");
 }
 
 #[test]
 fn a_page_shared_with_a_reply_under_way_does_not_move() {
-    let out = run("shared", "ctx=384 vram=128", &format!("{FIRST}{SHARED}"), &[]);
-    assert_eq!(out, "ok\ntwo\n0 1\n");
+    let out = run("shared", "ctx=384 vram=128", SHARED, &[]);
+    assert_eq!(out, "ok\notwo 0 1 ne of many\n");
 }
 
 #[test]
 fn conversations_that_move_in_and_out_of_vram_give_the_replies_of_ones_that_do_not() {
     let whole = run("whole", "ctx=4096", CHATS, &["4"]);
-    for kv in ["ctx=2048 vram=512", "ctx=2048 vram=640 disk=0", "ctx=1024 vram=512"] {
+    for kv in [
+        "ctx=2048 vram=512",
+        "ctx=2048 vram=640 disk=0",
+        "ctx=1024 vram=512",
+        "ctx=2048 vram=512 states=12",
+    ] {
         assert_eq!(run("moved", kv, CHATS, &["4"]), whole, "with {kv}");
     }
 }
