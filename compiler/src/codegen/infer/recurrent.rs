@@ -69,7 +69,7 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function returns the ids row `row` has read, in order.
-    fn rs_ids(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
+    pub(super) fn rs_ids(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
         let n_ctx = self.plan().n_ctx;
         let words = (self.rs_rows() * n_ctx) as u32;
         let g = self.infer_global("jade.infer.rs.ids", Slot::Words(words));

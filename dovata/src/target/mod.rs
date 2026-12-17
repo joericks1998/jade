@@ -45,6 +45,10 @@ pub enum Target {
     },
 }
 
+/// The VRAM left free for each program that runs a model: its CUDA context, kernels and
+/// buffers, which no region of the plan holds.
+pub const PROGRAM_VRAM: u64 = 1 << 30;
+
 impl Target {
     /// Purpose: This function builds an Apple Silicon target with 16 KiB pages.
     ///

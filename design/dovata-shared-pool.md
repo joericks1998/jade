@@ -1,0 +1,160 @@
+# dovata: one pool of conversations, which grows
+
+Status: decided with Joe 2026-12-16. Nothing here is built. NVIDIA first.
+
+It builds on [`dovata-reserve-at-add.md`](dovata-reserve-at-add.md), which takes a model's fixed
+memory at `dovata add`, and [`dovata-paged-kv.md`](dovata-paged-kv.md), whose pages and sequences
+stay as they are.
+
+## The problem
+
+- *A KV cache taken whole is mostly unused.* Qwen3 14B's window of 40,960 tokens is 6.25 GiB at
+  160 KiB a token, and few conversations get near it.
+- *A cache is lost when programs take turns.* Its cells are in VRAM every program maps, but each
+  program keeps its own private record of what they hold. A program that gets its turn back must
+  take all of it for lost and read its conversation again. Pull request 185 made turns last for
+  a reply, so it happens less; it still happens.
+- *Programs do not batch.* On an RTX 3090 with Nemotron 3.5 Lightning, four replies in one program
+  run at 229 tokens a second against 122 for one. Four programs wait in line: 21.3 s, against 5.1
+  for one.
+
+## What each piece of memory belongs to
+
+| memory | Lightning | belongs to |
+|---|---|---|
+| weights | 17.7 GiB | the model |
+| expert slots and staging, half the experts offloaded | 8.8 GiB | the model |
+| scratch | 76 MiB | the step that is running |
+| Mamba state | 48 MiB | a conversation |
+| KV cache | 6 KiB a token | a conversation |
+| CUDA context | 256 MiB | a program |
+| program buffers and graphs | 14 MiB, and host memory | a program |
+
+*The rule:* only a conversation's memory grows, its KV cache and its Mamba state, and it grows in one
+way, by a program asking dovata for a piece. Everything else is allocated once, at `dovata add`,
+and used again by every request and every program:
+
+- *What a step needs* is used by one step at a time, since one program at a time has the turn:
+  scratch, the expert staging buffers, and the buffers for attention, matmuls, picks and the page
+  table that each program allocates for itself today. A batch step needs no more of it, since it is
+  sized for a prompt step of 512 tokens.
+- *The expert slots* hold weights, the same for every program. The table of what is in them moves
+  to shared memory, changed only by the program that has the turn.
+- *The tables of token ids* in each program's RAM, about 85 MB for Lightning as it is added by
+  default, become the pool's record.
+
+What cannot be shared is the driver's: 256 MiB of VRAM for each program's CUDA context, and the
+graphs, in RAM, which belong to the process that built them.
+
+## Size
+
+- *`dovata add` takes 2 GiB of KV cache,* or the whole window when that is less. For Lightning that
+  is its window of 299,520 tokens, 1.7 GiB. For Qwen3 14B it is about 13,000 tokens.
+- *The window is how far one conversation can grow,* no longer what is reserved.
+- *`add` promises the 2 GiB and no more.* The rest is there if the card has it when asked.
+
+## Growing
+
+Measured on the RTX 3090 with CUDA's virtual memory calls:
+
+| | |
+|---|---|
+| reserving the addresses of a whole window | takes no VRAM |
+| the smallest piece | 2 MiB |
+| adding a piece, of 2 or of 160 MiB, in one process | about 60 µs |
+| the same while the GPU runs a step | the same, and the step is not slower |
+| asking another process for 2 MiB and mapping it | 0.22 ms, 0.5 at worst |
+| a CUDA graph recorded before the memory grew | still right after |
+
+So each cache tensor gets the addresses of the whole window when a program starts, and memory
+behind the first part of them. Growing maps more behind the rest. No address changes, so no
+kernel and no recorded graph does.
+
+- *A piece is 2 MiB of every cache tensor.* For Lightning's 12 tensors that is 24 MiB and 4,096
+  tokens; for Qwen3 14B's 80, 160 MiB and 1,024 tokens.
+- *Mamba state grows a conversation at a time.* Lightning keeps 2 MiB in each of 23 tensors for a
+  conversation, one smallest piece of each, and 72 KiB in 23 more, small enough to take for every
+  row at once. Today `add` takes 36 rows, 1.7 GiB, for conversations that may never come. It would
+  take 8, and a program asks for another when every row has a conversation.
+- *dovata takes the memory,* clears it, waits for the GPU to finish clearing it, and only then
+  hands it out. Without the wait, 4 runs of 60 in a test read a piece before it was cleared.
+- *It hands a piece over as a file descriptor,* through a Unix socket in its run directory, where
+  today's requests are files and a signal. Every program on the model maps it before it next
+  takes its turn, since a page in it may then belong to any of them.
+
+## When a program asks
+
+The compiler writes the requests into the program. What is known, and when:
+
+| when | known | asked for |
+|---|---|---|
+| the program is built | literal prompt text, and a literal `set_max_tokens` | the least it will need, as it starts |
+| before a prompt is read | the prompt's length | room for it, and for the reply's limit if it has one |
+| during a reply | it has come to its last piece | the next piece, on another thread |
+| a prompt's text is freed | no one needs its cells | nothing: its pages go back to the pool |
+
+The last is what the prompt type gives. A prompt owns its sequence for as long as its text lives,
+so the program knows when cells are free without being told.
+
+When the card has no more, in order: pages of conversations that are over, then idle ones to RAM,
+then `OutOfMemory`. Most of these come before a prompt is read, rather than in a reply.
+
+## One pool
+
+The record of the cache moves from each program to shared memory beside the pool: the sequences,
+their pages, how many share each page, the token ids of every cell, and the rows of Mamba state
+with the ids each has read.
+
+- *Taking turns costs no reading.* A program that gets the turn back finds its pages as it left
+  them.
+- *Text is read once.* A program may start from pages another program of the same user has read, so
+  programs that begin with the same system prompt read it once. They are not walled off from each
+  other, though each can already map the same VRAM.
+- *`--instances` goes.* It gave each program a cache of its own, so as not to lose it.
+
+### When a program dies
+
+- *Its sequences* carry its process id and start time, as leases do. The next program to take the
+  turn ends those whose process is gone.
+- *A change cut short:* a program marks the record before it changes it and clears the mark after.
+  One that finds the mark set rebuilds the counts of shared pages from the sequences, and drops
+  the sequence being changed.
+- *A step cut short* may have written part of a page. A sequence's length is written only after
+  its step, so those cells are not counted as held.
+
+## Batching across programs
+
+Every program maps the weights, the pool and the scratch, so any of them can run a step for all.
+
+1. A program posts its next token to a queue in shared memory, with its sequence.
+2. The one that has the turn gathers the queue, as a batch's leader does among tasks today, and
+   runs one step.
+3. It writes each token back and wakes its program.
+
+No program of dovata's runs the model. By what one program's batches gain, four programs would
+take about 11 s rather than 21.
+
+- *Grammars:* a program's masks are in VRAM of its own. A step picks tokens for other programs only
+  if their masks are in shared memory too.
+- *Versions:* two versions of jade may round differently, so only programs whose kernels are the
+  same batch together.
+
+## Order
+
+Each is its own pull request.
+
+1. The pool in pieces: dovata takes 2 GiB, a program reserves the window's addresses, and one
+   program grows it. The part of the cache in RAM grows the same way, in pieces dovata locks.
+2. Requests where the table above puts them.
+3. The record in shared memory, with what happens when a program dies. `--instances` goes.
+4. Batching across programs.
+5. Batching with experts offloaded, once their slots are dovata's.
+
+## How it is checked
+
+- *Growing:* a reply that grows its cache several times is the one a cache taken whole gives, and
+  no token waits for memory.
+- *Turns:* two programs with long prompts, taking turns in mid-conversation, read each prompt once.
+- *Dying:* programs killed at random while others run. The others' replies do not change, and no
+  page is lost.
+- *Speed:* tokens a second for 1, 2, 4 and 8 programs, against as many replies in one.

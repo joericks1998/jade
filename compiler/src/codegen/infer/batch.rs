@@ -334,13 +334,6 @@ impl<'ctx> Cx<'ctx> {
                     let from = cx.claim(f, seq, slot, data, n);
                     let held = f.eq(from, f.sub(n, f.i64(1)));
                     let ok = f.var(f.and(held, cx.rs_starts_own(f, seq)));
-                    if p.gpu == Gpu::Nvidia && p.spill.is_some() {
-                        f.if_(f.ne(f.load_i64(ok), f.i64(0)), |f| {
-                            let hi = cx.kv_hi(f, slot, n);
-                            let rc = f.call_int(cx.cu_commit_fn(), &[hi.into()]);
-                            f.store(ok, f.eq(rc, f.i64(0)));
-                        });
-                    }
                     f.if_else(
                         f.eq(f.load_i64(ok), f.i64(0)),
                         |f| {

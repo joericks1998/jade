@@ -16,6 +16,8 @@ Each file is the design for one large change to the language, the compiler or do
 - `v2-pipe-fns-and-processes.md`: decided for 2.0.23; the `decorator fn` and `pipe fn` kinds, processes, one `print`, promptkit, and several models in one program.
 - `attention-long-prompts.md`: steps 1 to 3 built; where a long prompt's attention spends its time on an RTX 3090, and the steps to lower it.
 - `dovata-vram-cache.md`: decided, not built; dovata managing VRAM as a cache over RAM on discrete GPUs, with MoE experts offloaded to RAM by a per-model priority order as the first build.
+- `dovata-reserve-at-add.md`: proposed; every byte of a model's memory allocated and pinned by `dovata add`, in VRAM and RAM, with a split asked for only when the model does not fit in VRAM.
+- `dovata-shared-pool.md`: proposed; a KV cache of 2 GiB by default that grows when a program asks, one pool with its record in shared memory for every program on a model, and batches across programs.
 - `dovata-kv-cache.md`: phases 1 and 2 built; a KV cache that grows with the conversation, overflows from VRAM to RAM, and stops inference at a full cache for the program to decide through `dovata::kv`.
 - `dovata-paged-kv.md`: built for 2.0.25; a paged KV cache with one sequence per prompt, freed with the prompt and handed over when the prompt moves.
 - `dovata-saved-prompts.md`: built on NVIDIA; long prompts' KV pages and Mamba states saved in a folder beside the program, so its next run does not read them again.

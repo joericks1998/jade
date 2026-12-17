@@ -140,30 +140,6 @@ impl<'ctx> Cx<'ctx> {
         f.add(f.mul(pg, f.i64(page)), f.urem(l, f.i64(page)))
     }
 
-    /// Purpose: This function returns one past the highest physical cell of
-    /// sequence `slot`'s first `upto` cells: how far attention reads. A
-    /// sequence alone in the pool has its pages in order, and this is `upto`.
-    pub(super) fn kv_hi(
-        &self,
-        f: &F<'_, 'ctx>,
-        slot: IntValue<'ctx>,
-        upto: IntValue<'ctx>,
-    ) -> IntValue<'ctx> {
-        let page = self.plan().page;
-        let hi = f.var(f.i64(0));
-        f.if_(f.sgt(upto, f.i64(0)), |f| {
-            let last = f.sub(upto, f.i64(1));
-            f.store(hi, f.add(self.kv_phys(f, slot, last), f.i64(1)));
-            f.for_range(f.i64(0), f.udiv(last, f.i64(page)), |f, i, _| {
-                let pg = f.load_i64(self.kv_page_at(f, slot, i));
-                let end = f.mul(f.add(pg, f.i64(1)), f.i64(page));
-                let h = f.load_i64(hi);
-                f.store(hi, f.select_int(f.sgt(end, h), end, h));
-            });
-        });
-        f.load_i64(hi)
-    }
-
     /// Purpose: This function returns `jade.infer.kv.slot_of(handle) -> int`:
     /// the handle's slot, or -1 when it names no live or ended sequence.
     pub(super) fn kv_slot_of_fn(&self) -> FunctionValue<'ctx> {

@@ -94,7 +94,7 @@ print(response)
 
 Each `?` dereference is an *independent, stateless request*. The language sends that prompt alone, with no conversation history. Carrying context between calls is your program's job, so build the earlier turns into the prompt string yourself.
 
-A prompt and its reply can be as long as the model was trained for, or the shorter `--ctx` it was added with. One that is longer stops at once and raises `ContextFull`, one the machine has no memory for raises `OutOfMemory`, or either runs the handler the program installed with [`dovata::kv`](dovata).
+A prompt and its reply can be as long as the model was trained for, up to 299,520 tokens, or the `--ctx` it was added with. One that is longer stops at once and raises `ContextFull`, one the machine has no memory for raises `OutOfMemory`, or either runs the handler the program installed with [`dovata::kv`](dovata).
 
 ```jade
 prompt p1 = "My name is Alice. What is 2 + 2?"

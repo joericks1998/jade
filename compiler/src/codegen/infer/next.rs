@@ -147,13 +147,6 @@ impl<'ctx> Cx<'ctx> {
             // What an earlier run saved of the rest need not be read (saved.rs).
             f.if_(f.eq(n, prompt_len), |f| f.store(cx.kv_word(f, slot, pages::PROMPT), n));
             let from = cx.saved_load(f, (seq, slot), data, n, from);
-            // A cache spilled to host memory gets memory for the cells this call
-            // fills first; none is `kv.MEMORY`, raised by the prelude.
-            if p.gpu == crate::infer::plan::Gpu::Nvidia && p.spill.is_some() {
-                let hi = cx.kv_hi(f, slot, n);
-                let rc = f.call_int(cx.cu_commit_fn(), &[hi.into()]);
-                f.if_(f.ne(rc, f.i64(0)), |f| f.ret(rc));
-            }
             // The ids of the cells this call fills.
             let kv_ids = cx.kv_ids();
             f.for_range(from, n, |f, i, _| {

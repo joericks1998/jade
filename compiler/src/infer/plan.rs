@@ -166,10 +166,6 @@ pub struct RegionOpen {
     /// `cuIpcOpenMemHandle`. Empty for host memory.
     pub device: String,
     pub handle: Vec<u8>,
-    /// Whether it holds only the KV cache an NVIDIA GPU spilled to host memory,
-    /// which the program commits and registers with the driver a piece at a
-    /// time, as a conversation reaches it, rather than all at once.
-    pub grows: bool,
 }
 
 /// Purpose: This struct holds what sliding the KV cache in place needs: each
@@ -195,8 +191,7 @@ pub struct KvShift {
 }
 
 /// Purpose: This struct holds the KV cache an NVIDIA GPU spilled to host memory:
-/// every cache tensor's cells past the first `cells` are in one host region,
-/// which the program commits and registers a piece at a time.
+/// every cache tensor's cells past the first `cells` are in one host region.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KvSpill {
     /// The cells of each cache tensor in VRAM.
@@ -594,6 +589,14 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
         if usize::from(r.id) != i {
             return Err(format!("dovata lists region {} of {} at {i}; {again}", r.id, held.name));
         }
+        let on_nvidia = matches!(plan.target, dovata::target::Target::Cuda { .. });
+        if on_nvidia && matches!(r.open, Open::Shared { .. }) && r.writable && !r.reserved {
+            return Err(format!(
+                "an older dovata holds {}, and left the KV cache it keeps in RAM for programs to \
+                 take; run `dovata upgrade` and {again}",
+                held.name
+            ));
+        }
         let open = match &r.open {
             Open::File { .. } => {
                 let f = held
@@ -616,7 +619,6 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_nsec: f.modified_nsec,
                     device: String::new(),
                     handle: Vec::new(),
-                    grows: false,
                 }
             }
             Open::Shared { name } => RegionOpen {
@@ -630,10 +632,6 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 modified_nsec: 0,
                 device: String::new(),
                 handle: Vec::new(),
-                grows: r.writable
-                    && r.kind == dovata::target::RegionKind::Host
-                    && !r.holds.is_empty()
-                    && r.holds.iter().all(|h| matches!(h, dovata::host::Holds::KvCache)),
             },
             // VRAM dovata shares by IPC handle, which the program opens itself.
             Open::Vram { device, handle } => {
@@ -653,7 +651,6 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_sec: 0,
                     modified_nsec: 0,
                     device: device.clone(),
-                    grows: false,
                     handle,
                 }
             }

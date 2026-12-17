@@ -24,7 +24,7 @@ commands:
   status    show the dovata process and each model's memory, region by region
   check     read a model's weights back from dovata's memory and compare them with its file
   kill      stop the dovata process
-  plan      place a model's tensors in memory for one machine; see `dovata plan --help`
+  plan      for debugging: print where a model's tensors would go in memory
   machine   report this machine's memory and GPUs; see `dovata machine help`
   setup     install the llama.cpp build dovata quantizes with
   upgrade   install the newest dovata release over this one
