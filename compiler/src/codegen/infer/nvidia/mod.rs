@@ -829,7 +829,7 @@ impl<'ctx> Cx<'ctx> {
             // The mul_mat kernels for one token that read several rows at a
             // time, and for a batch step of a few tokens.
             let mvc = kernels::MVC_KERNELS.iter().map(|(name, _)| *name);
-            let mvc = mvc.chain(["k_mul_mv_q8"]);
+            let mvc = mvc.chain(["k_mul_mv_q8", "k_expert_swap", "k_expert_fetch"]);
             for name in kernels::MV_KERNELS.iter().map(|(name, _, _)| *name).chain(mvc) {
                 cx.cu_check(
                     f,
@@ -1054,9 +1054,7 @@ impl<'ctx> Cx<'ctx> {
                 "the experts' pick counts could not be cleared: ",
             );
             f.store(cx.infer_global("jade.cu.picks", Slot::Word(0)), f.load_i64(picks));
-            // A mixture of experts' VRAM slots, and where every expert is.
-            let stream = f.load_ptr(cx.infer_global("jade.cu.stream", Slot::Ptr));
-            cx.cu_experts_setup(f, stream);
+            cx.cu_experts_setup(f);
             cx.cu_record_steps(f);
             cx.infer_take_tables(f);
             f.store(cx.infer_ready(), f.i64(1));
@@ -1802,7 +1800,6 @@ impl<'ctx> Cx<'ctx> {
                     "the GPU would not run the model's step: ",
                 );
                 sync(f);
-                cx.cu_after_step(f, n);
                 f.ret_void();
             });
             // A step of one token with no graph yet is captured as it is made.
@@ -1881,10 +1878,11 @@ impl<'ctx> Cx<'ctx> {
             let followers = cx.cu_followers_table();
             let fns = cx.infer_global("jade.cu.kernels", Slot::Ptrs(KERNELS.len() as u32));
             // A step of more tokens stages its first two layers' experts not in
-            // slots before it starts; each layer's last expert matmul stages
+            // pages before it starts; each layer's last expert matmul stages
             // the layer two on.
             if cx.cu_stages() {
                 f.if_(f.sgt(n, f.i64(1)), |f| {
+                    cx.cu_prompt_experts(f, stream);
                     let copy = f.load_ptr(cx.infer_global("jade.cu.ex.copy", Slot::Ptr));
                     for r in 0..cx.plan().expert_picks.0.min(2) {
                         cx.cu_stage_row(f, f.i64(r));
@@ -1954,7 +1952,7 @@ impl<'ctx> Cx<'ctx> {
                     let mut all =
                         f.load_i64(cx.infer_global("jade.cu.expert_addrs", Slot::Word(0)));
                     if cx.cu_stages() {
-                        // A step of more tokens reads the experts not in slots
+                        // A step of more tokens reads the experts not in pages
                         // from where they are staged.
                         let staged =
                             f.load_i64(cx.infer_global("jade.cu.ex.prompt_addrs", Slot::Word(0)));
@@ -1969,6 +1967,36 @@ impl<'ctx> Cx<'ctx> {
                                 &[stream.into(), ev.into(), f.i32(0).into()],
                                 "the step could not wait for its experts: ",
                             );
+                        });
+                        // A step of one token pages in the experts it picked
+                        // before its layer's first.
+                        f.if_(f.and(f.eq(n, f.i64(1)), f.sgt(first, f.i64(0))), |f| {
+                            let place = cx.cu_pool_place(f, f.sub(first, f.i64(1)));
+                            f.store(f.at_c(params, word_at(abi::INTS + 2)), place);
+                            let fetch = kernels::FETCH_BLOCKS;
+                            for (name, blocks) in [("k_expert_swap", 1), ("k_expert_fetch", fetch)]
+                            {
+                                let func = cx.infer_global(&format!("jade.cu.{name}"), Slot::Ptr);
+                                let one = f.i32(1);
+                                checked(
+                                    f,
+                                    "cuLaunchKernel",
+                                    &[
+                                        f.load_ptr(func).into(),
+                                        f.i32(blocks).into(),
+                                        one.into(),
+                                        one.into(),
+                                        f.i32(kernels::POOL_THREADS).into(),
+                                        one.into(),
+                                        one.into(),
+                                        f.i32(0).into(),
+                                        stream.into(),
+                                        f.null().into(),
+                                        extra.into(),
+                                    ],
+                                    "the GPU would not page in the step's experts: ",
+                                );
+                            }
                         });
                     }
                     let at = f.add(all, f.mul(f.sub(table, f.i64(1)), f.i64(8)));
@@ -2585,6 +2613,17 @@ impl<'ctx> Cx<'ctx> {
                     );
                 });
             });
+            // Every page the step gave an expert is full now.
+            if cx.cu_pages_experts() {
+                f.if_(one, |f| {
+                    let r = cx.cu_pool_filled(f, stream);
+                    f.if_(f.ne(r, f.i32(0)), |f| {
+                        let g = f.var(f.null());
+                        cx.cu_call(f, "cuStreamEndCapture", &[stream.into(), g.into()]);
+                        cx.cu_fail(f, "the experts' pages could not be marked full: ", r);
+                    });
+                });
+            }
             // Each row's token, picked from its logits under its grammar
             // state, a block a row; then only the tokens come down.
             let word = |i: usize, v: IntValue<'ctx>| f.store(f.at_c(params, word_at(i)), v);
@@ -2666,7 +2705,6 @@ impl<'ctx> Cx<'ctx> {
             // Waits for the step, the logits' copy last: a kernel that failed
             // fails it.
             sync(f);
-            cx.cu_after_step(f, n);
             f.ret_void();
         })
     }

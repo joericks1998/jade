@@ -368,12 +368,13 @@ pub struct InferPlan {
     /// table of `layers * experts` counts in VRAM, which `dovata::experts`
     /// reads, to rank them for offloading (`design/dovata-vram-cache.md`).
     pub expert_picks: (i64, i64),
-    /// Each MoE expert tensor dovata keeps whole in host memory with some of its
-    /// experts offloaded, which the program keeps the rest of in VRAM slots of its own
-    /// (`design/dovata-vram-cache.md`). A `mul_mat_id` over one finds its experts
-    /// through a table of their addresses, slot or host memory, by expert id: int 1 of
-    /// its record is the table's first place, plus one.
+    /// Each MoE expert tensor dovata keeps whole in host memory, its experts offloaded, with
+    /// pages of VRAM for some of them (`design/dovata-vram-cache.md`). A `mul_mat_id` over
+    /// one finds its experts through a table of their addresses, page or host memory, by
+    /// expert id: int 1 of its record is the table's first place, plus one.
     pub expert_tensors: Vec<ExpertTensor>,
+    /// The region those are paged through, and its tables.
+    pub expert_pool: Option<dovata::memplan::ExpertPool>,
     /// The second instance of the model on: for each, the regions it uses in place of
     /// instance 0's, as (instance 0's, its own). A program claims an instance when it
     /// maps the model and maps its regions in place of instance 0's; empty for one.
@@ -427,8 +428,8 @@ pub struct StateRows {
     pub rows: i64,
 }
 
-/// Purpose: This struct holds one MoE expert tensor whose experts the program keeps in
-/// VRAM slots by how often tokens pick them.
+/// Purpose: This struct holds one MoE expert tensor whose experts are paged in and out of
+/// VRAM as tokens pick them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpertTensor {
     /// The whole tensor, in host memory.
@@ -437,15 +438,15 @@ pub struct ExpertTensor {
     pub stride: i64,
     /// Its experts.
     pub n: i64,
-    /// How many of them the program keeps in VRAM.
-    pub slots: i64,
-    /// Its layer's expert ids, most picked first, to fill the slots from at first.
-    pub order: Vec<i64>,
+    /// How many of them are in VRAM at a time.
+    pub pages: i64,
     /// Where its table starts among all the tables' addresses.
     pub table: i64,
-    /// Its layer's row of pick counts ([`InferPlan::expert_picks`]), whose counts move
-    /// its experts in and out of the slots, or -1 when none counts its picks.
+    /// Its layer's row of pick counts ([`InferPlan::expert_picks`]), and its place in the
+    /// expert pool's layers.
     pub row: i64,
+    /// Where its part of an expert starts in a page.
+    pub page_at: i64,
 }
 
 /// Purpose: This function gives a ggml type's block: how many values, and how
@@ -1162,12 +1163,25 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                     ints[0] = 1 + picked.len() as i64 * experts;
                     picked.push(ids);
                 }
-                // Experts kept in slots by use: found through a table.
+                // Experts paged in and out of VRAM: found through a table.
                 let w = inputs.first().copied().unwrap_or("");
                 if let Some(e) = entries.get(w)
                     && let Some(x) = &e.experts
                 {
                     let row = picked.iter().position(|p| *p == ids).map_or(-1, |r| r as i64);
+                    if plan.experts.is_none() {
+                        return Err(fail(
+                            "an older dovata offloaded its experts, and left the VRAM for them to \
+                             programs; run `dovata upgrade` and add the model to dovata again"
+                                .into(),
+                        ));
+                    }
+                    if row != i64::from(x.row) {
+                        return Err(fail(format!(
+                            "its step reads the experts of {w} out of their layers' order, which \
+                             offloaded experts cannot be; add it without --offload-experts"
+                        )));
+                    }
                     let at = match tables.get(w) {
                         Some(at) => *at,
                         None => {
@@ -1176,10 +1190,10 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
                                 host: Addr { region: i64::from(e.region), offset: e.offset as i64 },
                                 stride: x.stride as i64,
                                 n: x.order.len() as i64,
-                                slots: i64::from(x.resident),
-                                order: x.order.iter().map(|id| i64::from(*id)).collect(),
+                                pages: i64::from(x.resident),
                                 table,
                                 row,
+                                page_at: x.page_at as i64,
                             });
                             tables.insert(w.to_string(), expert_tensors.len() - 1);
                             expert_tensors.len() - 1
@@ -1245,7 +1259,15 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         ops = fuse_norms(ops, &named, &readers);
     }
-    let expert_tensors = tie_rows(expert_tensors);
+    // A step pages every layer's experts or none's.
+    let paged = |row: usize| expert_tensors.iter().any(|t| t.row == row as i64);
+    if !expert_tensors.is_empty() && !(0..picked.len()).all(paged) {
+        return Err(fail(
+            "only some of its layers' experts are offloaded, which a program cannot run; add it \
+             without --offload-experts"
+                .into(),
+        ));
+    }
     mark_stages(&mut ops, &expert_tensors);
     let mut shift = kv_shift(&step.arch, step.n_layer, &ropes, |name| tensor(name).ok());
     if let Some(sh) = shift.as_mut() {
@@ -1420,6 +1442,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         rot,
         expert_picks: (picked.len() as i64, n_expert),
         expert_tensors,
+        expert_pool: plan.experts.clone(),
         instances,
         lock_dir,
         files: held
@@ -1444,8 +1467,9 @@ const MV_WARPS_FLOOR: i64 = 512;
 
 /// Purpose: This function marks, among the `mul_mat_id`s over offloaded expert tensors,
 /// each layer's first and last: int 2 of the first and int 3 of the last are the layer's
-/// row plus one. A step of more than one token copies a layer's experts not in its slots
-/// into a staging buffer before the first, and may reuse the buffer after the last.
+/// row plus one. A step of one token pages in the experts picked before the first; one of
+/// more copies a layer's experts not in pages into a staging buffer before the first, and
+/// may reuse the buffer after the last.
 fn mark_stages(ops: &mut [[i64; OP_WORDS]], tensors: &[ExpertTensor]) {
     let mut first: HashMap<i64, usize> = HashMap::new();
     let mut last: HashMap<i64, usize> = HashMap::new();
@@ -1470,25 +1494,13 @@ fn mark_stages(ops: &mut [[i64; OP_WORDS]], tensors: &[ExpertTensor]) {
 /// - `rec`: the op's record.
 /// - `tensors`: the offloaded expert tensors.
 ///
-/// Outputs: the row, or `None` when the op is not such a `mul_mat_id` or its
-/// tensor's layer counts no picks.
+/// Outputs: the row, or `None` when the op is not such a `mul_mat_id`.
 fn expert_row(rec: &[i64; OP_WORDS], tensors: &[ExpertTensor]) -> Option<i64> {
     if rec[0] != 16 || rec[65 + 1] <= 0 {
         return None;
     }
     let table = rec[65 + 1] - 1;
-    tensors.iter().find(|t| t.table == table).map(|t| t.row).filter(|r| *r >= 0)
-}
-
-/// Purpose: This function gives the bytes of one layer's experts not in its slots, the
-/// most any layer has, each expert of each tensor on 64 KB: the size of each of the two
-/// buffers a step of more than one token stages them in.
-pub fn stage_bytes(tensors: &[ExpertTensor]) -> i64 {
-    let mut by_row: HashMap<i64, i64> = HashMap::new();
-    for t in tensors.iter().filter(|t| t.row >= 0) {
-        *by_row.entry(t.row).or_default() += (t.n - t.slots) * align_to(t.stride, STAGE_ALIGN);
-    }
-    by_row.values().copied().max().unwrap_or(0)
+    tensors.iter().find(|t| t.table == table).map(|t| t.row)
 }
 
 /// The alignment of each expert in a staging buffer: 64 KB, so a copy into it starts on
@@ -1498,24 +1510,6 @@ pub const STAGE_ALIGN: i64 = 65536;
 /// Purpose: This function rounds `v` up to a multiple of `a`.
 pub fn align_to(v: i64, a: i64) -> i64 {
     (v + a - 1) / a * a
-}
-
-/// Purpose: This function keeps a layer's offloaded expert tensors moving together: the
-/// program moves an expert of a layer into a slot in every tensor of the layer at once,
-/// so a layer's tensors must agree on their experts, slots and starting order. A tensor
-/// that does not, or whose layer counts no picks, keeps its slots as they start.
-fn tie_rows(mut tensors: Vec<ExpertTensor>) -> Vec<ExpertTensor> {
-    let mut first: Vec<Option<(i64, i64, Vec<i64>)>> = Vec::with_capacity(tensors.len());
-    for t in &tensors {
-        first
-            .push(tensors.iter().find(|u| u.row == t.row).map(|u| (u.n, u.slots, u.order.clone())));
-    }
-    for (t, f) in tensors.iter_mut().zip(first) {
-        if t.row < 0 || f != Some((t.n, t.slots, t.order.clone())) {
-            t.row = -1;
-        }
-    }
-    tensors
 }
 
 /// Purpose: This function gives the threads of a norm's block on NVIDIA,

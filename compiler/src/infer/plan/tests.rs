@@ -779,12 +779,12 @@ fn on_nvidia_each_layers_first_expert_matmul_counts_its_picks() {
 /// Outputs: the entry, with its bytes and experts.
 fn offloaded(mut w: serde_json::Value) -> serde_json::Value {
     w["bytes"] = json!(192);
-    w["experts"] = json!({"order": [2, 0, 1], "resident": 1, "stride": 64});
+    w["experts"] = json!({"order": [2, 0, 1], "resident": 1, "stride": 64, "row": 0, "page_at": 0});
     w
 }
 
 #[test]
-fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
+fn on_nvidia_an_offloaded_expert_tensor_is_paged_by_its_layers_picks() {
     let e = |name: &str, kind: &str, ty: i64, dims: serde_json::Value, region: i64, offset: i64| {
         json!({"tensor": name, "role": {"kind": kind}, "ggml_type": ty, "dims": dims,
                "region": region, "offset": offset})
@@ -808,7 +808,25 @@ fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
         op("up.weight", "inpL", "u"),
         op("down.weight", "g", "d")
     ]);
-    let r = read_nvidia(&plan(ops, extra)).unwrap();
+    let mut p = plan(ops, extra);
+    let older = read_nvidia(&p).unwrap_err();
+    assert!(older.to_string().contains("an older dovata"), "{older}");
+    let layer = dovata::memplan::PoolLayer {
+        layer: 0,
+        experts: 3,
+        pages: 1,
+        at: 0,
+        page_bytes: 512,
+        tables: 768,
+    };
+    p.experts = Some(dovata::memplan::ExpertPool {
+        region: 1,
+        layers: vec![layer],
+        pending: 512,
+        stages: [65536, 131072],
+    });
+    let r = read_nvidia(&p).unwrap();
+    assert_eq!(r.expert_pool, p.experts);
     let tables: Vec<i64> = r.ops.iter().map(|o| o[66]).collect();
     assert_eq!(
         tables,
@@ -818,18 +836,15 @@ fn on_nvidia_an_offloaded_expert_tensor_is_kept_in_slots_by_its_layers_picks() {
     let t = &r.expert_tensors;
     assert_eq!(t.len(), 2);
     assert_eq!(
-        (t[0].host, t[0].stride, t[0].n, t[0].slots),
+        (t[0].host, t[0].stride, t[0].n, t[0].pages),
         (Addr { region: 0, offset: 0 }, 64, 3, 1)
     );
     assert_eq!((t[1].host.offset, t[1].table), (192, 3));
-    assert_eq!(t[0].order, vec![2, 0, 1]);
     assert_eq!((t[0].row, t[1].row), (0, 0), "both move with the layer's picks");
     // A step of more tokens stages the layer before its first expert matmul and
     // frees the buffer after its last: ints 2 and 3, the row plus one.
     let marks: Vec<(i64, i64)> = r.ops.iter().map(|o| (o[67], o[68])).collect();
     assert_eq!(marks, vec![(1, 0), (0, 1), (0, 0)]);
-    // Two experts of each tensor not in slots, each on 64 KB.
-    assert_eq!(super::stage_bytes(t), 2 * 2 * 65536);
 }
 
 #[test]

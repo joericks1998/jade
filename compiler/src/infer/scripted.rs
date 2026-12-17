@@ -359,6 +359,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         rot: Vec::new(),
         expert_picks: (0, 0),
         expert_tensors: Vec::new(),
+        expert_pool: None,
         instances: Vec::new(),
         lock_dir: sizes.share,
         files: Vec::new(),

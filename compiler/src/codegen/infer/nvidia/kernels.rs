@@ -269,6 +269,8 @@ fn module(ctx: &Context) -> Result<(Module<'_>, TargetMachine), String> {
     k_mul_mm_tc(ctx, &m, "k_mul_mm_tc", false);
     k_mul_mm_tc(ctx, &m, "k_mul_mm_blocks", true);
     k_expert_picks(ctx, &m);
+    k_expert_swap(ctx, &m);
+    k_expert_fetch(ctx, &m);
     k_mul_mm_id(ctx, &m, "k_mul_mm_id_blocks", true);
     k_mul_mm_q8(ctx, &m);
     k_flash_attn_tc(ctx, &m, "k_flash_attn_tc", None);
@@ -1110,7 +1112,7 @@ impl<'a, 'ctx> K<'a, 'ctx> {
     /// Purpose: This function finds row `r` of expert `e` of src0, an expert tensor: at
     /// `e * nb2` from src0's start, or, when dovata split its experts between VRAM and
     /// host memory, from the expert's own address in the op's table of them, int 1, by
-    /// expert id. A host expert is read over PCIe.
+    /// expert id. One in host memory is read over PCIe.
     fn expert_row(&self, r: IntValue<'ctx>, e: IntValue<'ctx>) -> PointerValue<'ctx> {
         let row = self.mul(r, self.nb(0, 1));
         let packed = self.add(
@@ -4971,6 +4973,263 @@ fn k_expert_picks<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
         let n = k.get_i(found);
         k.b.build_store(list, k.narrow(n)).unwrap().set_alignment(4).unwrap();
         k.count_picks(e, n);
+    });
+    k.finish();
+}
+
+/// The threads of a block of `k_expert_swap` and `k_expert_fetch`, and the blocks of
+/// `k_expert_fetch`: few enough that their reads from host memory do not wait on each
+/// other, and enough for PCIe's whole speed.
+pub const POOL_THREADS: i64 = 256;
+pub const FETCH_BLOCKS: i64 = 16;
+
+/// The 64-bit words that say where a layer of the expert pool is, int 2 of the two
+/// kernels: its experts, its pages, those kept for the best scores, the device addresses
+/// of its tables, of its count of pending pages and of its pages, the bytes of a page,
+/// its tensors, the words its tables' experts, clocks and scores start at
+/// (`dovata::memplan::PoolLayer`), then [`TENSOR_WORDS`] for each tensor: its address in
+/// host memory, the bytes of an expert, where they go in a page, and its table of
+/// addresses.
+pub mod pool {
+    pub const EXPERTS: i64 = 0;
+    pub const PAGES: i64 = 1;
+    pub const POPULAR: i64 = 2;
+    pub const TABLES: i64 = 3;
+    pub const PENDING: i64 = 4;
+    pub const AT: i64 = 5;
+    pub const PAGE_BYTES: i64 = 6;
+    pub const TENSORS: i64 = 7;
+    pub const IN_PAGE: i64 = 8;
+    pub const LAST: i64 = 9;
+    pub const SCORES: i64 = 10;
+    pub const FIRST_TENSOR: i64 = 11;
+    pub const TENSOR_WORDS: i64 = 4;
+    /// The most expert tensors a layer has: gate, up and down.
+    pub const MOST_TENSORS: i64 = 3;
+    pub const WORDS: i64 = FIRST_TENSOR + TENSOR_WORDS * MOST_TENSORS;
+}
+
+/// The tokens over which an expert's score halves.
+const SCORE_HALF_LIFE: f64 = 64.0;
+
+impl<'ctx> K<'_, 'ctx> {
+    /// Word `i` of the expert pool's layer, int 2.
+    fn pool_word(&self, i: i64) -> IntValue<'ctx> {
+        self.load(self.i64t(), self.iptr(2, self.c(8 * i)), 8).into_int_value()
+    }
+
+    /// Word `i` of tensor `t` of the pool's layer.
+    fn pool_tensor(&self, t: i64, i: i64) -> IntValue<'ctx> {
+        self.pool_word(pool::FIRST_TENSOR + t * pool::TENSOR_WORDS + i)
+    }
+
+    /// Device address `a` as a pointer.
+    fn global(&self, a: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let ptr = self.ctx.ptr_type(AddressSpace::from(GLOBAL));
+        self.b.build_int_to_ptr(a, ptr, "").unwrap()
+    }
+
+    /// Word `i` of a shared or device array of 32-bit words, widened.
+    fn word(&self, a: PointerValue<'ctx>, i: IntValue<'ctx>) -> IntValue<'ctx> {
+        let v = self.ld_i32(a, self.mul(i, self.c(4)));
+        self.b.build_int_s_extend(v, self.i64t(), "").unwrap()
+    }
+
+    /// Writes `v` to word `i` of such an array.
+    fn set_word(&self, a: PointerValue<'ctx>, i: IntValue<'ctx>, v: IntValue<'ctx>) {
+        self.st_i32(a, self.mul(i, self.c(4)), self.narrow(v));
+    }
+
+    /// Runs `body` for each of `0..n`, shared out among the block's threads.
+    fn each(&self, n: IntValue<'ctx>, body: impl FnOnce(&Self, IntValue<'ctx>)) {
+        self.for_(self.tid(), n, self.c(POOL_THREADS), body);
+    }
+
+    /// How many `j` of `0..n` `holds` is true for.
+    fn how_many(
+        &self,
+        n: IntValue<'ctx>,
+        holds: impl FnOnce(&Self, IntValue<'ctx>) -> IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let count = self.var(self.c(0).into());
+        self.for_(self.c(0), n, self.c(1), |k, j| {
+            let one = k.sel_i(holds(k, j), k.c(1), k.c(0));
+            k.set(count, k.add(k.get_i(count), one));
+        });
+        self.get_i(count)
+    }
+}
+
+/// Purpose: This function defines `k_expert_swap`, which a step of one token runs before a
+/// layer's first expert matmul: it gives every expert the token picked, src2, a page of
+/// the layer's pool, and points the matmuls' tables at it. One block does it all.
+///
+/// A page whose expert is among the layer's best scored stays. The others are a buffer: an
+/// expert that has no page takes the one whose expert was picked longest ago. An expert's
+/// score is its picks, each worth half after [`SCORE_HALF_LIFE`] tokens. Only with more
+/// experts missing than the buffer has pages do the lowest scores lose theirs, and with
+/// more than the layer has, the rest are read where they are, in host memory.
+///
+/// The pages to fill are on the layer's pending list before the tables name their new
+/// experts, and stay there until the step ends. So a program that ends in between leaves
+/// them listed, and the next step's `k_expert_fetch` fills them.
+fn k_expert_swap<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    device_fns(ctx, m);
+    let most = dovata::memplan::MOST_EXPERTS as i64;
+    let words = |name: &str| shared_array(m, ctx.i32_type(), most, &format!("swap_{name}"));
+    let [last, page_of, picked, in_page, order, pending, ids, takes] =
+        ["last", "page_of", "picked", "in_page", "order", "pending", "ids", "takes"].map(words);
+    let scores = shared_array(m, ctx.f32_type(), most, "swap_scores");
+    let keys = shared_array(m, ctx.i64_type(), most, "swap_keys");
+    let k = K::kernel(ctx, m, "k_expert_swap");
+    max_threads(ctx, m, k.func, POOL_THREADS);
+    let (experts, pages) = (k.pool_word(pool::EXPERTS), k.pool_word(pool::PAGES));
+    let tables = k.global(k.pool_word(pool::TABLES));
+    let count_at = k.global(k.pool_word(pool::PENDING));
+    let table = |k: &K<'_, 'ctx>, first: i64| k.at(tables, k.mul(k.pool_word(first), k.c(4)));
+    let (d_in_page, d_last, d_scores) =
+        (table(&k, pool::IN_PAGE), table(&k, pool::LAST), table(&k, pool::SCORES));
+    let list = k.at(tables, k.c(4));
+    let used = k.ne(2, 0);
+    let clock = k.add(k.word(tables, k.c(0)), k.c(1));
+    let decay = 0.5f64.powf(1.0 / SCORE_HALF_LIFE);
+    k.each(experts, |k, e| {
+        let at = k.mul(e, k.c(4));
+        k.st_f(scores, at, k.fmul(k.f(d_scores, at), k.cf(decay)));
+        k.set_word(last, e, k.word(d_last, e));
+        k.set_word(page_of, e, k.c(-1));
+        k.set_word(picked, e, k.c(0));
+    });
+    k.each(pages, |k, p| {
+        k.set_word(in_page, p, k.word(d_in_page, p));
+        k.set_word(pending, p, k.c(0));
+        k.set_word(order, p, k.c(-1));
+    });
+    k.each(used, |k, u| k.set_word(ids, u, k.index_t(2, u, k.c(0))));
+    k.barrier();
+    k.each(pages, |k, p| k.set_word(page_of, k.word(in_page, p), p));
+    k.each(used, |k, u| k.set_word(picked, k.word(ids, u), k.c(1)));
+    // Pages a step that never ended left to fill.
+    k.each(k.min(k.word(count_at, k.c(0)), pages), |k, i| {
+        k.set_word(pending, k.word(list, i), k.c(1));
+    });
+    k.barrier();
+    k.each(experts, |k, e| {
+        let at = k.mul(e, k.c(4));
+        k.if_(k.ne_i(k.word(picked, e), k.c(0)), |k| {
+            k.st_f(scores, at, k.fadd(k.f(scores, at), k.cf(1.0)));
+            k.set_word(last, e, clock);
+            k.set_word(d_last, e, clock);
+        });
+        k.st_f(d_scores, at, k.f(scores, at));
+    });
+    k.barrier();
+    // When each page goes: the buffer's first, the one picked longest ago before the
+    // others, then the best scored, the lowest first, and those picked now never.
+    let never = k.c(i64::MAX);
+    k.each(pages, |k, p| {
+        let e = k.word(in_page, p);
+        let score = k.f(scores, k.mul(e, k.c(4)));
+        let better = k.how_many(pages, |k, q| {
+            let other = k.f(scores, k.mul(k.word(in_page, q), k.c(4)));
+            let ties = k.land(k.fcmp(FloatPredicate::OEQ, other, score), k.lt(q, p));
+            k.lor(k.fcmp(FloatPredicate::OGT, other, score), ties)
+        });
+        let popular = k.lt(better, k.pool_word(pool::POPULAR));
+        let late = k.add(k.c(1 << 40), k.sub(pages, better));
+        let key = k.sel_i(popular, late, k.word(last, e));
+        let key = k.sel_i(k.ne_i(k.word(picked, e), k.c(0)), never, key);
+        let at = k.at(keys, k.mul(p, k.c(8)));
+        k.b.build_store(at, key).unwrap().set_alignment(8).unwrap();
+    });
+    k.barrier();
+    let key_of = |k: &K<'_, 'ctx>, p: IntValue<'ctx>| {
+        k.load(k.i64t(), k.at(keys, k.mul(p, k.c(8))), 8).into_int_value()
+    };
+    k.each(pages, |k, p| {
+        let key = key_of(k, p);
+        k.if_(k.lt(key, never), |k| {
+            let before = k.how_many(pages, |k, q| {
+                let other = key_of(k, q);
+                k.lor(k.lt(other, key), k.land(k.eq(other, key), k.lt(q, p)))
+            });
+            k.set_word(order, before, p);
+        });
+    });
+    k.barrier();
+    let missing =
+        |k: &K<'_, 'ctx>, u: IntValue<'ctx>| k.lt(k.word(page_of, k.word(ids, u)), k.c(0));
+    k.each(used, |k, u| {
+        k.set_word(takes, u, k.c(-1));
+        k.if_(missing(k, u), |k| {
+            let nth = k.how_many(u, missing);
+            k.if_(k.lt(nth, pages), |k| {
+                let p = k.word(order, nth);
+                k.set_word(takes, u, p);
+                k.if_(k.ge(p, k.c(0)), |k| k.set_word(pending, p, k.c(1)));
+            });
+        });
+    });
+    k.barrier();
+    let waits = |k: &K<'_, 'ctx>, p: IntValue<'ctx>| k.ne_i(k.word(pending, p), k.c(0));
+    k.each(pages, |k, p| {
+        k.if_(waits(k, p), |k| k.set_word(list, k.how_many(p, waits), p));
+    });
+    k.if_(k.eq(k.tid(), k.c(0)), |k| {
+        k.set_word(count_at, k.c(0), k.how_many(pages, waits));
+        k.set_word(tables, k.c(0), clock);
+    });
+    k.barrier();
+    let (at, page_bytes) = (k.pool_word(pool::AT), k.pool_word(pool::PAGE_BYTES));
+    let tensors = k.pool_word(pool::TENSORS);
+    k.each(used, |k, u| {
+        let e = k.word(ids, u);
+        let taken = k.word(takes, u);
+        k.if_(k.ge(taken, k.c(0)), |k| k.set_word(d_in_page, taken, e));
+        let page = k.sel_i(missing(k, u), taken, k.word(page_of, e));
+        for t in 0..pool::MOST_TENSORS {
+            k.if_(k.lt(k.c(t), tensors), |k| {
+                let [host, stride, part, addrs] = [0, 1, 2, 3].map(|i| k.pool_tensor(t, i));
+                let there = k.add(k.add(at, k.mul(page, page_bytes)), part);
+                let from = k.add(host, k.mul(e, stride));
+                let addr = k.sel_i(k.lt(page, k.c(0)), from, there);
+                let to = k.at(k.global(addrs), k.mul(e, k.c(8)));
+                k.b.build_store(to, addr).unwrap().set_alignment(8).unwrap();
+            });
+        }
+    });
+    k.finish();
+}
+
+/// Purpose: This function defines `k_expert_fetch`, which fills the pages on a layer's
+/// pending list from host memory: each thread of every block copies 16 bytes at a time, so
+/// a warp's loads are whole lines of 128. It reads PCIe at the copy engine's speed, and no
+/// program has to wait for the list on the CPU.
+fn k_expert_fetch<'ctx>(ctx: &'ctx Context, m: &Module<'ctx>) {
+    let k = K::kernel(ctx, m, "k_expert_fetch");
+    max_threads(ctx, m, k.func, POOL_THREADS);
+    let count = k.word(k.global(k.pool_word(pool::PENDING)), k.c(0));
+    k.if_(k.eq(count, k.c(0)), |k| k.ret());
+    let tables = k.global(k.pool_word(pool::TABLES));
+    let (in_page, list) = (k.pool_word(pool::IN_PAGE), k.at(tables, k.c(4)));
+    let (at, page_bytes) = (k.pool_word(pool::AT), k.pool_word(pool::PAGE_BYTES));
+    let tensors = k.pool_word(pool::TENSORS);
+    let (mine, step) = (k.mul(k.gid(), k.c(16)), k.c(16 * POOL_THREADS * FETCH_BLOCKS));
+    let parts: Vec<[IntValue; 3]> =
+        (0..pool::MOST_TENSORS).map(|t| [0, 1, 2].map(|i| k.pool_tensor(t, i))).collect();
+    k.for_(k.c(0), count, k.c(1), |k, i| {
+        let page = k.word(list, i);
+        let e = k.word(tables, k.add(in_page, page));
+        for (t, [host, stride, part]) in parts.iter().enumerate() {
+            k.if_(k.lt(k.c(t as i64), tensors), |k| {
+                let from = k.global(k.add(*host, k.mul(e, *stride)));
+                let to = k.global(k.add(k.add(at, k.mul(page, page_bytes)), *part));
+                k.for_(mine, *stride, step, |k, o| {
+                    let v = k.load(k.i32t().vec_type(4), k.at(from, o), 16);
+                    k.b.build_store(k.at(to, o), v).unwrap().set_alignment(16).unwrap();
+                });
+            });
+        }
     });
     k.finish();
 }
