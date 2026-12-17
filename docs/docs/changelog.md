@@ -16,6 +16,7 @@ sidebar_label: Changelog
 - *`dovata add --kv-disk 0` turns the swap file off,* as its documentation said. It was refused.
 - *`dovata add` takes the rest of a model's memory on an NVIDIA GPU at once,* in RAM as in VRAM, and locks the RAM in place. The part of the KV cache in RAM used to be taken during a reply, and weights there could be swapped out between programs. A model the machine has no room for is refused when it is added. A model whose cache is partly in RAM must be added again.
 - *A program prepares its replies as it starts on NVIDIA.* It recorded the GPU's work for a token when a reply first needed it, between the prompt and the first word, and for each size of batch when one first ran. Now it records them once, at the start, and the batches only in a program with tasks.
+- *Weights that every token needs never leave VRAM on NVIDIA.* A model too large for the card used to have whatever weights did not fit put in RAM, attention and all, and each token read them over PCIe. Now only experts may go there, with `--offload-experts`, and a model that does not fit is refused. For an expert model the error gives the share to offload that fits. `--vram-only` now only says that no experts and no KV cache go in RAM.
 - *`dovata plan` counts the VRAM a model can have now,* as `dovata add` does: what is free and what dovata's models hold, less 1 GiB for each program. It used to plan for the size the card is sold as.
 
 ## v2.0.31

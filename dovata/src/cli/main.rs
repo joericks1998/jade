@@ -217,7 +217,7 @@ pub(crate) fn target_text(
         }
         Target::Cuda { vram_bytes, ram_bytes: 0 } => format!("NVIDIA GPU 0, {} of VRAM", size(*vram_bytes)),
         Target::Cuda { vram_bytes, ram_bytes } => {
-            format!("NVIDIA GPU 0, {} of VRAM, and {} of RAM for weights that do not fit", size(*vram_bytes), size(*ram_bytes))
+            format!("NVIDIA GPU 0, {} of VRAM, and {} of RAM for offloaded experts and KV cache", size(*vram_bytes), size(*ram_bytes))
         }
         Target::Cpu { ram_bytes, .. } => format!("CPU, {} of RAM", size(*ram_bytes)),
     }

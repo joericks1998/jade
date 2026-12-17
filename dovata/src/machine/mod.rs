@@ -205,7 +205,7 @@ impl Machine {
     ///
     /// Outputs: an Apple target on a Mac with Metal, using Metal's working set and buffer
     /// limits; else a CUDA target for the first NVIDIA GPU, using its total VRAM, with all
-    /// physical memory for the weights that do not fit in it; else a CPU target with all
+    /// physical memory for offloaded experts and the KV cache past it; else a CPU target with all
     /// physical memory.
     pub fn target(
         &self,

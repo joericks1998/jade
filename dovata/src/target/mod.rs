@@ -31,14 +31,14 @@ pub enum Target {
         /// The VM page size: 4 KiB on x86-64, and 4, 16 or 64 KiB on aarch64 Linux.
         page_bytes: u64,
     },
-    /// One NVIDIA GPU. The KV cache, scratch and as many weights as fit go in VRAM;
-    /// the weights that do not fit go in host memory the GPU reads over PCIe, which is
-    /// slower. Paging MoE experts in and out of VRAM is not done.
+    /// One NVIDIA GPU. Every weight a token always needs goes in VRAM, with scratch and
+    /// the start of the KV cache. Only offloaded MoE experts and the rest of the cache go
+    /// in host memory, which the GPU reads over PCIe.
     Cuda {
         /// VRAM the plan may use, in bytes, after the CUDA context and anything else
         /// on the card.
         vram_bytes: u64,
-        /// Host memory the plan may put weights in when they do not all fit in VRAM.
+        /// Host memory the plan may put offloaded experts and the KV cache past VRAM in.
         /// 0 keeps everything in VRAM and refuses a model that does not fit.
         #[serde(default)]
         ram_bytes: u64,

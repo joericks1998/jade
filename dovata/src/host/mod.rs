@@ -73,8 +73,7 @@ pub struct Spec {
     pub step: BindOptions,
     /// Plan for the CPU even when the machine has a GPU.
     pub cpu: bool,
-    /// On an NVIDIA GPU, keep every weight in VRAM and refuse a model that does not fit,
-    /// rather than putting the weights that do not fit in host memory.
+    /// On an NVIDIA GPU, put nothing in host memory: no experts, and no KV cache.
     #[serde(default)]
     pub vram_only: bool,
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
@@ -132,8 +131,7 @@ pub struct AddOptions {
     pub step: BindOptions,
     /// Plan for the CPU even when the machine has a GPU.
     pub cpu: bool,
-    /// On an NVIDIA GPU, keep every weight in VRAM and refuse a model that does not fit.
-    /// By default the weights that do not fit go in host memory.
+    /// On an NVIDIA GPU, put nothing in host memory: no experts, and no KV cache.
     pub vram_only: bool,
     /// On an NVIDIA GPU, the most VRAM the model may use; `None` for all that is free.
     pub vram: Option<u64>,

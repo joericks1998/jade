@@ -995,7 +995,7 @@ fn plan(
     let tokenizer = crate::tokenize::describe(&model, definition).map_err(|e| tok(&e))?;
     let machine = crate::machine::current().map_err(|e| HostError::Model(format!("cannot read this machine: {e}")))?;
     let mut target = machine.target(spec.cpu);
-    // On an NVIDIA GPU the plan fills VRAM and puts the weights that do not fit in host
+    // On an NVIDIA GPU the plan fills VRAM and puts the KV cache that does not fit in host
     // memory, so it is made for the VRAM free now, less room for the program's own use,
     // rather than all of it: a plan for all of it would be refused when set up.
     if let Target::Cuda { vram_bytes, ram_bytes } = &mut target {

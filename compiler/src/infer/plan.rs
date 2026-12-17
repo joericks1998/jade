@@ -913,7 +913,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let entries: HashMap<&str, &AddressEntry> =
         plan.entries.iter().map(|e| (e.tensor.as_str(), e)).collect();
     let regions = regions(held, plan).map_err(fail)?;
-    // On an NVIDIA GPU, the weights that do not fit in VRAM are in shared memory, which
+    // On an NVIDIA GPU, the experts offloaded from VRAM are in shared memory, which
     // the program maps and lets the GPU read; a part file it would map is not.
     let vram = regions.iter().any(|r| !r.handle.is_empty());
     let gpu = if !vram {

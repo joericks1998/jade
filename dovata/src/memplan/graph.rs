@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::address::{place_with, Placement, Plan, PlanError, PlanTensor, Role};
+use super::address::{place_with, Experts, Placement, Plan, PlanError, PlanTensor, Role};
+use super::grow::{KV_START, KV_VRAM, SPLIT_CELLS};
 use crate::layout::{BindOptions, BoundGraph, Layout, Param, TensorKind};
 use crate::load::Model;
 use crate::target::Target;
@@ -197,6 +198,11 @@ pub fn plan_to_fit_with(
     let at = |n: u32| plan_with(model, layout, &BindOptions { n_ctx: n, ..*opts }, target, tokenizer, placement);
     let whole = at(cap);
     let has_ram = matches!(target, Target::Cuda { ram_bytes, .. } if *ram_bytes > 0);
+    if let (true, Err(PlanError::DoesNotFitVram { need, have, ram, .. })) = (has_ram, &whole) {
+        let step = BindOptions { n_ctx: cap, ..*opts };
+        let offload = share_that_fits(model, layout, &step, target, placement);
+        return Err(PlanError::DoesNotFitVram { need: *need, have: *have, ram: *ram, offload });
+    }
     if has_ram || whole.is_ok() {
         return whole;
     }
@@ -225,6 +231,42 @@ pub fn plan_to_fit_with(
     }
     best.seal(model)?;
     Ok(best)
+}
+
+/// Purpose: This function finds the smallest share of a MoE model's experts, in steps of
+/// 0.05, that leaves VRAM room for what must be there and what the KV cache starts with,
+/// or when none leaves that much, the largest share that fits.
+///
+/// Inputs: as [`plan_with`], whose plan did not fit.
+///
+/// Outputs: the share to offload, or `None` when no share fits, as for a dense model.
+fn share_that_fits(
+    model: &Model,
+    layout: &Layout,
+    opts: &BindOptions,
+    target: &Target,
+    placement: &Placement,
+) -> Option<f64>
+{
+    let given = placement.experts.clone().unwrap_or_default();
+    let start = placement.kv.start.unwrap_or(KV_START).min(placement.kv.vram.unwrap_or(KV_VRAM));
+    let mut fits = None;
+    for twentieths in 1..=20 {
+        let offload = f64::from(twentieths) / 20.0;
+        let experts = Some(Experts { offload, ..given.clone() });
+        let tried = Placement { experts, ..placement.clone() };
+        let Ok(p) = plan_with(model, layout, opts, target, None, &tried) else { continue };
+        fits = Some(offload);
+        let Some(split) = p.entries.iter().find_map(|e| e.spill) else { break };
+        let kv = p.entries.iter().filter(|e| e.role == Role::Kv);
+        let cell: u64 = kv.map(|e| e.bytes / split.cells.max(1)).sum();
+        // VRAM's part of a split cache is whole multiples of SPLIT_CELLS.
+        let wanted = start / cell.max(1) / SPLIT_CELLS * SPLIT_CELLS;
+        if split.cells >= wanted {
+            break;
+        }
+    }
+    fits
 }
 
 /// Purpose: This function plans an already bound layout on one target.
@@ -381,7 +423,7 @@ fn tensors_to_place(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::testutil::{qwen3moe, SMALL};
+    use crate::layout::testutil::{qwen3moe, Shape, SMALL};
     use crate::layout::{builtin, for_model};
     use crate::load::KvType;
     use crate::target::RegionKind;
@@ -465,6 +507,36 @@ mod tests {
         let arena = plan.regions.last().unwrap();
         assert_eq!(arena.kind, RegionKind::Unified);
         assert!(arena.bytes < scratch / 2, "arena {} for {} bytes of step tensors", arena.bytes, scratch);
+    }
+
+    #[test]
+    fn a_moe_model_too_large_for_vram_is_refused_with_the_share_of_experts_that_fits()
+    {
+        // Experts of 1.5 MiB, so that moving a few makes more room than staging them takes.
+        let model = qwen3moe(&Shape { n_layer: 8, n_ff_exp: 4096, n_expert: 8, ..SMALL }, F16, false).model();
+        let layout = builtin("qwen3moe").unwrap();
+        let o = opts(KvType::F16);
+        let on = |vram: u64, placement: &Placement| plan_to_fit_with(&model, &layout, &o, &Target::cuda(vram, 1 << 30), None, placement);
+        let offloaded = |offload: f64| Placement { experts: Some(Experts { offload, ..Experts::default() }), ..Placement::default() };
+        let whole = on(1 << 30, &Placement::default()).unwrap().totals.allocated["vram"];
+        let mut shares = Vec::new();
+        for sixteenths in (1..16).rev() {
+            let vram = whole * sixteenths / 16;
+            let refused = on(vram, &Placement::default()).unwrap_err();
+            let PlanError::DoesNotFitVram { offload, .. } = refused else { panic!("{refused:?}") };
+            let Some(share) = offload else { continue };
+            assert!(refused.to_string().contains(&format!("--offload-experts {share:.2}")), "{refused}");
+            let p = on(vram, &offloaded(share)).unwrap();
+            let in_ram = p.entries.iter().filter(|e| e.role == Role::Weight && p.regions[usize::from(e.region)].kind == RegionKind::Host);
+            assert!(in_ram.clone().count() > 0 && in_ram.clone().all(|e| e.tensor.contains("_exps.")), "only experts are in RAM");
+            p.check(&model).unwrap();
+            shares.push(share);
+        }
+        assert!(shares.len() > 8 && shares.is_sorted(), "a smaller card needs more experts in RAM: {shares:?}");
+        // Less VRAM than the rest needs, so no share is enough.
+        let none = on(1024, &Placement::default()).unwrap_err();
+        assert!(matches!(none, PlanError::DoesNotFitVram { offload: None, .. }), "{none:?}");
+        assert!(none.to_string().contains("Every token needs these weights"), "{none}");
     }
 
     #[test]
