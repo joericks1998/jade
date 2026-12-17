@@ -16,8 +16,6 @@ class City {
 
 grammar CityJson = grammarkit.json(City)
 
-set_max_tokens(200)
-
 prompt legs = "How many legs?"
 prompt sure = "Is it so?"
 prompt part = "What fraction?"

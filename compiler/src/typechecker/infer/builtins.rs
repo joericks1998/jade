@@ -34,9 +34,9 @@ fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
             ],
         ),
         ("OutOfMemory", vec![("held", Ty::Int), ("needed", Ty::Int), ("partial", Ty::Str)]),
-        // Raised when a reply reaches `max_tokens()` before its grammar can
-        // end; see design/grammar-constraints.md.
-        ("PromptOverflow", vec![("limit", Ty::Int), ("partial", Ty::Str)]),
+        // Raised when a reply ends before its grammar could: the model stopped
+        // while it was still thinking; see design/grammar-constraints.md.
+        ("PromptOverflow", vec![("partial", Ty::Str)]),
     ]
 }
 
@@ -131,8 +131,6 @@ pub(super) fn is_builtin_value(name: &str) -> bool {
                 | "input"
                 | "max_tasks"
                 | "set_max_tasks"
-                | "max_tokens"
-                | "set_max_tokens"
                 | "cancelled"
         )
 }
@@ -348,9 +346,9 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
                 t => Err(todict_text_error(t)),
             }
         }
-        "max_tasks" | "max_tokens" => arity(0).map(|_| Ty::Int),
+        "max_tasks" => arity(0).map(|_| Ty::Int),
         "cancelled" => arity(0).map(|_| Ty::Bool),
-        "set_max_tasks" | "set_max_tokens" => {
+        "set_max_tasks" => {
             arity(1)?;
             match &tys[0] {
                 Ty::Int | Ty::Var(_) => Ok(Ty::Int),

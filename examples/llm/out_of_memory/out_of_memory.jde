@@ -25,9 +25,20 @@ try {
     print(kv.capacity())
 }
 
-// A handler can make room and carry on, here to the reply's limit: the scripted
-// model repeats what a slide dropped, so its reply would not end.
-set_max_tokens(200)
+// A handler can make room and carry on. The scripted model repeats what a slide
+// dropped, so its reply would not end, and the pipe takes the start of it.
+// Passes on the first `n` pieces of a reply; the model then stops writing.
+pipe fn first(src, n = 1) {
+    let k = 0
+    for piece in src {
+        yield piece
+        k = k + 1
+        if (k >= n) {
+            return
+        }
+    }
+}
+
 kv.handle(kv.MEMORY, drop_half)
 prompt again = "Ramble on."
-print(len(toString(?again)))
+print(len(?again |> first(n = 200)))

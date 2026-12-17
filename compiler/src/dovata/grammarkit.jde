@@ -8,8 +8,7 @@
 // Each is declared the way a program declares its own, so it constrains the
 // model's sampling on the GPU (design/grammar-constraints.md). The numbers
 // are bounded so every reply fits the type its converter reads it as: an int
-// has at most 18 digits, and a reply that runs out of tokens first raises
-// PromptOverflow rather than ending part way.
+// has at most 18 digits.
 
 use std::gbnf
 

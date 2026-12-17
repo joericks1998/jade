@@ -10,7 +10,7 @@
 //! and leaves logits that pick the reply's next token, so everything else a
 //! prompt dereference does runs as it does on a GPU: the prelude's tokenizer
 //! and decoder, `next`'s KV cache bookkeeping and greedy pick, the stop
-//! tokens, `max_tokens`, pipes over the reply's pieces, the typed replies,
+//! tokens, pipes over the reply's pieces, the typed replies,
 //! `dovata::kv`, promptkit, and routing a program's prompts to several models.
 //!
 //! The variable's value is the path of a replies file, or empty. Each line of

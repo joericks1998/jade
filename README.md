@@ -11,7 +11,7 @@ prompt p = "How many moons does Mars have? Reply with just the number."
 let n = toInt(?p |> grammarkit.int)   // n is an int, or the program raises. Never a string to parse.
 ```
 
-That line runs in two stages. First, the grammar limits how the model generates its reply: the GPU masks every token that would leave it, so a reply shaped like prose or wrapped in a code fence is ruled out before a single token of it exists. Second, `toInt` reads the value. If the reply runs out of tokens before the grammar can end, the program raises `PromptOverflow` instead of handing you a string to parse. The glue code you would otherwise write by hand is the language's job.
+That line runs in two stages. First, the grammar limits how the model generates its reply: the GPU masks every token that would leave it, so a reply shaped like prose or wrapped in a code fence is ruled out before a single token of it exists. Second, `toInt` reads the value. If the model ends its reply before its grammar can, the program raises `PromptOverflow` instead of handing you a string to parse. The glue code you would otherwise write by hand is the language's job.
 
 On this branch, Jade 2.0 compiles model inference into the program itself. A program that dereferences a prompt runs a model the dovata process holds, as Metal kernels on Apple Silicon or as PTX on an NVIDIA GPU under Linux, and `toInt(?p)`, `toFloat`, `toBool` and `toChar` read their value out of the reply. Grammars constrain sampling on the GPU (`grammar G = gbnf.compile("...")`, then `?p |> G`); `City(?p)` is not compiled yet.
 

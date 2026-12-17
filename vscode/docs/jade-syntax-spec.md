@@ -17,7 +17,7 @@ This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage
 | the nil value, three spellings | `nil None null` | `constant.language.null.jade` |
 | integers and floats, decimal only | `42`, `3.14` | `constant.numeric.integer.jade`, `constant.numeric.float.jade` |
 | built-in types | `int float bool str char` | `storage.type.jade` |
-| globals with no import, from `compiler/src/core/mod.rs`, plus `join` | `print len write input wait route join cancelled max_tasks set_max_tasks max_tokens set_max_tokens` | `support.function.builtin.jade` |
+| globals with no import, from `compiler/src/core/mod.rs`, plus `join` | `print len write input wait route join cancelled max_tasks set_max_tasks` | `support.function.builtin.jade` |
 
 ## Strings
 

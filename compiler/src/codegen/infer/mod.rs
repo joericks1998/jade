@@ -138,30 +138,13 @@ impl<'ctx> Cx<'ctx> {
         self.mark_program_dependent();
         let t = match m {
             InferFn::Data | InferFn::Taint | InferFn::Text | InferFn::Own => Ty::Str,
-            InferFn::Config | InferFn::CharClass | InferFn::MaxTokens | InferFn::SetMaxTokens => {
-                Ty::Int
-            }
+            InferFn::Config | InferFn::CharClass => Ty::Int,
             InferFn::Ready => Ty::Bool,
             InferFn::Map | InferFn::Setup => Ty::Nil,
             InferFn::Next | InferFn::Conversation | InferFn::Kv | InferFn::SeqOf => Ty::Int,
             InferFn::Grammar | InferFn::Tokens => Ty::Int,
             InferFn::Adopt => Ty::Nil,
         };
-        // The reply's length is the one setting a program without a model has.
-        // 0, where it starts, is no limit.
-        let limit = self.infer_global("jade.infer.max_tokens", Slot::Word(0));
-        match m {
-            InferFn::MaxTokens => {
-                return (f.load_i64(limit).into(), t);
-            }
-            InferFn::SetMaxTokens => {
-                let n = args[0].into_int_value();
-                let n = f.select_int(f.slt(n, f.i64(0)), f.i64(0), n);
-                f.store(limit, n);
-                return (n.into(), t);
-            }
-            _ => {}
-        }
         // `build::compile` reads the plan before any program that runs a model is
         // built, so this is a compiler bug, said as an error rather than a crash.
         if self.infer.is_none() {
@@ -236,7 +219,6 @@ impl<'ctx> Cx<'ctx> {
                 f.call(fun, args);
                 f.i8(0).into()
             }
-            InferFn::MaxTokens | InferFn::SetMaxTokens => unreachable!("answered above"),
             InferFn::Grammar => f.callv(self.infer_grammar_fn(), args),
             InferFn::Tokens => f.callv(self.infer_tokens_fn(), args),
             InferFn::Next => {

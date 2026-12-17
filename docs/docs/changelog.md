@@ -6,6 +6,7 @@ sidebar_label: Changelog
 
 ## Unreleased
 
+- *`set_max_tokens` and `max_tokens` are removed.* A reply runs until the model ends it. To stop one early, pipe it into a stage that returns when it has enough, which stops the model there; the build error for either name says so. See [Stopping a reply early](llm.md#stopping-a-reply-early). `PromptOverflow` is now only for a model that ends its reply while it is still thinking, before its grammar starts, and has no `limit`.
 - *Programs that ask the same model at once no longer stall.* Programs on one model share its KV cache, and passed it back and forth at every token, each reading its whole prompt again every time. With long prompts neither seemed to move. Now a program keeps its turn for a reply, unless it goes quiet or another has waited long enough. On an RTX 3090, two programs that each ask Nemotron 3.5 Lightning about 2,956 tokens finish in 3 s, where each token took about 4.5.
 - *Any `--ctx` builds.* `dovata add` took a window such as `--ctx 300000`, and then no program could be built on it. The window is now cut into whole pages, and a last part page goes unused: 300,000 tokens becomes 299,520, which `kv.capacity()` gives.
 - *`dovata add` gives a conversation up to 299,520 tokens,* or the length the model was trained for when that is shorter. A model trained for a million used to get a cache that long, which took VRAM from its weights. `--ctx` still sets any length up to the trained one.

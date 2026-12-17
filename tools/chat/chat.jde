@@ -129,14 +129,6 @@ fn ask() {
     }
 }
 
-// Purpose: This function words the reply limit, which 0 turns off.
-fn limit_text() {
-    if (max_tokens() == 0) {
-        return "no limit"
-    }
-    return toString(max_tokens())
-}
-
 fn help() {
     print("commands:")
     print("  /help              this list")
@@ -144,7 +136,6 @@ fn help() {
     print("  /clear             forget the conversation and empty the KV cache")
     print("  /mode M            what a full cache does: compact, slide or stop (now: " + mode + ")")
     print("  /think on|off      let Qwen3 think before answering (now: " + toString(think) + ")")
-    print("  /max N             the most tokens a reply runs to, 0 for no limit (now: " + limit_text() + ")")
     print("  /system TEXT       set the system prompt, empty to clear it")
     print("  /history           show the conversation")
     print("  /stats             the KV cache and the last reply")
@@ -191,11 +182,6 @@ while (running) {
     } elif (cmd == "/think") {
         think = len(words) > 1 and words[1] == "on"
         print("[think: " + toString(think) + "]")
-    } elif (cmd == "/max") {
-        if (len(words) > 1) {
-            set_max_tokens(toInt(words[1]))
-        }
-        print("[max tokens: " + limit_text() + "]")
     } elif (cmd == "/system") {
         system = line.trim().replace("/system", "").trim()
         print("[system: " + system + "]")

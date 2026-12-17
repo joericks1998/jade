@@ -37,9 +37,19 @@ fn on_full_mid(sig) {
 }
 kv.handle(kv.FULL, on_full_mid)
 prompt zebra = "Zebra stripes come in many patterns; name a few kinds."
-set_max_tokens(4)
-print(?zebra)
-set_max_tokens(100)
+// Passes on the first `n` pieces of a reply; the model then stops writing.
+pipe fn first(src, n = 1) {
+    let k = 0
+    for piece in src {
+        yield piece
+        k = k + 1
+        if (k >= n) {
+            return
+        }
+    }
+}
+
+?zebra |> first(n = 4) |> print
 let before_mid = kv.tokens_read()
 // A string that starts as `zebra` does takes its whole pages.
 let mid = ?("Zebra stripes come in many patterns; name a few kinds.")
