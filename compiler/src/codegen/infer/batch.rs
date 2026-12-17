@@ -209,6 +209,14 @@ impl<'ctx> Cx<'ctx> {
         f.load_i64(n)
     }
 
+    /// Purpose: This function gives how many of the program's other replies
+    /// are known to be going on: those a batch waits for, and the tasks waiting
+    /// for the model's lock.
+    pub(super) fn replies_going(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+        let waiting = self.infer_global("jade.infer.lock_waiters", Slot::Word(0));
+        f.add(self.batch_decoding(f), f.atomic_add(waiting, 0))
+    }
+
     /// Purpose: This function returns `jade.infer.batch.lead()`, which the
     /// leader runs with the lock held: it gathers the queue, takes up to a
     /// batch of it and runs the batch.

@@ -878,3 +878,38 @@ fn a_program_naming_no_model_runs_the_one_dovata_added_first() {
     assert_eq!(super::first_added(models).unwrap().name, "a");
     assert!(super::first_added(Vec::new()).is_none());
 }
+
+/// A plan whose cache is `n_ctx` cells, in pages of `asked` when it was added with
+/// `--kv-page`, read.
+fn read_window(n_ctx: u32, asked: Option<u64>) -> Result<InferPlan, String> {
+    let mut p = plan(json!([]), Vec::new());
+    p.step.as_mut().unwrap().options.n_ctx = n_ctx;
+    p.kv.page = asked;
+    read_test(&p)
+}
+
+#[test]
+fn any_window_cuts_into_pages_a_program_can_run() {
+    let cut = |n: u32| read_window(n, None).map(|r| (r.page, r.n_ctx)).unwrap();
+    // A window whole pages tile is kept as it is, in smaller pages if it must be.
+    assert_eq!(cut(40960), (256, 40960));
+    assert_eq!(cut(1000), (8, 1000));
+    assert_eq!(cut(1 << 20), (1024, 1 << 20));
+    // One they do not loses the cells past its last whole page.
+    assert_eq!(cut(300_000), (512, 299_520));
+    assert_eq!(cut(100_001), (256, 99_840));
+    for n in (16..600_000).step_by(977) {
+        let (page, cells) = cut(n);
+        assert!(cells / page <= super::MAX_PAGES, "{n}: {cells} cells in pages of {page}");
+        assert_eq!(cells % page, 0, "{n}");
+        assert!(i64::from(n) - cells < page, "{n} lost {} cells", i64::from(n) - cells);
+    }
+}
+
+#[test]
+fn a_kv_page_too_small_for_the_window_names_one_that_is_not() {
+    let e = read_window(300_000, Some(16)).unwrap_err();
+    assert!(e.contains("--kv-page of 512 or more"), "{e}");
+    let r = read_window(300_000, Some(1024)).unwrap();
+    assert_eq!((r.page, r.n_ctx), (1024, 299_008));
+}
