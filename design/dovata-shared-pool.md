@@ -50,8 +50,19 @@ graphs, in RAM, which belong to the process that built them.
 
 - *`dovata add` takes 2 GiB of KV cache,* or the whole window when that is less. For Lightning that
   is its window of 299,520 tokens, 1.7 GiB. For Qwen3 14B it is about 13,000 tokens.
-- *The window is how far one conversation can grow,* no longer what is reserved.
-- *`add` promises the 2 GiB and no more.* The rest is there if the card has it when asked.
+- *It grows to 4 GiB of VRAM at most,* `--kv-vram`, so that one model leaves room for others. The cap
+  is a ceiling and not a promise: two models may each have one that the card cannot give both.
+- *Then to 2 GiB of RAM,* `--kv-ram`, which is also where it goes when the card has no more to give
+  before the cap. The GPU reads it over PCIe, about 40 ms a token for each GiB.
+- *dovata leaves 1 GiB of the card free,* counted from what is free and so after the desktop and
+  other programs, and 1 GiB of RAM.
+- *The window is how far one conversation can grow,* when the two limits hold it. For Qwen3 14B they
+  hold 37,888 tokens of its 40,960.
+
+RAM is not taken ahead, as Joe decided: how many programs will use a card is known, and how many will
+want RAM is not. Its addresses are reserved, which costs nothing: 6 GiB took 14 µs and no memory.
+Taking 160 MiB of it costs about 60 ms and a page fault for each of its 40,960 pages however it is
+done, on the thread that asks ahead.
 
 ## Growing
 
@@ -150,15 +161,16 @@ Each is its own pull request.
 
 1. The pool in pieces. Built: dovata takes 2 GiB and 8 states, a program reserves the window's
    addresses, and it grows the pool for a whole prompt before reading it, or for the next token of
-   a reply. Programs map pieces another asked for when they next ask themselves. dovata keeps
-   512 MiB of the card free, and a program that was refused does not ask for as much again for half
-   a second. Nothing shrinks: what the pool has grown to stays until the model is removed. Left:
-   the part of the cache in RAM, which is still taken whole.
+   a reply. Programs map pieces another asked for when they next ask themselves. A
+   program that was refused does not ask for as much again for half a second. The part of the cache
+   in RAM grows the same way, through a socket of its own. Once no program holds the model, the
+   pool goes back to what it started with.
 
    Checked on the RTX 3090. Qwen3 0.6B from 64 MiB of cache, through two prompts of 6,000 tokens
    and 1,500-token replies, and Nemotron 3 Nano 4B with 14 replies at once from 8 states, gave the
-   replies of a cache taken whole. A card with no room gave `OutOfMemory` before the prompt was
-   read. A step of growth over 56 tensors took 11 to 12 ms, which a reply waited for until step 2.
+   replies of a cache taken whole. With VRAM capped at
+   256 MiB, or the card full, the same replies came with the rest of the cache in RAM, 73 s against 9
+   for 3,000 tokens with three quarters of it there. A step of growth over 56 tensors took 11 to 12 ms, which a reply waited for until step 2.
 2. Built: requests where the table above puts them. Over a 6,000-token reply of Qwen3 0.6B that grew
    its cache five times, the slowest gap between tokens fell from 12 ms to 4, which is what it is
    without growing. A program waits for a request under way before it exits.

@@ -21,7 +21,18 @@ When a conversation needs more cells than the cache has, inference stops at once
 
 ### Where the cache lives
 
-On an NVIDIA GPU, weights keep VRAM first and the KV cache takes what they leave. When that is not the whole cache, the cells past it go to host memory, and the GPU reads them over PCIe, which is slower. `dovata add` takes the first 2 GiB of the cache, or the size `--kv-start` gives, and a program asks dovata for more as its conversations need it, up to the window for each. A model with Mamba layers starts with room for 8 conversations' states and grows the same way. When the GPU has no more to give, idle conversations make room, then `OutOfMemory`. The part of a cache that is in RAM is taken whole when the model is added and locked in place; when the machine does not have the RAM, the model is refused. On a Mac, and on an NVIDIA GPU with `--vram-only`, the cache cannot grow into other memory: when the trained length does not fit, it is as long as does, and filling it is running out of memory. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
+On an NVIDIA GPU, the KV cache grows as conversations need it:
+
+| | default | set with |
+|---|---|---|
+| taken in VRAM when the model is added | 2 GiB | `--kv-start` |
+| the most it takes in VRAM | 4 GiB | `--kv-vram` |
+| the most it takes in RAM past that | 2 GiB | `--kv-ram` |
+| left free on the card for everything else | 1 GiB | |
+
+A program asks dovata for more before it reads a prompt that needs it, and ahead of a reply, so a reply does not wait. Past its VRAM, or when the card has no more to give, a conversation goes on in RAM, which the GPU reads over PCIe at every token: correct, but several times slower, so raise `--kv-vram` for long conversations on a card with room. Out of both, idle conversations make room, then `OutOfMemory`. When no program runs the model, dovata takes back what its cache grew by. All programs on a model share these limits, and several models can be held at once, each with its own. A model with Mamba layers starts with room for 8 conversations' states, which grow in VRAM too.
+
+On a Mac, and on an NVIDIA GPU with `--vram-only`, the cache cannot grow into other memory: when the trained length does not fit, it is as long as does, and filling it is running out of memory. `dovata add --vram SIZE` caps the VRAM a model may use. A q8_0 cache, `--kv q8_0`, takes half the memory of the default f16 one and a q4_0 cache a quarter, at some cost in quality; small models may need f16 or q8_0 keys, `--kv-k`.
 
 ### More than one program at once
 

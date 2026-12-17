@@ -193,14 +193,27 @@ impl<'ctx> Cx<'ctx> {
         f.if_(f.eq(s, pin), |f| f.store(self.kv_pin(), f.i64(0)));
     }
 
-    /// Purpose: This function says whether page `e` of tier `t` has memory. VRAM's
-    /// may have less than the tier is long, where it grows; so may the scripted
-    /// model's RAM, for tests of running out.
+    /// Purpose: This function says whether tier `t` may have less memory than it is
+    /// long, and grows as conversations need it.
+    fn kv_tier_grows(&self, t: i64) -> bool {
+        let p = self.plan();
+        match t {
+            VRAM => p.grows.is_some(),
+            RAM => p.grows.is_some() && p.gpu == Gpu::Nvidia && p.spill.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Purpose: This function says whether page `e` of tier `t` has memory. The
+    /// scripted model's RAM may have less than the tier is long and stays so, for
+    /// tests of running out.
     fn kv_has_memory(&self, f: &F<'_, 'ctx>, t: i64, e: IntValue<'ctx>) -> IntValue<'ctx> {
         let p = self.plan();
-        if t == VRAM && p.grows.is_some() {
-            let end = f.mul(f.add(e, f.i64(1)), f.i64(p.page));
-            return f.sle(end, f.load_i64(self.grown_cells()));
+        if self.kv_tier_grows(t) {
+            let (first, _) = self.kv_tier_range(t);
+            let end = f.mul(f.sub(f.add(e, f.i64(1)), f.i64(first)), f.i64(p.page));
+            let have = if t == VRAM { self.grown_cells() } else { self.grown_ram() };
+            return f.sle(end, f.load_i64(have));
         }
         if t == RAM && p.gpu == Gpu::Scripted {
             return f.slt(e, f.i64(p.vram_pages + p.script_ram));
@@ -208,14 +221,14 @@ impl<'ctx> Cx<'ctx> {
         f.bool(true)
     }
 
-    /// Purpose: This function grows VRAM's part of the cache by the pages the
+    /// Purpose: This function grows tier `t`'s part of the cache by the pages the
     /// sequence being claimed still needs, or by one when there is not memory for
     /// them all, and gives whether it did, 1 or 0.
-    fn kv_grow(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+    fn kv_grow(&self, f: &F<'_, 'ctx>, t: i64) -> IntValue<'ctx> {
         let page = self.plan().page;
-        let (_, pv) = self.kv_tier_range(VRAM);
-        let most = f.i64(pv * page);
-        let have = f.load_i64(self.grown_cells());
+        let (first, end) = self.kv_tier_range(t);
+        let most = f.i64((end - first) * page);
+        let have = f.load_i64(if t == VRAM { self.grown_cells() } else { self.grown_ram() });
         let grew = f.var(f.i64(0));
         f.if_(f.slt(have, most), |f| {
             let wanted = f.load_i64(self.kv_wanted());
@@ -224,6 +237,11 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.eq(f.load_i64(grew), f.i64(0)), |f| {
                     let to = f.add(have, f.mul(pages, f.i64(page)));
                     let to = f.select_int(f.slt(to, most), to, most);
+                    if t == RAM {
+                        let rc = f.call_int(self.cu_grow_fn(true), &[to.into(), f.i64(0).into()]);
+                        f.store(grew, f.zext(f.eq(rc, f.i64(0)), self.i64t()));
+                        return;
+                    }
                     f.store(grew, self.grow(f, to, f.load_i64(self.grown_states())));
                 });
             }
@@ -268,8 +286,8 @@ impl<'ctx> Cx<'ctx> {
                         f.sge(ended, f.i64(0)),
                         |f| cx.kv_let_go(f, ended),
                         |f| {
-                            let grew = match t == VRAM && cx.plan().grows.is_some() {
-                                true => cx.kv_grow(f),
+                            let grew = match cx.kv_tier_grows(t) {
+                                true => cx.kv_grow(f, t),
                                 false => f.i64(0),
                             };
                             f.if_(f.eq(grew, f.i64(0)), |f| {

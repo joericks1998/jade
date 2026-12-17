@@ -433,7 +433,8 @@ pub(crate) fn shared_names_in(
         let Ok(bytes) = fs::read(entry.path().join("model")) else { continue };
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
         for r in v["regions"].as_array().into_iter().flatten() {
-            if let Some(name) = r["open"]["name"].as_str().filter(|n| n.starts_with("/dovata.") && !n[1..].contains('/')) {
+            let open = &r["open"];
+            if let Some(name) = open["name"].as_str().or(open["object"].as_str()).filter(|n| n.starts_with("/dovata.") && !n[1..].contains('/')) {
                 out.push(name.to_owned());
             }
         }

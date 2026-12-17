@@ -65,8 +65,7 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function gives the pages of the pool, VRAM's and RAM's;
     /// the swap file's come after them (tiers.rs).
     pub(super) fn kv_pages(&self) -> i64 {
-        let p = self.plan();
-        p.n_ctx / p.page
+        self.plan().pool_pages
     }
 
     /// Purpose: This function returns how many of the cache's first cells have
@@ -74,6 +73,12 @@ impl<'ctx> Cx<'ctx> {
     pub(super) fn grown_cells(&self) -> PointerValue<'ctx> {
         let start = self.plan().grows.map_or(0, |g| g.cells);
         self.infer_global("jade.infer.grown.cells", Slot::Word(start))
+    }
+
+    /// Purpose: This function returns how many of the cells in RAM have memory,
+    /// from the first there.
+    pub(super) fn grown_ram(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.grown.ram", Slot::Word(0))
     }
 
     /// Purpose: This function returns how many rows of recurrent state have
@@ -96,8 +101,9 @@ impl<'ctx> Cx<'ctx> {
     /// one of theirs first.
     fn kv_ask_ahead(&self, f: &F<'_, 'ctx>) {
         let page = self.plan().page;
-        let most = f.i64(self.plan().vram_pages.clamp(0, self.kv_pages()) * page);
-        let have = f.load_i64(self.grown_cells());
+        let in_vram = self.plan().vram_pages.clamp(0, self.kv_pages());
+        let vram = f.load_i64(self.grown_cells());
+        let ram = f.load_i64(self.grown_ram());
         let used = f.var(f.i64(0));
         f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
             let live = f.eq(f.load_i64(self.kv_word(f, s, STATE)), f.i64(LIVE));
@@ -106,15 +112,18 @@ impl<'ctx> Cx<'ctx> {
                 f.store(used, f.add(f.load_i64(used), pages));
             });
         });
-        let free = f.sub(f.sdiv(have, f.i64(page)), f.load_i64(used));
+        let have = f.sdiv(f.add(vram, ram), f.i64(page));
+        let free = f.sub(have, f.load_i64(used));
         let want = f.add(self.batch_decoding(f), f.i64(1));
-        f.if_(f.and(f.slt(free, want), f.slt(have, most)), |f| {
-            let to = f.add(have, f.mul(f.sub(want, free), f.i64(page)));
-            let to = f.select_int(f.slt(to, most), to, most);
+        f.if_(f.slt(free, want), |f| {
+            let more = f.mul(f.sub(want, free), f.i64(page));
             if self.plan().gpu == Gpu::Nvidia {
-                f.call(self.cu_grow_ahead_fn(), &[to.into()]);
+                f.call(self.cu_grow_ahead_fn(), &[more.into()]);
                 return;
             }
+            let most = f.i64(in_vram * page);
+            let to = f.add(vram, more);
+            let to = f.select_int(f.slt(to, most), to, most);
             self.grow(f, to, f.load_i64(self.grown_states()));
         });
     }
@@ -128,7 +137,7 @@ impl<'ctx> Cx<'ctx> {
         states: IntValue<'ctx>,
     ) -> IntValue<'ctx> {
         let ask = match self.plan().gpu {
-            Gpu::Nvidia => self.cu_grow_fn(),
+            Gpu::Nvidia => self.cu_grow_fn(false),
             Gpu::Scripted => self.scripted_grow_fn(),
             Gpu::Apple => return f.i64(0),
         };

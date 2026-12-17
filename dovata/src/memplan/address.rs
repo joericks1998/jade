@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::graph::Step;
-use super::grow::{self, Grown, KV_START, PIECE, STATES_START};
+use super::grow::{self, Grown, KV_RAM, KV_START, KV_VRAM, PIECE, SPLIT_CELLS, STATES_START};
 use crate::arena;
 use crate::layout::LayoutError;
 use crate::load::{Model, PartIdentity};
@@ -195,6 +195,22 @@ pub struct Spill {
     pub offset: u64,
     /// How many cells the tensor's own region holds.
     pub cells: u64,
+    /// How many more are here, when not what is left of the tensor: the cache may have
+    /// addresses for more cells than a conversation does, so that one the GPU has no VRAM
+    /// for can go on in host memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<u64>,
+}
+
+impl Spill {
+    /// Purpose: This function gives how many cells of a tensor of `cells` are here.
+    pub fn rows(
+        &self,
+        cells: u64,
+    ) -> u64
+    {
+        self.more.unwrap_or(cells.saturating_sub(self.cells))
+    }
 }
 
 /// Purpose: This struct holds the choices a plan is made with beyond the machine and the
@@ -224,9 +240,9 @@ impl Default for Placement {
 /// `--kv-page` and `--kv-disk`. Each is `None` for the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct KvTiers {
-    /// The most VRAM each instance's cache may take, in bytes; the rest of it goes to
-    /// RAM. By default the cache takes what the weights leave. On CUDA only, and at
-    /// least one page of the cache stays in VRAM.
+    /// The most VRAM each instance's cache may take, in bytes, by default [`KV_VRAM`]; the
+    /// rest of it goes to RAM. On CUDA only, and at least one page of the cache stays in
+    /// VRAM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram: Option<u64>,
     /// The cells in one page of the cache, a power of two of at least 16. By default
@@ -241,6 +257,10 @@ pub struct KvTiers {
     /// programs ask: `--kv-start`. By default [`KV_START`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<u64>,
+    /// The most RAM each instance's cache may take past its VRAM, in bytes: `--kv-ram`. By
+    /// default [`KV_RAM`]. It is taken as conversations need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram: Option<u64>,
 }
 
 impl KvTiers {
@@ -729,7 +749,7 @@ pub fn place_with(
     // One that grows has each tensor on a piece of VRAM of its own.
     let kept_align = if start.is_some() { PIECE } else { align };
     for t in others.iter().filter(|t| t.role.persists()) {
-        if let (Some(vram_cells), Role::Kv) = (kv_cells, &t.role) {
+        if let (Some((vram_cells, ram_cells)), Role::Kv) = (kv_cells, &t.role) {
             let cells = *t.dims.last().unwrap_or(&1);
             let row = t.bytes / cells.max(1);
             let (id, at) = match current {
@@ -744,13 +764,16 @@ pub fn place_with(
                 Some(sid) => sid,
                 None => {
                     let sid = next_id(&regions)?;
-                    regions.push(Region { id: sid, kind: RegionKind::Host, backing: Backing::Alloc, bytes: 0, align: page, start: None });
+                    // RAM's part is taken as conversations reach it, when the cache grows.
+                    let start = start.map(|_| Grown::default());
+                    regions.push(Region { id: sid, kind: RegionKind::Host, backing: Backing::Alloc, bytes: 0, align: page, start });
                     spill_region = Some(sid);
                     sid
                 }
             };
-            let sat = align_up(regions[usize::from(sid)].bytes, page);
-            regions[usize::from(sid)].bytes = sat + (cells - vram_cells) * row;
+            let sat = align_up(regions[usize::from(sid)].bytes, if start.is_some() { PIECE } else { page });
+            regions[usize::from(sid)].bytes = sat + ram_cells * row;
+            let more = (ram_cells != cells - vram_cells).then_some(ram_cells);
             entries.push(AddressEntry {
                 tensor: t.name.clone(),
                 role: t.role.clone(),
@@ -762,7 +785,7 @@ pub fn place_with(
                 dims: t.dims.clone(),
                 source: Source::None,
                 live: None,
-                spill: Some(Spill { region: sid, offset: sat, cells: vram_cells }),
+                spill: Some(Spill { region: sid, offset: sat, cells: vram_cells, more }),
                 experts: None,
             });
             regions[usize::from(id)].bytes = at + vram_cells * row;
@@ -801,6 +824,10 @@ pub fn place_with(
         let r = &mut regions[usize::from(id)];
         r.start = Some(grow::whole(&entries, id, to));
         r.bytes = align_up(r.bytes, PIECE);
+        if let Some(sid) = spill_region {
+            let r = &mut regions[usize::from(sid)];
+            r.bytes = align_up(r.bytes, PIECE);
+        }
     }
 
     // Per-step tensors share one arena.
@@ -950,11 +977,21 @@ pub fn place_with(
                 ));
             }
             if let Some(sp) = entries.iter().find_map(|e| e.spill) {
-                notes.push(format!(
-                    "the KV cache holds {} tokens in VRAM and the rest in host memory; past {} tokens \
-                     the GPU reads cache cells over PCIe, which is slower",
-                    sp.cells, sp.cells
-                ));
+                let cells = entries.iter().find(|e| e.role == Role::Kv).and_then(|e| e.dims.last().copied()).unwrap_or(0);
+                let all = sp.cells + sp.rows(cells);
+                if sp.cells < cells {
+                    notes.push(format!(
+                        "the KV cache holds {} tokens in VRAM and the rest in host memory; past {} tokens \
+                         the GPU reads cache cells over PCIe, which is slower; --kv-vram sets how much VRAM it may take",
+                        sp.cells, sp.cells
+                    ));
+                }
+                if all < cells {
+                    notes.push(format!(
+                        "the KV cache holds {all} tokens in all, so a conversation of the {cells} its window allows runs out \
+                         of memory first; --kv-ram lets it take more RAM"
+                    ));
+                }
             }
         }
     }
@@ -1208,8 +1245,8 @@ fn packed_kv_bytes(
 /// - `start`: what the cache and states start with, when they grow. VRAM holds the cells
 ///   there is room for now, though it does not take them yet.
 ///
-/// Outputs: the cells VRAM holds of every cache tensor, or `None` when the whole cache
-/// goes in VRAM: it fits, the target is not CUDA or gives no host memory, or the cache
+/// Outputs: the cells VRAM holds of every cache tensor and the cells host memory does, or
+/// `None` when the whole cache goes in VRAM: it fits, the target is not CUDA or gives no host memory, or the cache
 /// tensors do not all have the same cells.
 #[allow(clippy::too_many_arguments)]
 fn kv_split(
@@ -1221,7 +1258,7 @@ fn kv_split(
     instances: u64,
     tiers: &KvTiers,
     start: Option<Grown>,
-) -> Option<u64>
+) -> Option<(u64, u64)>
 {
     let Target::Cuda { vram_bytes, ram_bytes } = *target else { return None };
     if ram_bytes == 0 {
@@ -1236,11 +1273,11 @@ fn kv_split(
     // Each instance has the other state and a cache of its own, so each cache gets its
     // share of what the weights and the others' state leave.
     let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, false, start)) / instances.max(1);
+    if let Some(start) = start {
+        return grown_split(&kv, cells, room, tiers, start);
+    }
     let room = tiers.vram.map_or(room, |cap| room.min(cap));
-    let packed = |n: u64| match start {
-        Some(_) => kv.iter().map(|t| grow::piece_bytes(n, t.bytes / cells)).sum(),
-        None => packed_kv_bytes(&kv, align, cells, n),
-    };
+    let packed = |n: u64| packed_kv_bytes(&kv, align, cells, n);
     if packed(cells) <= room {
         return None;
     }
@@ -1251,10 +1288,49 @@ fn kv_split(
     }
     // Under --kv-vram a page stays in VRAM, since the kernels read a split of 0
     // as none.
-    match tiers.vram {
-        Some(_) => Some(n.max(tiers.page.unwrap_or(256).min(cells))),
-        None => Some(n),
+    let n = match tiers.vram {
+        Some(_) => n.max(tiers.page.unwrap_or(256).min(cells)),
+        None => n,
+    };
+    Some((n, cells - n))
+}
+
+/// Purpose: This function shares a cache that grows between VRAM and host memory: how far
+/// it may grow in each. VRAM's part stops at `--kv-vram` or what there is room for now, and
+/// host memory's at `--kv-ram`, and at what the cache has past its start, so that a
+/// conversation can go on there when the GPU turns out to have no more to give.
+///
+/// Inputs:
+/// - `kv`: the cache tensors.
+/// - `cells`: the cells each has for the longest conversation.
+/// - `room`: the VRAM there is for them.
+/// - `tiers`: `--kv-vram` and `--kv-ram`.
+/// - `start`: what the cache starts with.
+///
+/// Outputs: the cells of each part, or `None` when the cache starts with all its cells.
+fn grown_split(
+    kv: &[&PlanTensor],
+    cells: u64,
+    room: u64,
+    tiers: &KvTiers,
+    start: Grown,
+) -> Option<(u64, u64)>
+{
+    let per_cell: u64 = kv.iter().map(|t| t.bytes / cells).sum();
+    let packed = |n: u64| kv.iter().map(|t| grow::piece_bytes(n, t.bytes / cells)).sum::<u64>();
+    let room = room.min(tiers.vram.unwrap_or(KV_VRAM));
+    if start.cells >= cells && packed(cells) <= room {
+        return None;
     }
+    let whole_pages = |n: u64| (n / SPLIT_CELLS * SPLIT_CELLS).max(SPLIT_CELLS).min(cells);
+    let mut vram = (room / per_cell.max(1)).min(cells);
+    while vram > SPLIT_CELLS && packed(vram) > room {
+        vram -= 1;
+    }
+    let vram = whole_pages(vram);
+    let past_start = cells - start.cells.min(vram).min(cells);
+    let ram = whole_pages(tiers.ram.unwrap_or(KV_RAM) / per_cell.max(1)).min(past_start);
+    (ram > 0).then_some((vram, ram))
 }
 
 /// Purpose: This function returns the largest single GPU buffer a target allows.
@@ -1512,7 +1588,8 @@ impl Plan {
                 let cells = e.dims.last().copied().unwrap_or(1);
                 let row = e.bytes / sp.cells.max(1);
                 let sr = self.regions.get(usize::from(sp.region)).ok_or_else(|| format!("{} spills to region {}", e.tensor, sp.region))?;
-                if e.role != Role::Kv || sp.cells >= cells || sp.offset + (cells - sp.cells) * row > sr.bytes || sr.kind != RegionKind::Host {
+                let is_all = sp.cells + sp.rows(cells) >= cells || sp.more.is_some();
+                if e.role != Role::Kv || !is_all || sp.offset + sp.rows(cells) * row > sr.bytes || sr.kind != RegionKind::Host {
                     return Err(format!("{} spills past host region {}", e.tensor, sp.region));
                 }
             }
@@ -1730,7 +1807,7 @@ mod tests {
         // --kv-vram caps it; a page of 4 cells stays there even at 0.
         let m = model(4, 1024);
         let target = Target::cuda(1 << 30, 1 << 30);
-        let kv = |vram: u64| KvTiers { vram: Some(vram), page: Some(4), disk: None, start: None };
+        let kv = |vram: u64| KvTiers { vram: Some(vram), page: Some(4), disk: None, start: None, ram: None };
         let capped = place_with(&m, &others(), &target, &Placement { kv: kv(2 * 8 * 256), ..Placement::default() }).unwrap();
         let sp = capped.entry("cache_k_l0").unwrap().spill.expect("the cache spills under the cap");
         assert_eq!(sp.cells, 8, "half of each tensor's cells in VRAM: {sp:?}");
@@ -1815,7 +1892,18 @@ mod tests {
         p.check(&m).unwrap();
         let r = p.regions.iter().find(|r| r.start.is_some()).expect("a region that grows");
         assert_eq!(r.start, Some(Grown { cells: 1 << 18, states: 8 }), "2 GiB of cache and 8 states");
-        assert_eq!(r.bytes, 8 * gib + 36 * PIECE, "addresses for all of it");
+        assert_eq!(r.bytes, 4 * gib + 36 * PIECE, "addresses for all it may take in VRAM");
+        let ram = p.regions.iter().find(|r| r.kind == RegionKind::Host).expect("a part in RAM");
+        assert_eq!((ram.bytes, p.taken_at_add(ram)), (2 * gib, 0), "up to 2 GiB of RAM, none of it yet");
+        let sp = p.entry("cache_k_l0").unwrap().spill.unwrap();
+        assert_eq!((sp.cells, sp.rows(1 << 20)), (1 << 19, 1 << 18));
+        assert!(p.notes.iter().any(|n| n.contains("--kv-ram")), "it holds less than the window: {:?}", p.notes);
+        // A window past the start but under the cap still has somewhere to go when VRAM runs out.
+        let mid: Vec<PlanTensor> = ts.iter().map(|t| if t.role == Role::Kv { PlanTensor { dims: vec![2048, 3 << 17], bytes: 4096 * (3 << 17), ..t.clone() } } else { t.clone() }).collect();
+        let q = place(&m, &mid, &big).unwrap();
+        q.check(&m).unwrap();
+        let sp = q.entry("cache_k_l0").unwrap().spill.unwrap();
+        assert_eq!((sp.cells, sp.rows(3 << 17)), (3 << 17, 1 << 17));
         assert_eq!(p.taken_at_add(r), 2 * gib + 8 * PIECE);
         assert!(p.entries.iter().filter(|e| e.region == r.id).all(|e| e.offset % PIECE == 0), "each tensor on a piece of its own");
         // It fits where the whole would not, and only what it starts with counts.
