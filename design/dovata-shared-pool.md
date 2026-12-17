@@ -88,10 +88,14 @@ The compiler writes the requests into the program. What is known, and when:
 
 | when | known | asked for |
 |---|---|---|
-| the program is built | literal prompt text, and a literal `set_max_tokens` | the least it will need, as it starts |
-| before a prompt is read | the prompt's length | room for it, and for the reply's limit if it has one |
-| during a reply | it has come to its last piece | the next piece, on another thread |
+| before a prompt is read | the prompt's length | room for all of it, at once |
+| as a conversation takes a page | the replies going on, and the pages free | a page for each and one more, on another thread |
 | a prompt's text is freed | no one needs its cells | nothing: its pages go back to the pool |
+
+Two requests that were planned are not made. *As the program starts,* for literal prompt text: the
+2 GiB holds it unless the program's source has tens of kilobytes of prompt, and asking before it
+is read costs the same. *For a reply's limit:* a limit is the most a reply may be, not what it will
+be, and asking a page ahead never makes a reply wait.
 
 The last is what the prompt type gives. A prompt owns its sequence for as long as its text lives,
 so the program knows when cells are free without being told.
@@ -154,8 +158,10 @@ Each is its own pull request.
    Checked on the RTX 3090. Qwen3 0.6B from 64 MiB of cache, through two prompts of 6,000 tokens
    and 1,500-token replies, and Nemotron 3 Nano 4B with 14 replies at once from 8 states, gave the
    replies of a cache taken whole. A card with no room gave `OutOfMemory` before the prompt was
-   read. A step of growth over 56 tensors took 12 to 17 ms, which a reply waits for until step 2.
-2. Requests where the table above puts them.
+   read. A step of growth over 56 tensors took 11 to 12 ms, which a reply waited for until step 2.
+2. Built: requests where the table above puts them. Over a 6,000-token reply of Qwen3 0.6B that grew
+   its cache five times, the slowest gap between tokens fell from 12 ms to 4, which is what it is
+   without growing. A program waits for a request under way before it exits.
 3. The record in shared memory, with what happens when a program dies. `--instances` goes.
 4. Batching across programs.
 5. Batching with experts offloaded, once their slots are dovata's.

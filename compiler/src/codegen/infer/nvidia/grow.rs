@@ -11,8 +11,12 @@
 //! used before it has memory: the GPU cannot recover from an address with
 //! none, so the pages and rows handed out are always ones counted in
 //! [`Cx::grown_cells`] and [`Cx::grown_states`].
+//!
+//! A reply asks for its next piece before it needs it, on a thread that lives
+//! for that one request, so no token waits for the answer. One request is under
+//! way at a time, by a lock of their own: the model's is held through a step.
 
-use inkwell::values::{FunctionValue, IntValue};
+use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
@@ -72,6 +76,14 @@ impl<'ctx> Cx<'ctx> {
         f.store(self.infer_global("jade.cu.pool.base", Slot::Word(0)), f.load_i64(base));
         f.store(self.infer_global("jade.cu.pool.socket", Slot::Ptr), self.cstr(socket));
         f.store(self.infer_global("jade.cu.pool.device", Slot::Word(0)), device);
+        // After the driver's own, which was registered as it was opened, and so run
+        // before it.
+        // Under this name, since `atexit` itself is only in a C compiler's files.
+        let (i32t, ptr) = (self.i32t(), self.ptrt());
+        let params = [ptr.into(), ptr.into(), ptr.into()];
+        let at_exit = self.ext("__cxa_atexit", i32t.fn_type(&params, false));
+        let finish = self.cu_pool_finish_fn().as_global_value().as_pointer_value();
+        f.call(at_exit, &[finish.into(), f.null().into(), f.null().into()]);
         let rc = f.call_int(self.cu_grow_fn(), &[f.i64(0).into(), f.i64(0).into()]);
         f.fail_if(
             f.ne(rc, f.i64(0)),
@@ -82,10 +94,16 @@ impl<'ctx> Cx<'ctx> {
         );
     }
 
+    /// Purpose: This function returns the lock a request to dovata is made under.
+    fn pool_mutex(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.cu.pool.mutex", Slot::Bytes(64))
+    }
+
     /// Purpose: This function returns `jade.cu.grow(cells, states) -> int`: the
     /// program asks dovata that the first `cells` cells of the cache and
     /// `states` rows of state have memory, and maps every piece it has not.
-    /// Called with the model's lock held, and the instance's.
+    /// Called with the model's lock held; it waits for a request under way on
+    /// another thread, which may bring what is asked.
     ///
     /// Outputs: 0 when they have, or -3 when the GPU has no more to give or
     /// dovata is gone. What did come is mapped and counted either way.
@@ -93,8 +111,81 @@ impl<'ctx> Cx<'ctx> {
         let i64t = self.i64t();
         self.support("jade.cu.grow", Some(i64t.into()), &[i64t.into(), i64t.into()], |f| {
             let cx = f.cx;
+            let (cells, states) = (f.param_int(0), f.param_int(1));
+            f.call(cx.libc("pthread_mutex_lock"), &[cx.pool_mutex().into()]);
+            let rc = f.call_int(cx.cu_ask_fn(), &[cells.into(), states.into()]);
+            f.call(cx.libc("pthread_mutex_unlock"), &[cx.pool_mutex().into()]);
+            f.ret(rc);
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.grow.ahead(cells)`: it starts a
+    /// thread that asks for `cells` cells of the cache, unless one is asking
+    /// already. Called with the model's lock held.
+    pub(in crate::codegen::infer) fn cu_grow_ahead_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.cu.grow.ahead", None, &[i64t.into()], |f| {
+            let cx = f.cx;
+            let asking = cx.infer_global("jade.cu.pool.asking", Slot::Word(0));
+            f.if_(f.ne(f.atomic_add(asking, 0), f.i64(0)), |f| f.ret_void());
+            f.atomic_add(asking, 1);
+            f.store(cx.infer_global("jade.cu.pool.ahead", Slot::Word(0)), f.param_int(0));
+            let thread = f.alloca(cx.i8t().array_type(16));
+            let body = cx.cu_ahead_thread_fn().as_global_value().as_pointer_value();
+            let args = [thread.into(), f.null().into(), body.into(), f.null().into()];
+            let rc = f.call_int(cx.libc("pthread_create"), &args);
+            f.if_else(
+                f.eq(rc, f.i32(0)),
+                |f| {
+                    f.call(cx.libc("pthread_detach"), &[f.load_ptr(thread).into()]);
+                },
+                |f| {
+                    f.atomic_add(asking, -1);
+                },
+            );
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns the body of the thread
+    /// `jade.cu.grow.ahead` starts.
+    fn cu_ahead_thread_fn(&self) -> FunctionValue<'ctx> {
+        let ptr = self.ptrt();
+        self.support("jade.cu.grow.thread", Some(ptr.into()), &[ptr.into()], |f| {
+            let cx = f.cx;
+            let cells = f.load_i64(cx.infer_global("jade.cu.pool.ahead", Slot::Word(0)));
+            f.call(cx.libc("pthread_mutex_lock"), &[cx.pool_mutex().into()]);
+            let states = f.load_i64(cx.grown_states());
+            f.call(cx.cu_ask_fn(), &[cells.into(), states.into()]);
+            f.call(cx.libc("pthread_mutex_unlock"), &[cx.pool_mutex().into()]);
+            f.atomic_add(cx.infer_global("jade.cu.pool.asking", Slot::Word(0)), -1);
+            f.ret(f.null());
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.pool.finish(_)`, which runs as the
+    /// program exits: it waits for a request under way and lets no other start,
+    /// since the driver must not be closed under one.
+    fn cu_pool_finish_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.cu.pool.finish", None, &[self.ptrt().into()], |f| {
+            f.call(f.cx.libc("pthread_mutex_lock"), &[f.cx.pool_mutex().into()]);
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.pool.ask(cells, states) -> int`, which
+    /// does what [`Cx::cu_grow_fn`] says, with the pool's lock held.
+    fn cu_ask_fn(&self) -> FunctionValue<'ctx> {
+        let i64t = self.i64t();
+        self.support("jade.cu.pool.ask", Some(i64t.into()), &[i64t.into(), i64t.into()], |f| {
+            let cx = f.cx;
             let (i32t, ptr) = (cx.i32t(), cx.ptrt());
             let (cells, states) = (f.param_int(0), f.param_int(1));
+            let has_cells = f.sge(f.load_i64(cx.grown_cells()), cells);
+            let has_states = f.sge(f.load_i64(cx.grown_states()), states);
+            let first =
+                f.eq(f.load_i64(cx.infer_global("jade.cu.pool.pieces", Slot::Word(0))), f.i64(0));
+            f.if_(f.and(f.not(first), f.and(has_cells, has_states)), |f| f.ret(f.i64(0)));
             cx.cu_current(f);
             let lost = f.i64(-3);
             let [no_cells, no_states, no_at] = ["cells", "states", "at"].map(|word| {
