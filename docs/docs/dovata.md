@@ -152,9 +152,15 @@ On an NVIDIA GPU, each layer counts the experts its tokens pick, from when the p
 use dovata::experts
 use std::fs
 
-set_max_tokens(1)
+pipe fn first(src) {
+    for piece in src {
+        yield piece
+        return
+    }
+}
+
 prompt p = fs.read("sample.txt")
-?p
+?p |> first |> print     // reads the sample, and writes one token
 print(experts.order_json(0), to = fs.open("qwen3-30b-a3b.order.json"), end = "")
 ```
 

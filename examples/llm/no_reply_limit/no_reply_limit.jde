@@ -1,10 +1,11 @@
-// A reply runs until the model ends it unless the program sets a limit, and
-// one that never ends stops when the conversation fills the model's context.
+// A reply runs until the model ends it, and one that never ends stops when the
+// conversation fills the model's context. A pipe whose stage returns early stops
+// the model there.
 use std::gbnf
+use dovata::kv
 
 grammar Digits = gbnf.compile("[0-9]+ \".\"")
 
-print(max_tokens())
 prompt p = "Count."
 print(len(toString(?p)))
 
@@ -15,12 +16,21 @@ for piece in ?p {
 print(len(streamed))
 print(len(toString(?p |> Digits)))
 
-set_max_tokens(5)
-print(f"{max_tokens()} {toString(?p)}")
-set_max_tokens(0)
-print(f"{max_tokens()} {len(toString(?p))}")
-set_max_tokens(-3)
-print(max_tokens())
+// Passes on the first `n` pieces of a reply; the model then stops writing.
+pipe fn first(src, n = 1) {
+    let k = 0
+    for piece in src {
+        yield piece
+        k = k + 1
+        if (k >= n) {
+            return
+        }
+    }
+}
+
+let before = kv.tokens_read()
+?p |> first(n = 5) |> print
+print(kv.tokens_read() - before < 10)
 
 prompt q = "Ramble."
 try {

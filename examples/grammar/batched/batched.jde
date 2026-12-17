@@ -6,7 +6,6 @@ use dovata::kv
 grammar Words = gbnf.compile("[a-z]+ ( \" \" [a-z]+ )*")
 grammar Numbers = gbnf.compile("[0-9]+ ( \" \" [0-9]+ )*")
 
-set_max_tokens(1000)
 
 async fn words(topic) {
     prompt p = "Repeat the word " + topic + "."

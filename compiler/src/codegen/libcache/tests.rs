@@ -430,7 +430,7 @@ fn what_crosses_the_inference_module_works() {
     let src = "use dovata::kv\nuse dovata::grammarkit\n\
                class Note {\n    @public text\n}\n\
                let seen = [0]\nfn full(sig) {\n    seen.push(sig.held)\n    return kv.STOP\n}\n\
-               kv.handle(kv.FULL, full)\nset_max_tokens(8)\n\
+               kv.handle(kv.FULL, full)\n\
                async fn ask(q) {\n    prompt p = q\n    return toString(?p)\n}\n\
                let a = ask(\"one two\")\nlet b = ask(\"three four\")\n\
                print(await a)\nprint(await b)\n\

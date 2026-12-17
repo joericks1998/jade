@@ -13,7 +13,7 @@ chat is a REPL written in Jade for trying the model dovata holds, and its KV cac
 
 ## Files
 
-- `chat.jde`: the REPL, with the commands `/mode compact|slide|stop`, `/think on|off`, `/max N`, `/system TEXT`, `/stats`, `/history`, `/clear`, `/help` and `/quit`.
+- `chat.jde`: the REPL, with the commands `/mode compact|slide|stop`, `/think on|off`, `/system TEXT`, `/stats`, `/history`, `/clear`, `/help` and `/quit`.
 
 ## Build and test
 

@@ -3,8 +3,6 @@
 // (design/dovata-batching.md). The text is what each reply alone would be.
 use dovata::kv
 
-set_max_tokens(1000)
-
 async fn ask(word) {
     prompt p = "Repeat the word " + word + " many times."
     return ?p

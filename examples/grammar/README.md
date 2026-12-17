@@ -13,7 +13,7 @@ These fixtures pin grammars: `grammar Name = gbnf.compile("...")` declares one, 
 
 - `yes_no/`: a grammar as a pipe stage, a reply steered into it, and a tap that keeps the whole text.
 - `whole_reply/`: a converter around `?p |> G`, as `toInt(?q |> Number)`, reads the whole reply.
-- `overflow/`: a reply that reaches `max_tokens()` before the grammar can end raises `PromptOverflow`.
+- `overflow/`: a reply that ends in its thinking, before its grammar starts, raises `PromptOverflow`.
 - `thinking/`: with `dovata::promptkit`'s thinking on, the model thinks freely and the grammar shapes only the answer.
 - `rules/`: GBNF with rules, one of them nested in itself.
 - `batched/`: replies with different grammars running at once in one batch.

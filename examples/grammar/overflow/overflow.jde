@@ -1,19 +1,19 @@
-// A reply that reaches max_tokens() before its grammar can end raises
-// PromptOverflow, with the reply so far, rather than handing back text the
-// grammar does not match.
+// A model that ends its reply while it is still thinking never reaches its
+// grammar. That raises PromptOverflow, with the reply so far, rather than handing
+// back text the grammar does not match.
 use std::gbnf
+use dovata::promptkit
 
-grammar Exclaim = gbnf.compile("[0-9]+ \"!\"")
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
 
-prompt q = "Count up."
-set_max_tokens(3)
+let m = promptkit.model("scripted")
+
+@promptkit.user(model = m, think = true)
+prompt q = "Is the sky green?"
+
 try {
-    ?q |> Exclaim |> print
+    ?q |> YesNo |> print
 } catch PromptOverflow e {
     print("")
-    print(f"stopped after {e.limit} tokens: {e.partial}")
+    print(f"never answered: {e.partial}")
 }
-
-set_max_tokens(10)
-?q |> Exclaim |> print
-print("")

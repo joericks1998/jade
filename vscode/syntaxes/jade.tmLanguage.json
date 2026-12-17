@@ -579,7 +579,7 @@
     "support-functions": {
       "comment": "The globals a program has without an import, from compiler/src/core/mod.rs, plus join. Not after a dot, so list.join(\",\") stays a method call.",
       "name": "support.function.builtin.jade",
-      "match": "(?<!\\.)\\b(print|len|write|input|wait|route|join|cancelled|max_tasks|set_max_tasks|max_tokens|set_max_tokens)\\b(?=\\s*\\()"
+      "match": "(?<!\\.)\\b(print|len|write|input|wait|route|join|cancelled|max_tasks|set_max_tasks)\\b(?=\\s*\\()"
     },
     "removed-grammar-new": {
       "comment": "Grammar.new(pattern) was removed in 2.0.28 for grammar Name = gbnf.compile(\"...\"). The compiler still names the replacement, so Grammar.new is marked removed rather than colored as working code.",

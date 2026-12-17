@@ -1136,6 +1136,16 @@ impl<'a> Checker<'a> {
                 );
                 return Ty::Nil;
             }
+            if matches!(name.as_str(), "max_tokens" | "set_max_tokens") {
+                self.report(
+                    span,
+                    format!(
+                        "{name} was removed in 2.0.32: a reply runs until the model ends it. To \
+                         stop one early, pipe it into a stage that returns when it has enough"
+                    ),
+                );
+                return Ty::Int;
+            }
             if name == "print" {
                 if args.len() != 1 {
                     self.report(

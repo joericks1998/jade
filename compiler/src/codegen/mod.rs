@@ -271,13 +271,11 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function gives the name a model's inference global or
     /// function has: as written for model 0, and with `.m<i>` after it for
     /// model `i`, so each model a program runs has a runtime of its own. The
-    /// reply length and the slides a handler asks for are the program's, and
-    /// shared.
+    /// slides a handler asks for are the program's, and shared.
     pub(crate) fn scoped(&self, name: &str) -> String {
         let i = self.model.get();
         let per_model = name.starts_with("jade.infer.") || name.starts_with("jade.cu.");
-        let shared =
-            matches!(name, "jade.infer.max_tokens" | "jade.infer.slides" | "jade.infer.slides.n");
+        let shared = matches!(name, "jade.infer.slides" | "jade.infer.slides.n");
         if i == 0 || !per_model || shared { name.to_string() } else { format!("{name}.m{i}") }
     }
 

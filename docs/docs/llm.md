@@ -140,8 +140,32 @@ print(len(raw))
 See [Operators](operators.md#pipe) for how pipes, taps and `print` as a sink work on any value.
 
 :::note
-The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply runs until the model ends it. `set_max_tokens(n)` stops replies after `n` tokens, and `set_max_tokens(0)` takes the limit away again; `max_tokens()` gives the limit, 0 for none. A reply with no limit that never ends stops when the conversation fills the model's context, which raises [`ContextFull`](dovata.md#with-no-handler-contextfull-and-outofmemory).
+The model picks its likeliest next token at every step, so the same prompt on the same model gets the same reply every time, whether it runs alone or beside other replies. To get a different answer, change the text. A reply runs until the model ends it. To stop one early, see [Stopping a reply early](#stopping-a-reply-early). A reply with no limit that never ends stops when the conversation fills the model's context, which raises [`ContextFull`](dovata.md#with-no-handler-contextfull-and-outofmemory).
 :::
+
+### Stopping a reply early
+
+A reply runs until the model ends it. There is no setting for its length: to stop one early, pipe it into a stage that returns when it has enough. A stage that stops reading stops the model, so no more tokens are written:
+
+```jade
+pipe fn first(src, n = 1) {
+    let k = 0
+    for piece in src {
+        yield piece
+        k = k + 1
+        if (k >= n) {
+            return
+        }
+    }
+}
+
+?p |> first(n = 100) |> print             // at most 100 pieces
+
+let start = ""
+?p |> first(n = 100) |> ?start |> print   // and keeps them, in `start`
+```
+
+The stage decides from the text itself, so it can as well stop at the end of a sentence, or after three lines. A `for` loop over `?p` gets the whole reply first, so a `break` in one does not stop the model.
 
 ## Typed dereference
 
@@ -315,7 +339,7 @@ The model can only pick a token that keeps the reply inside the grammar. The com
 - *Declare a grammar at the top level of a file.* It is a name like a class, so a function can use it too.
 - *A grammar goes straight after `?p`.* Anywhere else in a pipe, and as a call, `YesNo(?p)`, it is a build error that names the pipe form.
 - *Thinking is free.* With `think = true`, the model thinks first with no grammar, and the grammar starts once the thinking ends.
-- *A reply that runs out of tokens raises.* If `max_tokens()` comes before the grammar can end, the stream raises `PromptOverflow` after its last piece, with `limit` and the reply so far in `partial`.
+- *A reply that never reaches its grammar raises.* With `think = true`, a model may end its reply while it is still thinking. The stream then raises `PromptOverflow` after its last piece, with the reply so far in `partial`.
 - *A rule may refer to itself,* up to 8 levels deep.
 - *Types do not constrain by themselves.* `toInt(?p)` lets the model write freely and reads the first number out of the reply; `toInt(?p |> grammarkit.int)` constrains it first.
 
@@ -476,7 +500,7 @@ See [Async / Await](async) for the full reference.
 | `OutOfMemory` | The machine has no memory left for a prompt and its reply. `needed` is the bytes they take |
 | `jade cannot compile ... yet` | A dereference into a class, `City(?p)`, which the compiled backend does not run yet |
 | grammar errors | A string as a grammar, a `gbnf.compile` argument that is not a literal or does not compile, a grammar anywhere but straight after `?p`, or `Grammar.new`, which 2.0.28 removed. See [Constraining with a Grammar](#constraining-with-a-grammar) |
-| `PromptOverflow` | A grammar-constrained reply that reached `max_tokens()` before the grammar could end. `limit` is the limit and `partial` the reply so far |
+| `PromptOverflow` | A grammar-constrained reply that ended while the model was still thinking, before its grammar started. `partial` is the reply so far |
 | `InvalidPipeStage` | The right side of `\|>` is not a `pipe fn`, `print` or a tap. A plain `fn` is refused with the fix, `pipe fn` |
 | `WholeReplyStage` | A converter, type function or class piped straight after `?p`, as in `?p \|> toInt`, which would run on each piece of the reply. Call it around the dereference instead: `toInt(?p)` |
 | `PipeBusy` | A second `?h` on a handle while another consumer is attached |

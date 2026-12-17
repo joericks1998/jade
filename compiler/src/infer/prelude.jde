@@ -615,11 +615,9 @@ fn reply(text, kit) {
     // The sequence the prompt's text owns, so its conversation stays in its
     // pages between replies (codegen/infer/owners.rs).
     let seq = __infer.seq(text)
-    // 0 is no limit: the reply runs until the model ends it.
-    let limit = max_tokens()
     let ended = false
     let out = []
-    while (limit == 0 or len(out) < limit) {
+    while (true) {
         let next = __infer.next(ids, seq, prompt_len, -1)
         if (next == -2) {
             prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
@@ -652,10 +650,9 @@ fn reply(text, kit) {
 // tokens waits for the token that finishes it. `?p |> f` pipes these.
 //
 // `grammar_id` is the id of the grammar `?p |> G` names, or -1 for none. The
-// model then only writes tokens the grammar allows, and a reply that reaches
-// `max_tokens()` before the grammar can end raises `PromptOverflow`. With
-// thinking on, `kit` 2, the model thinks freely, and the grammar starts once
-// it writes the tag that ends its thinking.
+// model then only writes tokens the grammar allows. With thinking on, `kit` 2,
+// the model thinks freely, and the grammar starts once it writes the tag that
+// ends its thinking; a reply that ends before then raises `PromptOverflow`.
 pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     ensure_model()
     let ids = encode(open_prompt(text, kit))
@@ -663,8 +660,6 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     // The sequence the prompt's text owns, so its conversation stays in its
     // pages between replies (codegen/infer/owners.rs).
     let seq = __infer.seq(text)
-    let limit = max_tokens()
-    let made = 0
     let ended = false
     let pending = []
     let out = []
@@ -680,7 +675,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     if (thinking) {
         close = __infer.data(15)
     }
-    while (limit == 0 or made < limit) {
+    while (true) {
         let next = __infer.next(ids, seq, prompt_len, state)
         if (next == -2) {
             prompt_len = context_full(ids, prompt_len, out, kv.FULL, seq)
@@ -696,7 +691,6 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
         }
         ids.push(next)
         out.push(next)
-        made = made + 1
         if (state >= 0) {
             state = __infer.grammars(1, state, next)
         }
@@ -731,7 +725,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     // A literal's sequence ends here, as in `reply`. A consumer that stops
     // early leaves it live, until the model needs the slot.
     __infer.kv(14, 0, 0, seq)
-    // The grammar could not end in the tokens the reply had.
+    // The reply ended before the grammar could.
     let unfinished = false
     if (thinking) {
         unfinished = true
@@ -739,7 +733,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
         unfinished = __infer.grammars(2, state, 0) == 0
     }
     if (unfinished) {
-        raise PromptOverflow { limit: limit, partial: __infer.taint(decode(out)) }
+        raise PromptOverflow { partial: __infer.taint(decode(out)) }
     }
     if (kit > 0 and ended) {
         yield __infer.taint(__infer.data(13))

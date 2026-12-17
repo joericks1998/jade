@@ -298,18 +298,6 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let (v, _) = one(argv, span)?;
                 Ok((self.assign_temp(Ty::Int, Rvalue::Op(Op::SetMaxTasks, vec![v])), Ty::Int))
             }
-            "max_tokens" => Ok((
-                self.assign_temp(
-                    Ty::Int,
-                    Rvalue::Op(Op::Infer(InferFn::MaxTokens, None), Vec::new()),
-                ),
-                Ty::Int,
-            )),
-            "set_max_tokens" => {
-                let (v, _) = one(argv, span)?;
-                let op = Op::Infer(InferFn::SetMaxTokens, None);
-                Ok((self.assign_temp(Ty::Int, Rvalue::Op(op, vec![v])), Ty::Int))
-            }
             other => {
                 let _ = et;
                 Err(internal(format!("an unknown builtin '{other}'"), span))
@@ -686,8 +674,7 @@ fn builtin_result(name: &str) -> Ty {
         n if SizedNum::from_converter(n).is_some() => {
             Ty::Sized(SizedNum::from_converter(n).unwrap_or(SizedNum::Byte))
         }
-        "len" | "int" | "toInt" | "long" | "toLong" | "max_tasks" | "set_max_tasks"
-        | "max_tokens" | "set_max_tokens" => Ty::Int,
+        "len" | "int" | "toInt" | "long" | "toLong" | "max_tasks" | "set_max_tasks" => Ty::Int,
         "str" | "toString" | "input" => Ty::Str,
         "float" | "toFloat" | "double" | "toDouble" => Ty::Float,
         "bool" | "toBool" | "cancelled" => Ty::Bool,

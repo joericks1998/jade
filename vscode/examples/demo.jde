@@ -122,7 +122,6 @@ let short = critic~>verdict
 let long = critic.(?verdict)
 let inline = ?prompt "Name a color."
 let agreed = toString(?summary |> YesNo)
-set_max_tokens(64)
 
 // --- Decorators on let, fn and prompt ---
 

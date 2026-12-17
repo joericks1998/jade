@@ -115,9 +115,7 @@ impl Program {
                     // These read no model.
                     if matches!(
                         m,
-                        InferFn::MaxTokens
-                            | InferFn::SetMaxTokens
-                            | InferFn::Text
+                        InferFn::Text
                             | InferFn::Taint
                             | InferFn::CharClass
                             | InferFn::Adopt
@@ -147,15 +145,9 @@ impl Program {
                         | Stmt::Eval(Rvalue::Op(Op::Infer(m, _), _)) => Some(*m),
                         _ => None,
                     };
-                    // Setting the reply's length runs nothing.
+                    // Handing a string's sequence on runs nothing.
                     if let Some(m) = op
-                        && !matches!(
-                            m,
-                            InferFn::MaxTokens
-                                | InferFn::SetMaxTokens
-                                | InferFn::Adopt
-                                | InferFn::Own
-                        )
+                        && !matches!(m, InferFn::Adopt | InferFn::Own)
                     {
                         return true;
                     }
@@ -678,12 +670,6 @@ pub enum InferFn {
     /// many tokens there are: a symbol from there on is none. See
     /// `src/infer/vocabulary.rs`.
     Tokens,
-    /// `() -> int`: the most tokens a reply runs to, `max_tokens()`, 0 for no
-    /// limit, which is how a program starts.
-    MaxTokens,
-    /// `(n: int) -> int`: set it, 0 or less for no limit, and return what it is
-    /// now.
-    SetMaxTokens,
 }
 
 /// Purpose: This enum lists the hooks: what the std library written in Jade,

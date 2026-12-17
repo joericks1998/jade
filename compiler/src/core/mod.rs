@@ -16,6 +16,7 @@ pub const GLOBAL_NAMES: &[&str] = &[
     "cancelled",
     "max_tasks",
     "set_max_tasks",
+    // Removed in 2.0.32, and kept for the same reason.
     "max_tokens",
     "set_max_tokens",
     "wait",

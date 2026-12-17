@@ -108,11 +108,17 @@ fn the_prelude_tokenizes_as_llama_cpp_does() {
     assert_eq!(lines[texts.len()], "round trip: héllo 🚀 ok");
 }
 
+/// A stage that passes on the first `n` pieces of a reply, which stops the model.
+const FIRST: &str = "pipe fn first(src, n = 1) {\n    let k = 0\n    for piece in src {\n        \
+                     yield piece\n        k = k + 1\n        if (k >= n) {\n            return\n        \
+                     }\n    }\n}\n";
+
 #[test]
 fn a_reply_matches_llama_cpps_greedy_one() {
     let Some(model) = model_file() else { return };
     let prompt = "The capital of France is";
-    let got = run("generate", &format!("set_max_tokens(16)\nprompt p = \"{prompt}\"\nprint(?p)\n"));
+    let got =
+        run("generate", &format!("{FIRST}prompt p = \"{prompt}\"\n?p |> first(n = 16) |> print\n"));
     let out = Command::new("llama-simple")
         .arg("-m")
         .arg(&model)
