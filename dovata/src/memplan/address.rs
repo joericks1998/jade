@@ -427,9 +427,10 @@ pub enum PlanError {
     Layout(LayoutError),
     /// The model does not fit in the memory the target has.
     DoesNotFit { need: u64, have: u64, what: &'static str },
-    /// On CUDA, what must be in VRAM does not fit there: the KV cache, scratch and,
-    /// when the target gives no host memory (`ram` 0), every weight.
-    DoesNotFitVram { need: u64, have: u64, ram: u64 },
+    /// On CUDA, what every token needs does not fit in VRAM: the weights other than
+    /// offloaded experts, the start of the KV cache, and scratch. `offload` is the share of
+    /// a MoE model's experts that would make it fit, when one does.
+    DoesNotFitVram { need: u64, have: u64, ram: u64, offload: Option<f64> },
     /// The user's `--ctx` is longer than the model was trained for.
     PastTrainedLength { asked: u32, trained: u32 },
     /// The model does not say how long it was trained for, and the user gave no `--ctx`.
@@ -464,19 +465,26 @@ impl fmt::Display for PlanError {
             PlanError::DoesNotFit { need, have, what } => {
                 write!(f, "the model needs {} of {what} and the target has {}", gib(*need), gib(*have))
             }
-            PlanError::DoesNotFitVram { need, have, ram: 0 } => write!(
+            PlanError::DoesNotFitVram { need, have, offload: Some(share), .. } => write!(
                 f,
-                "the model needs {} of VRAM and the target has {}, and gives no host memory to put \
-                 the weights that do not fit in. Give the target host memory, or use a smaller \
-                 quantization or a GPU with more memory.",
+                "the model needs {} of VRAM and the target has {}. Only experts may go in host \
+                 memory, since every token needs the rest: --offload-experts {share:.2} puts enough of \
+                 them there.",
+                gib(*need),
+                gib(*have)
+            ),
+            PlanError::DoesNotFitVram { need, have, ram: 0, .. } => write!(
+                f,
+                "the model needs {} of VRAM and the target has {}, and gives no host memory. Use a \
+                 smaller quantization, a shorter context, or a GPU with more memory.",
                 gib(*need),
                 gib(*have)
             ),
             PlanError::DoesNotFitVram { need, have, .. } => write!(
                 f,
-                "the KV cache and scratch need {} of VRAM and the target has {}. Weights that do not \
-                 fit go in host memory, but these must be in VRAM: use a shorter context, fewer \
-                 tokens a step, or a GPU with more memory.",
+                "the model needs {} of VRAM and the target has {}. Every token needs these weights, so \
+                 they do not go in host memory. Use a smaller quantization, fewer tokens a step, or a \
+                 GPU with more memory.",
                 gib(*need),
                 gib(*have)
             ),
@@ -624,12 +632,11 @@ pub fn place_with(
         }
     } else {
         // CUDA: copy every weight into one VRAM region, in file order so the startup
-        // copy reads each file front to back. When they do not all fit beside the KV
-        // cache and scratch, the ones that do not go in one host region the GPU reads
-        // over PCIe.
+        // copy reads each file front to back. Only offloaded experts go in host memory:
+        // every token needs the other weights, so a plan without room for them is refused.
         let align = RegionKind::Vram.alloc_align();
-        let (vram_bytes, ram_bytes) = match *target {
-            Target::Cuda { vram_bytes, ram_bytes } => (vram_bytes, ram_bytes),
+        let ram_bytes = match *target {
+            Target::Cuda { ram_bytes, .. } => ram_bytes,
             _ => unreachable!("only CUDA copies weights"),
         };
         // q6_K weights are repacked to q6_K_r as they are copied in, which NVIDIA's
@@ -662,27 +669,8 @@ pub fn place_with(
         // Each instance's program keeps slots and staging buffers of its own.
         reserved = instances * (splits.iter().map(|s| align_up(u64::from(s.3) * s.4, align)).sum::<u64>() + 2 * stage.values().copied().max().unwrap_or(0));
         ordered.sort_by_key(|(t, _)| (t.part, t.file_offset));
-        // With host memory, weights keep VRAM first and the KV cache takes what they
-        // leave; without, the cache must fit in VRAM beside them.
-        let rest = instances * cuda_state_bytes(others, align, ram_bytes == 0, start) + reserved;
-        let mut host = Vec::new();
-        if ram_bytes > 0 && packed_weight_bytes(&ordered, align) + rest > vram_bytes {
-            // The token embedding goes first when the output has its own weight: a step
-            // reads only its tokens' rows of it. The rest keep file order, and VRAM takes
-            // them until the next does not fit.
-            let has_output = ordered.iter().any(|(t, _)| t.info.name == "output.weight");
-            let (embd, mut keep): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|(t, _)| has_output && t.info.name == "token_embd.weight");
-            keep.extend(embd);
-            let room = vram_bytes.saturating_sub(rest);
-            let mut fit = 0;
-            while fit < keep.len() && packed_weight_bytes(&keep[..=fit], align) <= room {
-                fit += 1;
-            }
-            host = keep.split_off(fit);
-            ordered = keep;
-        }
         let split_weights: Vec<(crate::load::TensorRef<'_>, u64)> = splits.iter().map(|s| (*s.0, s.1)).collect();
-        host.extend(split_weights.iter());
+        let mut host: Vec<&(crate::load::TensorRef<'_>, u64)> = split_weights.iter().collect();
         host.sort_by_key(|(t, _)| (t.part, t.file_offset));
         for (kind, list) in [(RegionKind::Vram, &ordered), (RegionKind::Host, &host)] {
             if kind == RegionKind::Host && list.is_empty() {
@@ -962,19 +950,10 @@ pub fn place_with(
             let vram = totals.allocated.get(kind_name(RegionKind::Vram)).copied().unwrap_or(0) + reserved;
             let host = totals.allocated.get(kind_name(RegionKind::Host)).copied().unwrap_or(0);
             if vram > vram_bytes {
-                return Err(PlanError::DoesNotFitVram { need: vram, have: vram_bytes, ram: ram_bytes });
+                return Err(PlanError::DoesNotFitVram { need: vram, have: vram_bytes, ram: ram_bytes, offload: None });
             }
             if host > ram_bytes {
                 return Err(PlanError::DoesNotFit { need: host, have: ram_bytes, what: "host memory for what does not fit in VRAM" });
-            }
-            let spilled: u64 = entries.iter().filter(|e| e.role == Role::Weight && e.experts.is_none() && regions[usize::from(e.region)].kind == RegionKind::Host).map(|e| e.bytes).sum();
-            if spilled > 0 {
-                notes.push(format!(
-                    "{} of weights do not fit in the {} of VRAM given and are in host memory; the GPU \
-                     reads them over PCIe every step, which is slower than VRAM",
-                    gib(spilled),
-                    gib(vram_bytes)
-                ));
             }
             if let Some(sp) = entries.iter().find_map(|e| e.spill) {
                 let cells = entries.iter().find(|e| e.role == Role::Kv).and_then(|e| e.dims.last().copied()).unwrap_or(0);
@@ -1086,21 +1065,6 @@ fn expert_split(
     b.is_multiple_of(n).then(|| (order, x.resident(n as u32), b / n))
 }
 
-/// Purpose: This function gives the bytes weights take packed one after another.
-///
-/// Inputs:
-/// - `list`: the weights and their bytes.
-/// - `align`: the alignment of each weight's offset.
-///
-/// Outputs: the bytes.
-fn packed_weight_bytes(
-    list: &[&(crate::load::TensorRef<'_>, u64)],
-    align: u64,
-) -> u64
-{
-    list.iter().fold(0u64, |at, (_, b)| align_up(at, align) + b)
-}
-
 /// Purpose: This function names one part file of the model a plan is made for.
 ///
 /// Inputs:
@@ -1175,28 +1139,25 @@ fn start_of(
     (start != Grown { cells, states }).then_some(start)
 }
 
-/// Purpose: This function gives the VRAM a CUDA plan's tensors other than weights take:
-/// the persistent ones packed in one region, and the scratch arena, as [`place`] lays them
+/// Purpose: This function gives the VRAM a CUDA plan's tensors other than weights and the
+/// KV cache take: the persistent ones packed in one region, and the scratch arena, as [`place`] lays them
 /// out.
 ///
 /// Inputs:
 /// - `others`: the layout's non-weight tensors.
 /// - `align`: the alignment of each tensor's offset.
-/// - `kv`: count the KV cache; leave it out to give what the rest takes.
 /// - `start`: what the persistent ones start with, when they grow.
 ///
 /// Outputs: the bytes.
 fn cuda_state_bytes(
     others: &[PlanTensor],
     align: u64,
-    kv: bool,
     start: Option<Grown>,
 ) -> u64
 {
-    let persistent = others.iter().filter(|t| t.role.persists() && (kv || t.role != Role::Kv)).fold(0u64, |at, t| match start {
+    let persistent = others.iter().filter(|t| t.role.persists() && t.role != Role::Kv).fold(0u64, |at, t| match start {
         Some(start) => {
-            let rows = if t.role == Role::Kv { start.cells } else { start.states };
-            at + grow::piece_bytes(rows, t.bytes / t.dims.last().copied().unwrap_or(1).max(1))
+            at + grow::piece_bytes(start.states, t.bytes / t.dims.last().copied().unwrap_or(1).max(1))
         }
         None => align_up(at, align) + t.bytes,
     });
@@ -1272,7 +1233,7 @@ fn kv_split(
     let weights: u64 = regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum::<u64>() + reserved;
     // Each instance has the other state and a cache of its own, so each cache gets its
     // share of what the weights and the others' state leave.
-    let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, false, start)) / instances.max(1);
+    let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, start)) / instances.max(1);
     if let Some(start) = start {
         return grown_split(&kv, cells, room, tiers, start);
     }
@@ -1593,6 +1554,10 @@ impl Plan {
                     return Err(format!("{} spills past host region {}", e.tensor, sp.region));
                 }
             }
+            let in_ram = r.kind == RegionKind::Host && matches!(self.target, Target::Cuda { .. });
+            if e.role == Role::Weight && in_ram && e.experts.is_none() {
+                return Err(format!("{} is in host memory, and every token needs it", e.tensor));
+            }
             if let Some(x) = &e.experts {
                 // Every expert once, the whole tensor in host memory.
                 let n = e.dims.get(2).copied().unwrap_or(0);
@@ -1828,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn cuda_puts_the_weights_that_do_not_fit_in_host_memory()
+    fn cuda_puts_the_cache_that_does_not_fit_in_host_memory_and_never_the_weights()
     {
         // Four weights of 4 KiB; the KV cache, two tensors of 16 cells of 256 bytes,
         // and scratch take 8 KiB + 2 KiB of VRAM.
@@ -1859,21 +1824,23 @@ mod tests {
         assert!(p.entries.iter().filter(|e| matches!(e.role, Role::Input | Role::Scratch | Role::Output)).all(|e| kind(e) == RegionKind::Vram), "scratch stays in VRAM");
         p.check(&m).unwrap();
 
-        // Weights that do not fit go to host memory too, and the cache gets only what
-        // VRAM has left past them and the scratch.
+        // Every token needs the weights, so a target without VRAM for them is refused, with
+        // room in host memory or not.
         let tight = 2 * 4096 + 2048;
-        let p = place(&m, &others(), &Target::cuda(tight, 1 << 30)).unwrap();
-        let host_weights = p.entries.iter().filter(|e| e.role == Role::Weight && p.regions[usize::from(e.region)].kind == RegionKind::Host).count();
-        assert_eq!(host_weights, 2);
-        assert!(p.entry("cache_k_l0").unwrap().spill.unwrap().cells <= 1);
-        p.check(&m).unwrap();
+        let refused = place(&m, &others(), &Target::cuda(tight, 1 << 30)).unwrap_err();
+        assert!(matches!(refused, PlanError::DoesNotFitVram { have, .. } if have == tight), "{refused:?}");
+        assert!(refused.to_string().contains("Every token needs these weights"), "{refused}");
+
+        // A plan with a weight there is not one to run.
+        let mut moved = p.clone();
+        let host = moved.regions.iter().find(|r| r.kind == RegionKind::Host).unwrap().id;
+        moved.entries.iter_mut().find(|e| e.role == Role::Weight).unwrap().region = host;
+        assert!(moved.check(&m).unwrap_err().contains("is in host memory"));
 
         // The host memory must hold the cache's cells past VRAM, which are taken when the
-        // model is added, and the weights.
+        // model is added.
         let no_room = place(&m, &others(), &Target::cuda(vram, 1)).unwrap_err();
         assert!(matches!(no_room, PlanError::DoesNotFit { have: 1, .. }), "{no_room:?}");
-        let short = place(&m, &others(), &Target::cuda(tight, 4096)).unwrap_err();
-        assert!(matches!(short, PlanError::DoesNotFit { .. }), "{short:?}");
     }
 
     #[test]

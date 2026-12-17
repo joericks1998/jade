@@ -39,8 +39,7 @@ options:
   --name NAME   the model's name in dovata; the default comes from the model, such as
                 qwen3-8b
   --cpu         hold the model for the CPU, even when this machine has a GPU
-  --vram-only   on an NVIDIA GPU, keep every weight in VRAM and refuse a model that
-                does not fit; by default the weights that do not fit go in RAM
+  --vram-only   on an NVIDIA GPU, put nothing in RAM: no experts, and no KV cache
   --vram SIZE   on an NVIDIA GPU, the most VRAM the model may use, such as 8G
   --json        print the model's status as JSON once it is loaded
 

@@ -183,6 +183,8 @@ print(experts.order_json(0), to = fs.open("qwen3-30b-a3b.order.json"), end = "")
 | `experts.order()` | Every layer's expert ids, most picked first, fewer ids first among equal counts |
 | `experts.order_json(tokens)` | The order as dovata's `expert_order` JSON, with `tokens`, how much text the counts came from, in its provenance |
 
+Experts are the only weights dovata keeps in RAM on an NVIDIA GPU. Every token needs the others, so a model whose other weights do not fit in VRAM is refused. When offloading experts would make it fit, the error gives the share to use.
+
 To offload experts, tell dovata the share of each layer's experts not to keep in VRAM when you add the model:
 
 ```

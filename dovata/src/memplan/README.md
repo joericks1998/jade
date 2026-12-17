@@ -2,7 +2,7 @@
 
 ## Purpose
 
-memplan, short for memory plan, takes a model, its bound layout, the size of one step and a target machine, and returns a `Plan`: every tensor's region and byte offset, the step's ops in order, the tokenizer and a `table_hash` over the whole plan. The compiler bakes each region and offset into the program as constants, so `Plan::check` refuses a misaligned, overlapping or out-of-region entry before a plan is returned. Weights stay in the mapped GGUF on Apple and the CPU and are copied into VRAM on CUDA, the KV cache and recurrent state get their own regions, and inputs, scratch and outputs share one arena by lifetime.
+memplan, short for memory plan, takes a model, its bound layout, the size of one step and a target machine, and returns a `Plan`: every tensor's region and byte offset, the step's ops in order, the tokenizer and a `table_hash` over the whole plan. The compiler bakes each region and offset into the program as constants, so `Plan::check` refuses a misaligned, overlapping or out-of-region entry before a plan is returned. Weights stay in the mapped GGUF on Apple and the CPU and are copied into VRAM on CUDA, where only offloaded experts may go in host memory and a model whose other weights do not fit is refused, the KV cache and recurrent state get their own regions, and inputs, scratch and outputs share one arena by lifetime.
 
 ## Dependencies
 

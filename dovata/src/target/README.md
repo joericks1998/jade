@@ -2,7 +2,7 @@
 
 ## Purpose
 
-target describes the machine a plan is for, as `Target`: Apple Silicon with its memory budget, largest GPU buffer and page size, CPU only with its RAM and page size, or one NVIDIA GPU with its VRAM and the host memory weights may spill into. The planner never reads hardware, because the Jade compiler may build on one machine for another, so the machine is an input that its callers describe. It sits outside `memplan/` and `machine/` because the planner, the machine probe, the command line and refback all share it, and the planner needs it in builds where the `machine` feature is off.
+target describes the machine a plan is for, as `Target`: Apple Silicon with its memory budget, largest GPU buffer and page size, CPU only with its RAM and page size, or one NVIDIA GPU with its VRAM and the host memory offloaded experts and the KV cache may go in. The planner never reads hardware, because the Jade compiler may build on one machine for another, so the machine is an input that its callers describe. It sits outside `memplan/` and `machine/` because the planner, the machine probe, the command line and refback all share it, and the planner needs it in builds where the `machine` feature is off.
 
 ## Dependencies
 
@@ -26,4 +26,4 @@ cargo clippy -p dovata -p dovata-chat-template -p refback --all-targets
 - `host/`: plans each model it adds for this machine's `Target`, and sets up each region by its `RegionKind`.
 - `cli/`: prints and parses targets for `dovata machine target` and `dovata plan`.
 - `refback/`: sets up each region of a plan by its `RegionKind`.
-- `compiler/src/infer/plan.rs`: reads a plan's region kinds to find weights held in host memory.
+- `compiler/src/infer/plan.rs`: reads a plan's region kinds to find experts held in host memory.

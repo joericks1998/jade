@@ -89,12 +89,11 @@ machine (default: this machine, as `dovata machine target` shows it):
                        machine; it needs --target
   --max-buffer SIZE    the largest GPU buffer; needed with --target apple --memory
   --page SIZE          the page size with --memory, default 16K for apple and 4K for cpu
-  --ram SIZE           with --target cuda --memory, the host memory the weights that do
-                       not fit in VRAM may go in; default this machine's RAM
-  --vram-only          on an NVIDIA GPU, keep every weight in VRAM and refuse a model
-                       that does not fit, rather than putting the rest in RAM
+  --ram SIZE           with --target cuda --memory, the host memory offloaded experts
+                       and the KV cache past VRAM may go in; default this machine's RAM
+  --vram-only          on an NVIDIA GPU, put nothing in RAM: no experts, and no KV cache
   --vram SIZE          on an NVIDIA GPU, the most VRAM the model may use, such as 8G;
-                       the weights and KV cache that do not fit go in RAM
+                       the KV cache that does not fit goes in RAM
 
 output:
   --json               print the whole plan as JSON, with every tensor's region and offset

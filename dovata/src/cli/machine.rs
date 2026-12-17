@@ -448,7 +448,7 @@ fn target_block(
         Target::Cuda { vram_bytes, ram_bytes } => {
             let mut s = format!("NVIDIA GPU 0\n  memory          {} of VRAM the plan may use\n", size(*vram_bytes));
             if *ram_bytes > 0 {
-                s += &format!("  RAM             {} for the weights that do not fit in VRAM\n", size(*ram_bytes));
+                s += &format!("  RAM             {} for offloaded experts and KV cache\n", size(*ram_bytes));
             }
             s
         }
@@ -637,7 +637,7 @@ mod tests {
             "Apple GPU\n  memory          17.8 GiB the plan may use\n  largest buffer  13.3 GiB\n  page size       16 KiB\n"
         );
         let cuda = dovata::target::Target::Cuda { vram_bytes: 80 << 30, ram_bytes: 0 };
-        assert!(target_block(&cuda).contains("80.0 GiB of VRAM") && !target_block(&cuda).contains("do not fit"));
+        assert!(target_block(&cuda).contains("80.0 GiB of VRAM") && !target_block(&cuda).contains("offloaded experts"));
         let spill = dovata::target::Target::Cuda { vram_bytes: 24 << 30, ram_bytes: 47 << 30 };
         assert!(target_block(&spill).contains("RAM             47.0 GiB"), "{}", target_block(&spill));
     }
