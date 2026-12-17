@@ -284,6 +284,7 @@ pub(crate) fn serve_in(
             break;
         }
         reap(&server);
+        shrink(&server);
         let mut stopping = false;
         for req in state::take_requests(dir) {
             if stopping {
@@ -702,6 +703,28 @@ fn reap(
     }
 }
 
+/// Purpose: This function gives back what the caches of models no program runs have grown by.
+///
+/// Inputs:
+/// - `server`: the process's state.
+///
+/// Outputs: none.
+fn shrink(
+    server: &Server,
+)
+{
+    let models: Vec<Arc<Hosted>> = table(server).models.values().map(Arc::clone).collect();
+    for m in models {
+        let clients = state::clients_dir(&server.dir, &m.name);
+        let is_used = || client::leases(&clients).iter().any(LeaseFile::holds);
+        let freed: u64 = m.held.pools().map(|p| p.shrink(&m.plan, is_used)).sum();
+        if freed > 0 {
+            eprintln!("dovata: no program runs {} any more, so the {freed} bytes its cache grew by are free again", m.name);
+            rewrite_record(server, &m);
+        }
+    }
+}
+
 /// Purpose: This function tells whether a program still holds a retired model's VRAM,
 /// and notes the model when none does.
 ///
@@ -928,7 +951,7 @@ fn held_region(
 {
     let (open, offset, writable) = match (r.backing, m.held.allocs.get(usize::from(r.id))) {
         (Backing::File { part, file_start }, _) => (Open::File { part: usize::from(part) }, file_start, false),
-        (Backing::Alloc, Some(Some(Alloc::Pool(p)))) => (Open::Pieces { device: p.device().to_owned(), socket: p.socket().to_path_buf(), taken: p.taken() }, 0, true),
+        (Backing::Alloc, Some(Some(Alloc::Pool(p)))) => (Open::Pieces { device: p.device().to_owned(), socket: p.socket().to_path_buf(), taken: p.taken(), object: p.object() }, 0, true),
         (Backing::Alloc, Some(Some(Alloc::Vram { device, handle, .. }))) => (Open::Vram { device: device.clone(), handle: handle.clone() }, 0, true),
         // Weights in host memory, which only an NVIDIA GPU's plans have, are
         // read-only to programs like weights in a file.
@@ -1133,6 +1156,13 @@ impl Held {
                     }
                     None
                 }
+                (Backing::Alloc, RegionKind::Vram | RegionKind::Host) if r.start.is_some() => {
+                    let Some(gpu) = &gpu else { return Err(bad("it grows, and no GPU was opened".into())) };
+                    let object = state::shared_name(dir, name, &plan.table_hash, r.id);
+                    let socket = state::pools_dir(dir).join(object.trim_start_matches("/dovata."));
+                    let pool = Pool::new(gpu, plan, r, socket, &object).map_err(|e| HostError::Io(format!("memory for region {} of {}: {e}", r.id, gpu.name)))?;
+                    Some(Alloc::Pool(pool))
+                }
                 (Backing::Alloc, RegionKind::Host | RegionKind::Unified) => {
                     if r.align > page {
                         return Err(bad(format!("it needs alignment {}, more than the {page}-byte pages shared memory starts on", r.align)));
@@ -1174,13 +1204,6 @@ impl Held {
                             return Err(io(e));
                         }
                     }
-                }
-                (Backing::Alloc, RegionKind::Vram) if r.start.is_some() => {
-                    let Some(gpu) = &gpu else { return Err(bad("it is VRAM, and no GPU was opened".into())) };
-                    let object = state::shared_name(dir, name, &plan.table_hash, r.id);
-                    let socket = state::pools_dir(dir).join(object.trim_start_matches("/dovata."));
-                    let pool = Pool::new(gpu, plan, r, socket).map_err(|e| HostError::Io(format!("VRAM for region {} on {}: {e}", r.id, gpu.name)))?;
-                    Some(Alloc::Pool(pool))
                 }
                 (Backing::Alloc, RegionKind::Vram) => {
                     // `vram_gpu` opened the GPU, since the plan has VRAM. A failure frees
@@ -1253,6 +1276,9 @@ impl Held {
                     // Wakes the thread that answers programs, which then ends.
                     let _ = UnixStream::connect(pool.socket());
                     let _ = std::fs::remove_file(pool.socket());
+                    if let Some(name) = pool.object() {
+                        memory::unlink_shared(&name);
+                    }
                 }
             }
         }
@@ -1494,7 +1520,7 @@ fn read_weight(
 /// Outputs: `Ok(())`, or a [`HostError`] saying how much is missing.
 pub(super) fn ram_room(plan: &Plan) -> Result<(), HostError>
 {
-    let need: u64 = plan.regions.iter().filter(|r| r.kind == RegionKind::Host).map(|r| r.bytes).sum();
+    let need: u64 = plan.regions.iter().filter(|r| r.kind == RegionKind::Host).map(|r| plan.taken_at_add(r)).sum();
     if need == 0 || !matches!(plan.target, Target::Cuda { .. }) {
         return Ok(());
     }

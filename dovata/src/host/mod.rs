@@ -432,7 +432,7 @@ pub enum Open {
         /// The 64-byte IPC handle, as 128 lowercase hex digits.
         handle: String,
     },
-    /// VRAM that grows: the region's `bytes` are the addresses a program reserves for it, and
+    /// Memory that grows, in VRAM or RAM: the region's `bytes` are the addresses a program reserves for it, and
     /// the process hands the memory behind them over a socket, a piece at a time
     /// (design/dovata-shared-pool.md).
     Pieces {
@@ -442,6 +442,9 @@ pub enum Open {
         socket: PathBuf,
         /// The bytes that have memory now.
         taken: u64,
+        /// For a region in RAM, the shared memory object it is in, which a program maps whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object: Option<String>,
     },
 }
 
@@ -1500,7 +1503,7 @@ mod pure_tests {
             offload_experts: 0.25,
             expert_order: Some(PathBuf::from("/m/order.json")),
             instances: 2,
-            kv: crate::memplan::KvTiers { vram: Some(1 << 30), page: Some(64), disk: Some(0), start: None },
+            kv: crate::memplan::KvTiers { vram: Some(1 << 30), page: Some(64), disk: Some(0), start: None, ram: None },
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert!(text.contains(r#""kv_k":"q8_0""#) && text.contains(r#""kv_v":"bf16""#), "{text}");

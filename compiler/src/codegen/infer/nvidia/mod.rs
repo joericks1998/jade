@@ -490,7 +490,7 @@ impl<'ctx> Cx<'ctx> {
             let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
                 if let Some(socket) = &r.pieces {
                     let ordinal = f.sext(f.load_i32(dev), i64t);
-                    cx.cu_map_growing(f, id, (r.bytes, socket), ordinal);
+                    cx.cu_map_growing(f, id, r, socket, ordinal);
                     return;
                 }
                 if r.handle.is_empty() {
@@ -531,17 +531,21 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
-    /// Purpose: This function maps one region of shared memory dovata holds
-    /// weights in, those that did not fit in VRAM, and registers it with the
-    /// driver, so a kernel reads it at the device address stored as the
-    /// region's base.
+    /// Purpose: This function maps the shared memory object a region is in, having
+    /// checked that it is dovata's for this user.
     ///
     /// Inputs:
-    /// - `f`: the function being written, with the model's context current.
-    /// - `id`: the region's id.
+    /// - `f`: the function being written.
     /// - `r`: where the region is.
-    fn cu_map_host(&self, f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen) {
-        let (i64t, ptr) = (self.i64t(), self.ptrt());
+    ///
+    /// Outputs: the mapping's first byte, its bytes in whole pages, and how far in the
+    /// region starts.
+    fn cu_open_object(
+        &self,
+        f: &F<'_, 'ctx>,
+        r: &crate::infer::plan::RegionOpen,
+    ) -> (PointerValue<'ctx>, IntValue<'ctx>, IntValue<'ctx>) {
+        let i64t = self.i64t();
         let model = &self.plan().model;
         let name = self.cstr(&r.name);
         let flags = if r.writable { O_RDWR } else { O_RDONLY };
@@ -599,6 +603,34 @@ impl<'ctx> Cx<'ctx> {
         let failed = f.eq(f.b.build_ptr_to_int(p, i64t, "").expect("positioned"), f.i64(-1));
         f.fail_if(failed, &format!("could not map the model's memory ({})", r.name));
         f.call(self.libc("close"), &[fd.into()]);
+        (p, len, delta)
+    }
+
+    /// Purpose: This function maps the object of a region of RAM that grows, and gives
+    /// where the region starts. Nothing of it may be touched before dovata says it has
+    /// memory (grow.rs).
+    fn cu_map_object(
+        &self,
+        f: &F<'_, 'ctx>,
+        r: &crate::infer::plan::RegionOpen,
+    ) -> PointerValue<'ctx> {
+        let (p, _, delta) = self.cu_open_object(f, r);
+        f.at(p, delta)
+    }
+
+    /// Purpose: This function maps one region of shared memory dovata holds
+    /// weights in, those that did not fit in VRAM, and registers it with the
+    /// driver, so a kernel reads it at the device address stored as the
+    /// region's base.
+    ///
+    /// Inputs:
+    /// - `f`: the function being written, with the model's context current.
+    /// - `id`: the region's id.
+    /// - `r`: where the region is.
+    fn cu_map_host(&self, f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen) {
+        let ptr = self.ptrt();
+        let model = &self.plan().model;
+        let (p, len, delta) = self.cu_open_object(f, r);
         let register =
             HOST_REGISTER_DEVICEMAP | if r.writable { 0 } else { HOST_REGISTER_READ_ONLY };
         self.cu_check(
@@ -1253,7 +1285,7 @@ impl<'ctx> Cx<'ctx> {
             let plan = cx.plan().clone();
             let (src, dst) = (f.param_int(0), f.param_int(1));
             let page = plan.page;
-            let pool = plan.n_ctx / page;
+            let pool = cx.kv_pages();
             let split = plan.spill.as_ref().map_or(0, |s| s.cells);
             let total = cx.kv_page_bytes();
             cx.cu_current(f);

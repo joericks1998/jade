@@ -16,6 +16,20 @@ pub const PIECE: u64 = 2 << 20;
 /// The KV cache a model is added with when `--kv-start` does not say.
 pub const KV_START: u64 = 2 << 30;
 
+/// The most VRAM a model's KV cache may take when `--kv-vram` does not say, so that one
+/// model leaves room for others.
+pub const KV_VRAM: u64 = 4 << 30;
+
+/// The most RAM a model's KV cache may take past that when `--kv-ram` does not say.
+pub const KV_RAM: u64 = 2 << 30;
+
+/// The VRAM dovata leaves free on a GPU, for CUDA contexts, the desktop and other programs.
+pub const VRAM_KEPT: u64 = 1 << 30;
+
+/// The cells VRAM's part of a cache that also has a part in RAM is a multiple of: as many as
+/// the largest page a program cuts a cache into, so that no page is in both.
+pub const SPLIT_CELLS: u64 = 1024;
+
 /// The conversations' states a model with recurrent state is added with.
 pub const STATES_START: u64 = 8;
 
@@ -49,21 +63,29 @@ struct Rows {
     is_cache: bool,
 }
 
-/// Purpose: This function gives a region's growing tensors, in the entries' order.
+/// Purpose: This function gives a region's growing tensors, in the entries' order: those in
+/// it, or for the host memory a cache goes on in, the cells of each that are there.
 fn rows_of(
     entries: &[AddressEntry],
     region: u16,
 ) -> Vec<Rows>
 {
     let mut out = Vec::new();
-    for e in entries.iter().filter(|e| e.region == region) {
+    for e in entries {
         let is_cache = match e.role {
             Role::Kv => true,
             Role::State => false,
             _ => continue,
         };
-        let most = e.spill.map_or(e.dims.last().copied().unwrap_or(1), |s| s.cells).max(1);
-        out.push(Rows { offset: e.offset, row: e.bytes / most, most, is_cache });
+        let cells = e.dims.last().copied().unwrap_or(1);
+        let most = e.spill.map_or(cells, |s| s.cells).max(1);
+        let row = e.bytes / most;
+        if e.region == region {
+            out.push(Rows { offset: e.offset, row, most, is_cache });
+        }
+        if let Some(s) = e.spill.filter(|s| s.region == region) {
+            out.push(Rows { offset: s.offset, row, most: s.rows(cells), is_cache });
+        }
     }
     out
 }

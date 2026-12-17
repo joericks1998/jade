@@ -4,7 +4,7 @@
 //! reports how much of it is there. The host's unsafe memory calls are all in this file.
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 
 /// Purpose: This struct holds one memory mapping, unmapped when it is dropped.
@@ -225,34 +225,109 @@ pub(crate) fn create_shared(
     len: u64,
 ) -> io::Result<OwnedFd>
 {
-    unlink_shared(name);
-    let fd = shm_open(name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
-    let size = libc::off_t::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the size is too large"))?;
-    // SAFETY: `fd` is a valid descriptor that this function owns.
-    if unsafe { libc::ftruncate(fd.as_raw_fd(), size) } != 0 {
-        let e = io::Error::last_os_error();
-        unlink_shared(name);
-        return Err(e);
-    }
+    let fd = create_empty(name, len)?;
     // On Linux a named object lives on the /dev/shm file system, which holds half the
     // machine's memory by default and 64 MiB in a default container. A size past that is
     // allowed, and the first write past it would end dovata with SIGBUS; taking every page
     // now refuses the model instead.
     #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `fd` is a valid descriptor that this function owns. posix_fallocate
-        // returns the error rather than setting errno.
-        let rc = unsafe { libc::posix_fallocate(fd.as_raw_fd(), 0, size) };
-        if rc != 0 {
-            unlink_shared(name);
-            let e = io::Error::from_raw_os_error(rc);
-            if rc == libc::ENOSPC {
-                return Err(io::Error::new(e.kind(), format!("{e}; /dev/shm has no room for {len} more bytes, so make it larger or hold the model with less KV cache")));
-            }
-            return Err(e);
-        }
+    if let Err(e) = take(fd.as_fd(), 0, len) {
+        unlink_shared(name);
+        return Err(e);
     }
     Ok(fd)
+}
+
+/// Purpose: This function makes a named shared memory object as [`create_shared`] does, but
+/// with none of its memory, only its size: it is taken a part at a time with [`take`].
+pub(crate) fn create_empty(
+    name: &str,
+    len: u64,
+) -> io::Result<OwnedFd>
+{
+    unlink_shared(name);
+    let fd = shm_open(name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL)?;
+    // SAFETY: `fd` is a valid descriptor that this function owns.
+    if unsafe { libc::ftruncate(fd.as_raw_fd(), file_size(len)?) } != 0 {
+        let e = io::Error::last_os_error();
+        unlink_shared(name);
+        return Err(e);
+    }
+    Ok(fd)
+}
+
+/// Purpose: This function gives a size as the system takes one.
+fn file_size(
+    len: u64,
+) -> io::Result<libc::off_t>
+{
+    libc::off_t::try_from(len).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the size is too large"))
+}
+
+/// Purpose: This function takes the memory for part of a shared memory object, zeroed.
+///
+/// Inputs:
+/// - `fd`: the object.
+/// - `offset`, `len`: the part, in bytes.
+///
+/// Outputs: `Ok(())`, or the system's error when there is not that much.
+#[cfg(target_os = "linux")]
+pub(crate) fn take(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    len: u64,
+) -> io::Result<()>
+{
+    // SAFETY: `fd` is open for the call. posix_fallocate returns the error rather than
+    // setting errno.
+    let rc = unsafe { libc::posix_fallocate(fd.as_raw_fd(), file_size(offset)?, file_size(len)?) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let e = io::Error::from_raw_os_error(rc);
+    if rc == libc::ENOSPC {
+        return Err(io::Error::new(e.kind(), format!("{e}; /dev/shm has no room for {len} more bytes, so make it larger or hold the model with less KV cache")));
+    }
+    Err(e)
+}
+
+/// Purpose: This function gives back the memory [`take`] took for part of an object. The part
+/// reads as zeros if it is used again.
+#[cfg(target_os = "linux")]
+pub(crate) fn give_back(
+    fd: BorrowedFd<'_>,
+    offset: u64,
+    len: u64,
+) -> io::Result<()>
+{
+    let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: `fd` is open for the call.
+    match unsafe { libc::fallocate(fd.as_raw_fd(), how, file_size(offset)?, file_size(len)?) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// On a Mac shared memory is taken as it is touched, and only an NVIDIA GPU's cache grows.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn take(
+    _fd: BorrowedFd<'_>,
+    _offset: u64,
+    _len: u64,
+) -> io::Result<()>
+{
+    Ok(())
+}
+
+/// As [`take`] on a Mac.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn give_back(
+    _fd: BorrowedFd<'_>,
+    _offset: u64,
+    _len: u64,
+) -> io::Result<()>
+{
+    Ok(())
 }
 
 /// Purpose: This function checks that a shared memory object belongs to this user and

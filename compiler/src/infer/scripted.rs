@@ -353,6 +353,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         // No tensors: a page that moves takes only its ids.
         cache: Vec::new(),
         vram_pages: sizes.vram / page,
+        pool_pages: n_ctx / page,
         disk_pages: sizes.disk / page,
         evict: super::plan::Evict::Lru,
         rot: Vec::new(),

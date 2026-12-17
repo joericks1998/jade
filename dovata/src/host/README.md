@@ -23,7 +23,7 @@ host is the dovata process, one per user, which plans each model added to it for
 - `client.rs`: `start`, which runs `dovata host` in its own process group, and a `Process`'s add, remove, kill, status, map and tokenizer calls.
 - `signal.rs`: the handlers, SIGUSR1 to take requests and SIGTERM and SIGINT to stop, each writing a byte to a pipe the process waits on; and `notify`, which sends SIGUSR1.
 - `memory.rs`: every unsafe memory call: mappings unmapped on drop, reading pages in, `mincore`, named shared memory made, opened and removed, and whether a process is alive and when it started.
-- `pool.rs`: a region of VRAM that grows: it takes pieces of memory, clears them, and hands them to the programs that ask on its socket as file descriptors.
+- `pool.rs`: a region of VRAM or RAM that grows: it takes pieces of memory and hands them to the programs that ask on its socket, VRAM as file descriptors, within the memory it leaves free, and gives them back when no program holds the model.
 - `cuda.rs`: every unsafe CUDA call: the driver opened at run time, the primary context, VRAM allocated, zeroed, written and shared by IPC handle, page-locked buffers, and another process's VRAM opened.
 - `huge.rs`: huge pages for dovata's RAM on Linux: reading the transparent huge page settings, turning them on, and the `tmpfiles.d` entry `dovata setup huge-pages` writes.
 - `fixture.rs`: a tiny llama GGUF with f32 weights and a matching `tokenizer.json`, for both test files.

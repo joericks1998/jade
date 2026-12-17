@@ -199,6 +199,8 @@ pub struct KvShift {
 pub struct KvSpill {
     /// The cells of each cache tensor in VRAM.
     pub cells: i64,
+    /// The cells of each in the host region.
+    pub rows: i64,
     /// The host region the rest are in.
     pub region: i64,
     /// Each cache tensor's spill: where it starts in the region, and the bytes
@@ -350,6 +352,9 @@ pub struct InferPlan {
     /// The pages wholly in VRAM, the first ones: all of them unless the cache
     /// spills. On Apple's unified memory, all of them.
     pub vram_pages: i64,
+    /// The pages of the pool, VRAM's and then RAM's. It may be more than a
+    /// conversation can have, or less.
+    pub pool_pages: i64,
     /// The pages a program's swap file holds, 0 for no disk tier.
     pub disk_pages: i64,
     /// What a program does when VRAM runs out: jade.toml's `evict`.
@@ -654,8 +659,8 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 handle: Vec::new(),
                 pieces: None,
             },
-            // VRAM that grows, which the program asks dovata for a piece at a time.
-            Open::Pieces { device, socket, .. } => {
+            // Memory that grows, which the program asks dovata for a piece at a time.
+            Open::Pieces { device, socket, object, .. } => {
                 let Some(socket) = carried_path(socket) else {
                     return Err(format!(
                         "{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR",
@@ -663,8 +668,11 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     ));
                 };
                 RegionOpen {
-                    name: format!("VRAM region {i} on the GPU at {device}"),
-                    shared: false,
+                    name: match object {
+                        Some(object) => object.clone(),
+                        None => format!("VRAM region {i} on the GPU at {device}"),
+                    },
+                    shared: object.is_some(),
                     offset: r.offset as i64,
                     bytes: r.bytes as i64,
                     writable: r.writable,
@@ -1262,7 +1270,9 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     for name in kv_names {
         let (c, r, o) = spill_of(name).expect("a spilled cache tensor");
         let row = tensor(name)?.nb[1];
-        let s = spill.get_or_insert(KvSpill { cells: c, region: r, tensors: Vec::new() });
+        let e = entries[name];
+        let rows = e.spill.map_or(0, |s| s.rows(e.dims.last().copied().unwrap_or(0))) as i64;
+        let s = spill.get_or_insert(KvSpill { cells: c, rows, region: r, tensors: Vec::new() });
         if s.cells != c || s.region != r {
             return Err(fail(
                 "its KV cache spills to host memory unevenly, which a program does not run".into(),
@@ -1351,6 +1361,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     // What a conversation may hold: the cells in whole pages.
     let n_ctx = pages * page;
     let vram_pages = spill.as_ref().map_or(pages, |s| s.cells / page);
+    let pool_pages = spill.as_ref().map_or(pages, |s| (s.cells + s.rows) / page);
     let page_bytes: i64 = cache.iter().map(|t| t.row * page).sum();
     let disk_pages = match plan.kv.disk {
         _ if cache.is_empty() => 0,
@@ -1403,6 +1414,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         spill,
         cache,
         vram_pages,
+        pool_pages,
         disk_pages,
         evict: Evict::Lru,
         rot,

@@ -47,8 +47,9 @@ instances:
 KV cache tiers (design/dovata-paged-kv.md): a program keeps the conversations it is
 running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
   --kv-vram SIZE       on an NVIDIA GPU, the most VRAM each instance's KV cache may
-                       take, such as 2G; the rest of it goes in RAM. 0 keeps all but
-                       one page in RAM. Default what the weights leave
+                       take, such as 8G; the rest of it goes in RAM. Default 4G
+  --kv-ram SIZE        the most RAM it may take past that, as conversations need it, at
+                       least 1,024 tokens' worth. Default 2G
   --kv-start SIZE      on an NVIDIA GPU, the KV cache the model is added with, which
                        grows as conversations need it, up to --ctx for each. Default 2G
   --kv-page CELLS      the cells in one page of the cache, a power of two of at least
@@ -305,6 +306,7 @@ pub(crate) fn parse(
             }
             "--kv-disk" => o.kv_tiers.disk = Some(parse_size(value()?)?),
             "--kv-start" => o.kv_tiers.start = Some(parse_size(value()?)?),
+            "--kv-ram" => o.kv_tiers.ram = Some(parse_size(value()?)?),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
             f if f.starts_with("--") => return Err(format!("unknown option {f:?}")),
             m => {
