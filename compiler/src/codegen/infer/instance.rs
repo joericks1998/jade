@@ -28,6 +28,7 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
+use crate::infer::plan::Gpu;
 
 /// `open`'s flags, which differ between Linux and macOS.
 const O_RDWR: i64 = 2;
@@ -279,6 +280,9 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function writes that the program's step is over, and gives
     /// the instance's lock back. The turn stays the program's.
     pub(super) fn infer_turn_end(&self, f: &F<'_, 'ctx>) {
+        if self.plan().gpu == Gpu::Nvidia && self.kv_copies_ahead() {
+            self.cu_copies_done(f);
+        }
         let fd = f.load_i64(self.infer_global("jade.infer.lock_fd", Slot::Word(-1)));
         f.if_(f.sge(fd, f.i64(0)), |f| {
             let fd = f.trunc(fd, self.i32t());

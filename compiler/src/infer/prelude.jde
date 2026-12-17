@@ -644,6 +644,16 @@ fn reply(text, kit) {
     return __infer.taint(r)
 }
 
+// Purpose: This class ends a reply when it is freed. A stage that stops early, or a
+// raise, leaves `reply_pieces` in the middle of its loop, which frees its locals: the
+// reply's pages may then make room for others, and the program's turn is over.
+class ReplyUnderWay {
+    seq
+    fn drop() {
+        __infer.kv(14, 0, 0, self.seq)
+    }
+}
+
 // Purpose: This function sends a prompt's text to the model and yields its
 // reply a piece at a time, as the model writes it, each piece tainted. A piece
 // is the text of the tokens since the last one; a character split across two
@@ -660,6 +670,7 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
     // The sequence the prompt's text owns, so its conversation stays in its
     // pages between replies (codegen/infer/owners.rs).
     let seq = __infer.seq(text)
+    let under_way = ReplyUnderWay { seq: seq }
     let ended = false
     let pending = []
     let out = []
@@ -722,9 +733,8 @@ pipe fn reply_pieces(text = "", kit = 0, grammar_id = -1) {
             pending = []
         }
     }
-    // A literal's sequence ends here, as in `reply`. A consumer that stops
-    // early leaves it live, until the model needs the slot.
-    __infer.kv(14, 0, 0, seq)
+    // A literal's sequence ends here, as in `reply`.
+    under_way = nil
     // The reply ended before the grammar could.
     let unfinished = false
     if (thinking) {

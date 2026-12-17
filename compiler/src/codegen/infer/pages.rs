@@ -28,7 +28,7 @@ use crate::infer::plan::Gpu;
 pub(super) const SEQS: i64 = 128;
 
 /// A sequence's words before its page table.
-const HDR: i64 = 10;
+const HDR: i64 = 11;
 /// Word 0: 0 free, 1 live, 2 ended (its pages cached for others).
 pub(super) const STATE: i64 = 0;
 /// Word 1: the generation its handle carries, so a stale handle is caught.
@@ -54,6 +54,12 @@ pub(super) const BATCH: i64 = 8;
 /// Word 9: the tokens of the prompt it last started to read, until they are
 /// saved (saved.rs).
 pub(super) const PROMPT: i64 = 9;
+/// Word 10: 1 while a reply to it is under way, from the step that reads its
+/// prompt to the one that ends it.
+pub(super) const REPLY: i64 = 10;
+/// A reply that has run no step for this many ticks no longer counts as under way: a
+/// pipe stage that stops a reply early does not say so.
+const REPLY_TICKS: i64 = 1024;
 /// [`BATCH`]'s value for a member of the batch being run: making room for
 /// another member never moves or takes back its pages.
 pub(super) const IN_BATCH: i64 = 2;
@@ -248,7 +254,9 @@ impl<'ctx> Cx<'ctx> {
             f.for_range(keep, f.load_i64(np), |f, i, _| {
                 let pg = f.load_i64(cx.kv_page_at(f, slot, i));
                 let r = f.elem(cx.i64t(), refs, pg);
-                f.store(r, f.sub(f.load_i64(r), f.i64(1)));
+                let left = f.sub(f.load_i64(r), f.i64(1));
+                f.store(r, left);
+                f.if_(f.eq(left, f.i64(0)), |f| cx.kv_part(f, pg));
             });
             let n = f.load_i64(np);
             f.store(np, f.select_int(f.slt(keep, n), keep, n));
@@ -294,7 +302,7 @@ impl<'ctx> Cx<'ctx> {
             f.store(gen_at, generation);
             f.store(cx.kv_word(f, s, STATE), f.i64(LIVE));
             f.store(cx.kv_word(f, s, GEN), generation);
-            for k in [LEN, PURE, PINNED, NPAGES, BATCH, PROMPT] {
+            for k in [LEN, PURE, PINNED, NPAGES, BATCH, PROMPT, REPLY] {
                 f.store(cx.kv_word(f, s, k), f.i64(0));
             }
             f.store(cx.kv_word(f, s, LAST), cx.kv_tick(f));
@@ -308,6 +316,38 @@ impl<'ctx> Cx<'ctx> {
         let t = f.add(f.load_i64(at), f.i64(1));
         f.store(at, t);
         t
+    }
+
+    /// Purpose: This function records that sequence `slot` runs a step of a reply.
+    pub(super) fn kv_reply_runs(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) {
+        f.store(self.kv_word(f, slot, LAST), self.kv_tick(f));
+        f.store(self.kv_word(f, slot, REPLY), f.i64(1));
+    }
+
+    /// Purpose: This function records that the reply to sequence `slot` is over, so
+    /// its pages may make room, and wakes the prompts that wait for some.
+    pub(super) fn kv_reply_over(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) {
+        let reply = self.kv_word(f, slot, REPLY);
+        f.if_(f.ne(f.load_i64(reply), f.i64(0)), |f| {
+            f.store(reply, f.i64(0));
+            let over = self.replies_over();
+            f.store(over, f.add(f.load_i64(over), f.i64(1)));
+            self.wake_all(f);
+        });
+    }
+
+    /// Purpose: This function returns how many replies have ended.
+    pub(super) fn replies_over(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.kv.replies_over", Slot::Word(0))
+    }
+
+    /// Purpose: This function gives whether a reply to sequence `slot` is under way.
+    pub(super) fn kv_replying(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) -> IntValue<'ctx> {
+        let live = f.eq(f.load_i64(self.kv_word(f, slot, STATE)), f.i64(LIVE));
+        let reply = f.ne(f.load_i64(self.kv_word(f, slot, REPLY)), f.i64(0));
+        let now = f.load_i64(self.infer_global("jade.infer.kv.tick", Slot::Word(0)));
+        let since = f.sub(now, f.load_i64(self.kv_word(f, slot, LAST)));
+        f.and(f.and(live, reply), f.slt(since, f.i64(REPLY_TICKS)))
     }
 
     /// Purpose: This function returns `jade.infer.kv.claim(slot, ids, n, most)
@@ -437,6 +477,9 @@ impl<'ctx> Cx<'ctx> {
             // VRAM where there is room (tiers.rs).
             let rc = f.call_int(cx.kv_promote_fn(), &[slot.into()]);
             f.if_(f.ne(rc, f.i64(0)), |f| f.ret(f.i64(-1)));
+            if cx.kv_copies_ahead() {
+                cx.kv_part_from(f, slot, f.udiv(at, f.i64(page)));
+            }
             f.ret(f.load_i64(from));
         })
     }
@@ -527,7 +570,6 @@ pub(super) enum SeqWord {
     Len,
     Pure,
     Pinned,
-    Last,
 }
 
 impl SeqWord {
@@ -536,7 +578,6 @@ impl SeqWord {
             SeqWord::Len => LEN,
             SeqWord::Pure => PURE,
             SeqWord::Pinned => PINNED,
-            SeqWord::Last => LAST,
         }
     }
 }

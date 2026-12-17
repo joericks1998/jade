@@ -302,6 +302,8 @@ impl<'ctx> Cx<'ctx> {
                 f.store(f.at_c(r, REQ_OUT), v);
                 f.store(f.at_c(r, REQ_DONE), f.i64(1));
             };
+            // Its members are replies under way, which finish before any other.
+            f.store(cx.kv_takes(), f.i64(1));
             // Mark every member first, so that making room for one never
             // takes another's pages. A sequence two tasks posted runs once.
             f.for_range(f.i64(0), k, |f, i, _| {
@@ -330,7 +332,7 @@ impl<'ctx> Cx<'ctx> {
                     let slot = f.call_int(cx.kv_slot_of_fn(), &[seq.into()]);
                     let n = f.load_i64(f.at_c(r, REQ_N));
                     let data = f.load_ptr(f.at_c(f.load_ptr(f.at_c(r, REQ_IDS)), ARR_DATA));
-                    cx.kv_set(f, slot, SeqWord::Last, cx.kv_tick(f));
+                    cx.kv_reply_runs(f, slot);
                     let from = cx.claim(f, seq, slot, data, n);
                     let held = f.eq(from, f.sub(n, f.i64(1)));
                     let ok = f.var(f.and(held, cx.rs_starts_own(f, seq)));
@@ -368,6 +370,11 @@ impl<'ctx> Cx<'ctx> {
                 });
                 f.ret_void();
             };
+            if cx.kv_copies_ahead() {
+                f.if_(f.sgt(m, f.i64(0)), |f| {
+                    f.call(cx.kv_copy_ahead_fn(), &[]);
+                });
+            }
             // One step for every member, on NVIDIA; elsewhere, and for a batch
             // of one, a step each.
             let together = match p.gpu {
@@ -446,6 +453,7 @@ impl<'ctx> Cx<'ctx> {
                 }
                 // A reply that stops is no longer waited for.
                 f.store(cx.kv_word(f, slot, BATCH), f.select_int(stop, f.i64(0), f.i64(1)));
+                f.if_(stop, |f| cx.kv_reply_over(f, slot));
                 answer(f, r, f.select_int(stop, f.i64(-1), next));
             });
             f.ret_void();

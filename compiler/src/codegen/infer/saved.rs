@@ -543,7 +543,10 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.eq(read, f.i64(0)), |f| f.br(done));
                 if cx.plan().gpu == Gpu::Nvidia {
                     let to = f.load_i64(cx.kv_page_at(f, slot, i));
-                    let rc = f.call_int(cx.cu_page_copy_fn(), &[f.i64(-1).into(), to.into()]);
+                    let rc = f.call_int(
+                        cx.cu_page_copy_fn(),
+                        &[f.i64(-1).into(), to.into(), f.i64(0).into()],
+                    );
                     f.if_(f.ne(rc, f.i64(0)), |f| f.br(done));
                 }
                 f.store(held, f.add(i, f.i64(1)));
@@ -693,7 +696,10 @@ impl<'ctx> Cx<'ctx> {
                     let data = cx.saved_data(f, Kind::Page);
                     if cx.plan().gpu == Gpu::Nvidia {
                         let from = f.load_i64(cx.kv_page_at(f, slot, i));
-                        let rc = f.call_int(cx.cu_page_copy_fn(), &[from.into(), f.i64(-1).into()]);
+                        let rc = f.call_int(
+                            cx.cu_page_copy_fn(),
+                            &[from.into(), f.i64(-1).into(), f.i64(0).into()],
+                        );
                         f.if_(f.ne(rc, f.i64(0)), |f| f.ret_void());
                     }
                     let at = f.elem(i64t, ids, f.mul(i, page));

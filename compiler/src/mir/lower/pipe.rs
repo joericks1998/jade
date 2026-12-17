@@ -256,6 +256,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
         }
 
+        let first = self.locals.len();
         self.runs.push(Run { links, base: None, cur: None });
         let r = if has_consumer {
             // The consumer reads the last link to its end.
@@ -276,6 +277,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         r?;
         self.terminate(Term::Goto(pipe_end));
         self.switch_to(pipe_end);
+        self.drop_locals_from(first);
         // A handle read straight into the consumer is let go here.
         if has_consumer && let Link::Chan { ch, .. } = &run.links[n - 1].what {
             let ch = *ch;
@@ -662,6 +664,17 @@ impl<'a, 'l> Fx<'a, 'l> {
         }
     }
 
+    /// Purpose: This function drops the locals made since there were `first`: those of the
+    /// stages a stream came through, which a `break` or `return` downstream left in the
+    /// middle of their loops. Those already dropped hold nothing.
+    fn drop_locals_from(&mut self, first: usize) {
+        for k in first..self.locals.len() {
+            if is_heap(&self.locals[k].ty) {
+                self.emit(Stmt::Drop(Place::Local(Local(k as u32))));
+            }
+        }
+    }
+
     /// Purpose: This function lowers a `yield` inside a link: the value goes
     /// on to the next link.
     pub(super) fn yield_in_link(&mut self, value: &'a Expr, span: Span) -> Result<()> {
@@ -701,8 +714,10 @@ impl<'a, 'l> Fx<'a, 'l> {
         let after = self.new_block();
         self.runs[r].links[i].reading = Some((s, var, body, after));
         self.runs[r].links[i - 1].end = after;
+        let first = self.locals.len();
         self.produce(i - 1, i)?;
         self.switch_to(after);
+        self.drop_locals_from(first);
         self.release_link(r, i - 1);
         Ok(())
     }

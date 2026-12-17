@@ -92,9 +92,14 @@ impl<'ctx> Cx<'ctx> {
                 f.and(f.sgt(drop, f.i64(0)), f.sge(held, f.add(keep, drop))),
             );
             f.if_(f.not(fits), |f| f.ret(f.i64(0)));
-            // Its pages in the swap file come back to the pool first.
+            // Its pages in the swap file come back to the pool first. A reply under
+            // way slides, so it may take another's pages.
+            f.store(cx.kv_takes(), f.i64(1));
             let rc = f.call_int(cx.kv_promote_fn(), &[slot.into()]);
             f.if_(f.ne(rc, f.i64(0)), |f| f.ret(f.i64(0)));
+            if cx.kv_copies_ahead() {
+                cx.kv_part_from(f, slot, f.i64(0));
+            }
             let min = |f: &F<'_, 'ctx>, x: IntValue<'ctx>, y: IntValue<'ctx>| {
                 f.select_int(f.slt(x, y), x, y)
             };

@@ -304,7 +304,11 @@ pub(crate) fn parse(
                 let n = v.parse::<u64>().ok().filter(|n| *n >= 16 && n.is_power_of_two()).ok_or_else(|| format!("{flag} takes a power of two of at least 16 cells, such as 256, not {v:?}"))?;
                 o.kv_tiers.page = Some(n);
             }
-            "--kv-disk" => o.kv_tiers.disk = Some(parse_size(value()?)?),
+            "--kv-disk" => {
+                let v = value()?;
+                // No swap file at all.
+                o.kv_tiers.disk = Some(if v == "0" { 0 } else { parse_size(v)? });
+            }
             "--kv-start" => o.kv_tiers.start = Some(parse_size(value()?)?),
             "--kv-ram" => o.kv_tiers.ram = Some(parse_size(value()?)?),
             "--allow-requantize" => (o.allow_requantize, takes_value) = (true, false),
@@ -865,6 +869,14 @@ mod tests {
         assert_eq!(target(&cuda).unwrap(), Target::Cuda { vram_bytes: 24 << 30, ram_bytes: 64 << 30 });
         let only = p("m.gguf --target cuda --memory 24G --vram-only").unwrap();
         assert_eq!(target(&only).unwrap(), Target::Cuda { vram_bytes: 24 << 30, ram_bytes: 0 });
+    }
+
+    #[test]
+    fn a_swap_file_of_nothing_turns_it_off()
+    {
+        assert_eq!(p("m.gguf --kv-disk 0").unwrap().kv_tiers.disk, Some(0));
+        assert_eq!(p("m.gguf --kv-disk 1G").unwrap().kv_tiers.disk, Some(1 << 30));
+        assert!(p("m.gguf --kv-ram 0").is_err());
     }
 
     #[test]

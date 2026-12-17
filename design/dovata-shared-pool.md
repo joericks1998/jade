@@ -115,6 +115,48 @@ A conversation that is over gives its pages up before the cache grows, so the ca
 conversations that are going on. When the card has no more, idle ones move to RAM or the swap file,
 then `OutOfMemory`. Most of these come before a prompt is read, rather than in a reply.
 
+## When VRAM is full
+
+Built, on `dovata-paged-kv.md`'s tiers. Every token reads all the pages of its conversation, so a
+page of a reply under way that is in RAM crosses the link again for each of its tokens, about 40 ms
+a token for each GiB. A page of an idle conversation crosses it once each way.
+
+- *A reply under way keeps its pages,* and so does any page it shares. Only idle conversations move
+  down. A reply is under way from the step that reads its prompt until it ends, its stage stops it,
+  or others have run 1,024 steps without it, each member of a batch counting as one.
+- *Idle pages are copied ahead.* While VRAM is full, each step copies up to 64 MiB of idle pages to
+  RAM beside it, on a stream of its own, until 16,384 tokens of VRAM are free or copied, or half of
+  RAM's part is used. The copy counts as free RAM. Moving the page is then a change to the table. A
+  page is parted from its copy before it is written, so a copy is never out of date.
+- *With nothing idle left,* a reply's new pages go to RAM. With none there, a prompt gives back what
+  it got and waits for a reply to end. Only a reply takes another's pages, so one always goes on,
+  and a prompt does once the model has run nothing for 100 ms, as when the reply it waits for is
+  waiting for it.
+
+*The link is not what was slow.* Measured on the RTX 3090, PCIe 4.0 x16: 23.9 GB/s in one piece,
+20.3 for Lightning's pages, 12 pieces of 256 KiB, and 23.1 for Qwen3 14B's, 80 of 512 KiB. Waiting
+after each page rather than at the end costs 3% at most.
+
+Checked on the RTX 3090 with Qwen3 0.6B, five prompts of about 2,000 tokens at once and replies of 400:
+
+| the cache | before | now |
+|---|---|---|
+| room for all | 2.5 s | 2.5 s |
+| 768 MiB of VRAM, 256 of RAM | not done in 60 s | 4.4 s |
+| 512 MiB of each | not done in 60 s | 8.7 s |
+
+The replies are the same in all three. Three conversations taking turns in 512 MiB wait about 14 ms
+longer for a first token than with room for all, where they waited 25. The slowest gap between tokens, with copies beside
+the steps, did not grow.
+
+Not built: moving the least used experts to RAM when conversations need more VRAM than idle ones
+give. Their memory is one piece, taken at `dovata add`, and would have to be given back a piece
+at a time while programs run.
+
+Reading a reply again, as a program does when it loses its turn in the middle of one, can change
+its words: a step of many tokens rounds differently from one of each. The record in shared memory
+ends that.
+
 ## One pool
 
 The record of the cache moves from each program to shared memory beside the pool: the sequences,
