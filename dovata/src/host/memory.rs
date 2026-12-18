@@ -756,6 +756,12 @@ mod tests {
         assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
         assert_eq!(flock_holders(&dir), vec![std::process::id()]);
         drop(file);
+        // A test on another thread that starts a process holds a copy of the
+        // descriptor between its fork and its exec, so the lock may linger a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !flock_holders(&dir).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(flock_holders(&dir).is_empty());
         std::fs::remove_file(&dir).unwrap();
     }
