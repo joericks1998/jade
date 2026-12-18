@@ -383,6 +383,10 @@ pub struct HeldRecord {
     /// The Unix socket a program asks for more conversations through: it sends how many it
     /// needs as one `i64`, and hears how many have memory.
     pub socket: PathBuf,
+    /// The swap file every program moves pages of the cache to and from, for a cache that has
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<PathBuf>,
 }
 
 /// Purpose: This struct holds one part file of a held model, as it was when the process
@@ -1497,7 +1501,7 @@ mod pure_tests {
                 },
             ],
             tokenizer: None,
-            record: Some(HeldRecord { object: "/dovata.0123456789abcdef.record".into(), socket: PathBuf::from("/r/pools/0123456789abcdef.record") }),
+            record: Some(HeldRecord { object: "/dovata.0123456789abcdef.record".into(), socket: PathBuf::from("/r/pools/0123456789abcdef.record"), swap: Some(PathBuf::from("/r/models/m/kv-swap")) }),
         };
         let text = serde_json::to_string(&held).unwrap();
         assert!(text.contains(r#""open":{"kind":"shared","name":"/dovata.0123456789abcdef.1"}"#), "{text}");

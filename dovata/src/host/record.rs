@@ -3,12 +3,18 @@
 //! [`crate::memplan::record`] says, and grows as programs start conversations. See
 //! design/dovata-shared-kv.md.
 //!
+//! Beside it is the model's swap file, the cache's slowest tier, which every program opens: a
+//! page's place in it is its place among the swap file's pages in the record, so a page one
+//! program moved there is read back by whichever program needs it.
+//!
 //! A program connects to the record's socket and sends a [`MESSAGE`]: how many
 //! conversations it needs memory for. dovata takes memory for them, a
 //! [`START_CONVERSATIONS`] at a time, writes the count to the header, and answers with it:
 //! fewer than asked when the machine has no more, or the object spans no more.
 
+use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -33,6 +39,8 @@ pub(crate) struct Record {
     name: String,
     /// Where programs ask for more conversations.
     socket: PathBuf,
+    /// The swap file, for a cache whose pages can be moved and a `--kv-disk` that is not 0.
+    swap: Option<PathBuf>,
     /// The object.
     fd: OwnedFd,
     /// Its header, mapped, which dovata writes a word at a time.
@@ -51,27 +59,42 @@ impl Record {
     /// - `name`: the shared memory object's name.
     /// - `socket`: where programs will ask for more conversations.
     /// - `layout`: the plan's record.
+    /// - `swap`: where its swap file goes, in the model's directory.
     ///
-    /// Outputs: the record, or the system's error, after which no name is left behind.
+    /// Outputs: the record, or the system's error, after which no name or file is left behind.
     pub(crate) fn new(
         name: &str,
         socket: PathBuf,
         layout: KvRecord,
+        swap: &Path,
     ) -> io::Result<Record>
     {
-        let fd = memory::create_empty(name, span(&layout))?;
+        let swap = match layout.disk_pages * layout.page_bytes {
+            0 => None,
+            bytes => Some(make_swap(swap, bytes)?),
+        };
+        let made = memory::create_empty(name, span(&layout));
+        let fd = match made {
+            Ok(fd) => fd,
+            Err(e) => {
+                remove_swap(swap.as_deref());
+                return Err(e);
+            }
+        };
         let made = take(&fd, 0, HEADER_WORDS * 8).and_then(|()| Map::new(fd.as_fd(), 0, HEADER_WORDS as usize * 8, true));
         let header = match made {
             Ok(header) => header,
             Err(e) => {
                 memory::unlink_shared(name);
+                remove_swap(swap.as_deref());
                 return Err(e);
             }
         };
-        let record = Record { name: name.to_owned(), socket, fd, header, layout, conversations: Mutex::new(0) };
+        let record = Record { name: name.to_owned(), socket, swap, fd, header, layout, conversations: Mutex::new(0) };
         let made = record.header.store_word(H_FORMAT as usize, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
         if let Err(e) = made {
             memory::unlink_shared(name);
+            remove_swap(record.swap.as_deref());
             return Err(e);
         }
         Ok(record)
@@ -87,6 +110,12 @@ impl Record {
     pub(crate) fn socket(&self) -> &Path
     {
         &self.socket
+    }
+
+    /// Purpose: This function gives the path of the swap file, when the model has one.
+    pub(crate) fn swap(&self) -> Option<&Path>
+    {
+        self.swap.as_deref()
     }
 
     /// Purpose: This function gives the bytes of the record that have memory.
@@ -186,6 +215,42 @@ impl Record {
         let _ = UnixStream::connect(&self.socket);
         let _ = std::fs::remove_file(&self.socket);
         memory::unlink_shared(&self.name);
+        remove_swap(self.swap.as_deref());
+    }
+}
+
+/// Purpose: This function makes a model's swap file, readable and writable by this user only,
+/// as long as its pages but with no disk taken: a page takes its bytes when one is first moved
+/// there.
+///
+/// Inputs:
+/// - `path`: where it goes; its directory is made when it is not there.
+/// - `bytes`: its length.
+///
+/// Outputs: the path, or the system's error.
+fn make_swap(
+    path: &Path,
+    bytes: u64,
+) -> io::Result<PathBuf>
+{
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    if let Err(e) = file.set_len(bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Purpose: This function removes a swap file, when there is one.
+fn remove_swap(
+    path: Option<&Path>,
+)
+{
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -239,6 +304,7 @@ mod tests {
             vram_pages: 1,
             pool_pages: 1,
             disk_pages: 0,
+            page_bytes: 0,
             rows: 2,
             refs: 128,
             twins: 129,
@@ -267,7 +333,8 @@ mod tests {
     {
         let name = format!("/dovata.{:016x}.record", u64::from(std::process::id()) << 12);
         let dir = std::env::temp_dir();
-        let r = Record::new(&name, dir.join("record-test.sock"), small()).unwrap();
+        let r = Record::new(&name, dir.join("record-test.sock"), small(), &dir.join("no-swap")).unwrap();
+        assert!(r.swap().is_none(), "no swap file without pages for one");
         assert_eq!(read_word(&name, H_FORMAT), FORMAT);
         assert_eq!(read_word(&name, H_CONVERSATIONS), START_CONVERSATIONS as i64);
         assert_eq!(r.taken(), small().bytes_for(START_CONVERSATIONS));
@@ -282,12 +349,29 @@ mod tests {
     }
 
     #[test]
+    fn a_swap_file_is_made_as_long_as_its_pages_and_goes_with_the_record()
+    {
+        let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 2);
+        let dir = std::env::temp_dir().join(format!("dovata-swap-{}", std::process::id()));
+        let path = dir.join("m").join("kv-swap");
+        let layout = KvRecord { disk_pages: 3, page_bytes: 4096, ..small() };
+        let r = Record::new(&name, dir.join("s.sock"), layout, &path).unwrap();
+        assert_eq!(r.swap(), Some(path.as_path()));
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.len(), 3 * 4096);
+        assert_eq!(std::os::unix::fs::MetadataExt::mode(&meta) & 0o777, 0o600);
+        r.unlink();
+        assert!(!path.exists(), "the swap file goes with the record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_program_asks_over_the_socket_and_hears_the_count()
     {
         let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 1);
         let socket = std::env::temp_dir().join(format!("dovata-record-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
-        let r = std::sync::Arc::new(Record::new(&name, socket.clone(), small()).unwrap());
+        let r = std::sync::Arc::new(Record::new(&name, socket.clone(), small(), &socket.with_extension("swap")).unwrap());
         let listener = UnixListener::bind(&socket).unwrap();
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let (served, stop) = (std::sync::Arc::clone(&r), std::sync::Arc::clone(&cancelled));
