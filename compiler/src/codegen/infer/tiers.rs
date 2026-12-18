@@ -36,7 +36,7 @@
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
-use super::pages::{BATCH, ENDED, IN_BATCH, LAST, LIVE, NPAGES, RESIDENT, SEQS, STATE};
+use super::pages::{BATCH, ENDED, IN_BATCH, LAST, LIVE, NPAGES, RESIDENT, STATE};
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
 use crate::infer::plan::{Evict, Gpu};
@@ -140,7 +140,7 @@ impl<'ctx> Cx<'ctx> {
     ) -> IntValue<'ctx> {
         let me = f.call_int(self.kv_slot_of_fn(), &[handle.into()]);
         let found = f.var(f.i64(0));
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, done| {
+        f.for_range(f.i64(0), self.kv_count(f), |f, s, done| {
             f.if_(f.and(f.ne(s, me), self.kv_replying(f, s)), |f| {
                 f.store(found, f.i64(1));
                 f.br(done);
@@ -167,7 +167,7 @@ impl<'ctx> Cx<'ctx> {
             let number = f.add(f.load_i64(count), f.i64(1));
             f.store(count, number);
             let pin = f.call_int(cx.kv_slot_of_fn(), &[f.load_i64(cx.kv_pin()).into()]);
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 let chosen = f.or(f.eq(s, f.param_int(0)), f.eq(s, pin));
                 let kept = f.or(chosen, cx.kv_kept(f, s));
                 f.if_(f.or(kept, cx.kv_replying(f, s)), |f| {
@@ -255,7 +255,7 @@ impl<'ctx> Cx<'ctx> {
         let best = f.var(f.i64(i64::MAX));
         let chosen = f.var(f.i64(-1));
         let entry = f.var(f.i64(-1));
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+        f.for_range(f.i64(0), self.kv_count(f), |f, s, _| {
             let state = f.load_i64(self.kv_word(f, s, STATE));
             let live = f.eq(state, f.i64(LIVE));
             let (ok, rank) = match pick {
@@ -504,7 +504,7 @@ impl<'ctx> Cx<'ctx> {
                 let held = f.eq(f.load_i64(cx.kv_held(f, e)), f.param_int(0));
                 f.if_(f.or(free, f.and(copied, f.not(held))), one_more);
             });
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 f.if_(f.eq(f.load_i64(cx.kv_word(f, s, STATE)), f.i64(ENDED)), |f| {
                     let n = f.load_i64(cx.kv_word(f, s, NPAGES));
                     f.for_range(f.i64(0), n, |f, i, _| {
@@ -649,7 +649,7 @@ impl<'ctx> Cx<'ctx> {
                 cx.kv_copy_page_ids(f, src, dst);
             });
             cx.kv_part(f, src);
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 let n = f.load_i64(cx.kv_word(f, s, NPAGES));
                 f.for_range(f.i64(0), n, |f, i, _| {
                     let at = cx.kv_page_at(f, s, i);

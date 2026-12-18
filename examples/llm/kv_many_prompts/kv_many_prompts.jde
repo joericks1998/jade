@@ -1,0 +1,23 @@
+// A program may hold as many prompts at once as memory allows: past 128, the
+// record of the KV cache grows (design/dovata-shared-kv.md), rather than
+// taking back the conversation used least recently.
+use dovata::kv
+
+let questions = []
+let i = 0
+while (i < 200) {
+    questions.push(f"Question {i}: tell me, in one short word, the colour of the open sea.")
+    i = i + 1
+}
+let replies = 0
+for q in questions {
+    let r = ?(q)
+    replies = replies + 1
+}
+print(replies)
+
+// The first is still held, 199 prompts later: only its reply is read again.
+let before = kv.tokens_read()
+let again = ?(questions[0])
+print(again)
+print(kv.tokens_read() - before - len(again))

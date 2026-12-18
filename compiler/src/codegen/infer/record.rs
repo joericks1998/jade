@@ -63,6 +63,14 @@ const STAT_UID: i64 = match (cfg!(target_os = "macos"), cfg!(target_arch = "aarc
 };
 const STAT_SIZE: i64 = if cfg!(target_os = "macos") { 96 } else { 48 };
 
+/// The sequences a record of the program's own, or the scripted model's, has
+/// addresses for.
+const SCRIPTED_MOST: i64 = 4096;
+
+/// The sequences dovata's record has addresses for, and so the words the
+/// program's own table of which wait for a batch spans.
+const MOST: i64 = dovata::memplan::record::MOST_CONVERSATIONS as i64;
+
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns where the program keeps the record's
     /// address, null until it is mapped.
@@ -80,10 +88,39 @@ impl<'ctx> Cx<'ctx> {
         self.record_at(f, f.i64(k as i64))
     }
 
-    /// Purpose: This function gives the bytes of the record the program uses:
-    /// every part, with [`SEQS`] conversations.
+    /// Purpose: This function gives the bytes of a record of the program's own,
+    /// or the scripted model's: every part, with room for [`SCRIPTED_MOST`]
+    /// conversations, which take memory only as they are used.
     fn record_bytes(&self) -> i64 {
-        self.plan().kv_record.bytes_for(SEQS as u64) as i64
+        self.plan().kv_record.bytes_for(SCRIPTED_MOST as u64) as i64
+    }
+
+    /// Purpose: This function asks for room for `want` sequences in the record,
+    /// with the model's lock held: dovata's grows on NVIDIA, as far as it has
+    /// memory and addresses, and a record of the program's own or the scripted
+    /// model's up to [`SCRIPTED_MOST`].
+    ///
+    /// Outputs: how many it has room for now.
+    pub(super) fn record_grow(&self, f: &F<'_, 'ctx>, want: IntValue<'ctx>) -> IntValue<'ctx> {
+        let count = self.record_header(f, H_CONVERSATIONS);
+        match (&self.plan().kv_shared, self.plan().gpu) {
+            (Some(shared), Gpu::Nvidia) => {
+                let fd = f.call_int(self.cu_connect_fn(), &[self.cstr(&shared.socket).into()]);
+                f.if_(f.sge(fd, f.i32(0)), |f| {
+                    let word = f.alloca(self.i64t().array_type(1));
+                    f.store(word, want);
+                    f.call(self.libc("write"), &[fd.into(), word.into(), f.i64(8).into()]);
+                    f.call(self.libc("read"), &[fd.into(), word.into(), f.i64(8).into()]);
+                    f.call(self.libc("close"), &[fd.into()]);
+                });
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                let most = f.i64(SCRIPTED_MOST);
+                f.store(count, f.select_int(f.slt(want, most), want, most));
+            }
+        }
+        f.load_i64(count)
     }
 
     /// Purpose: This function returns `jade.infer.record.map()`, which maps the
@@ -101,7 +138,13 @@ impl<'ctx> Cx<'ctx> {
                     cx.record_mmap(f, f.i64(cx.record_bytes()), MAP_PRIVATE_ANON, f.i32(-1))
                 }
             };
+            if plan.kv_shared.is_none() {
+                cx.record_lay_out(f, mapped);
+            }
             f.store(base, mapped);
+            // Which of the program's sequences wait for a batch is its own.
+            let batch = cx.record_mmap(f, f.i64(MOST * 8), MAP_PRIVATE_ANON, f.i32(-1));
+            f.store(cx.infer_global("jade.infer.kv.batch", Slot::Ptr), batch);
             f.ret_void();
         })
     }
@@ -196,13 +239,16 @@ impl<'ctx> Cx<'ctx> {
         let p = f.call_ptr(self.objc_fn("mmap"), &args);
         let failed = f.eq(f.b.build_ptr_to_int(p, self.i64t(), "").expect("positioned"), f.i64(-1));
         f.fail_if(failed, "the record of the KV cache could not be mapped");
-        let at = |k: u64| f.elem(self.i64t(), p, f.i64(k as i64));
-        // A record of the program's own, or the scripted model's, is laid out here.
-        if self.plan().kv_shared.is_none() {
-            f.store(at(H_FORMAT), f.i64(FORMAT));
-            f.store(at(H_CONVERSATIONS), f.i64(SEQS));
-        }
         p
+    }
+
+    /// Purpose: This function lays out the header of a record of the program's
+    /// own, or the scripted model's, which no dovata made: its format, and room
+    /// for at least [`SEQS`] sequences, more when another program asked for it.
+    fn record_lay_out(&self, f: &F<'_, 'ctx>, p: PointerValue<'ctx>) {
+        f.store(f.elem(self.i64t(), p, f.i64(H_FORMAT as i64)), f.i64(FORMAT));
+        let count = f.elem(self.i64t(), p, f.i64(H_CONVERSATIONS as i64));
+        f.if_(f.slt(f.load_i64(count), f.i64(SEQS)), |f| f.store(count, f.i64(SEQS)));
     }
 
     /// Purpose: This function readies the record for a program that has just
@@ -262,7 +308,7 @@ impl<'ctx> Cx<'ctx> {
             f.b.build_memset(refs, 8, zero, f.i64(r.entries() as i64 * 8)).expect("positioned");
             let twins = cx.record_at(f, f.i64(r.twins as i64));
             f.b.build_memset(twins, 8, zero, f.i64(r.pool_pages as i64 * 8)).expect("positioned");
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 f.if_(f.ne(f.load_i64(cx.kv_word(f, s, STATE)), f.i64(0)), |f| {
                     cx.kv_cut(f, s, cx.record_first_touched(f, s, n));
                     let held = f.load_i64(cx.kv_word(f, s, NPAGES));

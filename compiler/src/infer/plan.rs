@@ -417,6 +417,8 @@ pub struct InferPlan {
 pub struct SharedRecord {
     /// The shared memory object, which the program maps read-write, whole.
     pub object: String,
+    /// The socket the program asks dovata for more conversations through.
+    pub socket: String,
     /// The model's swap file, empty when it has none.
     pub swap: String,
 }
@@ -1530,7 +1532,10 @@ fn shared_record(r: &dovata::host::HeldRecord) -> Result<SharedRecord, String> {
             )
         })?,
     };
-    Ok(SharedRecord { object: r.object.clone(), swap })
+    let socket = carried_path(&r.socket).ok_or_else(|| {
+        format!("{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR", r.socket.display())
+    })?;
+    Ok(SharedRecord { object: r.object.clone(), socket, swap })
 }
 
 /// Warps of a step of one token's `mul_mat` that keep an RTX 3090's 82 SMs

@@ -14,7 +14,7 @@
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
-use super::pages::{BATCH, IN_BATCH, SEQS, SeqWord};
+use super::pages::{BATCH, IN_BATCH, SeqWord};
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::memory::layout::{ARR_DATA, LEN};
 use crate::codegen::{Cx, F};
@@ -201,7 +201,7 @@ impl<'ctx> Cx<'ctx> {
     /// reply: the ones a gather waits for.
     pub(super) fn batch_decoding(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
         let n = f.var(f.i64(0));
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+        f.for_range(f.i64(0), self.kv_count(f), |f, s, _| {
             f.if_(f.sgt(f.load_i64(self.kv_word(f, s, BATCH)), f.i64(0)), |f| {
                 f.store(n, f.add(f.load_i64(n), f.i64(1)));
             });
@@ -265,7 +265,7 @@ impl<'ctx> Cx<'ctx> {
             cx.wake_all(f);
             // A sequence that did not come back in time stops being waited
             // for until it next posts; the ones still queued are waited for.
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 f.store(cx.kv_word(f, s, BATCH), f.i64(0));
             });
             f.for_range(f.i64(0), f.load_i64(count), |f, i, _| {
