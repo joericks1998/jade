@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use super::experts::{self, ExpertPool, LayerExperts, MOST_EXPERTS};
 use super::graph::Step;
 use super::grow::{self, Grown, KV_RAM, KV_START, KV_VRAM, PIECE, SPLIT_CELLS, STATES_START};
+use super::record::KvRecord;
 use crate::arena;
 use crate::layout::LayoutError;
 use crate::load::{Model, PartIdentity};
@@ -424,6 +425,10 @@ pub struct Plan {
     /// are: `--offload-experts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experts: Option<ExpertPool>,
+    /// The record of the KV cache and recurrent state every program shares, for a plan
+    /// with a step and a cache (design/dovata-shared-kv.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<KvRecord>,
     /// SHA-256 over everything above, in lowercase hex. Two plans with the same hash
     /// give the compiler the same constants.
     pub table_hash: String,
@@ -453,6 +458,8 @@ pub enum PlanError {
     BadView { tensor: String, of: String },
     /// A tensor name is used twice.
     DuplicateName(String),
+    /// The user's `--kv-page` cuts the KV cache into more pages than a program runs.
+    KvPage(String),
     /// The plan broke one of its own invariants. A bug in dovata.
     Invariant(String),
 }
@@ -518,6 +525,7 @@ impl fmt::Display for PlanError {
             ),
             PlanError::BadView { tensor, of } => write!(f, "{tensor} is a view of {of}, which cannot be resolved"),
             PlanError::DuplicateName(n) => write!(f, "tensor name {n} is used twice"),
+            PlanError::KvPage(msg) => write!(f, "{msg}"),
             PlanError::Invariant(msg) => write!(f, "dovata produced an invalid plan, which is a bug: {msg}"),
         }
     }
@@ -1015,6 +1023,7 @@ pub fn place_with(
         instances: copies,
         kv: placement.kv,
         experts: pool,
+        record: None,
         table_hash: String::new(),
     };
     plan.seal(model)?;

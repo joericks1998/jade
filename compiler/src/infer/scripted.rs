@@ -275,7 +275,7 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         (parse(&text, model)?, kv_sizes(&text)?)
     };
     let n_ctx = sizes.ctx;
-    let page = super::plan::page_cells(n_ctx, 16);
+    let page = dovata::memplan::record::page_cells(n_ctx as u64, 16) as i64;
     let mut pieces: Vec<String> = byte_alphabet().iter().map(char::to_string).collect();
     pieces.extend(SPECIAL.iter().map(|s| s.to_string()));
     let added: Vec<String> =

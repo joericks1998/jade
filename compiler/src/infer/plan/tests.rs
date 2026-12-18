@@ -952,7 +952,10 @@ fn any_window_cuts_into_pages_a_program_can_run() {
     assert_eq!(cut(100_001), (256, 99_840));
     for n in (16..600_000).step_by(977) {
         let (page, cells) = cut(n);
-        assert!(cells / page <= super::MAX_PAGES, "{n}: {cells} cells in pages of {page}");
+        assert!(
+            cells / page <= dovata::memplan::record::MAX_PAGES as i64,
+            "{n}: {cells} cells in pages of {page}"
+        );
         assert_eq!(cells % page, 0, "{n}");
         assert!(i64::from(n) - cells < page, "{n} lost {} cells", i64::from(n) - cells);
     }
