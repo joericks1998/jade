@@ -47,13 +47,14 @@ is changes.
 
 ## The record
 
-One shared memory object per model, `/dovata.<hash>.record`, fixed in size at `add`. Every word is an
-`i64`, and nothing in it is a pointer, since each program maps it at its own address.
+One shared memory object per model, `/dovata.<hash>.record`, made at `add`. Every word is an `i64`,
+and nothing in it is a pointer, since each program maps it at its own address. Every part is fixed
+in size but the conversations, which grow (below).
 
 | part | size | holds |
 |---|---|---|
 | header | 64 words | format, the clock, generations, the change under way (below), counts |
-| conversations | `SEQS × (11 + pages)` words | as `kv.seqs` today, plus 2 words: the running program's pid and start time |
+| conversations | `(11 + pages)` words each, as many as are started | as `kv.seqs` today, plus 2 words: the running program's pid and start time |
 | pages | `pages × 4` words | as `kv.refs` today |
 | token ids | `cells` words | as `kv_ids` today |
 | state rows | as `rs.*` today | plus the program running each |
@@ -62,8 +63,22 @@ For Nemotron 3.5 Lightning at its default window, 299,520 cells in 585 pages of 
 0.6 MiB of conversations and 2.3 MiB of ids, held once rather than in every program. The swap file's cells
 need ids too; see "The swap file" below.
 
-`SEQS` is 128 today for each program. Pooled, it is 128 for the model, so it should grow: 512
-conversations cost 2.3 MiB at Lightning's size.
+## How many conversations
+
+No limit but memory. `SEQS`, 128 for each program today, goes: Joe decided on 2026-12-17 that how many
+conversations a program starts is the programmer's to limit for their hardware, and neither the
+compiler nor dovata sets a number.
+
+- *The table grows.* Each program reserves addresses for a large table at setup and maps only what is
+  used. A program that needs a free entry and finds none asks dovata for more; dovata grows the
+  object and raises the count in the header. Another program that sees a larger count maps the rest
+  before its next step. This is how the pool's VRAM grows today (nvidia/grow.rs).
+- *What a conversation costs:* one entry, `11 + pages` words, about 4.7 KiB at Lightning's size, so
+  10,000 conversations are 47 MiB of RAM, before any of their cells.
+- *Handles change.* A handle today is a slot and a generation packed by `SEQS`
+  (`pages.rs`); it becomes a 32-bit slot and a 32-bit generation.
+- *Running out:* a conversation that finds no memory for its entry or its cells gets the one runtime
+  out-of-memory error, as a prompt does today.
 
 ## Who changes it
 
@@ -133,9 +148,7 @@ This is the expert pool's pending list again, for the cache.
 With the record shared, a program that gets the turn back finds its conversations as it left them, so
 `kv_forget_all` and reading again go. Two things follow:
 
-- *A turn no longer has to last a reply.* It can be a step, or a few, which is fairer between programs.
-  Switching still costs the GPU a change of context between processes, so the length is a setting to
-  measure, not a rule.
+- *How long a turn lasts* is left for the last step of the plan, programs on the GPU at once (below).
 - *`--instances` goes.* Its only purpose was a cache that no other program writes.
 
 ## What stays in each program
@@ -150,20 +163,20 @@ With the record shared, a program that gets the turn back finds its conversation
 ## The swap file
 
 Today each program has its own swap file, so a page in it is that program's. With a shared record, a
-page that moved to disk must be readable by the next program that has the turn. Two choices:
+page that moved to disk must be readable by the next program that has the turn.
 
-1. dovata makes one swap file per model at `add`, of `--kv-disk` bytes, which every program opens.
-2. The disk tier goes on NVIDIA, where RAM already backs VRAM, and stays only on Apple.
-
-The first keeps what exists. Joe to decide.
+dovata makes one swap file per model at `add`, of `--kv-disk` bytes, and hands it to every program, as
+it hands over the pool. Programs no longer make swap files. Joe decided on 2026-12-17 that dovata is the
+only place that keeps how memory is split between tiers and the swap files.
 
 ## Order
 
 Each a pull request, checked before the next.
 
-1. *The record's layout in dovata:* the object made at `add`, its size in the plan, and its name in the
-   model's record. Programs ignore it.
-2. *Programs use it,* with `kv_forget_all` kept, so nothing changes but where the record lives. Every
+1. *The record's layout in dovata:* the object made at `add`, its size in the plan, its name in the
+   model's record, and growing the conversations on request. Programs ignore it.
+2. *Programs use it,* with `kv_forget_all` kept, so nothing changes but where the record lives and
+   that `SEQS` goes. Every
    golden example, threadcheck and the GPU checks pass unchanged.
 3. *The running program and the repair:* its words, the change-under-way word, ending a dead program's
    conversations. Checked by killing programs in the middle of steps, as for the expert pool.
@@ -174,7 +187,7 @@ Each a pull request, checked before the next.
 5. *Settings through dovata:* the requests above, and `kv.clear` ending only the caller's conversations.
    Checked with two programs: one keeps a prompt resident while the other fills VRAM, and one clears
    while the other's conversation stays.
-6. *The swap file,* as decided.
+6. *The swap file from dovata:* one per model, made at `add` and handed to every program.
 
 ## How it is checked
 
@@ -188,12 +201,26 @@ Each a pull request, checked before the next.
   whichever program holds it, and every reply is still worded as alone.
 - *Threads:* threadcheck, and the full signal test from 2026-12-17 run again.
 
-## Open questions for Joe
+## Later: programs on the GPU at once
 
-1. The swap file: one per model from dovata, or no disk tier on NVIDIA?
-2. How long a turn should be once switching is free: a reply, a few steps, or one?
-3. `SEQS` for the model: 512, or set at `dovata add`?
+The last step of the plan, after this note is built. Two ways to share the GPU between processes:
 
-Answered on 2026-12-17: one pool per model for every program and thread; settings go through dovata,
-which applies them in order with no caps or shares; programs that conflict are the programmer's to
-sort out; security comes last.
+- *Time slicing:* the GPU runs one process's work, then another's. This is what happens today, and
+  the turn lock makes it one step at a time.
+- *Spatial sharing:* processes run on separate parts of the GPU at the same time, through NVIDIA's MPS
+  daemon, or MIG on the GPUs that have it.
+
+Both are set up outside the program, so dovata will manage the choice. The plan is to try both as
+defaults on real programs and pick one. How long a turn lasts is decided there.
+
+## Decisions
+
+Made by Joe on 2026-12-17:
+
+- One pool per model for every program and thread that calls it.
+- Settings on the pool go through dovata, which applies them in order with no caps or shares; programs
+  that conflict are the programmer's to sort out.
+- dovata alone keeps the split between tiers and the swap files: one swap file per model.
+- No limit on conversations but memory; the programmer limits them.
+- Turn length waits for the GPU sharing work.
+- Security comes last.
