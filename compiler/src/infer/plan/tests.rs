@@ -161,7 +161,7 @@ fn a_plan_becomes_op_records_and_tables() {
 #[test]
 fn an_nvidia_gpu_reads_weights_that_do_not_fit_from_host_memory() {
     let p = plan(json!([]), Vec::new());
-    let vram = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    let vram = Open::Vram { device: "0000:01:00.0".into(), socket: "/run/pools/0123456789abcdef.vram".into() };
     let mut spilled = held();
     spilled.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
     spilled.regions[0].kind = RegionKind::Host;
@@ -170,8 +170,9 @@ fn an_nvidia_gpu_reads_weights_that_do_not_fit_from_host_memory() {
     let r = read(&spilled, &p, Path::new("/run/models/m/clients")).unwrap();
     assert_eq!(r.gpu, Gpu::Nvidia);
     let host = &r.regions[0];
-    assert!(host.shared && host.handle.is_empty() && !host.writable, "{host:?}");
+    assert!(host.shared && host.vram_socket.is_none() && !host.writable, "{host:?}");
     assert_eq!(r.regions[1].device, "0000:01:00.0");
+    assert_eq!(r.regions[1].vram_socket.as_deref(), Some("/run/pools/0123456789abcdef.vram"));
 
     let mut filed = held();
     filed.regions[1].open = vram;
@@ -184,11 +185,22 @@ fn a_cache_an_older_dovata_left_untaken_in_ram_is_refused() {
     let mut p = plan(json!([]), Vec::new());
     p.target = dovata::target::Target::cuda(1 << 30, 1 << 30);
     let mut old = held();
-    old.regions[0].open = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    old.regions[0].open = Open::Vram { device: "0000:01:00.0".into(), socket: "/run/pools/0123456789abcdef.vram".into() };
     old.regions[0].kind = RegionKind::Vram;
     old.regions[1].kind = RegionKind::Host;
     assert!(read(&old, &p, Path::new("/c")).is_ok());
     old.regions[1].reserved = false;
+    let e = read(&old, &p, Path::new("/c")).unwrap_err();
+    assert!(e.contains("dovata upgrade"), "{e}");
+}
+
+#[test]
+fn vram_an_older_dovata_shares_by_ipc_handle_is_refused() {
+    let mut p = plan(json!([]), Vec::new());
+    p.target = dovata::target::Target::cuda(1 << 30, 1 << 30);
+    let mut old = held();
+    old.regions[0].open = Open::Vram { device: "0000:01:00.0".into(), socket: "".into() };
+    old.regions[0].kind = RegionKind::Vram;
     let e = read(&old, &p, Path::new("/c")).unwrap_err();
     assert!(e.contains("dovata upgrade"), "{e}");
 }
@@ -576,7 +588,7 @@ fn read_nvidia(p: &Plan) -> Result<InferPlan, String> {
     let mut h = held();
     h.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
     h.regions[0].kind = RegionKind::Host;
-    h.regions[1].open = Open::Vram { device: "0000:01:00.0".into(), handle: "ab".repeat(64) };
+    h.regions[1].open = Open::Vram { device: "0000:01:00.0".into(), socket: "/run/pools/0123456789abcdef.vram".into() };
     h.regions[1].kind = RegionKind::Vram;
     read(&h, p, Path::new("/c"))
 }

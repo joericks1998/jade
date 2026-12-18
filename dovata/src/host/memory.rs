@@ -549,6 +549,59 @@ pub(crate) fn send_with_fd(
     }
 }
 
+/// Purpose: This function reads one message from a Unix socket, and the file descriptor
+/// that came with it.
+///
+/// Inputs:
+/// - `socket`: the connected socket.
+/// - `bytes`: where the message goes, as long as the message is.
+///
+/// Outputs: the descriptor, or `None` when the message carried none, or the system's
+/// error, also for a socket closed before the whole message came.
+pub(crate) fn receive_with_fd(
+    socket: BorrowedFd<'_>,
+    bytes: &mut [u8],
+) -> io::Result<Option<OwnedFd>>
+{
+    let mut part = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+    let mut control = [0u64; 8];
+    // SAFETY: a message header of zeros is a valid empty one.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &mut part;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = std::mem::size_of_val(&control) as _;
+    // SAFETY: the header names the message's room and the control bytes, which live past
+    // the call.
+    let got = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_WAITALL | KEEP_PRIVATE) };
+    match usize::try_from(got) {
+        Ok(n) if n == bytes.len() => {}
+        Ok(n) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("got {n} of {} bytes", bytes.len()))),
+        Err(_) => return Err(io::Error::last_os_error()),
+    }
+    // SAFETY: the system filled the header; a control message, if any, is inside `control`.
+    let head = unsafe { libc::CMSG_FIRSTHDR(&message) };
+    if head.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `head` points at a control message inside `control`.
+    let (level, kind) = unsafe { ((*head).cmsg_level, (*head).cmsg_type) };
+    if level != libc::SOL_SOCKET || kind != libc::SCM_RIGHTS {
+        return Ok(None);
+    }
+    // SAFETY: an `SCM_RIGHTS` message carries at least one descriptor, which the system
+    // made for this process and nothing else holds.
+    let fd = unsafe { libc::CMSG_DATA(head).cast::<libc::c_int>().read_unaligned() };
+    // SAFETY: as above; this process now owns it.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// A descriptor received is closed in any program this one starts.
+#[cfg(not(target_os = "macos"))]
+const KEEP_PRIVATE: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+const KEEP_PRIVATE: libc::c_int = 0;
+
 /// A program that goes away while dovata answers it is an error, not a SIGPIPE.
 #[cfg(not(target_os = "macos"))]
 const NO_SIGNAL: libc::c_int = libc::MSG_NOSIGNAL;

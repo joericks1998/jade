@@ -19,16 +19,16 @@ host is the dovata process, one per user, which plans each model added to it for
 
 - `mod.rs`: the half built everywhere: `Process` and the calls that only read files (`models`, `model`, `plan`, `clients_dir`), `Spec`, `StartOptions`, `AddOptions`, `Status`, `HeldModel` and the types in it, `HostError`, `FORMAT`, the run directory and the budget check. With `host` off, the calls that start, signal or map return `HostError::NotBuilt`.
 - `state.rs`: the run directory's files, built everywhere: their paths, writing them whole by rename, reading them, `connect`, which finds the running process by its lock on `dovata.lock`, the shared memory names, and leaving, taking and answering requests.
-- `server.rs`: `serve`, the process: the lock and the cleanup a killed process left, the table of models, planning and loading each model's memory, the records, the requests, and freeing a removed model's VRAM once no lease holds it. On an NVIDIA GPU it takes all of a model's RAM when it is added, after checking the machine has it, and locks it in place.
+- `server.rs`: `serve`, the process: the lock and the cleanup a killed process left, the table of models, planning and loading each model's memory, the records, the requests, handing each model's VRAM to programs as file descriptors over a socket of its own, and freeing a removed model's VRAM once no lease holds it. On an NVIDIA GPU it takes all of a model's RAM when it is added, after checking the machine has it, and locks it in place.
 - `client.rs`: `start`, which runs `dovata host` in its own process group, and a `Process`'s add, remove, kill, status, map and tokenizer calls.
 - `signal.rs`: the handlers, SIGUSR1 to take requests and SIGTERM and SIGINT to stop, each writing a byte to a pipe the process waits on; and `notify`, which sends SIGUSR1.
-- `memory.rs`: every unsafe memory call: mappings unmapped on drop, reading pages in, `mincore`, named shared memory made, opened and removed, and whether a process is alive and when it started.
+- `memory.rs`: every unsafe memory call: mappings unmapped on drop, reading pages in, `mincore`, named shared memory made, opened and removed, a message with a file descriptor sent and received over a Unix socket, and whether a process is alive and when it started.
 - `pool.rs`: a region of VRAM or RAM that grows: it takes pieces of memory and hands them to the programs that ask on its socket, VRAM as file descriptors, within the memory it leaves free, and gives them back when no program holds the model.
-- `cuda.rs`: every unsafe CUDA call: the driver opened at run time, the primary context, VRAM allocated, zeroed, written and shared by IPC handle, page-locked buffers, and another process's VRAM opened.
+- `cuda.rs`: every unsafe CUDA call: the driver opened at run time, the primary context, VRAM allocated, zeroed, written and exported as a file descriptor, page-locked buffers, and another process's VRAM mapped from one, read-only unless the region is writable.
 - `huge.rs`: huge pages for dovata's RAM on Linux: reading the transparent huge page settings, turning them on, and the `tmpfiles.d` entry `dovata setup huge-pages` writes.
 - `fixture.rs`: a tiny llama GGUF with f32 weights and a matching `tokenizer.json`, for both test files.
 - `tests.rs`: runs the process on a thread of the test and checks every request and record against the model file and the plan.
-- `process_test.rs`: the `host-process` integration test, against the real `dovata` program from code and from the command line; on an NVIDIA machine it also holds the model in VRAM and opens it by IPC handle.
+- `process_test.rs`: the `host-process` integration test, against the real `dovata` program from code and from the command line; on an NVIDIA machine it also holds the model in VRAM, maps it through the socket dovata hands VRAM over, and checks the weights cannot be written.
 
 ## Build and test
 

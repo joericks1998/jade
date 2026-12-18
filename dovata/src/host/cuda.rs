@@ -1,19 +1,17 @@
 //! Author: Joe Ricks
 //! File: src/host/cuda.rs
 //! Description: Opens NVIDIA's driver when a program first needs it and makes the few
-//! calls dovata needs: VRAM allocated, filled and shared with other processes by IPC
-//! handle, and those handles opened in another process. The host's unsafe CUDA calls are
+//! calls dovata needs: VRAM allocated, filled and shared with other processes as a file
+//! descriptor, and those descriptors mapped in another process, read-only where the
+//! memory holds weights. The host's unsafe CUDA calls are
 //! all in this file.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
-use std::os::fd::{FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::memory::Map;
-
-/// The bytes in a CUDA IPC memory handle: `CU_IPC_HANDLE_SIZE` in `cuda.h`.
-pub(crate) const HANDLE_BYTES: usize = 64;
 
 /// Each VRAM region is allocated in a multiple of this many bytes, the size NVIDIA
 /// suggests for memory shared between processes.
@@ -22,8 +20,6 @@ pub(crate) const ALLOC_GRAIN: u64 = 2 << 20;
 /// `CUDA_SUCCESS`.
 const SUCCESS: c_int = 0;
 
-/// `CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`, the one flag `cuIpcOpenMemHandle` takes.
-const LAZY_ENABLE_PEER_ACCESS: c_uint = 1;
 
 /// Purpose: This type alias names a CUDA device pointer, `CUdeviceptr`, which is 64 bits
 /// on every 64-bit system.
@@ -32,20 +28,13 @@ type DevicePtr = u64;
 /// Purpose: This type alias names a CUDA context, `CUcontext`.
 type Context = *mut c_void;
 
-/// Purpose: This struct holds a CUDA IPC memory handle, `CUipcMemHandle`, as the driver
-/// passes it: 64 opaque bytes, by value.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct IpcHandle {
-    /// The handle's bytes.
-    reserved: [c_char; HANDLE_BYTES],
-}
-
 /// `CU_MEM_ALLOCATION_TYPE_PINNED`, `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`,
-/// `CU_MEM_LOCATION_TYPE_DEVICE` and `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
+/// `CU_MEM_LOCATION_TYPE_DEVICE`, `CU_MEM_ACCESS_FLAGS_PROT_READ` and
+/// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
 const PINNED: c_int = 1;
 const AS_FD: c_int = 1;
 const ON_DEVICE: c_int = 1;
+const READ_ONLY: c_int = 1;
 const READ_WRITE: c_int = 3;
 
 /// Purpose: This struct holds which GPU memory is on, `CUmemLocation`.
@@ -78,7 +67,7 @@ struct Kind {
 struct Access {
     /// The GPU that may.
     at: Location,
-    /// [`READ_WRITE`].
+    /// [`READ_ONLY`] or [`READ_WRITE`].
     flags: c_int,
 }
 
@@ -105,10 +94,6 @@ struct Driver {
     set_current: unsafe extern "C" fn(Context) -> c_int,
     /// `cuMemGetInfo_v2`.
     mem_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
-    /// `cuMemAlloc_v2`.
-    alloc: unsafe extern "C" fn(*mut DevicePtr, usize) -> c_int,
-    /// `cuMemFree_v2`.
-    free: unsafe extern "C" fn(DevicePtr) -> c_int,
     /// `cuMemAllocHost_v2`.
     alloc_host: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     /// `cuMemHostRegister_v2`.
@@ -131,6 +116,8 @@ struct Driver {
     set_access: unsafe extern "C" fn(DevicePtr, usize, *const Access, usize) -> c_int,
     /// `cuMemExportToShareableHandle`.
     export: unsafe extern "C" fn(*mut c_void, u64, c_int, u64) -> c_int,
+    /// `cuMemImportFromShareableHandle`.
+    import: unsafe extern "C" fn(*mut u64, *mut c_void, c_int) -> c_int,
     /// `cuMemFreeHost`.
     free_host: unsafe extern "C" fn(*mut c_void) -> c_int,
     /// `cuMemcpyHtoD_v2`.
@@ -139,12 +126,6 @@ struct Driver {
     to_host: unsafe extern "C" fn(*mut c_void, DevicePtr, usize) -> c_int,
     /// `cuMemsetD8_v2`.
     set_bytes: unsafe extern "C" fn(DevicePtr, u8, usize) -> c_int,
-    /// `cuIpcGetMemHandle`.
-    ipc_get: unsafe extern "C" fn(*mut IpcHandle, DevicePtr) -> c_int,
-    /// `cuIpcOpenMemHandle_v2`, or `cuIpcOpenMemHandle` from a driver older than CUDA 11.
-    ipc_open: unsafe extern "C" fn(*mut DevicePtr, IpcHandle, c_uint) -> c_int,
-    /// `cuIpcCloseMemHandle`.
-    ipc_close: unsafe extern "C" fn(DevicePtr) -> c_int,
     /// `cuCtxSynchronize`.
     synchronize: unsafe extern "C" fn() -> c_int,
     /// `cuGetErrorName`.
@@ -208,8 +189,6 @@ fn open_driver() -> Result<Driver, String>
             primary_release: symbol(lib, &[c"cuDevicePrimaryCtxRelease_v2", c"cuDevicePrimaryCtxRelease"])?,
             set_current: symbol(lib, &[c"cuCtxSetCurrent"])?,
             mem_info: symbol(lib, &[c"cuMemGetInfo_v2"])?,
-            alloc: symbol(lib, &[c"cuMemAlloc_v2"])?,
-            free: symbol(lib, &[c"cuMemFree_v2"])?,
             alloc_host: symbol(lib, &[c"cuMemAllocHost_v2"])?,
             register: symbol(lib, &[c"cuMemHostRegister_v2"])?,
             unregister: symbol(lib, &[c"cuMemHostUnregister"])?,
@@ -222,12 +201,10 @@ fn open_driver() -> Result<Driver, String>
             unmap: symbol(lib, &[c"cuMemUnmap"])?,
             set_access: symbol(lib, &[c"cuMemSetAccess"])?,
             export: symbol(lib, &[c"cuMemExportToShareableHandle"])?,
+            import: symbol(lib, &[c"cuMemImportFromShareableHandle"])?,
             to_device: symbol(lib, &[c"cuMemcpyHtoD_v2"])?,
             to_host: symbol(lib, &[c"cuMemcpyDtoH_v2"])?,
             set_bytes: symbol(lib, &[c"cuMemsetD8_v2"])?,
-            ipc_get: symbol(lib, &[c"cuIpcGetMemHandle"])?,
-            ipc_open: symbol(lib, &[c"cuIpcOpenMemHandle_v2", c"cuIpcOpenMemHandle"])?,
-            ipc_close: symbol(lib, &[c"cuIpcCloseMemHandle"])?,
             synchronize: symbol(lib, &[c"cuCtxSynchronize"])?,
             error_name: symbol(lib, &[c"cuGetErrorName"])?,
             error_string: symbol(lib, &[c"cuGetErrorString"])?,
@@ -472,7 +449,8 @@ impl Gpu {
         Ok((free as u64, total as u64))
     }
 
-    /// Purpose: This function allocates VRAM, rounded up to a whole [`ALLOC_GRAIN`].
+    /// Purpose: This function allocates VRAM, rounded up to a whole [`ALLOC_GRAIN`], as one
+    /// piece another process can be handed as a file descriptor.
     ///
     /// Inputs:
     /// - `bytes`: the bytes wanted; 0 still allocates one grain.
@@ -484,12 +462,9 @@ impl Gpu {
     ) -> Result<Vram, String>
     {
         let len = bytes.max(1).div_ceil(ALLOC_GRAIN) * ALLOC_GRAIN;
-        let size = usize::try_from(len).map_err(|_| format!("{len} bytes of VRAM do not fit in this program's address space"))?;
-        self.bind()?;
-        let mut ptr: DevicePtr = 0;
-        // SAFETY: the driver writes one device pointer.
-        check(self.driver, unsafe { (self.driver.alloc)(&mut ptr, size) }, "cuMemAlloc")?;
-        Ok(Vram { gpu: Arc::clone(self), ptr, len })
+        let mut span = self.reserve(len)?;
+        span.add(0, len)?;
+        Ok(Vram { span, len })
     }
 
     /// Purpose: This function reserves addresses for VRAM that grows, with no memory behind
@@ -566,26 +541,48 @@ impl Gpu {
         Ok(Locked { gpu: Arc::clone(self), at: ptr.as_ptr() as usize })
     }
 
-    /// Purpose: This function opens VRAM another process shared, by its IPC handle.
+    /// Purpose: This function maps VRAM another process handed over as a file descriptor,
+    /// at addresses of this process's own.
     ///
     /// Inputs:
-    /// - `handle`: the handle's bytes, as the other process made them.
+    /// - `fd`: the descriptor.
+    /// - `len`: the memory's bytes, as the other process allocated them.
+    /// - `writable`: whether this process may write it; without, a kernel or copy that
+    ///   writes it fails, and the memory is left as it was.
     ///
-    /// Outputs: the opened memory, or the driver's error.
+    /// Outputs: the mapped memory, or the driver's error.
     pub(crate) fn import(
         self: &Arc<Self>,
-        handle: &[u8; HANDLE_BYTES],
+        fd: BorrowedFd<'_>,
+        len: u64,
+        writable: bool,
     ) -> Result<Imported, String>
     {
+        let size = usize::try_from(len).map_err(|_| format!("{len} bytes of VRAM do not fit in this program's address space"))?;
         self.bind()?;
-        let mut h = IpcHandle { reserved: [0; HANDLE_BYTES] };
-        for (to, from) in h.reserved.iter_mut().zip(handle) {
-            *to = *from as c_char;
+        let d = self.driver;
+        let mut memory = 0u64;
+        let raw = fd.as_raw_fd() as isize as *mut c_void;
+        // SAFETY: for `AS_FD` the driver takes the descriptor as the pointer's value, and
+        // writes one handle.
+        check(d, unsafe { (d.import)(&mut memory, raw, AS_FD) }, "cuMemImportFromShareableHandle")?;
+        let mut base: DevicePtr = 0;
+        // SAFETY: the driver writes one device pointer.
+        let reserved = check(d, unsafe { (d.reserve)(&mut base, size, 0, 0, 0) }, "cuMemAddressReserve");
+        if let Err(e) = reserved {
+            // SAFETY: the handle came from the import above and is mapped nowhere.
+            unsafe { (d.release)(memory) };
+            return Err(e);
         }
-        let mut ptr: DevicePtr = 0;
-        // SAFETY: the driver writes one device pointer; the handle is passed by value.
-        check(self.driver, unsafe { (self.driver.ipc_open)(&mut ptr, h, LAZY_ENABLE_PEER_ACCESS) }, "cuIpcOpenMemHandle")?;
-        Ok(Imported { gpu: Arc::clone(self), ptr })
+        // From here, dropping it lets go of what was made.
+        let out = Imported { gpu: Arc::clone(self), base, len: size, memory };
+        // SAFETY: the range is exactly the addresses just reserved, and the memory is `size`
+        // bytes.
+        check(d, unsafe { (d.map)(base, size, 0, memory, 0) }, "cuMemMap")?;
+        let access = Access { at: Location { kind: ON_DEVICE, id: self.device }, flags: if writable { READ_WRITE } else { READ_ONLY } };
+        // SAFETY: the range was just mapped, and the driver reads one `access`.
+        check(d, unsafe { (d.set_access)(base, size, &access, 1) }, "cuMemSetAccess")?;
+        Ok(out)
     }
 
     /// Purpose: This function copies host bytes into VRAM.
@@ -636,27 +633,10 @@ impl Gpu {
 /// Purpose: This struct holds one VRAM allocation this process made, freed when it is
 /// dropped.
 pub(crate) struct Vram {
-    /// The GPU it is on.
-    gpu: Arc<Gpu>,
-    /// Its device address.
-    ptr: DevicePtr,
+    /// Its addresses and the one piece of memory behind them.
+    span: Span,
     /// Its size in bytes, a whole number of [`ALLOC_GRAIN`]s.
     len: u64,
-}
-
-impl Drop for Vram {
-    /// Purpose: This function frees the allocation.
-    ///
-    /// Inputs: none.
-    ///
-    /// Outputs: none.
-    fn drop(&mut self)
-    {
-        if self.gpu.bind().is_ok() {
-            // SAFETY: the pointer came from `cuMemAlloc` and is freed once, here.
-            unsafe { (self.gpu.driver.free)(self.ptr) };
-        }
-    }
 }
 
 impl Vram {
@@ -677,7 +657,7 @@ impl Vram {
     /// Outputs: the address.
     pub(crate) fn device_ptr(&self) -> u64
     {
-        self.ptr
+        self.span.base
     }
 
     /// Purpose: This function allocates page-locked host memory on the allocation's GPU,
@@ -692,7 +672,7 @@ impl Vram {
         len: usize,
     ) -> Result<Pinned, String>
     {
-        self.gpu.pinned(len)
+        self.span.gpu.pinned(len)
     }
 
     /// Purpose: This function waits until the GPU has finished every copy and memset
@@ -703,23 +683,18 @@ impl Vram {
     /// Outputs: `Ok(())`, or the driver's error, including one from earlier work.
     pub(crate) fn synchronize(&self) -> Result<(), String>
     {
-        self.gpu.synchronize()
+        self.span.gpu.synchronize()
     }
 
-    /// Purpose: This function makes the IPC handle another process opens the allocation
-    /// by.
+    /// Purpose: This function gives the allocation as a file descriptor another process
+    /// maps it from.
     ///
     /// Inputs: none.
     ///
-    /// Outputs: the handle's 64 bytes, or the driver's error.
-    pub(crate) fn handle(&self) -> Result<[u8; HANDLE_BYTES], String>
+    /// Outputs: the descriptor, or the driver's error.
+    pub(crate) fn export(&self) -> Result<OwnedFd, String>
     {
-        self.gpu.bind()?;
-        let mut h = IpcHandle { reserved: [0; HANDLE_BYTES] };
-        // SAFETY: the pointer is the start of a `cuMemAlloc` allocation, and the driver
-        // writes one handle.
-        check(self.gpu.driver, unsafe { (self.gpu.driver.ipc_get)(&mut h, self.ptr) }, "cuIpcGetMemHandle")?;
-        Ok(h.reserved.map(|b| b as u8))
+        self.span.export(0)
     }
 
     /// Purpose: This function sets every byte of the allocation to zero.
@@ -729,10 +704,10 @@ impl Vram {
     /// Outputs: `Ok(())`, or the driver's error.
     pub(crate) fn zero(&self) -> Result<(), String>
     {
-        self.gpu.bind()?;
+        self.span.gpu.bind()?;
         let len = usize::try_from(self.len).map_err(|_| "the allocation is larger than this program's address space".to_string())?;
         // SAFETY: the range is exactly the allocation.
-        check(self.gpu.driver, unsafe { (self.gpu.driver.set_bytes)(self.ptr, 0, len) }, "cuMemsetD8")
+        check(self.span.gpu.driver, unsafe { (self.span.gpu.driver.set_bytes)(self.span.base, 0, len) }, "cuMemsetD8")
     }
 
     /// Purpose: This function copies host bytes into the allocation.
@@ -751,7 +726,7 @@ impl Vram {
         if offset.checked_add(from.len() as u64).is_none_or(|end| end > self.len) {
             return Err(format!("{} bytes at {offset} run past the end of a {}-byte VRAM allocation", from.len(), self.len));
         }
-        self.gpu.copy_in(self.ptr + offset, from)
+        self.span.gpu.copy_in(self.span.base + offset, from)
     }
 }
 
@@ -973,15 +948,19 @@ impl Pinned {
     }
 }
 
-/// Purpose: This struct holds VRAM another process shared and this one opened, closed
-/// when it is dropped.
+/// Purpose: This struct holds VRAM another process handed over and this one mapped, let go
+/// of when it is dropped.
 #[derive(Debug)]
 pub(crate) struct Imported {
     /// The GPU it is on.
     gpu: Arc<Gpu>,
-    /// Its device address in this process, which may differ from the address in the
+    /// Its first address in this process, which may differ from the address in the
     /// process that shared it.
-    ptr: DevicePtr,
+    base: DevicePtr,
+    /// Its bytes.
+    len: usize,
+    /// The driver's handle for the memory.
+    memory: u64,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -1001,7 +980,7 @@ impl std::fmt::Debug for Gpu {
 }
 
 impl Drop for Imported {
-    /// Purpose: This function closes the opened memory.
+    /// Purpose: This function unmaps the memory and lets go of its addresses.
     ///
     /// Inputs: none.
     ///
@@ -1009,8 +988,15 @@ impl Drop for Imported {
     fn drop(&mut self)
     {
         if self.gpu.bind().is_ok() {
-            // SAFETY: the pointer came from `cuIpcOpenMemHandle` and is closed once, here.
-            unsafe { (self.gpu.driver.ipc_close)(self.ptr) };
+            let d = self.gpu.driver;
+            // SAFETY: the addresses were reserved once, and the handle imported once, in
+            // `Gpu::import`; each is let go once, here. Unmapping a range `import` did not
+            // get to map fails, and changes nothing.
+            unsafe {
+                (d.unmap)(self.base, self.len);
+                (d.release)(self.memory);
+                (d.unreserve)(self.base, self.len);
+            }
         }
     }
 }
@@ -1023,7 +1009,7 @@ impl Imported {
     /// Outputs: the address.
     pub(crate) fn device_ptr(&self) -> u64
     {
-        self.ptr
+        self.base
     }
 
     /// Purpose: This function copies bytes out of the memory. The range is checked by
@@ -1040,7 +1026,7 @@ impl Imported {
         to: &mut [u8],
     ) -> Result<(), String>
     {
-        self.gpu.copy_out(self.ptr + offset, to)
+        self.gpu.copy_out(self.base + offset, to)
     }
 
     /// Purpose: This function copies bytes into the memory. The range is checked by the
@@ -1057,56 +1043,35 @@ impl Imported {
         from: &[u8],
     ) -> Result<(), String>
     {
-        self.gpu.copy_in(self.ptr + offset, from)
+        self.gpu.copy_in(self.base + offset, from)
     }
-}
-
-/// Purpose: This function writes an IPC handle as lowercase hex, for a model's record.
-///
-/// Inputs:
-/// - `handle`: the handle's bytes.
-///
-/// Outputs: 128 hex digits.
-pub(crate) fn handle_hex(
-    handle: &[u8; HANDLE_BYTES],
-) -> String
-{
-    handle.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Purpose: This function reads an IPC handle back from a model's record.
-///
-/// Inputs:
-/// - `hex`: the handle as 128 hex digits.
-///
-/// Outputs: the handle's bytes, or `None` for text that is not one.
-pub(crate) fn handle_from_hex(
-    hex: &str,
-) -> Option<[u8; HANDLE_BYTES]>
-{
-    if hex.len() != HANDLE_BYTES * 2 || !hex.is_ascii() {
-        return None;
-    }
-    let mut out = [0u8; HANDLE_BYTES];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd;
 
     #[test]
-    fn a_handle_round_trips_through_hex()
+    fn vram_handed_over_read_only_cannot_be_written()
     {
-        let h: [u8; HANDLE_BYTES] = std::array::from_fn(|i| (i * 37 % 256) as u8);
-        let hex = handle_hex(&h);
-        assert_eq!(hex.len(), 128);
-        assert_eq!(handle_from_hex(&hex), Some(h));
-        assert_eq!(handle_from_hex(&hex[..126]), None, "too short");
-        assert_eq!(handle_from_hex(&format!("{}zz", &hex[..126])), None, "not hex");
+        let Ok(gpu) = Gpu::first() else {
+            eprintln!("this machine has no NVIDIA GPU, so the check does not run");
+            return;
+        };
+        let mem = gpu.alloc(1).unwrap();
+        let pattern: Vec<u8> = (0..=255u8).collect();
+        mem.write(4096, &pattern).unwrap();
+        let fd = mem.export().unwrap();
+        let reader = gpu.import(fd.as_fd(), mem.len(), false).unwrap();
+        let mut got = vec![0u8; 256];
+        reader.read(4096, &mut got).unwrap();
+        assert_eq!(got, pattern);
+        assert!(reader.write(4096, &[0; 256]).is_err(), "a read-only mapping took a write");
+        let writer = gpu.import(fd.as_fd(), mem.len(), true).unwrap();
+        writer.write(4096, &[7; 256]).unwrap();
+        reader.read(4096, &mut got).unwrap();
+        assert_eq!(got, vec![7; 256], "a write through one mapping shows in the other");
     }
 
     #[test]

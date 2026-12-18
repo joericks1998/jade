@@ -189,8 +189,9 @@ fn a_program_starts_dovata_adds_a_model_maps_it_and_kills_dovata()
 }
 
 /// Purpose: This function checks a model held in VRAM: every VRAM region's record names
-/// an IPC handle, every weight read back through it matches the file, a write through one
-/// mapping shows in another, a stop request waits for this program, and a removed model's
+/// the socket it is handed over through, every weight read back matches the file, the
+/// weights cannot be written, a write through one
+/// mapping of the KV cache shows in another, a stop request waits for this program, and a removed model's
 /// VRAM stays until this program lets go of it.
 ///
 /// Inputs:
@@ -212,8 +213,8 @@ fn vram(
     assert!(matches!(held.target, Target::Cuda { .. }), "{:?}", held.target);
     for r in &held.regions {
         assert_eq!(r.kind, RegionKind::Vram, "region {}", r.id);
-        let Open::Vram { device, handle } = &r.open else { panic!("region {} is {:?}", r.id, r.open) };
-        assert!(!device.is_empty() && handle.len() == 128, "region {}: {device} {handle}", r.id);
+        let Open::Vram { device, socket } = &r.open else { panic!("region {} is {:?}", r.id, r.open) };
+        assert!(!device.is_empty() && socket.exists(), "region {}: {device} {}", r.id, socket.display());
     }
 
     // Every weight, read back from VRAM, is the file's bytes.
@@ -231,6 +232,15 @@ fn vram(
         weights += 1;
     }
     assert!(weights > 10, "{weights} weights");
+
+    // Weights are read-only to programs (cuda.rs's tests check the driver refuses too).
+    let w = plan.entries.iter().find(|e| e.role == Role::Weight).unwrap();
+    let region = mem.region(w.region).unwrap();
+    assert!(!region.writable());
+    assert!(!region.write(w.offset as usize, &[0; 16]));
+    let Source::File { file_offset, .. } = w.source else { panic!("{:?}", w.source) };
+    let off = file_offset as usize;
+    assert_eq!(region.read(w.offset as usize, 16).unwrap(), &file[off..off + 16]);
     let (ok, text, err) = dovata(dir, &["check", "host-fixture"]);
     assert!(ok && text.starts_with("host-fixture: every weight matches its file, ") && text.contains("read back from VRAM in"), "{text}{err}");
 

@@ -30,6 +30,10 @@ pub const FORMAT: u32 = 2;
 /// programs that read only [`FORMAT`] cannot open.
 pub const FORMAT_PIECES: u32 = 3;
 
+/// The format of a model's record with VRAM handed over a socket, [`super::Open::Vram`],
+/// which programs that open VRAM by IPC handle cannot map.
+pub const FORMAT_SOCKETS: u32 = 4;
+
 /// How long a program waits for the process's record when the process holds its lock
 /// with no record: it writes the record just after taking the lock, and removes it just
 /// before giving the lock back.
@@ -206,6 +210,27 @@ pub(crate) fn clients_dir(
 ) -> PathBuf
 {
     model_dir(dir, name).join("clients")
+}
+
+/// Purpose: This function gives the socket programs are handed a model's VRAM through, in
+/// [`pools_dir`].
+///
+/// Inputs:
+/// - `dir`: the run directory.
+/// - `model`: the model's name.
+/// - `table_hash`: its plan's hash.
+///
+/// Outputs: the socket's path.
+#[cfg(all(feature = "host", unix))]
+pub(crate) fn vram_socket(
+    dir: &Path,
+    model: &str,
+    table_hash: &str,
+) -> PathBuf
+{
+    let object = shared_name(dir, model, table_hash, 0);
+    let hash = object.trim_start_matches("/dovata.").split('.').next().unwrap_or_default();
+    pools_dir(dir).join(format!("{hash}.vram"))
 }
 
 /// Purpose: This function gives the directory of the sockets programs ask growing regions for
@@ -524,7 +549,7 @@ fn checked(
     m: HeldModel,
 ) -> Result<HeldModel, HostError>
 {
-    if !matches!(m.format, FORMAT | FORMAT_PIECES) {
+    if !matches!(m.format, FORMAT | FORMAT_PIECES | FORMAT_SOCKETS) {
         return Err(HostError::Record(format!(
             "the record of {} is in format {}, and this program reads format {FORMAT}; use the same dovata version",
             m.name, m.format

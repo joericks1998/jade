@@ -18,6 +18,11 @@
 //! A reply asks for its next piece before it needs it, on a thread that lives
 //! for that one request, so no token waits for the answer. One request is under
 //! way at a time, by a lock of their own: the model's is held through a step.
+//!
+//! VRAM that does not grow, the weights among it, comes the same way, a region
+//! at a time through a socket of its own, when the program maps the model. A
+//! region that holds weights is mapped read-only, so a kernel that writes it
+//! fails rather than change the weights every program reads.
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
@@ -44,6 +49,7 @@ const ADDRESS: i64 = 110;
 /// device, reading and writing: its type and ordinal, then the flags.
 const AS_FD: i64 = 1;
 const ON_DEVICE: i64 = 1;
+const READ_ONLY: i64 = 1;
 const READ_WRITE: i64 = 3;
 
 /// How long after dovata had no more to give the program does not ask again for as
@@ -245,33 +251,13 @@ impl<'ctx> Cx<'ctx> {
             let as_much =
                 f.and(f.sge(cells, f.load_i64(no_cells)), f.sge(states, f.load_i64(no_states)));
             f.if_(f.and(f.ne(asked, f.i64(0)), f.and(soon, as_much)), |f| f.ret(lost));
-            let socket_ty = i32t.fn_type(&[i32t.into(), i32t.into(), i32t.into()], false);
-            let connect_ty = i32t.fn_type(&[i32t.into(), ptr.into(), i32t.into()], false);
             let send_ty = i64t.fn_type(&[i32t.into(), ptr.into(), i64t.into(), i32t.into()], false);
-            let fd = f.call_int(
-                cx.ext("socket", socket_ty),
-                &[f.i32(AF_UNIX).into(), f.i32(STREAM).into(), f.i32(0).into()],
-            );
+            let path = f.load_ptr(cx.pool_global(ram, "socket", Slot::Ptr));
+            let fd = f.call_int(cx.cu_connect_fn(), &[path.into()]);
             f.if_(f.slt(fd, f.i32(0)), |f| f.ret(lost));
             let close = |f: &F<'_, 'ctx>, fd: IntValue<'ctx>| {
                 f.call(cx.libc("close"), &[fd.into()]);
             };
-            let address = f.alloca(cx.i8t().array_type(ADDRESS as u32));
-            f.store(address, cx.ctx.i16_type().const_int(AF_UNIX as u64, false));
-            let path = f.load_ptr(cx.pool_global(ram, "socket", Slot::Ptr));
-            let args = [
-                f.at_c(address, 2).into(),
-                f.i64(ADDRESS - 2).into(),
-                cx.cstr("%s").into(),
-                path.into(),
-            ];
-            f.call(cx.libc("snprintf"), &args);
-            let args = [fd.into(), address.into(), f.i32(ADDRESS).into()];
-            let rc = f.call_int(cx.ext("connect", connect_ty), &args);
-            f.if_(f.ne(rc, f.i32(0)), |f| {
-                close(f, fd);
-                f.ret(lost);
-            });
             let have = cx.pool_global(ram, "pieces", Slot::Word(0));
             let message = f.alloca(i64t.array_type(3));
             f.store(f.at_c(message, 0), f.load_i64(have));
@@ -322,6 +308,141 @@ impl<'ctx> Cx<'ctx> {
                 },
             );
             f.b.build_unreachable().expect("positioned");
+        })
+    }
+
+    /// Purpose: This function returns `jade.cu.connect(path) -> int`: a socket
+    /// connected to dovata's at `path`, or -1.
+    fn cu_connect_fn(&self) -> FunctionValue<'ctx> {
+        let (i32t, ptr) = (self.i32t(), self.ptrt());
+        self.support("jade.cu.connect", Some(i32t.into()), &[ptr.into()], |f| {
+            let cx = f.cx;
+            let socket_ty = i32t.fn_type(&[i32t.into(), i32t.into(), i32t.into()], false);
+            let connect_ty = i32t.fn_type(&[i32t.into(), ptr.into(), i32t.into()], false);
+            let fd = f.call_int(
+                cx.ext("socket", socket_ty),
+                &[f.i32(AF_UNIX).into(), f.i32(STREAM).into(), f.i32(0).into()],
+            );
+            f.if_(f.slt(fd, f.i32(0)), |f| f.ret(f.i32(-1)));
+            let address = f.alloca(cx.i8t().array_type(ADDRESS as u32));
+            f.store(address, cx.ctx.i16_type().const_int(AF_UNIX as u64, false));
+            let args = [
+                f.at_c(address, 2).into(),
+                f.i64(ADDRESS - 2).into(),
+                cx.cstr("%s").into(),
+                f.param_ptr(0).into(),
+            ];
+            f.call(cx.libc("snprintf"), &args);
+            let args = [fd.into(), address.into(), f.i32(ADDRESS).into()];
+            let rc = f.call_int(cx.ext("connect", connect_ty), &args);
+            f.if_(f.ne(rc, f.i32(0)), |f| {
+                f.call(cx.libc("close"), &[fd.into()]);
+                f.ret(f.i32(-1));
+            });
+            f.ret(fd);
+        })
+    }
+
+    /// Purpose: This function emits the mapping of a VRAM region that does not
+    /// grow, which dovata hands over as a file descriptor.
+    ///
+    /// Inputs:
+    /// - `f`: the function being written, with the model's context current.
+    /// - `id`: the region the addresses stand for.
+    /// - `which`: the region dovata is asked for: `id`, or another instance's
+    ///   copy of it.
+    /// - `r`: where the region is.
+    /// - `socket`: where dovata hands it over.
+    /// - `device`: the GPU's ordinal.
+    pub(super) fn cu_map_vram(
+        &self,
+        f: &F<'_, 'ctx>,
+        (id, which): (usize, usize),
+        r: &RegionOpen,
+        socket: &str,
+        device: IntValue<'ctx>,
+    ) {
+        let args = [
+            self.cstr(socket).into(),
+            f.i64(which as i64).into(),
+            f.i64(r.bytes).into(),
+            f.i64(i64::from(r.writable)).into(),
+            device.into(),
+        ];
+        let base = f.call_int(self.cu_vram_fn(), &args);
+        f.fail_if(
+            f.eq(base, f.i64(0)),
+            &format!(
+                "dovata did not hand over the VRAM of {}'s region {which}; add the model to \
+                 dovata again and build the program again",
+                self.plan().model
+            ),
+        );
+        let p = f.b.build_int_to_ptr(base, self.ptrt(), "").expect("positioned");
+        f.store(f.elem(self.ptrt(), self.infer_regions("base"), f.i64(id as i64)), p);
+    }
+
+    /// Purpose: This function returns `jade.cu.vram.map(socket, region, bytes,
+    /// writable, device) -> int`: region `region` of the model's VRAM, asked of
+    /// dovata at `socket` and mapped at addresses of the program's own, read-only
+    /// unless `writable`; its address, or 0 when dovata did not hand over at
+    /// least `bytes` or the driver refused.
+    fn cu_vram_fn(&self) -> FunctionValue<'ctx> {
+        let (i32t, i64t, ptr) = (self.i32t(), self.i64t(), self.ptrt());
+        let params = [ptr.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()];
+        self.support("jade.cu.vram.map", Some(i64t.into()), &params, |f| {
+            let cx = f.cx;
+            let (region, want, writable) = (f.param_int(1), f.param_int(2), f.param_int(3));
+            let fd = f.call_int(cx.cu_connect_fn(), &[f.param_ptr(0).into()]);
+            f.if_(f.slt(fd, f.i32(0)), |f| f.ret(f.i64(0)));
+            let message = f.alloca(i64t.array_type(3));
+            f.store(f.at_c(message, 0), region);
+            f.store(f.at_c(message, 8), f.i64(0));
+            f.store(f.at_c(message, 16), f.i64(0));
+            let send_ty = i64t.fn_type(&[i32t.into(), ptr.into(), i64t.into(), i32t.into()], false);
+            let args = [fd.into(), message.into(), f.i64(MESSAGE).into(), f.i32(NO_SIGNAL).into()];
+            f.call(cx.ext("send", send_ty), &args);
+            let piece = f.call_int(cx.cu_receive_fn(), &[fd.into(), message.into()]);
+            f.call(cx.libc("close"), &[fd.into()]);
+            f.if_(f.slt(piece, f.i32(0)), |f| f.ret(f.i64(0)));
+            let bytes = f.load_i64(f.at_c(message, 8));
+            let fail = |f: &F<'_, 'ctx>| {
+                f.call(cx.libc("close"), &[piece.into()]);
+                f.ret(f.i64(0));
+            };
+            f.if_(f.slt(bytes, want), fail);
+            let call = |f: &F<'_, 'ctx>, name: &str, args: &[_]| {
+                let r = cx.cu_call(f, name, args);
+                f.if_(f.ne(r, f.i32(0)), fail);
+            };
+            let base = f.var(f.i64(0));
+            let zero = f.i64(0);
+            let args = [base.into(), bytes.into(), zero.into(), zero.into(), zero.into()];
+            call(f, "cuMemAddressReserve", &args);
+            let base = f.load_i64(base);
+            let handle = f.var(f.i64(0));
+            let as_ptr =
+                f.b.build_int_to_ptr(f.sext(piece, i64t), ptr, "").expect("positioned");
+            let args = [handle.into(), as_ptr.into(), f.i32(AS_FD).into()];
+            call(f, "cuMemImportFromShareableHandle", &args);
+            // The driver holds the memory now; the descriptor is not needed.
+            f.call(cx.libc("close"), &[piece.into()]);
+            let handle = f.load_i64(handle);
+            let r = cx.cu_call(
+                f,
+                "cuMemMap",
+                &[base.into(), bytes.into(), zero.into(), handle.into(), zero.into()],
+            );
+            f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(0)));
+            let access = f.alloca(i32t.array_type(3));
+            f.store(f.at_c(access, 0), f.i32(ON_DEVICE));
+            f.store(f.at_c(access, 4), f.trunc(f.param_int(4), i32t));
+            let flags = f.select_int(f.ne(writable, zero), f.i32(READ_WRITE), f.i32(READ_ONLY));
+            f.store(f.at_c(access, 8), flags);
+            let args = [base.into(), bytes.into(), access.into(), f.i64(1).into()];
+            let r = cx.cu_call(f, "cuMemSetAccess", &args);
+            f.if_(f.ne(r, f.i32(0)), |f| f.ret(f.i64(0)));
+            f.ret(base);
         })
     }
 

@@ -424,14 +424,16 @@ pub enum Open {
         /// The object's name, such as `/dovata.1f2e3d4c5b6a7980.2`.
         name: String,
     },
-    /// VRAM the process allocated with `cuMemAlloc` and shares by IPC handle, opened
-    /// with `cuIpcOpenMemHandle` on the same GPU.
+    /// VRAM the process allocated with `cuMemCreate`, which a program is handed as a file
+    /// descriptor and maps on the same GPU, read-only unless the region is writable.
     Vram {
         /// The GPU's PCI bus id, such as `0000:01:00.0`, which names the same GPU in
         /// every process; `cuDeviceGetByPCIBusId` finds it.
         device: String,
-        /// The 64-byte IPC handle, as 128 lowercase hex digits.
-        handle: String,
+        /// The Unix socket the process hands it over through. Empty in the record of an
+        /// older dovata, which shared VRAM by IPC handle.
+        #[serde(default)]
+        socket: PathBuf,
     },
     /// Memory that grows, in VRAM or RAM: the region's `bytes` are the addresses a program reserves for it, and
     /// the process hands the memory behind them over a socket, a piece at a time
@@ -596,7 +598,7 @@ enum Memory {
         /// The mapping the base points into, unmapped when this is dropped.
         _map: memory::Map,
     },
-    /// VRAM the dovata process shares, opened by its IPC handle.
+    /// VRAM the dovata process handed over as a file descriptor, and this program mapped.
     Device(cuda::Imported),
     /// VRAM that grows, which a compiled program asks for itself and this library does not
     /// open.
