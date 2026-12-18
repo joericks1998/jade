@@ -20,6 +20,8 @@
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
+use dovata::memplan::record::{R_BUSY, R_LAST, R_LEN, R_OWNER, ROW_HEAD};
+
 use super::batch::BATCH_MAX;
 use super::pages::{BATCH, IN_BATCH, LIVE, STATE};
 use crate::codegen::libcache::shared::Slot;
@@ -43,37 +45,40 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns how many ids row `row` has read, 0 for
     /// a row that holds nothing.
     fn rs_len(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
-        let g = self.infer_global("jade.infer.rs.len", Slot::Words(self.rs_rows() as u32));
-        f.elem(self.i64t(), g, row)
+        self.rs_head(f, row, R_LEN)
+    }
+
+    /// Purpose: This function returns word `k` of row `row`'s head in the
+    /// shared record.
+    fn rs_head(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>, k: u64) -> PointerValue<'ctx> {
+        let heads = self.plan().kv_record.row_heads as i64;
+        let at = f.add(f.i64(heads), f.add(f.mul(row, f.i64(ROW_HEAD as i64)), f.i64(k as i64)));
+        self.record_at(f, at)
     }
 
     /// Purpose: This function returns the handle of the sequence that goes on
     /// in row `row`, 0 for a saved state.
     fn rs_owner(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
-        let g = self.infer_global("jade.infer.rs.owner", Slot::Words(self.rs_rows() as u32));
-        f.elem(self.i64t(), g, row)
+        self.rs_head(f, row, R_OWNER)
     }
 
     /// Purpose: This function returns the tick row `row` was last read or
     /// written at.
     fn rs_last(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
-        let g = self.infer_global("jade.infer.rs.last", Slot::Words(self.rs_rows() as u32));
-        f.elem(self.i64t(), g, row)
+        self.rs_head(f, row, R_LAST)
     }
 
     /// Purpose: This function returns 1 while row `row`'s sequence is in the
     /// middle of a reply, else 0.
     fn rs_busy(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
-        let g = self.infer_global("jade.infer.rs.busy", Slot::Words(self.rs_rows() as u32));
-        f.elem(self.i64t(), g, row)
+        self.rs_head(f, row, R_BUSY)
     }
 
     /// Purpose: This function returns the ids row `row` has read, in order.
     pub(super) fn rs_ids(&self, f: &F<'_, 'ctx>, row: IntValue<'ctx>) -> PointerValue<'ctx> {
         let n_ctx = self.plan().n_ctx;
-        let words = (self.rs_rows() * n_ctx) as u32;
-        let g = self.infer_global("jade.infer.rs.ids", Slot::Words(words));
-        f.elem(self.i64t(), g, f.mul(row, f.i64(n_ctx)))
+        let ids = self.plan().kv_record.row_ids as i64;
+        self.record_at(f, f.add(f.i64(ids), f.mul(row, f.i64(n_ctx))))
     }
 
     /// Purpose: This function returns the rows the next step reads and writes,
@@ -452,13 +457,5 @@ impl<'ctx> Cx<'ctx> {
         let at = f.select_int(f.slt(row, f.i64(0)), f.i64(0), row);
         let exact = f.eq(f.load_i64(self.rs_len(f, at)), n);
         f.select_int(exact, row, f.i64(-1))
-    }
-
-    /// Purpose: This function forgets what every row holds, when another
-    /// program used the model's instance.
-    pub(super) fn rs_forget_all(&self, f: &F<'_, 'ctx>) {
-        f.for_range(f.i64(0), f.i64(self.rs_rows()), |f, row, _| {
-            f.store(self.rs_len(f, row), f.i64(0));
-        });
     }
 }

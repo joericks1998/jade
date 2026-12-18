@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -912,14 +912,41 @@ fn shrink(
 {
     let models: Vec<Arc<Hosted>> = table(server).models.values().map(Arc::clone).collect();
     for m in models {
+        // The turn, which a program takes before it reads the record of the cache: one that
+        // holds it is running, and one that starts meanwhile reads the record once it is
+        // emptied below.
+        let Some(_turn) = take_turn(&server.dir, &m.name) else { continue };
         let clients = state::clients_dir(&server.dir, &m.name);
         let is_used = || client::leases(&clients).iter().any(LeaseFile::holds);
         let freed: u64 = m.held.pools().map(|p| p.shrink(&m.plan, is_used)).sum();
         if freed > 0 {
+            // The pages the record lists past the pool's start are gone.
+            if let Some(Err(e)) = m.held.record.as_ref().map(Record::reset) {
+                eprintln!("dovata: the record of the KV cache of {} could not be emptied: {e}", m.name);
+            }
             eprintln!("dovata: no program runs {} any more, so the {freed} bytes its cache grew by are free again", m.name);
             rewrite_record(server, &m);
         }
     }
+}
+
+/// Purpose: This function takes a model's turn, the lock programs take on `instance-0.lock`
+/// in its directory for each step, without waiting.
+///
+/// Inputs:
+/// - `dir`: the run directory.
+/// - `name`: the model.
+///
+/// Outputs: the lock file, held until it is dropped, or `None` when a program has the turn.
+fn take_turn(
+    dir: &Path,
+    name: &str,
+) -> Option<File>
+{
+    let path = state::model_dir(dir, name).join("instance-0.lock");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 /// Purpose: This function tells whether a program still holds a retired model's VRAM,

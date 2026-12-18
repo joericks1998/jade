@@ -44,6 +44,7 @@ mod next;
 mod nvidia;
 mod owners;
 mod pages;
+mod record;
 mod recurrent;
 mod saved;
 mod scripted;
@@ -197,6 +198,7 @@ impl<'ctx> Cx<'ctx> {
                     if let Some(body) = body {
                         f.call(body, &[]);
                     }
+                    f.call(f.cx.record_map_fn(), &[]);
                     f.ret_void();
                 });
                 f.call(fun, &[]);
@@ -442,7 +444,10 @@ impl<'ctx> Cx<'ctx> {
             InferFn::SeqOf => {
                 let (i64t, ptr) = (self.i64t().into(), self.ptrt().into());
                 let fun = self.infer_locked_fn("seq", Some(i64t), &[ptr], |f, ps| {
+                    // A new sequence is a change to the record every program shares.
+                    let held = f.cx.infer_look_begin(f);
                     let h = f.call_int(f.cx.seq_of_fn(), ps);
+                    f.cx.infer_look_end(f, held, f.bool(false));
                     f.ret(h);
                 });
                 f.callv(fun, args)
@@ -687,20 +692,24 @@ impl<'ctx> Cx<'ctx> {
         self.state("jade.infer.has_tasks", State::aligned(Slot::Word(0))).as_pointer_value()
     }
 
-    /// Purpose: This function takes every page of the tables of token ids, whose
-    /// sizes the compiler knows, at the end of the model's setup, so that none is
-    /// taken as a reply fills them. They hold nothing yet.
+    /// Purpose: This function maps every page of the shared record's tables of
+    /// token ids into the program at the end of the model's setup, so that none
+    /// faults as a reply fills them. It only reads them: dovata took their
+    /// memory, and other programs' conversations may be in them.
     fn infer_take_tables(&self, f: &F<'_, 'ctx>) {
         const PAGE_WORDS: i64 = 4096 / 8;
         let p = self.plan();
         let cells = self.kv_entries() * p.page;
-        let mut tables = vec![(self.kv_ids(), cells)];
+        let mut tables = vec![(self.kv_ids(f), cells)];
         if self.rs_rows() > 0 {
             tables.push((self.rs_ids(f, f.i64(0)), self.rs_rows() * p.n_ctx));
         }
+        // What is read is kept, so the reads are not left out.
+        let sum = self.infer_global("jade.infer.record.touched", Slot::Word(0));
         for (table, words) in tables {
             f.for_range(f.i64(0), f.i64((words + PAGE_WORDS - 1) / PAGE_WORDS), |f, i, _| {
-                f.store(f.elem(self.i64t(), table, f.mul(i, f.i64(PAGE_WORDS))), f.i64(0));
+                let word = f.load_i64(f.elem(self.i64t(), table, f.mul(i, f.i64(PAGE_WORDS))));
+                f.store(sum, f.add(f.load_i64(sum), word));
             });
         }
     }
@@ -751,6 +760,7 @@ impl<'ctx> Cx<'ctx> {
                 false,
             ),
             "getpagesize" => i32t.fn_type(&[], false),
+            "ftruncate" => i32t.fn_type(&[i32t.into(), i64t.into()], false),
             other => panic!("inference declares no function named {other}"),
         };
         self.ext(name, ty)

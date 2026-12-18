@@ -345,7 +345,7 @@ impl<'ctx> Cx<'ctx> {
                         |f| {
                             let at = f.sub(n, f.i64(1));
                             let id = f.load_i64(f.elem(i64t, data, at));
-                            f.store(f.elem(i64t, cx.kv_ids(), cx.kv_phys(f, slot, at)), id);
+                            f.store(f.elem(i64t, cx.kv_ids(f), cx.kv_phys(f, slot, at)), id);
                             let j = f.load_i64(m);
                             cx.rs_begin(f, seq, j);
                             f.store(f.elem(i64t, b_ids, j), id);

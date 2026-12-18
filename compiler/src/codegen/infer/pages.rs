@@ -27,8 +27,9 @@ use crate::infer::plan::Gpu;
 /// recently is taken back.
 pub(super) const SEQS: i64 = 128;
 
-/// A sequence's words before its page table.
-const HDR: i64 = 11;
+/// A sequence's words before its page table, in the shared record: the 11
+/// below, and the pid and start time of the program running it.
+const HDR: i64 = dovata::memplan::record::CONVERSATION_HEAD as i64;
 /// Word 0: 0 free, 1 live, 2 ended (its pages cached for others).
 pub(super) const STATE: i64 = 0;
 /// Word 1: the generation its handle carries, so a stale handle is caught.
@@ -151,23 +152,30 @@ impl<'ctx> Cx<'ctx> {
         f.zext(f.eq(rc, f.i64(0)), self.i64t())
     }
 
-    /// Purpose: This function returns the table of sequences.
-    fn kv_seqs(&self) -> PointerValue<'ctx> {
-        let words = SEQS * (HDR + self.kv_pages());
-        self.infer_global("jade.infer.kv.seqs", Slot::Words(words as u32))
+    /// Purpose: This function returns the table of sequences, in the shared
+    /// record.
+    fn kv_seqs(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        self.record_at(f, f.i64(self.plan().kv_record.conversations as i64))
     }
 
     /// Purpose: This function returns how many tables list each page, the
-    /// pool's and the swap file's.
-    pub(super) fn kv_refs(&self) -> PointerValue<'ctx> {
-        self.infer_global("jade.infer.kv.refs", Slot::Words(self.kv_entries() as u32))
+    /// pool's and the swap file's, in the shared record.
+    pub(super) fn kv_refs(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        self.record_at(f, f.i64(self.plan().kv_record.refs as i64))
     }
 
     /// Purpose: This function returns the token id of every physical cell,
-    /// the pool's and then the swap file's.
-    pub(super) fn kv_ids(&self) -> PointerValue<'ctx> {
-        let cells = self.kv_entries() * self.plan().page;
-        self.infer_global("jade.infer.kv_ids", Slot::Words(cells as u32))
+    /// the pool's and then the swap file's, in the shared record.
+    pub(super) fn kv_ids(&self, f: &F<'_, 'ctx>) -> PointerValue<'ctx> {
+        self.record_at(f, f.i64(self.plan().kv_record.ids as i64))
+    }
+
+    /// Purpose: This function returns the program's own word for sequence
+    /// `slot`'s place in its batches ([`BATCH`]): which of a program's tasks wait
+    /// for a batch is the program's alone, so it is not in the shared record.
+    fn kv_batch_word(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) -> PointerValue<'ctx> {
+        let words = self.infer_global("jade.infer.kv.batch", Slot::Words(SEQS as u32));
+        f.elem(self.i64t(), words, slot)
     }
 
     /// Purpose: This function returns the slot of the sequence a step runs on,
@@ -195,8 +203,11 @@ impl<'ctx> Cx<'ctx> {
         slot: IntValue<'ctx>,
         k: i64,
     ) -> PointerValue<'ctx> {
+        if k == BATCH {
+            return self.kv_batch_word(f, slot);
+        }
         let at = f.add(f.mul(slot, f.i64(HDR + self.kv_pages())), f.i64(k));
-        f.elem(self.i64t(), self.kv_seqs(), at)
+        f.elem(self.i64t(), self.kv_seqs(f), at)
     }
 
     /// Purpose: This function returns entry `i` of sequence `slot`'s table.
@@ -207,7 +218,7 @@ impl<'ctx> Cx<'ctx> {
         i: IntValue<'ctx>,
     ) -> PointerValue<'ctx> {
         let at = f.add(f.mul(slot, f.i64(HDR + self.kv_pages())), f.add(i, f.i64(HDR)));
-        f.elem(self.i64t(), self.kv_seqs(), at)
+        f.elem(self.i64t(), self.kv_seqs(f), at)
     }
 
     /// Purpose: This function returns the physical cell of sequence `slot`'s
@@ -249,7 +260,7 @@ impl<'ctx> Cx<'ctx> {
         self.support("jade.infer.kv.release", None, &[i64t.into(), i64t.into()], |f| {
             let cx = f.cx;
             let (slot, keep) = (f.param_int(0), f.param_int(1));
-            let refs = cx.kv_refs();
+            let refs = cx.kv_refs(f);
             let np = cx.kv_word(f, slot, NPAGES);
             f.for_range(keep, f.load_i64(np), |f, i, _| {
                 let pg = f.load_i64(cx.kv_page_at(f, slot, i));
@@ -297,7 +308,7 @@ impl<'ctx> Cx<'ctx> {
             });
             let s = f.load_i64(pick);
             f.call(cx.kv_release_fn(), &[s.into(), f.i64(0).into()]);
-            let gen_at = cx.infer_global("jade.infer.kv.gen", Slot::Word(0));
+            let gen_at = cx.record_header(f, dovata::memplan::record::H_GEN);
             let generation = f.add(f.load_i64(gen_at), f.i64(1));
             f.store(gen_at, generation);
             f.store(cx.kv_word(f, s, STATE), f.i64(LIVE));
@@ -312,7 +323,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function advances the tick and returns it.
     pub(super) fn kv_tick(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
-        let at = self.infer_global("jade.infer.kv.tick", Slot::Word(0));
+        let at = self.record_header(f, dovata::memplan::record::H_TICK);
         let t = f.add(f.load_i64(at), f.i64(1));
         f.store(at, t);
         t
@@ -345,7 +356,7 @@ impl<'ctx> Cx<'ctx> {
     pub(super) fn kv_replying(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) -> IntValue<'ctx> {
         let live = f.eq(f.load_i64(self.kv_word(f, slot, STATE)), f.i64(LIVE));
         let reply = f.ne(f.load_i64(self.kv_word(f, slot, REPLY)), f.i64(0));
-        let now = f.load_i64(self.infer_global("jade.infer.kv.tick", Slot::Word(0)));
+        let now = f.load_i64(self.record_header(f, dovata::memplan::record::H_TICK));
         let since = f.sub(now, f.load_i64(self.kv_word(f, slot, LAST)));
         f.and(f.and(live, reply), f.slt(since, f.i64(REPLY_TICKS)))
     }
@@ -369,7 +380,7 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let page = cx.plan().page;
             let (slot, data, n) = (f.param_int(0), f.param_ptr(1), f.param_int(2));
-            let (ids, refs) = (cx.kv_ids(), cx.kv_refs());
+            let (ids, refs) = (cx.kv_ids(f), cx.kv_refs(f));
             let i64t = cx.i64t();
             let min = |f: &F<'_, 'ctx>, a: IntValue<'ctx>, b: IntValue<'ctx>| {
                 f.select_int(f.slt(a, b), a, b)
@@ -495,26 +506,6 @@ impl<'ctx> Cx<'ctx> {
         });
     }
 
-    /// Purpose: This function forgets what every sequence holds in the pool,
-    /// when another program used the model's instance since this one last
-    /// did: the cells of its VRAM and RAM pages must be read again, so those
-    /// pages go back to the pool. Pages in the swap file, which is this
-    /// program's own, still hold what they did, so a sequence keeps the ones
-    /// before its first page in the pool.
-    pub(super) fn kv_forget_all(&self, f: &F<'_, 'ctx>) {
-        self.rs_forget_all(f);
-        let p = self.kv_pages();
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
-            let keep = f.var(f.i64(0));
-            let n = f.load_i64(self.kv_word(f, s, NPAGES));
-            f.for_range(f.i64(0), n, |f, i, done| {
-                f.if_(f.slt(f.load_i64(self.kv_page_at(f, s, i)), f.i64(p)), |f| f.br(done));
-                f.store(keep, f.add(i, f.i64(1)));
-            });
-            f.call(self.kv_release_fn(), &[s.into(), f.load_i64(keep).into()]);
-        });
-    }
-
     /// Purpose: This function copies sequence `slot`'s first `n` ids, in
     /// order, into `dst`, for the scripted model, which reads the prompt.
     pub(super) fn kv_logical_ids(
@@ -524,7 +515,7 @@ impl<'ctx> Cx<'ctx> {
         n: IntValue<'ctx>,
         dst: PointerValue<'ctx>,
     ) {
-        let (i64t, ids) = (self.i64t(), self.kv_ids());
+        let (i64t, ids) = (self.i64t(), self.kv_ids(f));
         f.for_range(f.i64(0), n, |f, l, _| {
             let v = f.load_i64(f.elem(i64t, ids, self.kv_phys(f, slot, l)));
             f.store(f.elem(i64t, dst, l), v);
