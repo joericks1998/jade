@@ -4,7 +4,9 @@ title: Changelog
 sidebar_label: Changelog
 ---
 
-## Unreleased
+## v2.0.32
+
+*Programs on one model share its KV cache and Mamba state, and no longer read their conversations again when they take turns.* It needs dovata 3.9.0: run `dovata upgrade`, then add each model again.
 
 - *`kv.resident`, `kv.release` and the pinned prefix go through dovata on NVIDIA.* The cache is every program's on a model now, so a program asks dovata for the setting, and dovata makes it with the model's turn lock held, in the order programs ask, with no limit on how much one keeps. `kv.demote` and `kv.clear` stay in the program: the first moves pages, and the second acts only on the program's own conversation.
 - *No limit on conversations but memory.* A model held at most 128 conversations at once, and a 129th took back the one used least recently, which then read its prompt again. Now the record of the cache grows: a program that finds no free slot asks dovata for 128 more, and a conversation is taken back only when dovata has no memory left. How many to start is the program's to limit for its machine. On an RTX 3090 a program held 200 prompts on Qwen3 0.6B, and the first, asked again, read only its reply.
