@@ -186,11 +186,10 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.sgt(n, f.i64(p.n_ctx)), |f| f.ret(f.i64(full)));
             let slot = f.call_int(cx.kv_slot_of_fn(), &[seq.into()]);
             f.if_(f.slt(slot, f.i64(0)), |f| {
-                f.fail(&format!(
-                    "a prompt's KV cache was taken back: more than {} prompts held one on this \
-                     model at once",
-                    pages::SEQS
-                ));
+                f.fail(
+                    "a prompt's KV cache was taken back: more prompts held one on this model at \
+                     once than dovata had room to record",
+                );
             });
             // A reply under way finishes before a prompt is read, so only it takes
             // another reply's pages, unless the prompt has waited for one to end.

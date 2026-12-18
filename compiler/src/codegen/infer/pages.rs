@@ -24,9 +24,10 @@ use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
 use crate::infer::plan::Gpu;
 
-/// The most sequences one model holds at once. Past it, the one used least
-/// recently is taken back.
-pub(super) const SEQS: i64 = 128;
+/// The sequences a program's own record of the scripted model has room for,
+/// and how many the record grows by: dovata's grows as programs ask, up to
+/// what it has addresses for.
+pub(super) const SEQS: i64 = record::START_CONVERSATIONS as i64;
 
 /// A sequence's words before its page table, in the shared record: the 11
 /// below, and the pid and start time of the program running it.
@@ -117,7 +118,7 @@ impl<'ctx> Cx<'ctx> {
         let vram = f.load_i64(self.grown_cells());
         let ram = f.load_i64(self.grown_ram());
         let used = f.var(f.i64(0));
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+        f.for_range(f.i64(0), self.kv_count(f), |f, s, _| {
             let live = f.eq(f.load_i64(self.kv_word(f, s, STATE)), f.i64(LIVE));
             f.if_(live, |f| {
                 let pages = f.load_i64(self.kv_word(f, s, NPAGES));
@@ -179,8 +180,13 @@ impl<'ctx> Cx<'ctx> {
     /// `slot`'s place in its batches ([`BATCH`]): which of a program's tasks wait
     /// for a batch is the program's alone, so it is not in the shared record.
     fn kv_batch_word(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) -> PointerValue<'ctx> {
-        let words = self.infer_global("jade.infer.kv.batch", Slot::Words(SEQS as u32));
-        f.elem(self.i64t(), words, slot)
+        f.elem(self.i64t(), f.load_ptr(self.infer_global("jade.infer.kv.batch", Slot::Ptr)), slot)
+    }
+
+    /// Purpose: This function gives how many sequences the shared record has
+    /// memory for now, which grows as programs ask.
+    pub(super) fn kv_count(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+        f.load_i64(self.record_header(f, record::H_CONVERSATIONS))
     }
 
     /// Purpose: This function returns the slot of the sequence a step runs on,
@@ -247,8 +253,11 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let h = f.param_int(0);
             f.if_(f.sle(h, f.i64(0)), |f| f.ret(f.i64(-1)));
-            let slot = f.urem(f.sub(h, f.i64(1)), f.i64(SEQS));
-            let generation = f.udiv(f.sub(h, f.i64(1)), f.i64(SEQS));
+            // A handle is its generation above its slot plus one.
+            let slot = f.sub(f.and(h, f.i64(0xffff_ffff)), f.i64(1));
+            let generation = f.b.build_right_shift(h, f.i64(32), false, "").expect("positioned");
+            let outside = f.or(f.slt(slot, f.i64(0)), f.sge(slot, cx.kv_count(f)));
+            f.if_(outside, |f| f.ret(f.i64(-1)));
             let ok = f.and(
                 f.ne(f.load_i64(cx.kv_word(f, slot, STATE)), f.i64(0)),
                 f.eq(f.load_i64(cx.kv_word(f, slot, GEN)), generation),
@@ -295,8 +304,9 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function returns `jade.infer.kv.new() -> handle`: a new,
-    /// empty sequence. A free slot first, else the ended one used least
-    /// recently, else the live one, whose handle is then stale.
+    /// empty sequence. A free slot first, or an ended one that holds no page;
+    /// else one the record grows by; else the ended one used least recently,
+    /// else the live one, whose handle is then stale.
     pub(super) fn kv_new_fn(&self) -> FunctionValue<'ctx> {
         let i64t = self.i64t();
         self.support("jade.infer.kv.new", Some(i64t.into()), &[], |f| {
@@ -304,20 +314,29 @@ impl<'ctx> Cx<'ctx> {
             let pick = f.var(f.i64(-1));
             let best = f.var(f.i64(i64::MAX));
             let pin = f.call_int(cx.kv_slot_of_fn(), &[f.load_i64(cx.kv_pin()).into()]);
-            // A slot's cost: free 0, ended 1 + its tick, live 2^40 + its tick.
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            // A slot's cost: free, or ended with no page, 0; ended 1 + its tick,
+            // live 2^40 + its tick.
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 let state = f.load_i64(cx.kv_word(f, s, STATE));
                 let last = f.load_i64(cx.kv_word(f, s, LAST));
+                let ended = f.eq(state, f.i64(ENDED));
+                let empty = f.and(ended, f.eq(f.load_i64(cx.kv_word(f, s, NPAGES)), f.i64(0)));
                 let cost = f.select_int(
-                    f.eq(state, f.i64(0)),
+                    f.or(f.eq(state, f.i64(0)), empty),
                     f.i64(0),
-                    f.add(last, f.select_int(f.eq(state, f.i64(ENDED)), f.i64(1), f.i64(1 << 40))),
+                    f.add(last, f.select_int(ended, f.i64(1), f.i64(1 << 40))),
                 );
                 let better = f.and(f.slt(cost, f.load_i64(best)), f.ne(s, pin));
                 f.if_(better, |f| {
                     f.store(best, cost);
                     f.store(pick, s);
                 });
+            });
+            // None free: the record grows before a cached conversation goes.
+            f.if_(f.ne(f.load_i64(best), f.i64(0)), |f| {
+                let have = cx.kv_count(f);
+                let now = cx.record_grow(f, f.add(have, f.i64(SEQS)));
+                f.if_(f.sgt(now, have), |f| f.store(pick, have));
             });
             let s = f.load_i64(pick);
             f.call(cx.kv_release_fn(), &[s.into(), f.i64(0).into()]);
@@ -333,7 +352,8 @@ impl<'ctx> Cx<'ctx> {
             let [pid, start] = cx.record_owner(f);
             f.store(cx.kv_word(f, s, PID), pid);
             f.store(cx.kv_word(f, s, START), start);
-            f.ret(f.add(f.mul(generation, f.i64(SEQS)), f.add(s, f.i64(1))));
+            let high = f.b.build_left_shift(generation, f.i64(32), "").expect("positioned");
+            f.ret(f.or(high, f.add(s, f.i64(1))));
         })
     }
 
@@ -424,7 +444,7 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.slt(own, last), |f| {
                 let best = f.var(own);
                 let donor = f.var(f.i64(-1));
-                f.for_range(f.i64(0), f.i64(SEQS), |f, d, _| {
+                f.for_range(f.i64(0), cx.kv_count(f), |f, d, _| {
                     let alive = f.ne(f.load_i64(cx.kv_word(f, d, STATE)), f.i64(0));
                     f.if_(f.and(alive, f.ne(d, slot)), |f| {
                         let lim = min(

@@ -313,7 +313,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function returns `jade.cu.connect(path) -> int`: a socket
     /// connected to dovata's at `path`, or -1.
-    fn cu_connect_fn(&self) -> FunctionValue<'ctx> {
+    pub(in crate::codegen::infer) fn cu_connect_fn(&self) -> FunctionValue<'ctx> {
         let (i32t, ptr) = (self.i32t(), self.ptrt());
         self.support("jade.cu.connect", Some(i32t.into()), &[ptr.into()], |f| {
             let cx = f.cx;
