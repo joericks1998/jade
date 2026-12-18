@@ -1386,12 +1386,17 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         None => pages,
     };
     if let Some(r) = &plan.record {
-        let ours = [page, n_ctx, vram_pages, pool_pages, disk_pages];
-        let theirs = [r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.disk_pages].map(|n| n as i64);
+        // The bytes of a page in the swap file count only when there is one.
+        let swap_page = if disk_pages > 0 { page_bytes } else { 0 };
+        let their_swap = if r.disk_pages > 0 { r.page_bytes } else { 0 };
+        let ours = [page, n_ctx, vram_pages, pool_pages, disk_pages, swap_page];
+        let theirs = [r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.disk_pages, their_swap];
+        let theirs = theirs.map(|n| n as i64);
         if ours != theirs {
             return Err(fail(format!(
                 "dovata laid out its KV cache as {theirs:?} (page, cells, VRAM, pool and disk \
-                 pages), and this jade reads {ours:?}; install the dovata that goes with this jade"
+                 pages, bytes of a swap file page), and this jade reads {ours:?}; install the \
+                 dovata that goes with this jade"
             )));
         }
     }

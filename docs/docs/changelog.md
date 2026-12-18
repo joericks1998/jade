@@ -6,7 +6,7 @@ sidebar_label: Changelog
 
 ## Unreleased
 
-- *A `--kv-page` too small for a program is refused by `dovata add`,* where it used to be refused only when a program was built. dovata now picks a cache's page size, and makes the record of the cache that programs on a model will share; programs do not use it yet. It needs the new dovata and jade together.
+- *A `--kv-page` too small for a program is refused by `dovata add`,* where it used to be refused only when a program was built. dovata now picks a cache's page size, and makes the record of the cache that programs on a model will share; programs do not use it yet. `dovata add` also makes the model's swap file, which programs will share in place of one each.
 - *Freeing a prompt while another task runs a reply no longer races it.* When a prompt's text was freed, its conversation's entry was cleared and its pages given back without the model's lock, because the function meant to take the lock had the name of the one it wrapped, so the compiler used that one in its place. A program with several tasks could free a prompt in the middle of another's step. The compiler now stops with an internal error if a locked entry point's name is taken. ThreadSanitizer found it.
 - *`cancel()` and a task reading `cancelled()` no longer race.* The flag was written plainly under the task lock and read without it; both are atomic now.
 - *Every example runs under ThreadSanitizer in CI,* through `compiler/src/scripts/threadcheck.sh` and `JADE_SANITIZE=thread`, so a race in the code the compiler writes around tasks, pipes and a model's lock fails the build.

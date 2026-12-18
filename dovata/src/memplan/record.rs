@@ -68,6 +68,9 @@ pub struct KvRecord {
     pub pool_pages: u64,
     /// The pages of the swap file, after the pool's.
     pub disk_pages: u64,
+    /// The bytes of one page in the swap file: every cache tensor's rows for its cells, in
+    /// name order. 0 when the cache's pages cannot be moved, and there is no swap file.
+    pub page_bytes: u64,
     /// The rows of recurrent state, 0 for a model without Mamba layers.
     pub rows: u64,
     /// Where refs start.
@@ -177,7 +180,8 @@ pub fn layout(
         }
         None => (pages, pages),
     };
-    let disk_pages = match (plan.kv.disk, page_bytes(&cache, asked, page)) {
+    let each = page_bytes(&cache, asked, page);
+    let disk_pages = match (plan.kv.disk, each) {
         (_, None) => 0,
         (Some(bytes), Some(each)) => (bytes / each.max(1)).min(pages * 64),
         (None, Some(_)) => pages,
@@ -196,6 +200,7 @@ pub fn layout(
         vram_pages,
         pool_pages,
         disk_pages,
+        page_bytes: each.unwrap_or(0),
         rows,
         refs,
         twins,

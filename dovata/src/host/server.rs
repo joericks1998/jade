@@ -1129,7 +1129,7 @@ fn record(
         files: m.held.parts.iter().map(|p| p.record.clone()).collect(),
         regions,
         tokenizer: m.plan.tokenizer.as_ref().map(|t| TokenizerUse { kind: t.kind.clone(), tokens: t.tokens, stop: t.stop.clone(), sha256: t.sha256.clone() }),
-        record: m.held.record.as_ref().map(|r| HeldRecord { object: r.name().to_owned(), socket: r.socket().to_path_buf() }),
+        record: m.held.record.as_ref().map(|r| HeldRecord { object: r.name().to_owned(), socket: r.socket().to_path_buf(), swap: r.swap().map(Path::to_path_buf) }),
     }
 }
 
@@ -1449,7 +1449,8 @@ impl Held {
         }
         if let Some(layout) = plan.record {
             let (object, socket) = state::record_names(dir, name, &plan.table_hash);
-            match Record::new(&object, socket, layout) {
+            let swap = state::model_dir(dir, name).join("kv-swap");
+            match Record::new(&object, socket, layout, &swap) {
                 Ok(record) => held.record = Some(record),
                 Err(e) => {
                     held.unlink();
