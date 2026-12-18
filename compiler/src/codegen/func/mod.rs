@@ -918,7 +918,8 @@ impl<'a, 'b, 'ctx> Lw<'a, 'b, 'ctx> {
             Op::Cancel => {
                 let job = ptr(0);
                 f.lock();
-                f.store(f.at_c(job, tasks::CANCEL), f.i64(1));
+                // Atomic, as the task reads it without the lock.
+                f.store_i64_atomic(f.at_c(job, tasks::CANCEL), f.i64(1));
                 f.broadcast();
                 f.unlock();
                 (self.nil(), Ty::Nil)
