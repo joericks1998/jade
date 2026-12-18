@@ -240,6 +240,36 @@ jobs:
           LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
         run: ./compiler/src/scripts/memcheck.sh
 
+  # Every example once more, under ThreadSanitizer: a race in the code the
+  # compiler writes around tasks, pipes and a model's lock, which Rust's checks
+  # never see. libclang-rt-18-dev holds the TSan runtime too.
+  threadcheck:
+    name: Thread check (TSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM 18 and its TSan runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev lld-18 libclang-rt-18-dev
+
+      - name: Install zlib
+        run: sudo apt-get install -y zlib1g-dev pkg-config
+
+      - name: Build
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: cargo build --verbose
+
+      - name: Thread check
+        env:
+          LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+        run: ./compiler/src/scripts/threadcheck.sh
+
   # Compares this pull request's compiler with its merge base's on one runner:
   # how fast the programs they build run, and how long `jade build` takes. A
   # stored baseline would mean nothing on a shared runner, so both compilers are
@@ -369,7 +399,7 @@ jobs:
 
   tag-release:
     name: Tag release
-    needs: [build, macos, memcheck, fuzz]
+    needs: [build, macos, memcheck, threadcheck, fuzz]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
