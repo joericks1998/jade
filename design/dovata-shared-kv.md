@@ -51,17 +51,23 @@ One shared memory object per model, `/dovata.<hash>.record`, made at `add`. Ever
 and nothing in it is a pointer, since each program maps it at its own address. Every part is fixed
 in size but the conversations, which grow (below).
 
-| part | size | holds |
+| part | words | holds |
 |---|---|---|
-| header | 64 words | format, the clock, generations, the change under way (below), counts |
-| conversations | `(11 + pages)` words each, as many as are started | as `kv.seqs` today, plus 2 words: the running program's pid and start time |
-| pages | `pages × 4` words | as `kv.refs` today |
-| token ids | `cells` words | as `kv_ids` today |
-| state rows | as `rs.*` today | plus the program running each |
+| header | 128 | format, conversations with memory, the clock, generations, the change under way (below) |
+| refs | a word for each page, the pool's and the swap file's | as `kv.refs` today |
+| twins | a word for each pool page | as `kv.twin` today |
+| token ids | a word for each cell, the pool's and the swap file's | as `kv_ids` today |
+| row heads | 6 for each row of state | as `rs.len`, `rs.owner`, `rs.last` and `rs.busy` today, plus the program running each |
+| row ids | `n_ctx` for each row | as `rs.ids` today |
+| conversations | `13 + pool pages` each, as many as are started | as `kv.seqs` today, plus the running program's pid and start time |
 
-For Nemotron 3.5 Lightning at its default window, 299,520 cells in 585 pages of 512, that is about
-0.6 MiB of conversations and 2.3 MiB of ids, held once rather than in every program. The swap file's cells
-need ids too; see "The swap file" below.
+The layout is `KvRecord` in `dovata/src/memplan/record.rs`, which the plan carries.
+
+For Nemotron 3.5 Lightning at its default window, 299,520 cells in 585 pages of 512 and 36 rows of
+state, the parts before the conversations are 87 MiB, and each conversation is 4.7 KiB. Nearly all
+of the 87 MiB is the ids each row of state has read, 36 × 299,520 words, which every Lightning program
+holds and touches at its start today; shared, it is held once. Keeping those ids more compactly is
+worth a look later.
 
 ## How many conversations
 
@@ -73,7 +79,7 @@ compiler nor dovata sets a number.
   used. A program that needs a free entry and finds none asks dovata for more; dovata grows the
   object and raises the count in the header. Another program that sees a larger count maps the rest
   before its next step. This is how the pool's VRAM grows today (nvidia/grow.rs).
-- *What a conversation costs:* one entry, `11 + pages` words, about 4.7 KiB at Lightning's size, so
+- *What a conversation costs:* one entry, `13 + pages` words, about 4.7 KiB at Lightning's size, so
   10,000 conversations are 47 MiB of RAM, before any of their cells.
 - *Handles change.* A handle today is a slot and a generation packed by `SEQS`
   (`pages.rs`); it becomes a 32-bit slot and a 32-bit generation.
