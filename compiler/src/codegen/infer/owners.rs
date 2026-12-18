@@ -190,7 +190,7 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function emits `__infer.adopt(new, old)`, for every model.
     pub(super) fn infer_adopt(&self, f: &F<'_, 'ctx>, args: &[BasicValueEnum<'ctx>]) {
         if self.infer.is_some() {
-            self.each_model_locked(f, "owner_adopt", args, |cx| cx.owner_adopt_fn());
+            self.each_model_locked(f, "adopt", args, |cx| cx.owner_adopt_fn());
         }
     }
 
@@ -200,7 +200,7 @@ impl<'ctx> Cx<'ctx> {
     pub(crate) fn prompt_drop_fn(&self) -> FunctionValue<'ctx> {
         self.support("jade.prompt.drop", None, &[self.ptrt().into()], |f| {
             let s = f.param_ptr(0);
-            f.cx.each_model_locked(f, "owner_drop", &[s.into()], |cx| cx.owner_drop_fn());
+            f.cx.each_model_locked(f, "dropped", &[s.into()], |cx| cx.owner_drop_fn());
             f.ret_void();
         })
     }
