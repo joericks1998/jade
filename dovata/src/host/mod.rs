@@ -29,6 +29,8 @@ mod memory;
 #[cfg(all(feature = "host", unix))]
 mod pool;
 #[cfg(all(feature = "host", unix))]
+mod record;
+#[cfg(all(feature = "host", unix))]
 mod server;
 #[cfg(all(feature = "host", unix))]
 mod signal;
@@ -367,6 +369,20 @@ pub struct HeldModel {
     pub regions: Vec<HeldRegion>,
     /// The tokenizer the model's plan carries.
     pub tokenizer: Option<TokenizerUse>,
+    /// The record of the KV cache every program shares, for a model with a cache, laid
+    /// out as the plan's `record` says (design/dovata-shared-kv.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<HeldRecord>,
+}
+
+/// Purpose: This struct holds where a model's shared record of its KV cache is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldRecord {
+    /// The shared memory object, which a program maps read-write, whole.
+    pub object: String,
+    /// The Unix socket a program asks for more conversations through: it sends how many it
+    /// needs as one `i64`, and hears how many have memory.
+    pub socket: PathBuf,
 }
 
 /// Purpose: This struct holds one part file of a held model, as it was when the process
@@ -1481,6 +1497,7 @@ mod pure_tests {
                 },
             ],
             tokenizer: None,
+            record: Some(HeldRecord { object: "/dovata.0123456789abcdef.record".into(), socket: PathBuf::from("/r/pools/0123456789abcdef.record") }),
         };
         let text = serde_json::to_string(&held).unwrap();
         assert!(text.contains(r#""open":{"kind":"shared","name":"/dovata.0123456789abcdef.1"}"#), "{text}");

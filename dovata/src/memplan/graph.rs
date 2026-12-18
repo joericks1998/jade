@@ -324,6 +324,7 @@ pub fn plan_graph_with(
         },
     });
     plan.tokenizer = tokenizer.cloned();
+    plan.record = super::record::layout(&plan).map_err(PlanError::KvPage)?;
     plan.seal(model)?;
     Ok(plan)
 }
@@ -507,6 +508,35 @@ mod tests {
         let arena = plan.regions.last().unwrap();
         assert_eq!(arena.kind, RegionKind::Unified);
         assert!(arena.bytes < scratch / 2, "arena {} for {} bytes of step tensors", arena.bytes, scratch);
+    }
+
+    #[test]
+    fn the_record_of_the_cache_is_laid_out_part_after_part()
+    {
+        let model = qwen3moe(&SMALL, F16, false).model();
+        let layout = builtin("qwen3moe").unwrap();
+        let o = BindOptions { n_ctx: 4096, ..opts(KvType::F16) };
+        let p = plan(&model, &layout, &o, &Target::cpu(1 << 40), None).unwrap();
+        let r = p.record.expect("a model with a cache has a record");
+        assert_eq!((r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.rows), (256, 4096, 16, 16, 0));
+        assert_eq!(r.disk_pages, 16, "a swap file as large as the cache by default");
+        let parts = [r.refs, r.twins, r.ids, r.row_heads, r.row_ids, r.conversations];
+        assert!(parts.windows(2).all(|w| w[0] <= w[1]), "{parts:?}");
+        assert_eq!(r.ids - r.twins, r.pool_pages);
+        assert_eq!(r.row_heads - r.ids, r.entries() * r.page);
+        assert_eq!(r.conversation_words, super::super::record::CONVERSATION_HEAD + 16);
+        assert_eq!(r.bytes_for(2) - r.bytes_for(1), r.conversation_words * 8);
+
+        // --kv-page and --kv-disk change it, and a page too small for a program is refused.
+        let with = |kv: crate::memplan::KvTiers| {
+            let placement = Placement { kv, ..Placement::default() };
+            plan_with(&model, &layout, &o, &Target::cpu(1 << 40), None, &placement)
+        };
+        let paged = with(crate::memplan::KvTiers { page: Some(64), disk: Some(0), ..Default::default() }).unwrap();
+        let r = paged.record.unwrap();
+        assert_eq!((r.page, r.pool_pages, r.disk_pages), (64, 64, 0));
+        let tiny = with(crate::memplan::KvTiers { page: Some(2), ..Default::default() });
+        assert!(matches!(tiny, Err(PlanError::KvPage(ref m)) if m.contains("--kv-page of 256")), "{tiny:?}");
     }
 
     #[test]

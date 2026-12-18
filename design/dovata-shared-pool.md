@@ -183,6 +183,10 @@ with the ids each has read.
 
 ## Batching across programs
 
+*Not planned:* on 2026-12-17 Joe rejected batching across separate programs through shared memory,
+which mixes two kinds of runtime. A program batches its own tasks; separate programs share the GPU in turns or by splitting
+its SMs. See design/dovata-shared-kv.md.
+
 Every program maps the weights, the pool and the scratch, so any of them can run a step for all.
 
 1. A program posts its next token to a queue in shared memory, with its sequence.
@@ -218,7 +222,7 @@ Each is its own pull request.
    its cache five times, the slowest gap between tokens fell from 12 ms to 4, which is what it is
    without growing. A program waits for a request under way before it exits.
 3. The record in shared memory, with what happens when a program dies. `--instances` goes.
-4. Batching across programs.
+4. Batching across programs: not planned (above).
 5. Batching with experts offloaded, now that their pages are dovata's.
 
 ## How it is checked

@@ -26,7 +26,7 @@ use std::path::Path;
 use dovata::host::{HeldModel, HostError, Open};
 use dovata::layout::Param;
 use dovata::memplan::address::SCHEMA_VERSION;
-use dovata::memplan::{AddressEntry, ContextBound, Plan, Role};
+use dovata::memplan::{AddressEntry, ContextBound, Plan, Role, record};
 
 /// The words in one op record. See [`InferPlan::ops`].
 pub const OP_WORDS: usize = 80;
@@ -290,7 +290,7 @@ pub struct InferPlan {
     /// raises.
     pub context: ContextBound,
     /// The cells in one page of the KV cache, which sequences take whole
-    /// (codegen/infer/pages.rs): see [`page_cells`].
+    /// (codegen/infer/pages.rs): see `dovata::memplan::record::page_cells`.
     pub page: i64,
     /// One record per op that launches a kernel, in run order. Word 0 is the
     /// kernel, by its place in [`KERNELS`]. Words 1 to 60 are five tensors,
@@ -1363,15 +1363,16 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     }
 
     let page = match plan.kv.page {
-        Some(asked) => page_cells(n_ctx, asked as i64),
-        None => fitting_page(n_ctx),
+        Some(asked) => record::page_cells(n_ctx as u64, asked) as i64,
+        None => record::fitting_page(n_ctx as u64) as i64,
     };
     let pages = n_ctx / page;
-    if pages > MAX_PAGES {
+    if pages > record::MAX_PAGES as i64 {
         return Err(format!(
-            "its KV cache of {n_ctx} cells cuts into more than {MAX_PAGES} pages; add the model \
+            "its KV cache of {n_ctx} cells cuts into more than {} pages; add the model \
              with a --kv-page of {} or more, or without one",
-            fitting_page(n_ctx)
+            record::MAX_PAGES,
+            record::fitting_page(n_ctx as u64)
         ));
     }
     // What a conversation may hold: the cells in whole pages.
@@ -1384,6 +1385,16 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         Some(b) => (b as i64 / page_bytes.max(1)).min(pages * 64),
         None => pages,
     };
+    if let Some(r) = &plan.record {
+        let ours = [page, n_ctx, vram_pages, pool_pages, disk_pages];
+        let theirs = [r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.disk_pages].map(|n| n as i64);
+        if ours != theirs {
+            return Err(fail(format!(
+                "dovata laid out its KV cache as {theirs:?} (page, cells, VRAM, pool and disk \
+                 pages), and this jade reads {ours:?}; install the dovata that goes with this jade"
+            )));
+        }
+    }
     let tok = read_tokenizer(model, plan)?;
     let mut instances: Vec<Vec<(i64, i64)>> = Vec::new();
     for i in &plan.instances {
@@ -1890,29 +1901,3 @@ const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}
 
 #[cfg(test)]
 mod tests;
-
-/// The most pages a cache is cut into: a page table fits in the 4 KB Metal's
-/// `setBytes` takes.
-pub const MAX_PAGES: i64 = 1024;
-
-/// Purpose: This function gives a KV cache's page size: the largest power of
-/// two up to `most` that divides `n_ctx`, so the pages tile the cache and a
-/// kernel finds a cell's page with a shift; or `most` itself when those pages
-/// would be more than [`MAX_PAGES`], and the cells past the last whole page go
-/// unused. Attention looks each cell up on its own, so a page may be smaller
-/// than a kernel's tile. See design/dovata-paged-kv.md.
-pub fn page_cells(n_ctx: i64, most: i64) -> i64 {
-    let most = most.max(1);
-    let mut p = most;
-    while p > 1 && n_ctx % p != 0 {
-        p /= 2;
-    }
-    if n_ctx / p > MAX_PAGES { most } else { p }
-}
-
-/// Purpose: This function gives the page size of a cache added without one:
-/// 256 cells, or the fewest that cut `n_ctx` into [`MAX_PAGES`] pages or less.
-fn fitting_page(n_ctx: i64) -> i64 {
-    let fewest = (n_ctx.max(1) as u64).div_ceil(MAX_PAGES as u64).next_power_of_two() as i64;
-    page_cells(n_ctx, fewest.max(256))
-}

@@ -26,9 +26,10 @@ use super::client::{self, LeaseFile};
 use super::cuda::{self, Gpu, Locked, Vram};
 use super::memory::{self, Map};
 use super::pool::Pool;
+use super::record::Record;
 use super::signal::{Wake, Wakeup};
 use super::state::{self, Op, ProcessRecord, FORMAT, FORMAT_PIECES, FORMAT_SOCKETS};
-use super::{check_name, fits, holds, run_dir, HeldFile, Holds, HeldModel, HeldRegion, HostError, ModelInfo, Open, Ready, Spec, State, TokenizerUse};
+use super::{check_name, fits, holds, run_dir, HeldFile, Holds, HeldModel, HeldRecord, HeldRegion, HostError, ModelInfo, Open, Ready, Spec, State, TokenizerUse};
 
 /// How long the process waits for a signal before it looks for requests anyway, in case
 /// one was left without a signal.
@@ -116,6 +117,8 @@ struct Held {
     maps_files: bool,
     /// The socket programs are handed the model's VRAM through, one region at a time.
     vram_socket: PathBuf,
+    /// The record of the KV cache every program shares, for a model with a cache.
+    record: Option<Record>,
 }
 
 /// Purpose: This struct holds one model the process holds: its plan, its memory, and
@@ -541,7 +544,33 @@ fn open_pools(
         let model = Arc::clone(model);
         std::thread::spawn(move || hand_over_vram(&model, &listener));
     }
+    if let Some(record) = &model.held.record {
+        let socket = record.socket();
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket)
+            .map_err(|e| HostError::Io(format!("{}, where programs ask for conversations: {e}; a shorter DOVATA_RUN_DIR may be needed", socket.display())))?;
+        let model = Arc::clone(model);
+        std::thread::spawn(move || serve_record(&model, &listener));
+    }
     Ok(())
+}
+
+/// Purpose: This function answers the programs that ask a model's record for more
+/// conversations, until the model is removed.
+///
+/// Inputs:
+/// - `model`: the model.
+/// - `listener`: the record's socket.
+///
+/// Outputs: none.
+fn serve_record(
+    model: &Hosted,
+    listener: &UnixListener,
+)
+{
+    if let Some(record) = &model.held.record {
+        record.serve(listener, &model.cancelled, &model.name);
+    }
 }
 
 /// A request for VRAM: the region's id, then two words of 0, each an `i64` in the machine's
@@ -1100,6 +1129,7 @@ fn record(
         files: m.held.parts.iter().map(|p| p.record.clone()).collect(),
         regions,
         tokenizer: m.plan.tokenizer.as_ref().map(|t| TokenizerUse { kind: t.kind.clone(), tokens: t.tokens, stop: t.stop.clone(), sha256: t.sha256.clone() }),
+        record: m.held.record.as_ref().map(|r| HeldRecord { object: r.name().to_owned(), socket: r.socket().to_path_buf() }),
     }
 }
 
@@ -1338,7 +1368,7 @@ impl Held {
         let page = memory::page_size() as u64;
         let maps_files = plan.regions.iter().any(|r| r.kind == RegionKind::Mmap);
         let vram_socket = state::vram_socket(dir, name, &plan.table_hash);
-        let mut held = Held { parts, allocs: Vec::new(), maps_files, vram_socket };
+        let mut held = Held { parts, allocs: Vec::new(), maps_files, vram_socket, record: None };
         for r in &plan.regions {
             let bad = |m: String| HostError::Model(format!("region {}: {m}", r.id));
             let alloc = match (r.backing, r.kind) {
@@ -1417,6 +1447,16 @@ impl Held {
             };
             held.allocs.push(alloc);
         }
+        if let Some(layout) = plan.record {
+            let (object, socket) = state::record_names(dir, name, &plan.table_hash);
+            match Record::new(&object, socket, layout) {
+                Ok(record) => held.record = Some(record),
+                Err(e) => {
+                    held.unlink();
+                    return Err(HostError::Io(format!("shared memory {object} for the record of the KV cache: {e}")));
+                }
+            }
+        }
         Ok(held)
     }
 
@@ -1430,7 +1470,8 @@ impl Held {
     fn bytes(&self) -> u64
     {
         let files = if self.maps_files { self.parts.iter().map(|p| p.record.bytes).sum::<u64>() } else { 0 };
-        files + self.allocs.iter().flatten().filter(|a| !matches!(a, Alloc::Shared { grows: true, .. })).map(Alloc::len).sum::<u64>()
+        let record = self.record.as_ref().map_or(0, Record::taken);
+        files + record + self.allocs.iter().flatten().filter(|a| !matches!(a, Alloc::Shared { grows: true, .. })).map(Alloc::len).sum::<u64>()
     }
 
     /// Purpose: This function gives the model's regions that grow.
@@ -1475,6 +1516,9 @@ impl Held {
             // Wakes the thread that hands VRAM over, which then ends.
             let _ = UnixStream::connect(&self.vram_socket);
             let _ = std::fs::remove_file(&self.vram_socket);
+        }
+        if let Some(record) = &self.record {
+            record.unlink();
         }
         for a in self.allocs.iter().flatten() {
             match a {

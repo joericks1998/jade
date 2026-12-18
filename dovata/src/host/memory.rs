@@ -95,6 +95,55 @@ impl Map {
         Ok((map, delta))
     }
 
+    /// Purpose: This function stores one word into a writable mapping at once, so a process
+    /// that reads the same word through its own mapping sees either the old value or the new.
+    ///
+    /// Inputs:
+    /// - `word`: which word, counted in 8-byte words from the mapping's start.
+    /// - `value`: what to store.
+    ///
+    /// Outputs: `Ok(())`, or an error for a read-only mapping or a word past its end.
+    #[cfg_attr(not(all(feature = "host", unix)), allow(dead_code))]
+    pub(crate) fn store_word(
+        &self,
+        word: usize,
+        value: i64,
+    ) -> io::Result<()>
+    {
+        let end = word.checked_add(1).and_then(|w| w.checked_mul(8));
+        if !self.writable || end.is_none_or(|e| e > self.len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the word is not in a writable part of the mapping"));
+        }
+        // SAFETY: the word lies inside this live, writable mapping, which starts on a page and
+        // so keeps every word 8-byte aligned; other processes reach it only through atomics.
+        let at = unsafe { std::sync::atomic::AtomicI64::from_ptr(self.ptr.as_ptr().cast::<i64>().add(word)) };
+        at.store(value, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Purpose: This function loads one word of the mapping at once, as another process may
+    /// be storing it with [`Map::store_word`].
+    ///
+    /// Inputs:
+    /// - `word`: which word, counted in 8-byte words from the mapping's start.
+    ///
+    /// Outputs: the word, or an error for a word past the mapping's end.
+    #[cfg(test)]
+    pub(crate) fn load_word(
+        &self,
+        word: usize,
+    ) -> io::Result<i64>
+    {
+        let end = word.checked_add(1).and_then(|w| w.checked_mul(8));
+        if end.is_none_or(|e| e > self.len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the word is past the mapping's end"));
+        }
+        // SAFETY: the word lies inside this live mapping, which starts on a page and so keeps
+        // every word 8-byte aligned; other processes reach it only through atomics.
+        let at = unsafe { std::sync::atomic::AtomicI64::from_ptr(self.ptr.as_ptr().cast::<i64>().add(word)) };
+        Ok(at.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// Purpose: This function gives the mapping's length.
     ///
     /// Inputs: none.
