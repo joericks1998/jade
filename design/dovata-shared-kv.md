@@ -200,23 +200,29 @@ only place that keeps how memory is split between tiers and the swap files.
 
 ## Order
 
-Each a pull request, checked before the next.
+Each a pull request, checked before the next. Revised on 2026-12-17 once step 1 was built: a program
+cannot use a shared record and still forget it at each turn, since forgetting a shared record ends
+every program's conversations; and a swap file of each program's own is unsafe once ids are shared,
+since a program could match a page that is in another's file.
 
 1. *The record's layout in dovata:* the object made at `add`, its size in the plan, its name in the
    model's record, and growing the conversations on request. Programs ignore it.
-2. *Programs use it,* with `kv_forget_all` kept, so nothing changes but where the record lives and
-   that `SEQS` goes. Every
-   golden example, threadcheck and the GPU checks pass unchanged.
-3. *The running program and the repair:* its words, the change-under-way word, ending a dead program's
-   conversations. Checked by killing programs in the middle of steps, as for the expert pool.
-4. *One pool:* `kv_forget_all` goes, ending a conversation takes the turn, `--instances` goes, and a
-   program's prompt takes pages another program read. Checked with two programs that take turns
-   mid-conversation: each reads its prompt once and its reply is worded as alone; and with two programs
-   that share a 2,000-token system prompt: the second reads only what is new.
-5. *Settings through dovata:* the requests above, and `kv.clear` ending only the caller's conversations.
+2. *The swap file from dovata:* one per model, made at `add` and handed to every program, which
+   stops making its own.
+3. *Programs share the record:* they map it, map what the pool grew by when they take the turn, no
+   longer zero it as they start or forget it at a turn, and `--instances` goes. A program killed in the
+   middle of a change leaves the change-under-way word set, and the next to take the turn empties the
+   record, so every program reads again, as all do at every turn today. A prompt takes pages another
+   program read. Checked with two programs that take turns mid-conversation: each reads its prompt
+   once and its reply is worded as alone; with two that share a 2,000-token system prompt: the
+   second reads only what is new; and with programs killed in the middle of steps.
+4. *The running program and the repair:* each conversation and row of state records its program; a
+   dead program's conversations are ended; a change cut short drops only its batch's conversations
+   and empties their rows.
+5. *No limit on conversations:* `SEQS` goes, and a program asks dovata for more as the table fills.
+6. *Settings through dovata:* the requests above, and `kv.clear` ending only the caller's conversations.
    Checked with two programs: one keeps a prompt resident while the other fills VRAM, and one clears
    while the other's conversation stays.
-6. *The swap file from dovata:* one per model, made at `add` and handed to every program.
 
 ## How it is checked
 
