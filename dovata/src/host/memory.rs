@@ -128,7 +128,7 @@ impl Map {
     /// - `word`: which word, counted in 8-byte words from the mapping's start.
     ///
     /// Outputs: the word, or an error for a word past the mapping's end.
-    #[cfg(test)]
+    #[cfg_attr(not(all(feature = "host", unix)), allow(dead_code))]
     pub(crate) fn load_word(
         &self,
         word: usize,
@@ -504,20 +504,39 @@ fn shm_open(
     Err(io::Error::new(io::ErrorKind::Unsupported, "dovata makes shared memory on Linux and macOS only"))
 }
 
-/// Purpose: This function says whether a process is still running.
+/// Purpose: This function says whether a process is still running. A zombie, which has
+/// exited and waits only for its parent to read how, is not: it holds no memory and no lock.
 ///
 /// Inputs:
 /// - `pid`: the process id.
 ///
-/// Outputs: `true` when a process with that id exists.
+/// Outputs: `true` when a process with that id exists and is not a zombie.
 pub(crate) fn alive(
     pid: u32,
 ) -> bool
 {
-    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    let Ok(id) = libc::pid_t::try_from(pid) else { return false };
     // SAFETY: signal 0 sends nothing; it only checks that the process exists.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    let rc = unsafe { libc::kill(id, 0) };
+    let exists = rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists && !zombie(pid)
+}
+
+/// Purpose: This function says whether a process has exited and not yet been waited for, as
+/// `/proc/<pid>/stat` gives its state: `Z`, or `X` as it goes.
+///
+/// Inputs:
+/// - `pid`: the process id.
+///
+/// Outputs: `true` for a zombie; `false` otherwise, or on a system without `/proc`.
+fn zombie(
+    pid: u32,
+) -> bool
+{
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    // The state follows the program's name, which may itself hold `)`.
+    let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+    matches!(state, Some("Z" | "X"))
 }
 
 /// Purpose: This function reads when a process started, which tells a process apart from
@@ -797,6 +816,26 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn a_zombie_is_not_alive_and_a_running_child_is()
+    {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(alive(child.id()), "a running child is alive");
+        let mut quick = std::process::Command::new("true").spawn().unwrap();
+        // Not waited for, it stays a zombie once it exits.
+        let mut tries = 0;
+        while alive(quick.id()) && tries < 500 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            tries += 1;
+        }
+        if cfg!(target_os = "linux") {
+            assert!(!alive(quick.id()), "a zombie is not alive");
+        }
+        quick.wait().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
     fn this_process_holds_the_flock_it_took()
     {
         let dir = std::env::temp_dir().join(format!("dovata-flock-{}", std::process::id()));

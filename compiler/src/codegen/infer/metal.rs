@@ -253,6 +253,7 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let plan = cx.plan().clone();
             let (src, dst) = (f.param_int(0), f.param_int(1));
+            cx.record_touch(f, dst);
             let page = plan.page;
             let pool = plan.n_ctx / page;
             let total = cx.kv_page_bytes();

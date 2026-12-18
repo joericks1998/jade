@@ -587,6 +587,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function copies the ids of page `src`'s cells to page `dst`.
     fn kv_copy_page_ids(&self, f: &F<'_, 'ctx>, src: IntValue<'ctx>, dst: IntValue<'ctx>) {
+        self.record_touch(f, dst);
         let (i64t, ids, page) = (self.i64t(), self.kv_ids(f), self.plan().page);
         f.for_range(f.i64(0), f.i64(page), |f, o, _| {
             let from = f.elem(i64t, ids, f.add(f.mul(src, f.i64(page)), o));

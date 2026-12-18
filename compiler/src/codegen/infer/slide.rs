@@ -85,6 +85,11 @@ impl<'ctx> Cx<'ctx> {
                 f.ret(f.i64(0));
                 return;
             }
+            // Its cells move in place, so a slide cut short leaves every page of it.
+            let pages = f.load_i64(cx.kv_word(f, slot, NPAGES));
+            f.for_range(f.i64(0), pages, |f, i, _| {
+                cx.record_touch(f, f.load_i64(cx.kv_page_at(f, slot, i)));
+            });
             let page = cx.plan().page;
             let held = cx.kv_get(f, slot, SeqWord::Len);
             let fits = f.and(

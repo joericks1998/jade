@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::memplan::record::{FORMAT, HEADER_WORDS, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_GEN, H_RAM, H_STATES, H_TICK, MOST_CONVERSATIONS, START_CONVERSATIONS};
+use crate::memplan::record::{
+    C_PID, C_REPLY, C_START, C_STATE, ENDED, FORMAT, HEADER_WORDS, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_GEN, H_RAM, H_STATES, H_TICK, LIVE, MOST_CONVERSATIONS, ROW_HEAD, R_BUSY,
+    R_PID, R_START, START_CONVERSATIONS,
+};
 use crate::memplan::KvRecord;
 
 use super::memory::{self, Map};
@@ -43,8 +46,9 @@ pub(crate) struct Record {
     swap: Option<PathBuf>,
     /// The object.
     fd: OwnedFd,
-    /// Its header, mapped, which dovata writes a word at a time.
-    header: Map,
+    /// The whole object, mapped, which dovata reads and writes a word at a time. Only the
+    /// part with memory is touched.
+    map: Map,
     /// Its layout.
     layout: KvRecord,
     /// The conversations that have memory.
@@ -81,17 +85,18 @@ impl Record {
                 return Err(e);
             }
         };
-        let made = take(&fd, 0, HEADER_WORDS * 8).and_then(|()| Map::new(fd.as_fd(), 0, HEADER_WORDS as usize * 8, true));
-        let header = match made {
-            Ok(header) => header,
+        let len = usize::try_from(span(&layout)).map_err(|_| io::Error::other("the record is larger than this machine's addresses"));
+        let made = len.and_then(|len| take(&fd, 0, HEADER_WORDS * 8).and_then(|()| Map::new(fd.as_fd(), 0, len, true)));
+        let map = match made {
+            Ok(map) => map,
             Err(e) => {
                 memory::unlink_shared(name);
                 remove_swap(swap.as_deref());
                 return Err(e);
             }
         };
-        let record = Record { name: name.to_owned(), socket, swap, fd, header, layout, conversations: Mutex::new(0) };
-        let made = record.header.store_word(H_FORMAT as usize, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
+        let record = Record { name: name.to_owned(), socket, swap, fd, map, layout, conversations: Mutex::new(0) };
+        let made = record.map.store_word(H_FORMAT as usize, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
         if let Err(e) = made {
             memory::unlink_shared(name);
             remove_swap(record.swap.as_deref());
@@ -153,7 +158,7 @@ impl Record {
             n => self.layout.bytes_for(n),
         };
         take(&self.fd, from, self.layout.bytes_for(next) - from)?;
-        self.header.store_word(H_CONVERSATIONS as usize, next as i64)?;
+        self.map.store_word(H_CONVERSATIONS as usize, next as i64)?;
         *have = next;
         Ok(next)
     }
@@ -169,9 +174,43 @@ impl Record {
         let from = HEADER_WORDS * 8;
         clear(&self.fd, from, self.layout.bytes_for(have) - from)?;
         for word in [H_TICK, H_GEN, H_CHANGE, H_CELLS, H_RAM, H_STATES] {
-            self.header.store_word(word as usize, 0)?;
+            self.map.store_word(word as usize, 0)?;
         }
         Ok(())
+    }
+
+    /// Purpose: This function ends the conversations of programs that are gone, and frees the
+    /// rows of state they had replies under way in. A conversation's pages stay cached for
+    /// any prompt that starts the same way, and a row stays as a saved state. Called with the
+    /// model's turn lock held.
+    ///
+    /// Outputs: how many conversations it ended, or the system's error.
+    pub(crate) fn end_gone(&self) -> io::Result<u64>
+    {
+        let have = *self.lock();
+        let l = &self.layout;
+        let mut gone = Gone::default();
+        let mut ended = 0;
+        for c in 0..have {
+            let at = |k: u64| (l.conversations + c * l.conversation_words + k) as usize;
+            if self.map.load_word(at(C_STATE))? != LIVE {
+                continue;
+            }
+            if gone.is(self.map.load_word(at(C_PID))?, self.map.load_word(at(C_START))?) {
+                self.map.store_word(at(C_STATE), ENDED)?;
+                self.map.store_word(at(C_REPLY), 0)?;
+                self.map.store_word(at(C_PID), 0)?;
+                ended += 1;
+            }
+        }
+        for row in 0..l.rows {
+            let at = |k: u64| (l.row_heads + row * ROW_HEAD + k) as usize;
+            if gone.is(self.map.load_word(at(R_PID))?, self.map.load_word(at(R_START))?) {
+                self.map.store_word(at(R_BUSY), 0)?;
+                self.map.store_word(at(R_PID), 0)?;
+            }
+        }
+        Ok(ended)
     }
 
     /// Purpose: This function answers the programs that ask for more conversations, one
@@ -267,6 +306,38 @@ fn remove_swap(
 {
     if let Some(path) = path {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Purpose: This struct holds which programs [`Record::end_gone`] found gone or running, so
+/// each is looked up once.
+#[derive(Default)]
+struct Gone {
+    /// Each program asked about, by pid and start time, and whether it is gone.
+    known: std::collections::HashMap<(i64, i64), bool>,
+}
+
+impl Gone {
+    /// Purpose: This function says whether the program that started a conversation or row is
+    /// gone: no process with its pid runs, or one that started at another time.
+    ///
+    /// Inputs:
+    /// - `pid`, `start`: the words the program wrote, 0 for none.
+    ///
+    /// Outputs: `true` when it is gone; `false` for no program, or one still running.
+    fn is(
+        &mut self,
+        pid: i64,
+        start: i64,
+    ) -> bool
+    {
+        if pid <= 0 {
+            return false;
+        }
+        *self.known.entry((pid, start)).or_insert_with(|| {
+            let started = u64::try_from(start).ok().filter(|s| *s > 0);
+            !memory::holder_alive(pid as u32, started)
+        })
     }
 }
 
@@ -395,8 +466,7 @@ mod tests {
         let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 3);
         let dir = std::env::temp_dir();
         let r = Record::new(&name, dir.join("reset.sock"), small(), &dir.join("no-swap")).unwrap();
-        let fd = memory::open_shared(&name, true).unwrap();
-        let map = Map::new(fd.as_fd(), 0, small().bytes_for(1) as usize, true).unwrap();
+        let map = &r.map;
         for word in [H_CHANGE, H_GEN, small().refs, small().conversations] {
             map.store_word(word as usize, 7).unwrap();
         }
@@ -409,6 +479,35 @@ mod tests {
                 assert_eq!(left, 0, "word {word}");
             }
         }
+        r.unlink();
+    }
+
+    #[test]
+    fn the_conversations_and_rows_of_a_program_that_is_gone_are_ended_and_freed()
+    {
+        let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 4);
+        let dir = std::env::temp_dir();
+        let l = small();
+        let r = Record::new(&name, dir.join("gone.sock"), l, &dir.join("no-swap")).unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        let (dead, me) = (i64::from(child.id()), i64::from(std::process::id()));
+        let conversation = |c: u64, k: u64| (l.conversations + c * l.conversation_words + k) as usize;
+        let row = |n: u64, k: u64| (l.row_heads + n * ROW_HEAD + k) as usize;
+        for (c, pid) in [(0, dead), (1, me)] {
+            r.map.store_word(conversation(c, C_STATE), LIVE).unwrap();
+            r.map.store_word(conversation(c, C_REPLY), 1).unwrap();
+            r.map.store_word(conversation(c, C_PID), pid).unwrap();
+            r.map.store_word(row(c, R_BUSY), 1).unwrap();
+            r.map.store_word(row(c, R_PID), pid).unwrap();
+        }
+        assert_eq!(r.end_gone().unwrap(), 1);
+        assert_eq!(r.map.load_word(conversation(0, C_STATE)).unwrap(), ENDED);
+        assert_eq!(r.map.load_word(conversation(0, C_REPLY)).unwrap(), 0);
+        assert_eq!(r.map.load_word(conversation(1, C_STATE)).unwrap(), LIVE, "this process runs");
+        assert_eq!(r.map.load_word(row(0, R_BUSY)).unwrap(), 0);
+        assert_eq!(r.map.load_word(row(1, R_BUSY)).unwrap(), 1);
+        assert_eq!(r.end_gone().unwrap(), 0, "nothing more to end");
         r.unlink();
     }
 

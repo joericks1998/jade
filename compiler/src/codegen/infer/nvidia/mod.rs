@@ -650,54 +650,12 @@ impl<'ctx> Cx<'ctx> {
     /// - `f`: the function being written.
     /// - `fd`: the lease, open for writing.
     fn cu_write_start_time(&self, f: &F<'_, 'ctx>, fd: IntValue<'ctx>) {
-        let (i8t, i32t, i64t, ptr) = (self.i8t(), self.i32t(), self.i64t(), self.ptrt());
-        let buf = f.alloca(i8t.array_type(1024));
-        let stat = f.call_int(
-            self.objc_fn("open"),
-            &[
-                self.cstr("/proc/self/stat").into(),
-                f.i32(O_RDONLY | O_CLOEXEC).into(),
-                f.i32(0).into(),
-            ],
-        );
-        f.if_(f.sge(stat, f.i32(0)), |f| {
-            let n = f.call_int(self.libc("read"), &[stat.into(), buf.into(), f.i64(1023).into()]);
-            f.call(self.libc("close"), &[stat.into()]);
-            f.if_(f.sgt(n, f.i64(0)), |f| {
-                f.store(f.at(buf, n), f.i8(0));
-                // The program's name, the second field, may hold spaces and
-                // parentheses, so the fields are counted from the last `)`:
-                // the start time is the 20th after it.
-                let strrchr = self.ext("strrchr", ptr.fn_type(&[ptr.into(), i32t.into()], false));
-                let close = f.call_ptr(strrchr, &[buf.into(), f.i32(i64::from(b')')).into()]);
-                f.if_(f.not(f.is_null(close)), |f| {
-                    let sscanf = self.ext("sscanf", i32t.fn_type(&[ptr.into(), ptr.into()], true));
-                    let start = f.var(f.i64(0));
-                    let skip = "%*s ".repeat(19);
-                    let got = f.call_int(
-                        sscanf,
-                        &[
-                            f.at_c(close, 1).into(),
-                            self.cstr(&format!("{skip}%llu")).into(),
-                            start.into(),
-                        ],
-                    );
-                    f.if_(f.eq(got, f.i32(1)), |f| {
-                        let text = f.alloca(i8t.array_type(32));
-                        let len = f.call_int(
-                            self.libc("snprintf"),
-                            &[
-                                text.into(),
-                                f.i64(32).into(),
-                                self.cstr("%llu").into(),
-                                f.load_i64(start).into(),
-                            ],
-                        );
-                        let len = f.sext(len, i64t);
-                        f.call(self.libc("write"), &[fd.into(), text.into(), len.into()]);
-                    });
-                });
-            });
+        let start = self.record_read_start(f);
+        f.if_(f.sgt(start, f.i64(0)), |f| {
+            let text = f.alloca(self.i8t().array_type(32));
+            let args = [text.into(), f.i64(32).into(), self.cstr("%llu").into(), start.into()];
+            let len = f.sext(f.call_int(self.libc("snprintf"), &args), self.i64t());
+            f.call(self.libc("write"), &[fd.into(), text.into(), len.into()]);
         });
     }
 
@@ -1276,6 +1234,7 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let plan = cx.plan().clone();
             let (src, dst) = (f.param_int(0), f.param_int(1));
+            f.if_(f.sge(dst, f.i64(0)), |f| cx.record_touch(f, dst));
             let page = plan.page;
             let pool = cx.kv_pages();
             let split = plan.spill.as_ref().map_or(0, |s| s.cells);

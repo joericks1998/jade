@@ -20,7 +20,7 @@
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
-use dovata::memplan::record::{R_BUSY, R_LAST, R_LEN, R_OWNER, ROW_HEAD};
+use dovata::memplan::record::{R_BUSY, R_LAST, R_LEN, R_OWNER, R_PID, R_START, ROW_HEAD};
 
 use super::batch::BATCH_MAX;
 use super::pages::{BATCH, IN_BATCH, LIVE, STATE};
@@ -354,6 +354,9 @@ impl<'ctx> Cx<'ctx> {
         let to = f.load_i64(to);
         f.store(self.rs_len(f, to), f.i64(0));
         f.store(self.rs_busy(f, to), f.i64(1));
+        let [pid, started] = self.record_owner(f);
+        f.store(self.rs_head(f, to, R_PID), pid);
+        f.store(self.rs_head(f, to, R_START), started);
         let [from_at, to_at] = self.rs_step_rows();
         f.store(f.elem(self.i64t(), from_at, j), start);
         f.store(f.elem(self.i64t(), to_at, j), to);

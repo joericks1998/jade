@@ -900,7 +900,9 @@ fn turn_holders(
     out
 }
 
-/// Purpose: This function gives back what the caches of models no program runs have grown by.
+/// Purpose: This function ends the conversations of programs that are gone, and gives back
+/// what the caches of models no program runs have grown by. Each model's turn lock is taken
+/// without waiting: a model whose turn a program holds is passed over until the next round.
 ///
 /// Inputs:
 /// - `server`: the process's state.
@@ -916,6 +918,12 @@ fn shrink(
         // holds it is running, and one that starts meanwhile reads the record once it is
         // emptied below.
         let Some(_turn) = take_turn(&server.dir, &m.name) else { continue };
+        // Programs that are gone end no conversation themselves.
+        match m.held.record.as_ref().map(Record::end_gone) {
+            Some(Ok(0)) | None => {}
+            Some(Ok(n)) => eprintln!("dovata: {n} of {}'s conversations ended, as their programs are gone; their pages stay cached", m.name),
+            Some(Err(e)) => eprintln!("dovata: the record of the KV cache of {} could not be read: {e}", m.name),
+        }
         let clients = state::clients_dir(&server.dir, &m.name);
         let is_used = || client::leases(&clients).iter().any(LeaseFile::holds);
         let freed: u64 = m.held.pools().map(|p| p.shrink(&m.plan, is_used)).sum();
