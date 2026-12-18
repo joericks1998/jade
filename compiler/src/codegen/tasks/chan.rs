@@ -189,7 +189,8 @@ impl<'ctx> Cx<'ctx> {
             f.lock();
             f.store(f.at_c(ch, CANCEL), f.i64(1));
             let job = f.load_ptr(f.at_c(ch, JOB));
-            f.if_(f.not(f.is_null(job)), |f| f.store(f.at_c(job, JOB_CANCEL), f.i64(1)));
+            // Atomic, as the producer reads it without the lock.
+            f.if_(f.not(f.is_null(job)), |f| f.store_i64_atomic(f.at_c(job, JOB_CANCEL), f.i64(1)));
             f.broadcast();
             f.unlock();
             f.if_(f.is_null(job), |f| f.ret_void());

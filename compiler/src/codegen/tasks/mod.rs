@@ -157,7 +157,8 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         let cur = self.load_ptr(self.cx.task_current());
         let flag = self.var(self.bool(false));
         self.if_(self.not(self.is_null(cur)), |f| {
-            f.store(flag, f.ne(f.load_i64(f.at_c(cur, CANCEL)), f.i64(0)));
+            // Without the lock, as `cancel` writes it under the lock.
+            f.store(flag, f.ne(f.load_i64_atomic(f.at_c(cur, CANCEL)), f.i64(0)));
         });
         self.load(self.cx.i1t(), flag).into_int_value()
     }

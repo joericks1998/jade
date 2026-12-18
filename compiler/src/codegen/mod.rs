@@ -831,7 +831,7 @@ pub fn objects(
 ) -> Result<Objects, String> {
     // An instrumented build compiles every instance into the program's module,
     // so the std library is checked too and the cache never holds such an object.
-    let lib_cache = if sanitize::address()? { None } else { lib_cache };
+    let lib_cache = if sanitize::chosen()?.is_some() { None } else { lib_cache };
     let mut objects = match lib_cache {
         Some(root) => libcache::objects(prog, out, root)?,
         None => whole(prog, out)?,
@@ -860,11 +860,11 @@ fn whole(prog: &mir::Program, out: &Path) -> Result<Objects, String> {
     let module = build_module(&ctx, prog)?;
     let machine = target_machine()?;
     let obj = out.with_extension("o");
-    if sanitize::address()? {
-        sanitize::mark(&module);
+    if let Some(sanitizer) = sanitize::chosen()? {
+        sanitizer.mark(&module);
         set_target(&module, &machine);
         module
-            .run_passes(sanitize::PIPELINE, &machine, PassBuilderOptions::create())
+            .run_passes(sanitizer.pipeline(), &machine, PassBuilderOptions::create())
             .map_err(|e| e.to_string())?;
         machine.write_to_file(&module, FileType::Object, &obj).map_err(|e| e.to_string())?;
     } else {

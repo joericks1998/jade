@@ -787,11 +787,21 @@ impl<'ctx> Cx<'ctx> {
         body: impl FnOnce(&F<'_, 'ctx>, &[BasicValueEnum<'ctx>]),
     ) -> FunctionValue<'ctx> {
         let inner_name = format!("jade.infer.{name}.locked");
+        let wrapper = format!("jade.infer.{name}");
+        let built = !self.support.borrow().contains_key(&self.scoped(&inner_name));
         let inner = self.support(&inner_name, ret, params, |f| {
             let ps: Vec<BasicValueEnum> = (0..params.len() as u32).map(|i| f.param(i)).collect();
             body(f, &ps);
         });
-        self.support(&format!("jade.infer.{name}"), ret, params, |f| {
+        // A body that defined a function of the wrapper's own name would be
+        // handed back in the wrapper's place, and run without the lock.
+        let taken = self.support.borrow().contains_key(&self.scoped(&wrapper));
+        if built && taken {
+            panic!(
+                "internal compiler error: {wrapper} is both a locked entry point and a function its body calls"
+            );
+        }
+        self.support(&wrapper, ret, params, |f| {
             // Counted while it waits, so a batch's leader lets it in between
             // steps rather than taking the lock back first (batch.rs).
             let waiting = f.cx.infer_global("jade.infer.lock_waiters", Slot::Word(0));
