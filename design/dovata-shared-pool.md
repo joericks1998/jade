@@ -183,8 +183,8 @@ with the ids each has read.
 
 ## Batching across programs
 
-*Not planned:* Joe decided on 2026-12-17 that batching across separate programs mixes two kinds of
-runtime. A program batches its own tasks; separate programs share the GPU in turns or by splitting
+*Not planned:* on 2026-12-17 Joe rejected batching across separate programs through shared memory,
+which mixes two kinds of runtime. A program batches its own tasks; separate programs share the GPU in turns or by splitting
 its SMs. See design/dovata-shared-kv.md.
 
 Every program maps the weights, the pool and the scratch, so any of them can run a step for all.

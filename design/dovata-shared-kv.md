@@ -4,10 +4,10 @@ Status: proposed 2026-12-17, revised the same day after Joe's review: the KV cac
 model, used by every program and every thread that calls the model. Nothing of it is built.
 
 It is step 3 of [`dovata-shared-pool.md`](dovata-shared-pool.md), "the record in shared memory",
-worked out. Batching across programs, that note's step 4, is not planned: Joe decided on 2026-12-17
-that batching belongs to one process that handles everything, which a Jade program is for its own
-tasks, and not to separate programs cooperating through shared memory. The pool is worth having
-without it.
+worked out. Batching across programs, that note's step 4, is not planned: on 2026-12-17 Joe rejected a
+program running a step for other programs through shared memory, since batching belongs to one
+process that handles everything, as a Jade program does for its own tasks. Whether a separate step
+process for each model is ever wanted is open. The pool is worth having without either.
 
 ## The problem
 
