@@ -5,7 +5,7 @@
 //! programs to read, and takes the requests programs leave there when a signal says one
 //! is waiting.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -176,6 +176,9 @@ struct Server {
     /// The NVIDIA GPU, opened the first time a model is held in VRAM. A failure is not
     /// kept, so a driver loaded after dovata started is found on the next add.
     gpu: Mutex<Option<Arc<Gpu>>>,
+    /// The programs found stopped while they held a model's turn, and when each was first
+    /// found so.
+    stopped: Mutex<HashMap<u32, Instant>>,
 }
 
 impl Server {
@@ -266,7 +269,7 @@ pub(crate) fn serve_in(
     let pid = std::process::id();
     let version = env!("CARGO_PKG_VERSION");
     state::write_json(&state::process_path(dir), &ProcessRecord { format: FORMAT, pid, version: version.into(), started_unix: state::now() })?;
-    let server = Arc::new(Server { dir: dir.to_path_buf(), table: Mutex::new(Table::default()), gpu: Mutex::new(None) });
+    let server = Arc::new(Server { dir: dir.to_path_buf(), table: Mutex::new(Table::default()), gpu: Mutex::new(None), stopped: Mutex::new(HashMap::new()) });
     eprintln!("dovata: pid {pid}, run directory {}", dir.display());
     if !ready(&Ready { pid, dir: dir.to_path_buf(), format: FORMAT, version: version.into() }) {
         eprintln!("dovata: nobody is waiting for the start any more, so it stops");
@@ -285,6 +288,7 @@ pub(crate) fn serve_in(
         }
         reap(&server);
         shrink(&server);
+        end_stopped(&server);
         let mut stopping = false;
         for req in state::take_requests(dir) {
             if stopping {
@@ -797,6 +801,74 @@ fn reap(
             let _ = std::fs::remove_dir_all(state::model_dir(&server.dir, &name));
         }
     }
+}
+
+/// How long a program may stay stopped while it holds a model's turn, by default, before
+/// dovata ends it. `DOVATA_STOPPED_LIMIT` sets it in seconds, and 0 lets it stay.
+const STOPPED_LIMIT: Duration = Duration::from_secs(30);
+
+/// Purpose: This function ends the programs that have stayed stopped too long while they
+/// held a model's turn, in the middle of a step: every other program on the model waits
+/// for them. A program puts off a stop it can handle until its step ends, so these were
+/// stopped with `SIGSTOP`, by a debugger or with their control group. The step's next
+/// program repairs what one ended there left.
+///
+/// Inputs:
+/// - `server`: the process's state.
+///
+/// Outputs: none.
+fn end_stopped(
+    server: &Server,
+)
+{
+    let limit = match std::env::var("DOVATA_STOPPED_LIMIT").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => return,
+        Some(secs) => Duration::from_secs(secs),
+        None => STOPPED_LIMIT,
+    };
+    let names: Vec<String> = table(server).models.keys().cloned().collect();
+    let mut since = server.stopped.lock().unwrap_or_else(|e| e.into_inner());
+    let mut still = HashMap::new();
+    for name in names {
+        for pid in turn_holders(&state::model_dir(&server.dir, &name)) {
+            if !memory::stopped(pid) {
+                continue;
+            }
+            let first = since.get(&pid).copied().unwrap_or_else(Instant::now);
+            still.insert(pid, first);
+            if first.elapsed() < limit {
+                continue;
+            }
+            match memory::end_now(pid) {
+                Ok(()) => eprintln!("dovata: ended pid {pid}, which stayed stopped for {} s while it held {name}'s turn, and every other program on {name} waited", limit.as_secs()),
+                Err(e) => eprintln!("dovata: pid {pid} has stayed stopped while it holds {name}'s turn, and cannot be ended: {e}"),
+            }
+        }
+    }
+    *since = still;
+}
+
+/// Purpose: This function gives the programs that hold the lock of a turn on any of a
+/// model's instances, `instance-<i>.lock` in its directory.
+///
+/// Inputs:
+/// - `dir`: the model's directory.
+///
+/// Outputs: their process ids.
+fn turn_holders(
+    dir: &Path,
+) -> Vec<u32>
+{
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("instance-") && name.ends_with(".lock") {
+            out.extend(memory::flock_holders(&e.path()));
+        }
+    }
+    out
 }
 
 /// Purpose: This function gives back what the caches of models no program runs have grown by.
@@ -1822,4 +1894,31 @@ fn flush(
         *used = 0;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_program_that_holds_a_turn_is_found_and_not_one_that_holds_a_claim()
+    {
+        let dir = std::env::temp_dir().join(format!("dovata-turns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hold = |name: &str| std::process::Command::new("flock").arg("-o").arg(dir.join(name)).args(["sleep", "30"]).spawn().unwrap();
+        let mut claim = hold("instance-0.claim");
+        let mut turn = hold("instance-1.lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while turn_holders(&dir).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(turn_holders(&dir), vec![turn.id()]);
+        for child in [&mut claim, &mut turn] {
+            memory::end_now(child.id()).unwrap();
+            child.wait().unwrap();
+        }
+        assert!(turn_holders(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

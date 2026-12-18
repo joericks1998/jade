@@ -22,6 +22,10 @@ Start the dovata process, which holds models in memory until `dovata kill` stops
 It starts with no models; `dovata add` puts one in. There is one dovata process per
 user, so a second start finds the first one running.
 
+A program stopped in the middle of a model's step, as by SIGSTOP or a debugger, holds
+up every other program on the model, so dovata ends one stopped there for 30 seconds.
+DOVATA_STOPPED_LIMIT sets that in seconds, and 0 lets a stopped program stay.
+
 options:
   --foreground   run in this terminal instead of in the background; Ctrl-C stops it
 ";
