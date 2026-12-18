@@ -403,16 +403,20 @@ impl Gone {
     }
 }
 
-/// Purpose: This function gives the bytes of addresses a record's object spans. Linux takes
-/// its memory a part at a time; elsewhere an object has memory for all of its size, so it
-/// spans only what the model is added with.
+/// The conversations a record has addresses for on macOS, whose shared memory objects cannot
+/// change size once made. A page of one gets memory only when it is first touched, so the
+/// addresses cost nothing until conversations use them.
+const MAC_MOST: u64 = 16_384;
+
+/// Purpose: This function gives the bytes of addresses a record's object spans: on Linux, room
+/// for [`MOST_CONVERSATIONS`], taken a part at a time; elsewhere for [`MAC_MOST`].
 fn span(
     layout: &KvRecord,
 ) -> u64
 {
     match cfg!(target_os = "linux") {
         true => layout.bytes_for(MOST_CONVERSATIONS),
-        false => layout.bytes_for(START_CONVERSATIONS),
+        false => layout.bytes_for(MAC_MOST),
     }
 }
 
@@ -513,11 +517,10 @@ mod tests {
         assert_eq!(read_word(&name, H_CONVERSATIONS), START_CONVERSATIONS as i64);
         assert_eq!(r.taken(), small().bytes_for(START_CONVERSATIONS));
         assert_eq!(r.grow(5).unwrap(), START_CONVERSATIONS, "fewer than it has takes nothing");
-        if cfg!(target_os = "linux") {
-            assert_eq!(r.grow(START_CONVERSATIONS + 1).unwrap(), 2 * START_CONVERSATIONS);
-            assert_eq!(read_word(&name, H_CONVERSATIONS), 2 * START_CONVERSATIONS as i64);
-            assert_eq!(r.grow(u64::MAX).unwrap(), MOST_CONVERSATIONS, "no more than it spans");
-        }
+        assert_eq!(r.grow(START_CONVERSATIONS + 1).unwrap(), 2 * START_CONVERSATIONS);
+        assert_eq!(read_word(&name, H_CONVERSATIONS), 2 * START_CONVERSATIONS as i64);
+        let most = if cfg!(target_os = "linux") { MOST_CONVERSATIONS } else { MAC_MOST };
+        assert_eq!(r.grow(u64::MAX).unwrap(), most, "no more than it spans");
         r.unlink();
         assert!(memory::open_shared(&name, false).is_err(), "the name is gone");
     }
@@ -634,11 +637,7 @@ mod tests {
         program.write_all(&ask).unwrap();
         let mut answer = [0u8; 8];
         program.read_exact(&mut answer).unwrap();
-        let want = match cfg!(target_os = "linux") {
-            true => 3 * START_CONVERSATIONS as i64,
-            false => START_CONVERSATIONS as i64,
-        };
-        assert_eq!(i64::from_ne_bytes(answer), want);
+        assert_eq!(i64::from_ne_bytes(answer), 3 * START_CONVERSATIONS as i64);
         cancelled.store(true, Ordering::Release);
         r.unlink();
         thread.join().unwrap();

@@ -97,18 +97,18 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function asks for room for `want` sequences in the record,
-    /// with the model's lock held: dovata's grows on NVIDIA, as far as it has
-    /// memory and addresses, and a record of the program's own or the scripted
-    /// model's up to [`SCRIPTED_MOST`].
+    /// with the model's lock held: dovata's grows as far as it has memory and
+    /// addresses, and a record of the program's own or the scripted model's up
+    /// to [`SCRIPTED_MOST`].
     ///
     /// Outputs: how many it has room for now.
     pub(super) fn record_grow(&self, f: &F<'_, 'ctx>, want: IntValue<'ctx>) -> IntValue<'ctx> {
         let count = self.record_header(f, H_CONVERSATIONS);
         match (&self.plan().kv_shared, self.plan().gpu) {
-            (Some(shared), Gpu::Nvidia) => {
+            (Some(shared), Gpu::Nvidia | Gpu::Apple) => {
                 self.record_ask(f, &shared.socket, [f.i64(ASK_GROW), want, f.i64(0)]);
             }
-            (Some(_), _) => {}
+            (Some(_), Gpu::Scripted) => {}
             (None, _) => {
                 let most = f.i64(SCRIPTED_MOST);
                 f.store(count, f.select_int(f.slt(want, most), want, most));
@@ -238,10 +238,10 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function says whether the program asks dovata for its
     /// settings on a conversation, keeping it in VRAM and pinning its first
-    /// cells, rather than writing them itself: on NVIDIA, where dovata holds
-    /// the record. The scripted model, and Apple for now, write them.
+    /// cells, rather than writing them itself: whenever dovata holds the
+    /// record. The scripted model writes them.
     pub(super) fn record_settings_asked(&self) -> bool {
-        self.plan().kv_shared.is_some() && self.plan().gpu == Gpu::Nvidia
+        self.plan().kv_shared.is_some()
     }
 
     /// Purpose: This function asks dovata, before the turn is taken, for the
