@@ -3196,6 +3196,337 @@ fn bench_q6k_layouts() {
     });
 }
 
+/// Purpose: This struct holds a layer of an expert pool on the CPU and the GPU, for tests
+/// of the kernels that page its experts.
+struct PagedLayer {
+    layer: dovata::memplan::PoolLayer,
+    /// Each tensor's bytes of one expert.
+    strides: [usize; 2],
+    /// Each tensor's part of a page.
+    parts: [usize; 2],
+    /// The tensors, in page-locked host memory.
+    host: [*mut u8; 2],
+    /// The pool: the pages, the count of pending ones, the tables; then each tensor's
+    /// table of addresses, where the layer is, and the picks.
+    dev: u64,
+    pending_at: usize,
+    addrs: usize,
+    place: usize,
+    ids: usize,
+    bytes: usize,
+}
+
+impl PagedLayer {
+    /// Purpose: This function sets up a layer of `experts` with `pages`, filled as dovata
+    /// fills them from id order.
+    fn new(gpu: &Gpu, rng: &mut Rng, experts: u32, pages: u32) -> PagedLayer {
+        use super::kernels::pool;
+        let (strides, parts) = ([4096 + 16, 1600], [0, 4352]);
+        let page_bytes = 4352 + 1792;
+        let pending_at = pages as usize * page_bytes;
+        let mut layer = dovata::memplan::PoolLayer {
+            layer: 0,
+            experts,
+            pages,
+            at: 0,
+            page_bytes: page_bytes as u64,
+            tables: 0,
+        };
+        layer.tables = pending_at as u64 + 256;
+        let addrs = (layer.tables + 4 * layer.words()).next_multiple_of(256) as usize;
+        let place = addrs + 2 * 8 * experts as usize;
+        let ids = place + 8 * pool::WORDS as usize;
+        let bytes = ids + 4 * experts as usize;
+        let order: Vec<u16> = (0..experts as u16).collect();
+        // SAFETY: allocations of the sizes written, freed by `free`.
+        unsafe {
+            let mut host = [std::ptr::null_mut(); 2];
+            for (h, stride) in host.iter_mut().zip(strides) {
+                let data: Vec<u8> =
+                    (0..stride * experts as usize).map(|_| rng.next() as u8).collect();
+                assert_eq!((gpu.alloc_host)(h, data.len()), 0);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), *h, data.len());
+            }
+            let mut dev = 0u64;
+            assert_eq!((gpu.alloc)(&mut dev, bytes), 0);
+            let mut all = vec![0u8; bytes];
+            for p in 0..pages as usize {
+                for t in 0..2 {
+                    let from = std::slice::from_raw_parts(host[t].add(p * strides[t]), strides[t]);
+                    let to = p * page_bytes + parts[t];
+                    all[to..to + strides[t]].copy_from_slice(from);
+                }
+            }
+            let tables = layer.starting_tables(&order);
+            let at = layer.tables as usize;
+            all[at..at + tables.len()].copy_from_slice(&tables);
+            let mut words = vec![0i64; pool::WORDS as usize];
+            let dev_at = |at: usize| dev as i64 + at as i64;
+            for (i, v) in [
+                (pool::EXPERTS, experts.into()),
+                (pool::PAGES, pages.into()),
+                (pool::POPULAR, layer.popular().into()),
+                (pool::TABLES, dev_at(at)),
+                (pool::PENDING, dev_at(pending_at)),
+                (pool::AT, dev_at(0)),
+                (pool::PAGE_BYTES, page_bytes as i64),
+                (pool::TENSORS, 2),
+                (pool::IN_PAGE, layer.in_page() as i64),
+                (pool::LAST, layer.last() as i64),
+                (pool::SCORES, layer.scores() as i64),
+            ] {
+                words[i as usize] = v;
+            }
+            for t in 0..2 {
+                let first = (pool::FIRST_TENSOR + t as i64 * pool::TENSOR_WORDS) as usize;
+                let table = addrs + t * 8 * experts as usize;
+                let of = [host[t] as i64, strides[t] as i64, parts[t] as i64, dev_at(table)];
+                words[first..first + 4].copy_from_slice(&of);
+            }
+            for (i, w) in words.iter().enumerate() {
+                all[place + 8 * i..place + 8 * i + 8].copy_from_slice(&w.to_le_bytes());
+            }
+            assert_eq!((gpu.htod)(dev, all.as_ptr(), bytes), 0);
+            PagedLayer { layer, strides, parts, host, dev, pending_at, addrs, place, ids, bytes }
+        }
+    }
+
+    /// The kernels' parameters for a token that picked `picks`.
+    fn words(&self, picks: &[i32]) -> [i64; abi::WORDS] {
+        let mut words = [0i64; abi::WORDS];
+        words[2] = (self.dev + self.ids as u64) as i64;
+        let b = abi::tensor(2);
+        words[b..b + 4].copy_from_slice(&[picks.len() as i64, 1, 1, 1]);
+        words[b + 4..b + 8].copy_from_slice(&[4, 4 * picks.len() as i64, 0, 0]);
+        words[b + 8] = 26;
+        words[abi::INTS + 2] = (self.dev + self.place as u64) as i64;
+        words
+    }
+
+    /// Purpose: This function runs the kernels for a token that picked `picks`: the swap,
+    /// and unless the program is to end there, the fetch and the clearing of the count.
+    fn step(&self, gpu: &Gpu, picks: &[i32], ends: bool) {
+        let mut words = self.words(picks);
+        let threads = super::kernels::POOL_THREADS as u32;
+        let launches =
+            [(c"k_expert_swap", 1), (c"k_expert_fetch", super::kernels::FETCH_BLOCKS as u32)];
+        // SAFETY: writes inside the allocation, and kernels launched with their ABI.
+        unsafe {
+            let at = self.dev + self.ids as u64;
+            assert_eq!((gpu.htod)(at, picks.as_ptr().cast(), 4 * picks.len()), 0);
+            for (name, blocks) in launches.into_iter().take(if ends { 1 } else { 2 }) {
+                let mut size = std::mem::size_of_val(&words);
+                let mut extra: [*mut u8; 5] = [
+                    std::ptr::without_provenance_mut::<u8>(1),
+                    words.as_mut_ptr().cast(),
+                    std::ptr::without_provenance_mut::<u8>(2),
+                    (&mut size as *mut usize).cast(),
+                    std::ptr::null_mut(),
+                ];
+                let mut f = std::ptr::null_mut();
+                assert_eq!((gpu.get_fn)(&mut f, gpu.module, name.as_ptr().cast()), 0);
+                let (none, params) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let extra = extra.as_mut_ptr();
+                let r = (gpu.launch)(f, blocks, 1, 1, threads, 1, 1, 0, none, params, extra);
+                assert_eq!(r, 0, "launching {name:?}");
+                assert_eq!((gpu.sync)(), 0, "running {name:?}");
+            }
+            if !ends {
+                let none = 0i32.to_le_bytes();
+                assert_eq!((gpu.htod)(self.dev + self.pending_at as u64, none.as_ptr(), 4), 0);
+            }
+        }
+    }
+
+    /// The whole of the layer's VRAM.
+    fn read(&self, gpu: &Gpu) -> Vec<u8> {
+        let mut all = vec![0u8; self.bytes];
+        // SAFETY: the allocation's own length.
+        unsafe { assert_eq!((gpu.dtoh)(all.as_mut_ptr(), self.dev, self.bytes), 0) };
+        all
+    }
+
+    /// The expert in each page, from what [`PagedLayer::read`] gave.
+    fn in_page(&self, all: &[u8]) -> Vec<i32> {
+        let first = (self.layer.tables + 4 * self.layer.in_page()) as usize;
+        (0..self.layer.pages as usize).map(|p| i32_at(all, first + 4 * p)).collect()
+    }
+
+    /// Asserts that every page holds its expert's bytes, and that the tables of addresses
+    /// find `picks` there, or in host memory when they have no page.
+    fn check(&self, all: &[u8], picks: &[i32]) {
+        let in_page = self.in_page(all);
+        let mut sorted = in_page.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), in_page.len(), "an expert has one page: {in_page:?}");
+        let page_bytes = self.layer.page_bytes as usize;
+        for t in 0..2 {
+            let stride = self.strides[t];
+            // SAFETY: the tensor's own bytes, which nothing writes.
+            let expert = |e: i32| unsafe {
+                std::slice::from_raw_parts(self.host[t].add(e as usize * stride), stride)
+            };
+            for (p, e) in in_page.iter().enumerate() {
+                let at = p * page_bytes + self.parts[t];
+                assert!(all[at..at + stride] == *expert(*e), "page {p} holds expert {e}");
+            }
+            for e in picks {
+                let at = self.addrs + 8 * (t * self.layer.experts as usize + *e as usize);
+                let addr = u64::from_le_bytes(all[at..at + 8].try_into().unwrap());
+                let want = match in_page.iter().position(|x| x == e) {
+                    Some(p) => self.dev + (p * page_bytes + self.parts[t]) as u64,
+                    None => self.host[t] as u64 + (*e as usize * stride) as u64,
+                };
+                assert_eq!(addr, want, "where the matmul finds expert {e} of tensor {t}");
+            }
+        }
+    }
+
+    fn free(self, gpu: &Gpu) {
+        // SAFETY: allocated by `new`, and no kernel is running.
+        unsafe {
+            (gpu.free)(self.dev);
+            for h in self.host {
+                (gpu.free_host)(h);
+            }
+        }
+    }
+}
+
+/// The i32 at byte `at`.
+fn i32_at(all: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(all[at..at + 4].try_into().unwrap())
+}
+
+/// Purpose: This function draws `n` experts of `experts`, half the time among the first
+/// few, as a router favors some.
+fn draw_picks(rng: &mut Rng, experts: u32, n: usize) -> Vec<i32> {
+    let mut picks: Vec<i32> = Vec::new();
+    while picks.len() < n {
+        let among = if rng.next().is_multiple_of(2) { experts / 4 + n as u32 } else { experts };
+        let e = (rng.next() % u64::from(among.min(experts))) as i32;
+        if !picks.contains(&e) {
+            picks.push(e);
+        }
+    }
+    picks
+}
+
+/// The policy, written again for the CPU: the best half by score stay, and a missing
+/// expert takes the page of the one picked longest ago among the others.
+#[test]
+fn experts_are_paged_in_as_tokens_pick_them() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(77);
+        for (experts, pages, used) in
+            [(16u32, 8u32, 3usize), (128, 64, 8), (300, 290, 6), (40, 5, 8), (12, 0, 4)]
+        {
+            let l = PagedLayer::new(gpu, &mut rng, experts, pages);
+            let n = experts as usize;
+            let mut score: Vec<f32> = (0..n).map(|e| 1.0 - e as f32 / n as f32).collect();
+            let mut last = vec![0i64; n];
+            let mut want: Vec<i32> = (0..pages as i32).collect();
+            let decay = 0.5f64.powf(1.0 / 64.0) as f32;
+            for step in 1..=60i64 {
+                let picks = draw_picks(&mut rng, experts, used);
+                l.step(gpu, &picks, false);
+                score.iter_mut().for_each(|s| *s *= decay);
+                for e in &picks {
+                    score[*e as usize] += 1.0;
+                    last[*e as usize] = step;
+                }
+                let mut by_score: Vec<usize> = (0..pages as usize).collect();
+                by_score.sort_by(|a, b| {
+                    let of = |p: &usize| score[want[*p] as usize];
+                    of(b).partial_cmp(&of(a)).unwrap().then(a.cmp(b))
+                });
+                let popular = l.layer.popular() as usize;
+                let mut buffer = by_score[popular.min(by_score.len())..].to_vec();
+                buffer.sort_by_key(|p| (last[want[*p] as usize], *p));
+                let kept = by_score[..popular.min(by_score.len())].iter().rev().copied();
+                let free: Vec<usize> =
+                    buffer.into_iter().chain(kept).filter(|p| !picks.contains(&want[*p])).collect();
+                let missing: Vec<i32> =
+                    picks.iter().copied().filter(|e| !want.contains(e)).collect();
+                for (e, p) in missing.iter().zip(free) {
+                    want[p] = *e;
+                }
+                let all = l.read(gpu);
+                assert_eq!(l.in_page(&all), want, "{experts} experts, {pages} pages, step {step}");
+                l.check(&all, &picks);
+            }
+            l.free(gpu);
+        }
+    });
+}
+
+#[test]
+fn pages_a_killed_program_left_to_fill_are_filled_by_the_next_step() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(5);
+        let l = PagedLayer::new(gpu, &mut rng, 32, 12);
+        // Programs that end after the swap, so the pages they gave are not filled.
+        l.step(gpu, &[20, 21, 22, 3], true);
+        l.step(gpu, &[25, 21, 4, 5], true);
+        let all = l.read(gpu);
+        assert_eq!(i32_at(&all, l.pending_at), 4, "20, 21, 22 and 25 are still to copy");
+        l.step(gpu, &[1, 2, 3, 4], false);
+        let all = l.read(gpu);
+        assert!([20, 21, 22, 25].iter().all(|e| l.in_page(&all).contains(e)));
+        l.check(&all, &[1, 2, 3, 4]);
+        l.free(gpu);
+    });
+}
+
+/// What paging a layer's experts costs a step of one token on the GPU, for Qwen3-30B-A3B's
+/// layers with half their experts in VRAM: the swap and the fetch when every expert picked
+/// has a page, as most steps find them.
+/// `cargo test --release bench_expert_paging -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_expert_paging() {
+    with_gpu(|gpu| {
+        let mut rng = Rng(3);
+        for (experts, pages) in [(128u32, 64u32), (128, 9), (128, 115)] {
+            let l = PagedLayer::new(gpu, &mut rng, experts, pages);
+            let picks: Vec<i32> = (0..8).collect();
+            l.step(gpu, &picks, false);
+            let (words, threads) = (l.words(&picks), super::kernels::POOL_THREADS as u32);
+            for (name, blocks) in
+                [(c"k_expert_swap", 1), (c"k_expert_fetch", super::kernels::FETCH_BLOCKS as u32)]
+            {
+                let mut w = words;
+                let mut size = std::mem::size_of_val(&w);
+                let mut extra: [*mut u8; 5] = [
+                    std::ptr::without_provenance_mut::<u8>(1),
+                    w.as_mut_ptr().cast(),
+                    std::ptr::without_provenance_mut::<u8>(2),
+                    (&mut size as *mut usize).cast(),
+                    std::ptr::null_mut(),
+                ];
+                let mut f = std::ptr::null_mut();
+                let (none, params) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let extra = extra.as_mut_ptr();
+                // SAFETY: kernels launched with their ABI over live buffers.
+                let us = unsafe {
+                    assert_eq!((gpu.get_fn)(&mut f, gpu.module, name.as_ptr().cast()), 0);
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..TIMED_LAUNCHES {
+                        let r =
+                            (gpu.launch)(f, blocks, 1, 1, threads, 1, 1, 0, none, params, extra);
+                        assert_eq!(r, 0);
+                    }
+                    assert_eq!((gpu.sync)(), 0);
+                    t0.elapsed().as_secs_f64() * 1e6 / f64::from(TIMED_LAUNCHES)
+                };
+                eprintln!("{name:?}, {pages} pages of {experts} experts: {us:5.1} us a layer");
+            }
+            l.free(gpu);
+        }
+    });
+}
+
 /// The expert matmuls of Qwen3-30B-A3B read from VRAM and from page-locked host
 /// memory over PCIe, as offloaded experts are: one token's 8 picks, as a reply
 /// reads them, and 512 tokens' worth, as a prompt does, and the bandwidth each

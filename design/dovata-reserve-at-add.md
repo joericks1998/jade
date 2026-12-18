@@ -76,7 +76,8 @@ block that did not fit and by how much.
 
 Every block is dovata's. One set per instance, but for the weights, which all programs share.
 
-- *Expert slots and staging* become regions of the plan. One program at a time has an instance,
+- *Expert slots and staging* become regions of the plan. Built, with the table in VRAM beside
+  the slots, now called pages: `design/dovata-vram-cache.md`. One program at a time has an instance,
   for a reply or longer (pull request 185), so no program can refill a slot another is reading.
   The table of which expert is in which slot moves to shared memory with them. The next program
   then finds the slots full rather than copying 8.1 GiB.

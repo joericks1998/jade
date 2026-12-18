@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::{self, Layout};
 use crate::load::Model as GgufModel;
-use crate::memplan::{Backing, Piece, Plan};
+use crate::memplan::{Backing, ExpertPool, Piece, Plan};
 use crate::quantize::Ftype;
 use crate::target::{RegionKind, Target, PROGRAM_VRAM};
 
@@ -1334,6 +1334,9 @@ impl Held {
             mem.zero()?;
             let weights = weights_in(id);
             let copied = if weights.is_empty() { 0 } else { self.copy_in(mem, &weights, cancelled, &mut progress)? };
+            if let Some(pool) = plan.experts.as_ref().filter(|p| plan.laid_out_by(id as u16) == p.region) {
+                self.fill_experts(plan, pool, mem, cancelled)?;
+            }
             progress(mem.len().saturating_sub(copied));
             last = Some(mem);
         }
@@ -1341,6 +1344,50 @@ impl Held {
         // the GPU has finished; an error from the zeroing shows here too.
         if let Some(mem) = last {
             mem.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Purpose: This function fills an expert pool's pages with each layer's most picked
+    /// experts, from the tensors in shared memory, which are read in by now, and writes the
+    /// tables that say what is in them. The programs that use the model find it full.
+    ///
+    /// Inputs:
+    /// - `plan`: the plan.
+    /// - `pool`: its expert pool.
+    /// - `mem`: the region, an instance's own, zeroed.
+    /// - `cancelled`: set when the model is taken out, which stops the copy.
+    ///
+    /// Outputs: `Ok(())`, or a message saying what failed.
+    fn fill_experts(
+        &self,
+        plan: &Plan,
+        pool: &ExpertPool,
+        mem: &Vram,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String>
+    {
+        for e in &plan.entries {
+            let Some(x) = &e.experts else { continue };
+            let Some(Some(Alloc::Shared { map, .. })) = self.allocs.get(usize::from(e.region)) else {
+                return Err(format!("{} is not in shared memory", e.tensor));
+            };
+            let layer = &pool.layers[usize::from(x.row)];
+            for (page, id) in x.order.iter().take(x.resident as usize).enumerate() {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("the model was removed while it loaded".into());
+                }
+                let from = e.offset + u64::from(*id) * x.stride;
+                if from + x.stride > map.len() as u64 {
+                    return Err(format!("{} runs past the end of its region", e.tensor));
+                }
+                // SAFETY: inside the mapping, checked above, which stays mapped while `self`
+                // lives and which nothing writes once the weights are read in.
+                let bytes = unsafe { std::slice::from_raw_parts(map.as_ptr().as_ptr().add(from as usize), x.stride as usize) };
+                mem.write(layer.at + page as u64 * layer.page_bytes + x.page_at, bytes)?;
+            }
+            // A layer's tensors share one order, so each writes the same tables.
+            mem.write(layer.tables, &layer.starting_tables(&x.order))?;
         }
         Ok(())
     }
