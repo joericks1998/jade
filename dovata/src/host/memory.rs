@@ -836,6 +836,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn this_process_holds_the_flock_it_took()
     {
         let dir = std::env::temp_dir().join(format!("dovata-flock-{}", std::process::id()));
