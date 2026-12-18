@@ -112,6 +112,7 @@ fn held() -> HeldModel {
             },
         ],
         tokenizer: None,
+        record: None,
     }
 }
 

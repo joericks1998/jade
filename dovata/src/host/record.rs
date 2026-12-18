@@ -1,0 +1,311 @@
+//! The record of a model's KV cache and recurrent state that every program shares: a
+//! shared memory object dovata makes when the model is added, laid out as
+//! [`crate::memplan::record`] says, and grows as programs start conversations. See
+//! design/dovata-shared-kv.md.
+//!
+//! A program connects to the record's socket and sends a [`MESSAGE`]: how many
+//! conversations it needs memory for. dovata takes memory for them, a
+//! [`START_CONVERSATIONS`] at a time, writes the count to the header, and answers with it:
+//! fewer than asked when the machine has no more, or the object spans no more.
+
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::memplan::record::{FORMAT, H_CONVERSATIONS, H_FORMAT, MOST_CONVERSATIONS, START_CONVERSATIONS};
+use crate::memplan::KvRecord;
+
+use super::memory;
+
+/// A request and its answer: one `i64` in the machine's order.
+const MESSAGE: usize = 8;
+
+/// How long a program may take to send its request or take its answer.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// Purpose: This struct holds one model's record.
+pub(crate) struct Record {
+    /// The shared memory object's name, which programs open it by.
+    name: String,
+    /// Where programs ask for more conversations.
+    socket: PathBuf,
+    /// The object.
+    file: File,
+    /// Its layout.
+    layout: KvRecord,
+    /// The conversations that have memory.
+    conversations: Mutex<u64>,
+}
+
+impl Record {
+    /// Purpose: This function makes a model's record, with memory for
+    /// [`START_CONVERSATIONS`] and every other part.
+    ///
+    /// Inputs:
+    /// - `name`: the shared memory object's name.
+    /// - `socket`: where programs will ask for more conversations.
+    /// - `layout`: the plan's record.
+    ///
+    /// Outputs: the record, or the system's error, after which no name is left behind.
+    pub(crate) fn new(
+        name: &str,
+        socket: PathBuf,
+        layout: KvRecord,
+    ) -> io::Result<Record>
+    {
+        let file = File::from(memory::create_empty(name, span(&layout))?);
+        let record = Record { name: name.to_owned(), socket, file, layout, conversations: Mutex::new(0) };
+        let made = record.write(H_FORMAT, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
+        if let Err(e) = made {
+            memory::unlink_shared(name);
+            return Err(e);
+        }
+        Ok(record)
+    }
+
+    /// Purpose: This function gives the shared memory object's name.
+    pub(crate) fn name(&self) -> &str
+    {
+        &self.name
+    }
+
+    /// Purpose: This function gives the path of the record's socket.
+    pub(crate) fn socket(&self) -> &Path
+    {
+        &self.socket
+    }
+
+    /// Purpose: This function gives the bytes of the record that have memory.
+    pub(crate) fn taken(&self) -> u64
+    {
+        self.layout.bytes_for(*self.lock())
+    }
+
+    /// Purpose: This function locks the count of conversations with memory.
+    fn lock(&self) -> MutexGuard<'_, u64>
+    {
+        self.conversations.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Purpose: This function writes one word of the record.
+    fn write(
+        &self,
+        word: u64,
+        value: i64,
+    ) -> io::Result<()>
+    {
+        self.file.write_all_at(&value.to_ne_bytes(), word * 8)
+    }
+
+    /// Purpose: This function takes memory for `want` conversations, when they have none yet.
+    ///
+    /// Inputs:
+    /// - `want`: the conversations a program needs.
+    ///
+    /// Outputs: the conversations with memory now, which are fewer than `want` when the
+    /// object spans no more; or the system's error when the machine has no more memory.
+    pub(crate) fn grow(
+        &self,
+        want: u64,
+    ) -> io::Result<u64>
+    {
+        let mut have = self.lock();
+        let most = (span(&self.layout) / 8 - self.layout.conversations) / self.layout.conversation_words;
+        let next = want.div_ceil(START_CONVERSATIONS).saturating_mul(START_CONVERSATIONS).min(most);
+        if next <= *have {
+            return Ok(*have);
+        }
+        let from = match *have {
+            0 => 0,
+            n => self.layout.bytes_for(n),
+        };
+        take(&self.file, from, self.layout.bytes_for(next) - from)?;
+        self.write(H_CONVERSATIONS, next as i64)?;
+        *have = next;
+        Ok(next)
+    }
+
+    /// Purpose: This function answers the programs that ask for more conversations, one
+    /// after another, until `cancelled` is set and the socket is woken.
+    ///
+    /// Inputs:
+    /// - `listener`: the record's socket.
+    /// - `cancelled`: set when the model is removed.
+    /// - `model`: the model's name, for the log.
+    ///
+    /// Outputs: none.
+    pub(crate) fn serve(
+        &self,
+        listener: &UnixListener,
+        cancelled: &AtomicBool,
+        model: &str,
+    )
+    {
+        for program in listener.incoming() {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(mut program) = program else { continue };
+            if let Err(e) = self.answer(&mut program) {
+                // It went away, or sent something else; the next one is not its concern.
+                eprintln!("dovata: a program asking for conversations of {model}: {e}");
+            }
+        }
+    }
+
+    /// Purpose: This function answers one program's request.
+    fn answer(
+        &self,
+        program: &mut UnixStream,
+    ) -> io::Result<()>
+    {
+        program.set_read_timeout(Some(PATIENCE))?;
+        program.set_write_timeout(Some(PATIENCE))?;
+        let mut ask = [0u8; MESSAGE];
+        program.read_exact(&mut ask)?;
+        let want = u64::try_from(i64::from_ne_bytes(ask)).unwrap_or(0);
+        let have = match self.grow(want) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("dovata: no memory for {want} conversations in {}: {e}", self.name);
+                *self.lock()
+            }
+        };
+        program.write_all(&(have as i64).to_ne_bytes())
+    }
+
+    /// Purpose: This function removes the record's names, so no program opens it again, and
+    /// wakes the thread that serves its socket, which then ends. Programs that mapped it
+    /// keep it.
+    pub(crate) fn unlink(&self)
+    {
+        let _ = UnixStream::connect(&self.socket);
+        let _ = std::fs::remove_file(&self.socket);
+        memory::unlink_shared(&self.name);
+    }
+}
+
+/// Purpose: This function gives the bytes of addresses a record's object spans. Linux takes
+/// its memory a part at a time; elsewhere an object has memory for all of its size, so it
+/// spans only what the model is added with.
+fn span(
+    layout: &KvRecord,
+) -> u64
+{
+    match cfg!(target_os = "linux") {
+        true => layout.bytes_for(MOST_CONVERSATIONS),
+        false => layout.bytes_for(START_CONVERSATIONS),
+    }
+}
+
+/// Purpose: This function takes memory for part of the record, zeroed.
+#[cfg(target_os = "linux")]
+fn take(
+    file: &File,
+    offset: u64,
+    bytes: u64,
+) -> io::Result<()>
+{
+    memory::take(file.as_fd(), offset, bytes)
+}
+
+/// Purpose: This function takes memory for part of the record: an object outside Linux has
+/// it already.
+#[cfg(not(target_os = "linux"))]
+fn take(
+    _file: &File,
+    _offset: u64,
+    _bytes: u64,
+) -> io::Result<()>
+{
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memplan::record::CONVERSATION_HEAD;
+
+    /// Purpose: This function gives a small layout: one page of 16 cells and two rows.
+    fn small() -> KvRecord
+    {
+        KvRecord {
+            page: 16,
+            n_ctx: 16,
+            vram_pages: 1,
+            pool_pages: 1,
+            disk_pages: 0,
+            rows: 2,
+            refs: 128,
+            twins: 129,
+            ids: 130,
+            row_heads: 146,
+            row_ids: 158,
+            conversations: 190,
+            conversation_words: CONVERSATION_HEAD + 1,
+        }
+    }
+
+    /// Purpose: This function reads one word of a record the way a program does, through
+    /// the object's name.
+    fn read_word(
+        name: &str,
+        word: u64,
+    ) -> i64
+    {
+        let file = File::from(memory::open_shared(name, false).unwrap());
+        let mut bytes = [0u8; 8];
+        file.read_exact_at(&mut bytes, word * 8).unwrap();
+        i64::from_ne_bytes(bytes)
+    }
+
+    #[test]
+    fn a_record_starts_with_its_format_and_conversations_and_grows_in_steps()
+    {
+        let name = format!("/dovata.{:016x}.record", u64::from(std::process::id()) << 12);
+        let dir = std::env::temp_dir();
+        let r = Record::new(&name, dir.join("record-test.sock"), small()).unwrap();
+        assert_eq!(read_word(&name, H_FORMAT), FORMAT);
+        assert_eq!(read_word(&name, H_CONVERSATIONS), START_CONVERSATIONS as i64);
+        assert_eq!(r.taken(), small().bytes_for(START_CONVERSATIONS));
+        assert_eq!(r.grow(5).unwrap(), START_CONVERSATIONS, "fewer than it has takes nothing");
+        if cfg!(target_os = "linux") {
+            assert_eq!(r.grow(START_CONVERSATIONS + 1).unwrap(), 2 * START_CONVERSATIONS);
+            assert_eq!(read_word(&name, H_CONVERSATIONS), 2 * START_CONVERSATIONS as i64);
+            assert_eq!(r.grow(u64::MAX).unwrap(), MOST_CONVERSATIONS, "no more than it spans");
+        }
+        r.unlink();
+        assert!(memory::open_shared(&name, false).is_err(), "the name is gone");
+    }
+
+    #[test]
+    fn a_program_asks_over_the_socket_and_hears_the_count()
+    {
+        let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 1);
+        let socket = std::env::temp_dir().join(format!("dovata-record-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let r = std::sync::Arc::new(Record::new(&name, socket.clone(), small()).unwrap());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let (served, stop) = (std::sync::Arc::clone(&r), std::sync::Arc::clone(&cancelled));
+        let thread = std::thread::spawn(move || served.serve(&listener, &stop, "test"));
+        let mut program = UnixStream::connect(&socket).unwrap();
+        program.write_all(&300i64.to_ne_bytes()).unwrap();
+        let mut answer = [0u8; MESSAGE];
+        program.read_exact(&mut answer).unwrap();
+        let want = match cfg!(target_os = "linux") {
+            true => 3 * START_CONVERSATIONS as i64,
+            false => START_CONVERSATIONS as i64,
+        };
+        assert_eq!(i64::from_ne_bytes(answer), want);
+        cancelled.store(true, Ordering::Release);
+        r.unlink();
+        thread.join().unwrap();
+    }
+}

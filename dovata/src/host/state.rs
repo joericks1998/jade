@@ -233,6 +233,27 @@ pub(crate) fn vram_socket(
     pools_dir(dir).join(format!("{hash}.vram"))
 }
 
+/// Purpose: This function gives the name of a model's shared record of its KV cache, beside
+/// its regions' objects, and the socket programs ask for more conversations through.
+///
+/// Inputs:
+/// - `dir`: the run directory.
+/// - `model`: the model's name.
+/// - `table_hash`: its plan's hash.
+///
+/// Outputs: the object's name and the socket's path.
+#[cfg(all(feature = "host", unix))]
+pub(crate) fn record_names(
+    dir: &Path,
+    model: &str,
+    table_hash: &str,
+) -> (String, PathBuf)
+{
+    let object = shared_name(dir, model, table_hash, 0);
+    let hash = object.trim_start_matches("/dovata.").split('.').next().unwrap_or_default();
+    (format!("/dovata.{hash}.record"), pools_dir(dir).join(format!("{hash}.record")))
+}
+
 /// Purpose: This function gives the directory of the sockets programs ask growing regions for
 /// memory through. A socket's path must be short, so they are not in their models'.
 ///
@@ -462,6 +483,9 @@ pub(crate) fn shared_names_in(
             if let Some(name) = open["name"].as_str().or(open["object"].as_str()).filter(|n| n.starts_with("/dovata.") && !n[1..].contains('/')) {
                 out.push(name.to_owned());
             }
+        }
+        if let Some(name) = v["record"]["object"].as_str().filter(|n| n.starts_with("/dovata.") && !n[1..].contains('/')) {
+            out.push(name.to_owned());
         }
     }
     out
