@@ -7,10 +7,17 @@
 //! page's place in it is its place among the swap file's pages in the record, so a page one
 //! program moved there is read back by whichever program needs it.
 //!
-//! A program connects to the record's socket and sends a [`MESSAGE`]: how many
-//! conversations it needs memory for. dovata takes memory for them, a
-//! [`START_CONVERSATIONS`] at a time, writes the count to the header, and answers with it:
-//! fewer than asked when the machine has no more, or the object spans no more.
+//! A program connects to the record's socket and sends a [`MESSAGE`], four words, the first of
+//! which says what it asks:
+//!
+//! - *Room for more conversations* ([`ASK_GROW`]): dovata takes memory for them, a
+//!   [`START_CONVERSATIONS`] at a time, writes the count to the header, and answers with it:
+//!   fewer than asked when the machine has no more, or the object spans no more.
+//! - *A setting on a conversation*, keeping it in VRAM ([`ASK_RESIDENT`]) or pinning its first
+//!   cells ([`ASK_PIN`]): dovata takes the model's turn lock, as a program's step does, makes
+//!   the setting if the handle still names the conversation, and answers 1, or 0 when it does
+//!   not. Settings are made in the order programs ask, and none is capped: programs of one user
+//!   that ask for more than fits are the programmer's to sort out.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Write as _};
@@ -23,7 +30,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::memplan::record::{
-    C_PID, C_REPLY, C_START, C_STATE, ENDED, FORMAT, HEADER_WORDS, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_GEN, H_RAM, H_STATES, H_TICK, LIVE, MOST_CONVERSATIONS, ROW_HEAD, R_BUSY,
+    ASK_GROW, ASK_PIN, ASK_RESIDENT, C_GEN, C_LEN, C_PINNED, C_PURE, C_RESIDENT, C_PID, C_REPLY, C_START, C_STATE, ENDED, FORMAT, HEADER_WORDS, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_GEN, H_RAM, H_STATES, H_TICK, LIVE, MOST_CONVERSATIONS, ROW_HEAD, R_BUSY,
     R_PID, R_START, START_CONVERSATIONS,
 };
 use crate::memplan::KvRecord;
@@ -31,7 +38,7 @@ use crate::memplan::KvRecord;
 use super::memory::{self, Map};
 
 /// A request and its answer: one `i64` in the machine's order.
-const MESSAGE: usize = 8;
+const MESSAGE: usize = 32;
 
 /// How long a program may take to send its request or take its answer.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -42,6 +49,9 @@ pub(crate) struct Record {
     name: String,
     /// Where programs ask for more conversations.
     socket: PathBuf,
+    /// The model's turn lock, `instance-0.lock` in its directory, which a setting is made
+    /// with.
+    turn: PathBuf,
     /// The swap file, for a cache whose pages can be moved and a `--kv-disk` that is not 0.
     swap: Option<PathBuf>,
     /// The object.
@@ -73,7 +83,7 @@ impl Record {
         swap: &Path,
     ) -> io::Result<Record>
     {
-        let swap = match layout.disk_pages * layout.page_bytes {
+        let made_swap = match layout.disk_pages * layout.page_bytes {
             0 => None,
             bytes => Some(make_swap(swap, bytes)?),
         };
@@ -81,7 +91,7 @@ impl Record {
         let fd = match made {
             Ok(fd) => fd,
             Err(e) => {
-                remove_swap(swap.as_deref());
+                remove_swap(made_swap.as_deref());
                 return Err(e);
             }
         };
@@ -91,11 +101,12 @@ impl Record {
             Ok(map) => map,
             Err(e) => {
                 memory::unlink_shared(name);
-                remove_swap(swap.as_deref());
+                remove_swap(made_swap.as_deref());
                 return Err(e);
             }
         };
-        let record = Record { name: name.to_owned(), socket, swap, fd, map, layout, conversations: Mutex::new(0) };
+        let turn = swap.with_file_name("instance-0.lock");
+        let record = Record { name: name.to_owned(), socket, turn, swap: made_swap, fd, map, layout, conversations: Mutex::new(0) };
         let made = record.map.store_word(H_FORMAT as usize, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
         if let Err(e) = made {
             memory::unlink_shared(name);
@@ -251,15 +262,66 @@ impl Record {
         program.set_write_timeout(Some(PATIENCE))?;
         let mut ask = [0u8; MESSAGE];
         program.read_exact(&mut ask)?;
-        let want = u64::try_from(i64::from_ne_bytes(ask)).unwrap_or(0);
-        let have = match self.grow(want) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("dovata: no memory for {want} conversations in {}: {e}", self.name);
-                *self.lock()
+        let word = |i: usize| i64::from_ne_bytes(ask[i * 8..(i + 1) * 8].try_into().expect("eight bytes"));
+        let answer = match word(0) {
+            ASK_GROW => {
+                let want = u64::try_from(word(1)).unwrap_or(0);
+                match self.grow(want) {
+                    Ok(n) => n as i64,
+                    Err(e) => {
+                        eprintln!("dovata: no memory for {want} conversations in {}: {e}", self.name);
+                        *self.lock() as i64
+                    }
+                }
             }
+            kind => i64::from(self.set(kind, word(1), word(2))?),
         };
-        program.write_all(&(have as i64).to_ne_bytes())
+        program.write_all(&answer.to_ne_bytes())
+    }
+
+    /// Purpose: This function makes a setting a program asked for on one conversation, with the
+    /// model's turn lock held, as a program's step holds it.
+    ///
+    /// Inputs:
+    /// - `kind`: [`ASK_RESIDENT`] or [`ASK_PIN`].
+    /// - `handle`: the conversation, as programs name it: its generation above its slot plus one.
+    /// - `value`: 1 to keep it in VRAM or 0 to let it move down; or the cells to pin, which it
+    ///   must hold whole.
+    ///
+    /// Outputs: `true` when the setting was made; `false` when the handle names no conversation
+    /// any more, or it holds fewer cells than are to be pinned; or the system's error.
+    pub(crate) fn set(
+        &self,
+        kind: i64,
+        handle: i64,
+        value: i64,
+    ) -> io::Result<bool>
+    {
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&self.turn)?;
+        file.lock()?;
+        let have = *self.lock();
+        let slot = (handle & 0xffff_ffff) - 1;
+        if handle <= 0 || slot < 0 || slot as u64 >= have {
+            return Ok(false);
+        }
+        let l = &self.layout;
+        let at = |k: u64| (l.conversations + slot as u64 * l.conversation_words + k) as usize;
+        let named = self.map.load_word(at(C_STATE))? != 0 && self.map.load_word(at(C_GEN))? == handle >> 32;
+        if !named {
+            return Ok(false);
+        }
+        match kind {
+            ASK_RESIDENT => self.map.store_word(at(C_RESIDENT), i64::from(value != 0))?,
+            ASK_PIN => {
+                let held = self.map.load_word(at(C_LEN))?.min(self.map.load_word(at(C_PURE))?);
+                if held < value {
+                    return Ok(false);
+                }
+                self.map.store_word(at(C_PINNED), value)?;
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a program asked for setting {kind}, which dovata does not know"))),
+        }
+        Ok(true)
     }
 
     /// Purpose: This function removes the record's names, so no program opens it again, and
@@ -512,6 +574,34 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_is_made_on_the_conversation_a_handle_names_and_no_other()
+    {
+        let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 5);
+        let dir = std::env::temp_dir().join(format!("dovata-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = small();
+        let r = Record::new(&name, dir.join("set.sock"), l, &dir.join("kv-swap")).unwrap();
+        let at = |c: u64, k: u64| (l.conversations + c * l.conversation_words + k) as usize;
+        // Conversation 3, of generation 9, holds 40 cells, all pure.
+        for (k, v) in [(C_STATE, LIVE), (C_GEN, 9), (C_LEN, 40), (C_PURE, 40)] {
+            r.map.store_word(at(3, k), v).unwrap();
+        }
+        let handle = (9 << 32) | 4;
+        assert!(r.set(ASK_RESIDENT, handle, 1).unwrap());
+        assert_eq!(r.map.load_word(at(3, C_RESIDENT)).unwrap(), 1);
+        assert!(r.set(ASK_PIN, handle, 32).unwrap());
+        assert_eq!(r.map.load_word(at(3, C_PINNED)).unwrap(), 32);
+        assert!(!r.set(ASK_PIN, handle, 41).unwrap(), "more than it holds");
+        assert!(!r.set(ASK_RESIDENT, (8 << 32) | 4, 0).unwrap(), "a stale handle");
+        assert_eq!(r.map.load_word(at(3, C_RESIDENT)).unwrap(), 1);
+        assert!(!r.set(ASK_RESIDENT, (9 << 32) | 1000, 1).unwrap(), "a slot past the table");
+        assert!(r.set(ASK_RESIDENT, handle, 0).unwrap());
+        assert_eq!(r.map.load_word(at(3, C_RESIDENT)).unwrap(), 0);
+        r.unlink();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_swap_file_is_made_as_long_as_its_pages_and_goes_with_the_record()
     {
         let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 2);
@@ -540,8 +630,9 @@ mod tests {
         let (served, stop) = (std::sync::Arc::clone(&r), std::sync::Arc::clone(&cancelled));
         let thread = std::thread::spawn(move || served.serve(&listener, &stop, "test"));
         let mut program = UnixStream::connect(&socket).unwrap();
-        program.write_all(&300i64.to_ne_bytes()).unwrap();
-        let mut answer = [0u8; MESSAGE];
+        let ask: Vec<u8> = [ASK_GROW, 300, 0, 0].iter().flat_map(|w| w.to_ne_bytes()).collect();
+        program.write_all(&ask).unwrap();
+        let mut answer = [0u8; 8];
         program.read_exact(&mut answer).unwrap();
         let want = match cfg!(target_os = "linux") {
             true => 3 * START_CONVERSATIONS as i64,

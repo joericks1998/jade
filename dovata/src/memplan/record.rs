@@ -65,6 +65,23 @@ pub const TOUCHED_MOST: u64 = HEADER_WORDS - H_TOUCHED;
 /// started it, which dovata ends it for once that program is gone.
 pub const C_STATE: u64 = 0;
 pub const C_REPLY: u64 = 10;
+/// A conversation's words dovata writes when a program asks it to: the generation its handle
+/// carries, how many cells hold tokens, how many are pure, how many are the pinned prefix, and
+/// 1 while `kv.resident` keeps it in VRAM.
+pub const C_GEN: u64 = 1;
+pub const C_LEN: u64 = 2;
+pub const C_PURE: u64 = 3;
+pub const C_PINNED: u64 = 4;
+pub const C_RESIDENT: u64 = 7;
+
+/// What a program asks dovata through the record's socket, the first of four `i64` words: room
+/// for more conversations (the second word, how many); to keep a conversation in VRAM or let it
+/// move down (its handle, then 1 or 0); and to pin a conversation's first cells (its handle,
+/// then how many). The answer is one word: how many conversations have room, or 1 when a
+/// setting was made and 0 when the handle names no conversation any more.
+pub const ASK_GROW: i64 = 0;
+pub const ASK_RESIDENT: i64 = 1;
+pub const ASK_PIN: i64 = 2;
 pub const C_PID: u64 = 11;
 pub const C_START: u64 = 12;
 /// [`C_STATE`]'s values for a live conversation and one that ended, whose pages stay cached.

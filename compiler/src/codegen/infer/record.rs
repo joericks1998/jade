@@ -31,7 +31,8 @@ use dovata::memplan::record::{
     FORMAT, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_RAM, H_STATES, H_TOUCHED, H_TOUCHED_N,
     TOUCHED_MOST,
 };
-use inkwell::values::{FunctionValue, IntValue, PointerValue};
+use dovata::memplan::record::{ASK_GROW, ASK_PIN, ASK_RESIDENT};
+use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 use super::pages::{NPAGES, SEQS, STATE};
 use crate::codegen::libcache::shared::Slot;
@@ -105,14 +106,7 @@ impl<'ctx> Cx<'ctx> {
         let count = self.record_header(f, H_CONVERSATIONS);
         match (&self.plan().kv_shared, self.plan().gpu) {
             (Some(shared), Gpu::Nvidia) => {
-                let fd = f.call_int(self.cu_connect_fn(), &[self.cstr(&shared.socket).into()]);
-                f.if_(f.sge(fd, f.i32(0)), |f| {
-                    let word = f.alloca(self.i64t().array_type(1));
-                    f.store(word, want);
-                    f.call(self.libc("write"), &[fd.into(), word.into(), f.i64(8).into()]);
-                    f.call(self.libc("read"), &[fd.into(), word.into(), f.i64(8).into()]);
-                    f.call(self.libc("close"), &[fd.into()]);
-                });
+                self.record_ask(f, &shared.socket, [f.i64(ASK_GROW), want, f.i64(0)]);
             }
             (Some(_), _) => {}
             (None, _) => {
@@ -240,6 +234,57 @@ impl<'ctx> Cx<'ctx> {
         let failed = f.eq(f.b.build_ptr_to_int(p, self.i64t(), "").expect("positioned"), f.i64(-1));
         f.fail_if(failed, "the record of the KV cache could not be mapped");
         p
+    }
+
+    /// Purpose: This function says whether the program asks dovata for its
+    /// settings on a conversation, keeping it in VRAM and pinning its first
+    /// cells, rather than writing them itself: on NVIDIA, where dovata holds
+    /// the record. The scripted model, and Apple for now, write them.
+    pub(super) fn record_settings_asked(&self) -> bool {
+        self.plan().kv_shared.is_some() && self.plan().gpu == Gpu::Nvidia
+    }
+
+    /// Purpose: This function asks dovata, before the turn is taken, for the
+    /// setting a `kv` operation makes: 16 keeps the sequence in VRAM, 17 lets
+    /// it move down, and 8 pins its first `a` cells. dovata makes it with the
+    /// turn lock held, in the order programs ask; the operation then does the
+    /// rest, such as bringing the pages up.
+    ///
+    /// Inputs:
+    /// - `ps`: the operation's words: what it is, `a`, `b`, and the sequence,
+    ///   0 for the one that ran last.
+    pub(super) fn record_ask_setting(&self, f: &F<'_, 'ctx>, ps: &[BasicValueEnum<'ctx>]) {
+        let Some(shared) = self.plan().kv_shared.as_ref().filter(|_| self.record_settings_asked()) else {
+            return;
+        };
+        let [op, a, _, seq] = [0, 1, 2, 3].map(|i| ps[i].into_int_value());
+        let h = f.select_int(f.eq(seq, f.i64(0)), f.load_i64(self.kv_current()), seq);
+        let settings = [(16, ASK_RESIDENT, f.i64(1)), (17, ASK_RESIDENT, f.i64(0)), (8, ASK_PIN, a)];
+        for (code, kind, value) in settings {
+            f.if_(f.eq(op, f.i64(code)), |f| {
+                self.record_ask(f, &shared.socket, [f.i64(kind), h, value]);
+            });
+        }
+    }
+
+    /// Purpose: This function sends dovata one request through the record's
+    /// socket, its kind and two words, and gives the word it answers: -1 when
+    /// dovata could not be reached.
+    fn record_ask(&self, f: &F<'_, 'ctx>, socket: &str, words: [IntValue<'ctx>; 3]) -> IntValue<'ctx> {
+        let answer = f.var(f.i64(-1));
+        let fd = f.call_int(self.cu_connect_fn(), &[self.cstr(socket).into()]);
+        f.if_(f.sge(fd, f.i32(0)), |f| {
+            let message = f.alloca(self.i64t().array_type(4));
+            for (i, w) in words.iter().enumerate() {
+                f.store(f.at_c(message, i as i64 * 8), *w);
+            }
+            f.store(f.at_c(message, 24), f.i64(0));
+            f.call(self.libc("write"), &[fd.into(), message.into(), f.i64(32).into()]);
+            let got = f.call_int(self.libc("read"), &[fd.into(), message.into(), f.i64(8).into()]);
+            f.if_(f.eq(got, f.i64(8)), |f| f.store(answer, f.load_i64(message)));
+            f.call(self.libc("close"), &[fd.into()]);
+        });
+        f.load_i64(answer)
     }
 
     /// Purpose: This function lays out the header of a record of the program's
