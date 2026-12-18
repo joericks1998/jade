@@ -5,6 +5,8 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 use std::ptr::NonNull;
 
 /// Purpose: This struct holds one memory mapping, unmapped when it is dropped.
@@ -631,9 +633,156 @@ pub(crate) fn holder_alive(
     }
 }
 
+/// Purpose: This function gives the processes that hold a lock taken with `flock` on a
+/// file, as Linux lists them in `/proc/locks`.
+///
+/// Inputs:
+/// - `path`: the file.
+///
+/// Outputs: their process ids; none for a file that is not there, or a system with no
+/// `/proc/locks`.
+pub(crate) fn flock_holders(
+    path: &Path,
+) -> Vec<u32>
+{
+    let Ok(meta) = std::fs::metadata(path) else { return Vec::new() };
+    let Ok(locks) = std::fs::read_to_string("/proc/locks") else { return Vec::new() };
+    // The device's major and minor numbers, as glibc's `major` and `minor` split them.
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    parse_locks(&locks, (major, minor, meta.ino()))
+}
+
+/// Purpose: This function finds the holders of `flock` locks on one file in the text of
+/// `/proc/locks`, whose lines read `1: FLOCK  ADVISORY  WRITE 4242 fd:01:131 0 EOF`. A
+/// process waiting for a lock has a line with `->` after the number, and is not a holder.
+///
+/// Inputs:
+/// - `text`: the file's text.
+/// - `file`: the file's device, as major and minor numbers, and its inode.
+///
+/// Outputs: the holders' process ids.
+fn parse_locks(
+    text: &str,
+    (major, minor, inode): (u64, u64, u64),
+) -> Vec<u32>
+{
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [_, kind, _, _, pid, at, ..] = fields.as_slice() else { continue };
+        if *kind != "FLOCK" {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        let mut parts = at.split(':');
+        let (Some(a), Some(b), Some(c)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if u64::from_str_radix(a, 16) != Ok(major) || u64::from_str_radix(b, 16) != Ok(minor) {
+            continue;
+        }
+        if c.parse::<u64>() == Ok(inode) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Purpose: This function says whether a process is stopped: by a signal, by a debugger,
+/// or with the rest of its control group, as `docker pause` stops one.
+///
+/// Inputs:
+/// - `pid`: the process id.
+///
+/// Outputs: `true` when it is stopped; `false` when it runs, is gone, or the system does
+/// not say.
+pub(crate) fn stopped(
+    pid: u32,
+) -> bool
+{
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    // The state follows the program's name, which may itself hold `)`.
+    let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+    if matches!(state, Some("T" | "t")) {
+        return true;
+    }
+    let Ok(groups) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else { return false };
+    let Some(group) = groups.lines().find_map(|l| l.strip_prefix("0::")) else { return false };
+    let events = std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.events")).unwrap_or_default();
+    events.lines().any(|l| l == "frozen 1")
+}
+
+/// Purpose: This function ends a process at once, with `SIGKILL`, which it cannot handle
+/// or wait out, stopped or not.
+///
+/// Inputs:
+/// - `pid`: the process id.
+///
+/// Outputs: `Ok(())`, or the system's error.
+pub(crate) fn end_now(
+    pid: u32,
+) -> io::Result<()>
+{
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("no such process"))?;
+    // SAFETY: `kill` takes two integers and touches no memory of this process.
+    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_holder_of_a_flock_is_read_from_proc_locks()
+    {
+        let text = "1: POSIX  ADVISORY  WRITE 11 fd:01:131 0 EOF\n\
+                    2: FLOCK  ADVISORY  WRITE 4242 fd:01:131 0 EOF\n\
+                    2: -> FLOCK  ADVISORY  WRITE 4343 fd:01:131 0 EOF\n\
+                    3: FLOCK  ADVISORY  WRITE 4444 fd:01:999 0 EOF\n\
+                    4: FLOCK  ADVISORY  WRITE 4545 08:01:131 0 EOF";
+        assert_eq!(parse_locks(text, (0xfd, 1, 131)), vec![4242]);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn this_process_holds_the_flock_it_took()
+    {
+        let dir = std::env::temp_dir().join(format!("dovata-flock-{}", std::process::id()));
+        let file = std::fs::File::create(&dir).unwrap();
+        // SAFETY: the descriptor is this file's, open for the call.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        assert_eq!(flock_holders(&dir), vec![std::process::id()]);
+        drop(file);
+        assert!(flock_holders(&dir).is_empty());
+        std::fs::remove_file(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_process_stopped_by_a_signal_is_stopped_until_it_is_resumed()
+    {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(!stopped(pid));
+        let signal = |sig: &str| std::process::Command::new("kill").args([sig, &pid.to_string()]).status().unwrap();
+        signal("-STOP");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stopped(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(stopped(pid));
+        signal("-CONT");
+        while stopped(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!stopped(pid));
+        end_now(pid).unwrap();
+        child.wait().unwrap();
+        assert!(!stopped(pid));
+    }
 
     #[test]
     fn a_start_time_is_read_past_a_name_with_spaces()
