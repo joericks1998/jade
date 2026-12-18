@@ -376,12 +376,8 @@ pub struct InferPlan {
     pub expert_tensors: Vec<ExpertTensor>,
     /// The region those are paged through, and its tables.
     pub expert_pool: Option<dovata::memplan::ExpertPool>,
-    /// The second instance of the model on: for each, the regions it uses in place of
-    /// instance 0's, as (instance 0's, its own). A program claims an instance when it
-    /// maps the model and maps its regions in place of instance 0's; empty for one.
-    pub instances: Vec<Vec<(i64, i64)>>,
-    /// The model's directory in dovata's run directory, where each instance's lock and
-    /// claim files are: the parent of `clients`.
+    /// The model's directory in dovata's run directory, where the lock programs take
+    /// turns with is: the parent of `clients`.
     pub lock_dir: String,
     /// The model's files, with the SHA-256 of each one's header and its size,
     /// for the key saved prompts are kept under.
@@ -1431,13 +1427,6 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         }
         (Some(_), Some(r)) => Some(shared_record(r).map_err(fail)?),
     };
-    if !plan.instances.is_empty() {
-        return Err(fail(
-            "it was added with --instances, and programs on a model now share one KV cache; \
-             add it again without --instances"
-                .into(),
-        ));
-    }
     let swap_page = if disk_pages > 0 { page_bytes } else { 0 };
     let rows = states.map_or(0, |s| s.rows);
     let kv_record = KvRecord::new(
@@ -1450,10 +1439,6 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         rows as u64,
     );
     let tok = read_tokenizer(model, plan)?;
-    let mut instances: Vec<Vec<(i64, i64)>> = Vec::new();
-    for i in &plan.instances {
-        instances.push(i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect());
-    }
     Ok(InferPlan {
         grammar: Default::default(),
         model: model.to_string(),
@@ -1502,7 +1487,6 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         expert_picks: (picked.len() as i64, n_expert),
         expert_tensors,
         expert_pool: plan.experts.clone(),
-        instances,
         lock_dir,
         files: held
             .files
@@ -1533,7 +1517,10 @@ fn shared_record(r: &dovata::host::HeldRecord) -> Result<SharedRecord, String> {
         })?,
     };
     let socket = carried_path(&r.socket).ok_or_else(|| {
-        format!("{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR", r.socket.display())
+        format!(
+            "{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR",
+            r.socket.display()
+        )
     })?;
     Ok(SharedRecord { object: r.object.clone(), socket, swap })
 }

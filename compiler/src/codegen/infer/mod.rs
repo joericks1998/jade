@@ -192,7 +192,7 @@ impl<'ctx> Cx<'ctx> {
                     if scripted && !f.cx.plan().lock_dir.is_empty() {
                         let fd = f.cx.infer_global("jade.infer.lock_fd", Slot::Word(-1));
                         f.if_(f.slt(f.load_i64(fd), f.i64(0)), |f| {
-                            f.cx.infer_claim_instance(f);
+                            f.cx.infer_open_turn(f);
                         });
                     }
                     if let Some(body) = body {

@@ -1,16 +1,7 @@
-//! Which instance of the model a program runs, and the lock that lets programs
-//! share one.
+//! The lock that lets programs share a model.
 //!
-//! dovata may hold a model for several programs at once (`dovata add
-//! --instances N`): the weights once, and for each instance a KV cache, its
-//! spilled cells and a scratch arena of its own (`infer::plan::InferPlan::
-//! instances`). When it maps the model a program claims a free instance, with a
-//! lock on `instance-<i>.claim` in the model's directory that it holds until it
-//! exits, and maps that instance's regions in place of instance 0's. With every
-//! instance claimed it shares one, `pid % N`.
-//!
-//! Programs that share an instance take turns. A step holds the lock on
-//! `instance-<i>.lock`, whose file says whose turn it is: that program's mark,
+//! Programs on a model take turns. A step holds the lock on
+//! `instance-0.lock` in the model's directory, whose file says whose turn it is: that program's mark,
 //! when its last step ended, when its turn began, and the longest step of the
 //! turn. Every change to the record of the KV cache that programs share
 //! (record.rs), a step's or an operation's, is made with the lock held, so a
@@ -83,9 +74,9 @@ impl<'ctx> Cx<'ctx> {
         self.ext(name, ty)
     }
 
-    /// Purpose: This function opens `instance-<i>.<what>` in the model's
+    /// Purpose: This function opens `instance-0.<what>` in the model's
     /// directory, made if it is not there, and gives its descriptor, or -1.
-    fn inst_open(&self, f: &F<'_, 'ctx>, i: IntValue<'ctx>, what: &str) -> IntValue<'ctx> {
+    fn inst_open(&self, f: &F<'_, 'ctx>, what: &str) -> IntValue<'ctx> {
         let path = f.alloca(self.i8t().array_type(1024));
         let dir = self.plan().lock_dir.clone();
         let n = f.call_int(
@@ -93,9 +84,8 @@ impl<'ctx> Cx<'ctx> {
             &[
                 path.into(),
                 f.i64(1024).into(),
-                self.cstr(&format!("%s/instance-%lld.{what}")).into(),
+                self.cstr(&format!("%s/instance-0.{what}")).into(),
                 self.cstr(&dir).into(),
-                i.into(),
             ],
         );
         f.fail_if(
@@ -109,46 +99,13 @@ impl<'ctx> Cx<'ctx> {
         f.sext(fd, self.i64t())
     }
 
-    /// Purpose: This function claims the instance of the model this program runs,
-    /// when it maps the model: the first one no other program has claimed, held
-    /// until the program exits, or, with every one claimed, instance `pid % N`.
-    /// It opens that instance's lock, and makes the program's mark, its pid and
-    /// the time, which it writes there after each turn.
-    ///
-    /// Outputs: the instance, from 0, which it also keeps in
-    /// `jade.infer.instance`.
-    pub(super) fn infer_claim_instance(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
-        let n = (self.plan().instances.len() + 1) as i64;
-        let i32t = self.i32t();
-        let chosen = f.var(f.i64(-1));
-        let flock = self.inst_fn("flock");
-        if n > 1 {
-            f.for_range(f.i64(0), f.i64(n), |f, i, done| {
-                let fd = self.inst_open(f, i, "claim");
-                f.if_(f.sge(fd, f.i64(0)), |f| {
-                    let got = f.call_int(
-                        flock,
-                        &[f.trunc(fd, i32t).into(), f.i32(LOCK_EX | LOCK_NB).into()],
-                    );
-                    f.if_else(
-                        f.eq(got, f.i32(0)),
-                        |f| {
-                            // Held until the program exits: the descriptor stays open.
-                            f.store(chosen, i);
-                            f.br(done);
-                        },
-                        |f| {
-                            f.call(self.libc("close"), &[f.trunc(fd, i32t).into()]);
-                        },
-                    );
-                });
-            });
-        }
+    /// Purpose: This function opens the model's turn lock, `instance-0.lock`
+    /// in its directory, when the program maps the model, and makes the
+    /// program's mark, its pid and the time, which it writes there after each
+    /// turn.
+    pub(super) fn infer_open_turn(&self, f: &F<'_, 'ctx>) {
         let pid = f.sext(f.call_int(self.libc("getpid"), &[]), self.i64t());
-        let shared = f.srem(pid, f.i64(n));
-        let inst = f.select_int(f.slt(f.load_i64(chosen), f.i64(0)), shared, f.load_i64(chosen));
-        f.store(self.infer_global("jade.infer.instance", Slot::Word(0)), inst);
-        let fd = self.inst_open(f, inst, "lock");
+        let fd = self.inst_open(f, "lock");
         f.store(self.infer_global("jade.infer.lock_fd", Slot::Word(-1)), fd);
         // The mark: the pid above the time's low bits, new for each run.
         let ts = f.alloca(self.i64t().array_type(2));
@@ -160,7 +117,6 @@ impl<'ctx> Cx<'ctx> {
             f.and(f.add(f.mul(sec, f.i64(1_000_000_000)), nsec), f.i64((1 << 40) - 1)),
         );
         f.store(self.infer_global("jade.infer.mark", Slot::Word(0)), f.or(mark, f.i64(1)));
-        inst
     }
 
     /// Purpose: This function gives the time turns are measured by.
