@@ -35,21 +35,21 @@ const HDR: i64 = dovata::memplan::record::CONVERSATION_HEAD as i64;
 /// Word 0: 0 free, 1 live, 2 ended (its pages cached for others).
 pub(super) const STATE: i64 = record::C_STATE as i64;
 /// Word 1: the generation its handle carries, so a stale handle is caught.
-const GEN: i64 = 1;
+const GEN: i64 = record::C_GEN as i64;
 /// Word 2: how many of its cells hold tokens.
-pub(super) const LEN: i64 = 2;
+pub(super) const LEN: i64 = record::C_LEN as i64;
 /// Word 3: how many of its first cells are pure: worked out from exactly the
 /// ids before them, as cells a slide moved in place are not. Only pure pages
 /// are shared.
-pub(super) const PURE: i64 = 3;
+pub(super) const PURE: i64 = record::C_PURE as i64;
 /// Word 4: how many of its first cells are the pinned prefix.
-const PINNED: i64 = 4;
+const PINNED: i64 = record::C_PINNED as i64;
 /// Word 5: the tick it last ran at.
 pub(super) const LAST: i64 = 5;
 /// Word 6: how many pages its table lists.
 pub(super) const NPAGES: i64 = 6;
 /// Word 7: 1 while `kv.resident` keeps it in VRAM.
-pub(super) const RESIDENT: i64 = 7;
+pub(super) const RESIDENT: i64 = record::C_RESIDENT as i64;
 /// Word 8: 1 while it is generating a reply a token a step, so a batch
 /// waits for it, and [`IN_BATCH`] while it is in the batch being run
 /// (batch.rs).

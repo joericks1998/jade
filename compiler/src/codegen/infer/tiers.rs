@@ -751,7 +751,10 @@ impl<'ctx> Cx<'ctx> {
     /// room can be made without letting a conversation go, and keeps them
     /// there until `kv.release`, for `kv.resident`.
     pub(super) fn kv_make_resident(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) {
-        f.store(self.kv_word(f, slot, RESIDENT), f.i64(1));
+        // dovata keeps it in VRAM when the program asks it to (record.rs).
+        if !self.record_settings_asked() {
+            f.store(self.kv_word(f, slot, RESIDENT), f.i64(1));
+        }
         if !self.kv_movable() || !self.kv_tier_used(VRAM) {
             return;
         }

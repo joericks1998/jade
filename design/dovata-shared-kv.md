@@ -105,23 +105,24 @@ as now. ThreadSanitizer checks the threads; the turn is the only lock between pr
 
 ## Settings go through dovata
 
-What a program says about the pool, rather than what a step writes, is a request to dovata over its
-socket. dovata takes the turn, writes the record, and gives the turn back. The requests are rare, so
-the round trip costs nothing a reply notices.
+A setting a program makes on a conversation, rather than what a step writes, is a request to dovata
+over the record's socket, sent before the program takes the turn. dovata takes the turn lock, checks
+the handle still names the conversation, writes the setting, and gives the lock back. The requests
+are rare, so the round trip costs nothing a reply notices. Built in step 6, on NVIDIA; the scripted
+model, and Apple until its programs can reach the socket, write them as before.
 
-| request | today |
+| what | where it is made |
 |---|---|
-| `kv.resident`, `kv.release`, `kv.demote` | the `kv` library writes the program's own record |
-| the pinned prefix, at setup | the program reads it in itself |
-| `evict = "none"` | built into the program from `jade.toml` |
-| `kv.clear` | empties every conversation but the pinned ones |
+| `kv.resident`, `kv.release` | dovata sets the conversation's resident word; the program then brings its pages up |
+| pinning the prefix, at setup | dovata sets the conversation's pinned cells, if it holds them whole |
+| `kv.demote` | the program: it moves pages with the GPU, an action rather than a setting |
+| `evict = "none"` | built into the program: it decides only what that program does when it finds no room |
+| `kv.clear` | the program: it acts only on the conversation the program ran last, or names |
 
 - *dovata applies requests in the order they come.* It sets no caps and keeps no shares: two programs
   whose requests conflict, such as both keeping more in VRAM than fits, are the programmer's to sort
   out, as two threads that fight over a file are. Joe decided this on 2026-12-17.
 - *Room is made by least recently run* across all programs, with what requests keep left in place.
-- *`kv.clear` ends only the calling program's conversations.* Their pages stay cached in the pool for
-  any prompt that starts the same way.
 - *`kv.tier` and `kv.pinned` only read,* so they read the record directly.
 
 Steps still write cells, lengths and page tables directly: that happens every token, and a request

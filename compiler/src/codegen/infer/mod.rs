@@ -383,9 +383,14 @@ impl<'ctx> Cx<'ctx> {
                         // and still held.
                         f.if_(f.eq(op, f.i64(8)), |f| {
                             f.if_(f.and(f.sge(held, a), f.sge(pure, a)), |f| {
-                                cx.kv_set(f, slot, SeqWord::Pinned, a);
-                                cx.saved_store(f, slot);
-                                f.store(cx.kv_pin(), h);
+                                // dovata pins it when the program asks it to (record.rs).
+                                if !cx.record_settings_asked() {
+                                    cx.kv_set(f, slot, SeqWord::Pinned, a);
+                                }
+                                f.if_(f.eq(cx.kv_get(f, slot, SeqWord::Pinned), a), |f| {
+                                    cx.saved_store(f, slot);
+                                    f.store(cx.kv_pin(), h);
+                                });
                             });
                             f.ret(cx.kv_get(f, slot, SeqWord::Pinned));
                         });
@@ -410,7 +415,9 @@ impl<'ctx> Cx<'ctx> {
                             f.ret(cx.kv_slowest(f, slot));
                         });
                         f.if_(f.eq(op, f.i64(17)), |f| {
-                            f.store(cx.kv_word(f, slot, pages::RESIDENT), f.i64(0));
+                            if !cx.record_settings_asked() {
+                                f.store(cx.kv_word(f, slot, pages::RESIDENT), f.i64(0));
+                            }
                             f.ret(cx.kv_slowest(f, slot));
                         });
                         f.if_(f.eq(op, f.i64(18)), |f| {
@@ -425,6 +432,9 @@ impl<'ctx> Cx<'ctx> {
                     // 7, 16 and 18 move the cache's cells, so they need the
                     // turn; the rest only look, and 14 ends a reply.
                     let op = ps[0].into_int_value();
+                    // Settings go through dovata, before the turn is taken, which
+                    // dovata takes to make them.
+                    f.cx.record_ask_setting(f, ps);
                     let moves = f.or(f.eq(op, f.i64(7)), f.eq(op, f.i64(16)));
                     f.if_(f.or(moves, f.eq(op, f.i64(18))), |f| {
                         f.cx.infer_turn_begin(f);
