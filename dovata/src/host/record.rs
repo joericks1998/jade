@@ -8,20 +8,18 @@
 //! [`START_CONVERSATIONS`] at a time, writes the count to the header, and answers with it:
 //! fewer than asked when the machine has no more, or the object spans no more.
 
-use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::AsFd;
-use std::os::unix::fs::FileExt;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::memplan::record::{FORMAT, H_CONVERSATIONS, H_FORMAT, MOST_CONVERSATIONS, START_CONVERSATIONS};
+use crate::memplan::record::{FORMAT, HEADER_WORDS, H_CONVERSATIONS, H_FORMAT, MOST_CONVERSATIONS, START_CONVERSATIONS};
 use crate::memplan::KvRecord;
 
-use super::memory;
+use super::memory::{self, Map};
 
 /// A request and its answer: one `i64` in the machine's order.
 const MESSAGE: usize = 8;
@@ -36,7 +34,9 @@ pub(crate) struct Record {
     /// Where programs ask for more conversations.
     socket: PathBuf,
     /// The object.
-    file: File,
+    fd: OwnedFd,
+    /// Its header, mapped, which dovata writes a word at a time.
+    header: Map,
     /// Its layout.
     layout: KvRecord,
     /// The conversations that have memory.
@@ -59,9 +59,17 @@ impl Record {
         layout: KvRecord,
     ) -> io::Result<Record>
     {
-        let file = File::from(memory::create_empty(name, span(&layout))?);
-        let record = Record { name: name.to_owned(), socket, file, layout, conversations: Mutex::new(0) };
-        let made = record.write(H_FORMAT, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
+        let fd = memory::create_empty(name, span(&layout))?;
+        let made = take(&fd, 0, HEADER_WORDS * 8).and_then(|()| Map::new(fd.as_fd(), 0, HEADER_WORDS as usize * 8, true));
+        let header = match made {
+            Ok(header) => header,
+            Err(e) => {
+                memory::unlink_shared(name);
+                return Err(e);
+            }
+        };
+        let record = Record { name: name.to_owned(), socket, fd, header, layout, conversations: Mutex::new(0) };
+        let made = record.header.store_word(H_FORMAT as usize, FORMAT).and_then(|()| record.grow(START_CONVERSATIONS).map(|_| ()));
         if let Err(e) = made {
             memory::unlink_shared(name);
             return Err(e);
@@ -93,16 +101,6 @@ impl Record {
         self.conversations.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Purpose: This function writes one word of the record.
-    fn write(
-        &self,
-        word: u64,
-        value: i64,
-    ) -> io::Result<()>
-    {
-        self.file.write_all_at(&value.to_ne_bytes(), word * 8)
-    }
-
     /// Purpose: This function takes memory for `want` conversations, when they have none yet.
     ///
     /// Inputs:
@@ -122,11 +120,11 @@ impl Record {
             return Ok(*have);
         }
         let from = match *have {
-            0 => 0,
+            0 => HEADER_WORDS * 8,
             n => self.layout.bytes_for(n),
         };
-        take(&self.file, from, self.layout.bytes_for(next) - from)?;
-        self.write(H_CONVERSATIONS, next as i64)?;
+        take(&self.fd, from, self.layout.bytes_for(next) - from)?;
+        self.header.store_word(H_CONVERSATIONS as usize, next as i64)?;
         *have = next;
         Ok(next)
     }
@@ -207,19 +205,19 @@ fn span(
 /// Purpose: This function takes memory for part of the record, zeroed.
 #[cfg(target_os = "linux")]
 fn take(
-    file: &File,
+    fd: &OwnedFd,
     offset: u64,
     bytes: u64,
 ) -> io::Result<()>
 {
-    memory::take(file.as_fd(), offset, bytes)
+    memory::take(fd.as_fd(), offset, bytes)
 }
 
 /// Purpose: This function takes memory for part of the record: an object outside Linux has
 /// it already.
 #[cfg(not(target_os = "linux"))]
 fn take(
-    _file: &File,
+    _fd: &OwnedFd,
     _offset: u64,
     _bytes: u64,
 ) -> io::Result<()>
@@ -259,10 +257,9 @@ mod tests {
         word: u64,
     ) -> i64
     {
-        let file = File::from(memory::open_shared(name, false).unwrap());
-        let mut bytes = [0u8; 8];
-        file.read_exact_at(&mut bytes, word * 8).unwrap();
-        i64::from_ne_bytes(bytes)
+        let fd = memory::open_shared(name, false).unwrap();
+        let map = Map::new(fd.as_fd(), 0, (word as usize + 1) * 8, false).unwrap();
+        map.load_word(word as usize).unwrap()
     }
 
     #[test]
