@@ -79,6 +79,37 @@ makes steps take turns. Everything that changes the record moves inside the turn
 Inside one program, the model's mutex still orders its own threads, and the turn is taken inside it,
 as now. ThreadSanitizer checks the threads; the turn is the only lock between programs.
 
+## Settings go through dovata
+
+What a program says about the pool, rather than what a step writes, is a request to dovata over its
+socket. dovata takes the turn, writes the record, and gives the turn back. The requests are rare, so
+the round trip costs nothing a reply notices.
+
+| request | today |
+|---|---|
+| `kv.resident`, `kv.release`, `kv.demote` | the `kv` library writes the program's own record |
+| the pinned prefix, at setup | the program reads it in itself |
+| `evict = "none"` | built into the program from `jade.toml` |
+| `kv.clear` | empties every conversation but the pinned ones |
+
+- *dovata applies requests in the order they come.* It sets no caps and keeps no shares: two programs
+  whose requests conflict, such as both keeping more in VRAM than fits, are the programmer's to sort
+  out, as two threads that fight over a file are. Joe decided this on 2026-12-17.
+- *Room is made by least recently run* across all programs, with what requests keep left in place.
+- *`kv.clear` ends only the calling program's conversations.* Their pages stay cached in the pool for
+  any prompt that starts the same way.
+- *`kv.tier` and `kv.pinned` only read,* so they read the record directly.
+
+Steps still write cells, lengths and page tables directly: that happens every token, and a request
+for each would cost more than the step.
+
+## Security, later
+
+A program maps the record read-write, so a program built to do harm can skip dovata and write any
+flag, or end other programs' conversations, as it can write the weights today. Programs of one user
+only, since dovata is per user, but one bad process can still stop every other. Closing it is part of
+the security work Joe set for last, with the writable weights.
+
 ## When a program dies
 
 A program can die with the turn, in the middle of changing the record (`SIGKILL`, a crash, or
@@ -140,7 +171,10 @@ Each a pull request, checked before the next.
    program's prompt takes pages another program read. Checked with two programs that take turns
    mid-conversation: each reads its prompt once and its reply is worded as alone; and with two programs
    that share a 2,000-token system prompt: the second reads only what is new.
-5. *The swap file,* as decided.
+5. *Settings through dovata:* the requests above, and `kv.clear` ending only the caller's conversations.
+   Checked with two programs: one keeps a prompt resident while the other fills VRAM, and one clears
+   while the other's conversation stays.
+6. *The swap file,* as decided.
 
 ## How it is checked
 
@@ -159,9 +193,7 @@ Each a pull request, checked before the next.
 1. The swap file: one per model from dovata, or no disk tier on NVIDIA?
 2. How long a turn should be once switching is free: a reply, a few steps, or one?
 3. `SEQS` for the model: 512, or set at `dovata add`?
-4. Settings a program gives today, `evict = "none"`, the pinned prefix and `kv.resident`, now act on a
-   pool other programs use. Should they hold for the whole pool, or should dovata cap how much of it one
-   program may pin?
-5. Should any program get a share of the pool no other can take, or is least recently run across all
-   programs fair enough? Without a share, one busy program can push every other program's conversation
-   down to RAM.
+
+Answered on 2026-12-17: one pool per model for every program and thread; settings go through dovata,
+which applies them in order with no caps or shares; programs that conflict are the programmer's to
+sort out; security comes last.
