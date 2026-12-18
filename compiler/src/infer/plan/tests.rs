@@ -161,7 +161,10 @@ fn a_plan_becomes_op_records_and_tables() {
 #[test]
 fn an_nvidia_gpu_reads_weights_that_do_not_fit_from_host_memory() {
     let p = plan(json!([]), Vec::new());
-    let vram = Open::Vram { device: "0000:01:00.0".into(), socket: "/run/pools/0123456789abcdef.vram".into() };
+    let vram = Open::Vram {
+        device: "0000:01:00.0".into(),
+        socket: "/run/pools/0123456789abcdef.vram".into(),
+    };
     let mut spilled = held();
     spilled.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
     spilled.regions[0].kind = RegionKind::Host;
@@ -185,7 +188,10 @@ fn a_cache_an_older_dovata_left_untaken_in_ram_is_refused() {
     let mut p = plan(json!([]), Vec::new());
     p.target = dovata::target::Target::cuda(1 << 30, 1 << 30);
     let mut old = held();
-    old.regions[0].open = Open::Vram { device: "0000:01:00.0".into(), socket: "/run/pools/0123456789abcdef.vram".into() };
+    old.regions[0].open = Open::Vram {
+        device: "0000:01:00.0".into(),
+        socket: "/run/pools/0123456789abcdef.vram".into(),
+    };
     old.regions[0].kind = RegionKind::Vram;
     old.regions[1].kind = RegionKind::Host;
     assert!(read(&old, &p, Path::new("/c")).is_ok());
@@ -588,7 +594,10 @@ fn read_nvidia(p: &Plan) -> Result<InferPlan, String> {
     let mut h = held();
     h.regions[0].open = Open::Shared { name: "/dovata.0123456789abcdef.0".into() };
     h.regions[0].kind = RegionKind::Host;
-    h.regions[1].open = Open::Vram { device: "0000:01:00.0".into(), socket: "/run/pools/0123456789abcdef.vram".into() };
+    h.regions[1].open = Open::Vram {
+        device: "0000:01:00.0".into(),
+        socket: "/run/pools/0123456789abcdef.vram".into(),
+    };
     h.regions[1].kind = RegionKind::Vram;
     read(&h, p, Path::new("/c"))
 }

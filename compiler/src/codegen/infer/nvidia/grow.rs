@@ -421,8 +421,7 @@ impl<'ctx> Cx<'ctx> {
             call(f, "cuMemAddressReserve", &args);
             let base = f.load_i64(base);
             let handle = f.var(f.i64(0));
-            let as_ptr =
-                f.b.build_int_to_ptr(f.sext(piece, i64t), ptr, "").expect("positioned");
+            let as_ptr = f.b.build_int_to_ptr(f.sext(piece, i64t), ptr, "").expect("positioned");
             let args = [handle.into(), as_ptr.into(), f.i32(AS_FD).into()];
             call(f, "cuMemImportFromShareableHandle", &args);
             // The driver holds the memory now; the descriptor is not needed.
