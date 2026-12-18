@@ -121,7 +121,7 @@ pub fn page_cells(
 {
     let most = most.max(1);
     let mut p = most;
-    while p > 1 && n_ctx % p != 0 {
+    while p > 1 && !n_ctx.is_multiple_of(p) {
         p /= 2;
     }
     if n_ctx / p > MAX_PAGES {
@@ -230,7 +230,7 @@ fn page_bytes(
             return None;
         }
         let here = e.spill.map_or(rows, |s| s.cells);
-        if here == 0 || e.bytes % here != 0 {
+        if here == 0 || !e.bytes.is_multiple_of(here) {
             return None;
         }
         sum += e.bytes / here * page;
