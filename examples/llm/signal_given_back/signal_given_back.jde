@@ -1,0 +1,25 @@
+// A signal a program routes to a handle and gives back ends it as its default
+// would, once a model has run too. The model's handler, which makes such a
+// signal wait for the step under way to end, is what the handle gives back,
+// and with no step under way it acts at once.
+use std::sh
+use std::time
+
+prompt p = "Say exactly: ready"
+print(?p)
+
+pipe fn first(src) {
+    for name in src {
+        yield f"routed {name}"
+        break
+    }
+}
+let sigs = sh.signals(["USR1"])
+sh.run("kill -USR1 $PPID")
+?sigs |> first |> print
+sigs.stop()
+
+print("given back")
+sh.run("kill -TERM $PPID")
+time.sleep(10.0)
+print("not reached")

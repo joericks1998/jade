@@ -258,6 +258,9 @@ impl<'ctx> Cx<'ctx> {
                         f.store(cx.turn_word(f, WAITED), now);
                         cx.turn_file(f, "pwrite", fd, (WAITED, TURN_BYTES));
                     });
+                    // Waiting is not a step: a signal noted meanwhile acts now.
+                    cx.infer_step_leave(f);
+                    cx.infer_step_enter(f);
                     f.call(cx.libc("nanosleep"), &[ts.into(), f.null().into()]);
                 },
             );
@@ -274,6 +277,7 @@ impl<'ctx> Cx<'ctx> {
     /// operation that moves the cache's cells. Called with the model's lock
     /// held, before the model is set up as well as after.
     pub(super) fn infer_turn_begin(&self, f: &F<'_, 'ctx>) {
+        self.infer_step_enter(f);
         f.call(self.turn_begin_fn(), &[]);
     }
 
@@ -295,6 +299,7 @@ impl<'ctx> Cx<'ctx> {
             self.turn_file(f, "pwrite", fd, (MARK, WAITED));
             f.call(self.inst_fn("flock"), &[fd.into(), f.i32(LOCK_UN).into()]);
         });
+        self.infer_step_leave(f);
     }
 
     /// Purpose: This function readies an operation that only looks at what the

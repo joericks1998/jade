@@ -31,6 +31,7 @@ codegen/infer is the code half of inference: it answers each `__infer` operation
 - `recurrent.rs`: the rows of recurrent state of a model with Mamba layers: which tokens each has read, the one a prompt starts from, the states saved, and the wait for a row when every one has a reply going on. See [`design/recurrent-state.md`](../../../../design/recurrent-state.md).
 - `tiers.rs`: where a KV page is, VRAM, RAM or the program's swap file, and moving it to make room. A reply under way keeps its pages, and idle ones are copied to RAM ahead of need. A RAM page is given out only once the machine has memory for it.
 - `saved.rs`: prompts saved between runs, for a program whose `jade.toml` sets `save_prompts`: `saved_load`, which fills the pages a prompt claimed from the files in `.jade-cache`, `saved_store`, which writes a prompt's when its reply is over, and the states of a model with Mamba layers saved along the way. See [`design/dovata-saved-prompts.md`](../../../../design/dovata-saved-prompts.md).
+- `signals.rs`: the handler that makes a signal whose default ends or stops the program wait for the step under way, installed as the model is set up where nothing else handles the signal, and `infer_step_enter` and `infer_step_leave`, which `instance.rs` calls around each turn's step.
 - `slide.rs`: `kv.slide` on pages, which drops whole pages from a sequence's table and turns the keys after it back with the rope kernel.
 
 ## Build and test
