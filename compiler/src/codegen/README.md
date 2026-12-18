@@ -18,7 +18,7 @@ codegen turns a checked program's MIR into LLVM IR, and LLVM optimizes the IR an
 
 - `mod.rs`: `Cx`, the module being built, with `support`, `libc` and string literals; builds the program's module, emits the C `main`, makes the target machine, and holds the entry points `ir`, `asm`, `kernels`, `objects` and `default_lib_cache`.
 - `start.rs`: `_start` for Linux on x86-64 and AArch64, written into the program as inline assembly so linking needs no C development package.
-- `sanitize.rs`: the AddressSanitizer build, switched on by `JADE_SANITIZE=address`, which skips the library cache so the std library is instrumented too.
+- `sanitize.rs`: the AddressSanitizer and ThreadSanitizer builds, switched on by `JADE_SANITIZE=address` or `thread`, which skip the library cache so the std library is instrumented too.
 - `rustpkg.rs`: calls into a Rust package through its `#[jade::export]` wrapper: each type's C form, building one from a Jade value, reading the result back, freeing it, and raising its error.
 - `tests.rs`: builds small programs, runs them and checks their output, including the pinned list of C library functions a program may declare.
 - [`func/`](func/README.md): `F`, the builder every function is written in, raising errors, and lowering one MIR function.
@@ -37,6 +37,7 @@ cargo test codegen::libcache    # the library cache, each test with a cache root
 ./compiler/src/scripts/golden.sh
 HOME=$(mktemp -d) ./compiler/src/scripts/golden.sh   # the same, from a cold cache
 ./compiler/src/scripts/memcheck.sh                   # every golden example under AddressSanitizer
+./compiler/src/scripts/threadcheck.sh                # every golden example under ThreadSanitizer
 ./target/debug/jade build --emit ir file.jde    # the IR, before optimization, in one module
 ./target/debug/jade build --emit asm file.jde   # this machine's assembly, optimized, in one module
 ```
