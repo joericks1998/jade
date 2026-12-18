@@ -36,6 +36,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::codegen::sanitize::Sanitizer;
 use crate::rustpkg::Link;
 
 /// Purpose: This function links object files into a program.
@@ -51,8 +52,8 @@ use crate::rustpkg::Link;
 pub fn link(objs: &[PathBuf], out: &Path, rust: Option<&Link>) -> Result<(), String> {
     let first = objs.first().ok_or("internal compiler error: nothing to link")?;
     if cfg!(target_os = "macos") {
-        if crate::codegen::sanitize::address()? {
-            return Err("JADE_SANITIZE=address links only on Linux".to_string());
+        if let Some(s) = crate::codegen::sanitize::chosen()? {
+            return Err(format!("JADE_SANITIZE={} links only on Linux", s.setting()));
         }
         link_macho(first, objs, out, rust)
     } else {
@@ -336,8 +337,8 @@ fn link_elf(objs: &[PathBuf], out: &Path, rust: Option<&Link>) -> Result<(), Str
         out.display().to_string(),
     ];
     args.extend(objs.iter().map(|o| o.display().to_string()));
-    if crate::codegen::sanitize::address()? {
-        args.extend(asan_runtime()?);
+    if let Some(s) = crate::codegen::sanitize::chosen()? {
+        args.extend(sanitizer_runtime(s)?);
     }
     args.extend([
         // libc's own dependencies, the loader among them, are the loader's to
@@ -436,22 +437,28 @@ fn shared_object_in(d: &Path, plain: &str) -> Option<PathBuf> {
     versioned.into_iter().next()
 }
 
-/// Purpose: This function finds compiler-rt's AddressSanitizer runtime for
+/// Purpose: This function finds compiler-rt's runtime for the sanitizer of
 /// an instrumented build (`codegen/sanitize.rs`) and returns the linker
 /// arguments clang passes for it: the static runtime whole, so its
-/// `malloc`, `free` and other interceptors are all in the binary, and the
-/// dynamic list beside it, which exports them so they take the place of the
-/// C library's.
+/// `malloc`, `free`, `pthread` and other interceptors are all in the binary,
+/// and the dynamic list beside it, which exports them so they take the place
+/// of the C library's.
 ///
-/// The runtime is `JADE_ASAN_RUNTIME` when that names the archive, else the
-/// one under LLVM 18's own install, where `libclang-rt-18-dev` puts it.
+/// The runtime is `JADE_ASAN_RUNTIME` or `JADE_TSAN_RUNTIME` when that names
+/// the archive, else the one under LLVM 18's own install, where
+/// `libclang-rt-18-dev` puts it.
+///
+/// Inputs:
+/// - `s`: the sanitizer.
 ///
 /// Outputs: the arguments, or a message naming where it looked.
-fn asan_runtime() -> Result<Vec<String>, String> {
+fn sanitizer_runtime(s: Sanitizer) -> Result<Vec<String>, String> {
     let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
-    let name = format!("libclang_rt.asan-{arch}.a");
+    let name = format!("libclang_rt.{}-{arch}.a", s.name());
+    let setting = format!("JADE_SANITIZE={}", s.setting());
+    let own = format!("JADE_{}_RUNTIME", s.name().to_uppercase());
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("JADE_ASAN_RUNTIME") {
+    if let Ok(p) = std::env::var(&own) {
         candidates.push(PathBuf::from(p));
     }
     for var in ["LLVM_SYS_181_PREFIX", "LLVM_SYS_180_PREFIX"] {
@@ -462,8 +469,8 @@ fn asan_runtime() -> Result<Vec<String>, String> {
     candidates.push(Path::new("/usr/lib/llvm-18/lib/clang/18/lib/linux").join(&name));
     let Some(runtime) = candidates.iter().find(|p| p.is_file()) else {
         return Err(format!(
-            "JADE_SANITIZE=address needs compiler-rt's ASan runtime, {name}, which is in none \
-             of {}; install libclang-rt-18-dev or set JADE_ASAN_RUNTIME to the archive",
+            "{setting} needs compiler-rt's runtime, {name}, which is in none of {}; install \
+             libclang-rt-18-dev or set {own} to the archive",
             candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
         ));
     };
@@ -489,7 +496,7 @@ fn asan_runtime() -> Result<Vec<String>, String> {
     for lib in ["libgcc_s.so.1", "libc_nonshared.a"] {
         let found = dirs.iter().map(|d| Path::new(d).join(lib)).find(|p| p.is_file());
         let p = found.ok_or_else(|| {
-            format!("JADE_SANITIZE=address needs {lib}, which is in none of {}", dirs.join(", "))
+            format!("{setting} needs {lib}, which is in none of {}", dirs.join(", "))
         })?;
         args.push(p.display().to_string());
     }
