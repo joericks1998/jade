@@ -203,7 +203,7 @@ pub(crate) fn add(
     let parts = got.parts.clone();
     let gguf = dovata::load::Model::from_parts(&parts).map_err(|e| Fail::Run(format!("{}: {e}", parts[0].display())))?;
     let tokenizer = plan::tokenizer_file(&o.plan, &got, &gguf)?;
-    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, offload_experts: o.plan.offload_experts, expert_order: o.plan.expert_order.clone(), instances: o.plan.instances, kv: o.plan.kv_tiers, ..AddOptions::default() };
+    let opts = AddOptions { name: o.name.clone(), layout: o.plan.layout.clone(), tokenizer: Some(tokenizer), step: o.plan.step, cpu: o.cpu, vram_only: o.plan.vram_only, vram: o.plan.vram, offload_experts: o.plan.offload_experts, expert_order: o.plan.expert_order.clone(), kv: o.plan.kv_tiers, ..AddOptions::default() };
     let spec = host::spec(&parts, &opts).map_err(fail)?;
     eprintln!("dovata: adding {} as {}", parts[0].display(), spec.name);
     let m = p.add_parts(&parts, &AddOptions { name: Some(spec.name), ..opts }).map_err(fail)?;

@@ -877,8 +877,8 @@ fn end_stopped(
     *since = still;
 }
 
-/// Purpose: This function gives the programs that hold the lock of a turn on any of a
-/// model's instances, `instance-<i>.lock` in its directory.
+/// Purpose: This function gives the programs that hold a model's turn lock, `instance-0.lock`
+/// in its directory, or a lock of the same name a program of an older jade took.
 ///
 /// Inputs:
 /// - `dir`: the model's directory.
@@ -1262,13 +1262,13 @@ fn plan(
         if let Some(cap) = spec.vram {
             *vram_bytes = (*vram_bytes).min(cap);
         }
-        // Room for each instance's program: its CUDA context, kernels and buffers.
+        // Room for a program: its CUDA context, kernels and buffers.
         if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
-            *vram_bytes = (*vram_bytes).min(free.saturating_sub(PROGRAM_VRAM * u64::from(spec.instances.max(1))));
+            *vram_bytes = (*vram_bytes).min(free.saturating_sub(PROGRAM_VRAM));
         }
     }
     let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;
-    let placement = crate::memplan::Placement { experts, instances: spec.instances.max(1), kv: spec.kv };
+    let placement = crate::memplan::Placement { experts, kv: spec.kv };
     let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), &placement).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
@@ -1622,7 +1622,7 @@ impl Held {
             mem.zero()?;
             let weights = weights_in(id);
             let copied = if weights.is_empty() { 0 } else { self.copy_in(mem, &weights, cancelled, &mut progress)? };
-            if let Some(pool) = plan.experts.as_ref().filter(|p| plan.laid_out_by(id as u16) == p.region) {
+            if let Some(pool) = plan.experts.as_ref().filter(|p| id as u16 == p.region) {
                 self.fill_experts(plan, pool, mem, cancelled)?;
             }
             progress(mem.len().saturating_sub(copied));

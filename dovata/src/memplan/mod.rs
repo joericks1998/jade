@@ -8,7 +8,7 @@ pub mod graph;
 pub mod grow;
 pub mod record;
 
-pub use address::{place, place_with, AddressEntry, Backing, ExpertSplit, Experts, InstanceRegions, KvTiers, Piece, Placement, Plan, PlanError, PlanTensor, Region, Role, Source, Spill};
+pub use address::{place, place_with, AddressEntry, Backing, ExpertSplit, Experts, KvTiers, Piece, Placement, Plan, PlanError, PlanTensor, Region, Role, Source, Spill};
 pub use experts::{ExpertPool, PoolLayer, MOST_EXPERTS};
 pub use record::KvRecord;
 pub use grow::{Extent, Grown, KV_RAM, KV_START, KV_VRAM, PIECE, STATES_START, VRAM_KEPT};

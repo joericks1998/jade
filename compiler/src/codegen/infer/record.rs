@@ -27,11 +27,11 @@
 //! Each conversation and row of state says which program started it, by pid
 //! and start time, so dovata can end those of a program that is gone.
 
+use dovata::memplan::record::{ASK_GROW, ASK_PIN, ASK_RESIDENT};
 use dovata::memplan::record::{
     FORMAT, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_RAM, H_STATES, H_TOUCHED, H_TOUCHED_N,
     TOUCHED_MOST,
 };
-use dovata::memplan::record::{ASK_GROW, ASK_PIN, ASK_RESIDENT};
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
 use super::pages::{NPAGES, SEQS, STATE};
@@ -254,12 +254,14 @@ impl<'ctx> Cx<'ctx> {
     /// - `ps`: the operation's words: what it is, `a`, `b`, and the sequence,
     ///   0 for the one that ran last.
     pub(super) fn record_ask_setting(&self, f: &F<'_, 'ctx>, ps: &[BasicValueEnum<'ctx>]) {
-        let Some(shared) = self.plan().kv_shared.as_ref().filter(|_| self.record_settings_asked()) else {
+        let Some(shared) = self.plan().kv_shared.as_ref().filter(|_| self.record_settings_asked())
+        else {
             return;
         };
         let [op, a, _, seq] = [0, 1, 2, 3].map(|i| ps[i].into_int_value());
         let h = f.select_int(f.eq(seq, f.i64(0)), f.load_i64(self.kv_current()), seq);
-        let settings = [(16, ASK_RESIDENT, f.i64(1)), (17, ASK_RESIDENT, f.i64(0)), (8, ASK_PIN, a)];
+        let settings =
+            [(16, ASK_RESIDENT, f.i64(1)), (17, ASK_RESIDENT, f.i64(0)), (8, ASK_PIN, a)];
         for (code, kind, value) in settings {
             f.if_(f.eq(op, f.i64(code)), |f| {
                 self.record_ask(f, &shared.socket, [f.i64(kind), h, value]);
@@ -270,7 +272,12 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function sends dovata one request through the record's
     /// socket, its kind and two words, and gives the word it answers: -1 when
     /// dovata could not be reached.
-    fn record_ask(&self, f: &F<'_, 'ctx>, socket: &str, words: [IntValue<'ctx>; 3]) -> IntValue<'ctx> {
+    fn record_ask(
+        &self,
+        f: &F<'_, 'ctx>,
+        socket: &str,
+        words: [IntValue<'ctx>; 3],
+    ) -> IntValue<'ctx> {
         let answer = f.var(f.i64(-1));
         let fd = f.call_int(self.cu_connect_fn(), &[self.cstr(socket).into()]);
         f.if_(f.sge(fd, f.i32(0)), |f| {

@@ -180,7 +180,7 @@ pub fn plan_to_fit(
 }
 
 /// Purpose: This function plans a model as [`plan_to_fit`] does, with a MoE model's
-/// experts and instances placed as `placement` says (see [`super::address::place_with`]).
+/// experts and KV cache placed as `placement` says (see [`super::address::place_with`]).
 pub fn plan_to_fit_with(
     model: &Model,
     layout: &Layout,
@@ -289,7 +289,7 @@ pub fn plan_graph(
 }
 
 /// Purpose: This function plans a bound layout as [`plan_graph`] does, with a MoE model's
-/// experts and instances placed as `placement` says (see [`super::address::place_with`]).
+/// experts and KV cache placed as `placement` says (see [`super::address::place_with`]).
 pub fn plan_graph_with(
     model: &Model,
     graph: &BoundGraph,

@@ -470,46 +470,19 @@ impl<'ctx> Cx<'ctx> {
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
 
-            // The instance of the model this program runs: its KV cache, spilled
-            // cells and scratch are mapped where instance 0's would be.
-            let inst = cx.infer_claim_instance(f);
-            let copies: Vec<i64> = plan.instances.iter().flatten().map(|(_, c)| *c).collect();
+            // The lock programs on the model take turns with.
+            cx.infer_open_turn(f);
 
             // Every region, by the socket dovata hands VRAM over through, or by
             // the name of its shared memory.
-            let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
-                if let Some(socket) = &r.pieces {
-                    let ordinal = f.sext(f.load_i32(dev), i64t);
-                    cx.cu_map_growing(f, id, r, socket, ordinal);
-                    return;
-                }
-                match &r.vram_socket {
-                    Some(socket) => {
-                        let ordinal = f.sext(f.load_i32(dev), i64t);
-                        cx.cu_map_vram(f, (id, which), r, socket, ordinal);
-                    }
-                    None => cx.cu_map_host(f, id, r),
-                }
-            };
             for (id, r) in plan.regions.iter().enumerate() {
-                if copies.contains(&(id as i64)) {
-                    continue;
-                }
-                let shared = !plan.instances.iter().flatten().any(|(of, _)| *of == id as i64);
-                if shared {
-                    map_one(f, id, r, id);
-                    continue;
-                }
-                f.if_(f.eq(inst, f.i64(0)), |f| map_one(f, id, r, id));
-                // Another instance maps its own copy in this one's place.
-                for (n, pairs) in plan.instances.iter().enumerate() {
-                    if let Some((_, copy)) = pairs.iter().find(|(of, _)| *of == id as i64) {
-                        let c = *copy as usize;
-                        f.if_(f.eq(inst, f.i64(n as i64 + 1)), |f| map_one(f, id, &plan.regions[c], c));
-                    }
+                let ordinal = f.sext(f.load_i32(dev), i64t);
+                match (&r.pieces, &r.vram_socket) {
+                    (Some(socket), _) => cx.cu_map_growing(f, id, r, socket, ordinal),
+                    (None, Some(socket)) => cx.cu_map_vram(f, (id, id), r, socket, ordinal),
+                    (None, None) => cx.cu_map_host(f, id, r),
                 }
             }
-            let _ = i64t;
             f.store(mapped, f.i64(1));
             f.ret_void();
         })

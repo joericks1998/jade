@@ -878,18 +878,7 @@ fn a_repacked_q6k_row_takes_its_padded_bytes() {
 }
 
 #[test]
-fn a_plan_with_instances_is_refused_since_programs_share_one_cache() {
-    let mut p = plan(json!([]), Vec::new());
-    p.regions.push(p.regions[1].clone());
-    p.regions[2].id = 2;
-    p.instances = vec![dovata::memplan::InstanceRegions { regions: vec![(1, 2)] }];
-    let mut h = held();
-    let mut copy = h.regions[1].clone();
-    copy.id = 2;
-    copy.open = Open::Shared { name: "/dovata.0123456789abcdef.2".into() };
-    h.regions.push(copy);
-    let e = read(&h, &p, Path::new("/run/models/m/clients")).unwrap_err();
-    assert!(e.contains("without --instances"), "{e}");
+fn a_plan_names_the_lock_directory_beside_the_clients() {
     let one = read(&held(), &plan(json!([]), Vec::new()), Path::new("/run/models/m/clients"));
     assert_eq!(one.unwrap().lock_dir, "/run/models/m");
 }
