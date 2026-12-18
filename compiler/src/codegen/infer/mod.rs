@@ -44,6 +44,7 @@ mod next;
 mod nvidia;
 mod owners;
 mod pages;
+mod record;
 mod recurrent;
 mod saved;
 mod scripted;
@@ -191,12 +192,13 @@ impl<'ctx> Cx<'ctx> {
                     if scripted && !f.cx.plan().lock_dir.is_empty() {
                         let fd = f.cx.infer_global("jade.infer.lock_fd", Slot::Word(-1));
                         f.if_(f.slt(f.load_i64(fd), f.i64(0)), |f| {
-                            f.cx.infer_claim_instance(f);
+                            f.cx.infer_open_turn(f);
                         });
                     }
                     if let Some(body) = body {
                         f.call(body, &[]);
                     }
+                    f.call(f.cx.record_map_fn(), &[]);
                     f.ret_void();
                 });
                 f.call(fun, &[]);
@@ -381,9 +383,14 @@ impl<'ctx> Cx<'ctx> {
                         // and still held.
                         f.if_(f.eq(op, f.i64(8)), |f| {
                             f.if_(f.and(f.sge(held, a), f.sge(pure, a)), |f| {
-                                cx.kv_set(f, slot, SeqWord::Pinned, a);
-                                cx.saved_store(f, slot);
-                                f.store(cx.kv_pin(), h);
+                                // dovata pins it when the program asks it to (record.rs).
+                                if !cx.record_settings_asked() {
+                                    cx.kv_set(f, slot, SeqWord::Pinned, a);
+                                }
+                                f.if_(f.eq(cx.kv_get(f, slot, SeqWord::Pinned), a), |f| {
+                                    cx.saved_store(f, slot);
+                                    f.store(cx.kv_pin(), h);
+                                });
                             });
                             f.ret(cx.kv_get(f, slot, SeqWord::Pinned));
                         });
@@ -408,7 +415,9 @@ impl<'ctx> Cx<'ctx> {
                             f.ret(cx.kv_slowest(f, slot));
                         });
                         f.if_(f.eq(op, f.i64(17)), |f| {
-                            f.store(cx.kv_word(f, slot, pages::RESIDENT), f.i64(0));
+                            if !cx.record_settings_asked() {
+                                f.store(cx.kv_word(f, slot, pages::RESIDENT), f.i64(0));
+                            }
                             f.ret(cx.kv_slowest(f, slot));
                         });
                         f.if_(f.eq(op, f.i64(18)), |f| {
@@ -423,6 +432,9 @@ impl<'ctx> Cx<'ctx> {
                     // 7, 16 and 18 move the cache's cells, so they need the
                     // turn; the rest only look, and 14 ends a reply.
                     let op = ps[0].into_int_value();
+                    // Settings go through dovata, before the turn is taken, which
+                    // dovata takes to make them.
+                    f.cx.record_ask_setting(f, ps);
                     let moves = f.or(f.eq(op, f.i64(7)), f.eq(op, f.i64(16)));
                     f.if_(f.or(moves, f.eq(op, f.i64(18))), |f| {
                         f.cx.infer_turn_begin(f);
@@ -442,7 +454,10 @@ impl<'ctx> Cx<'ctx> {
             InferFn::SeqOf => {
                 let (i64t, ptr) = (self.i64t().into(), self.ptrt().into());
                 let fun = self.infer_locked_fn("seq", Some(i64t), &[ptr], |f, ps| {
+                    // A new sequence is a change to the record every program shares.
+                    let held = f.cx.infer_look_begin(f);
                     let h = f.call_int(f.cx.seq_of_fn(), ps);
+                    f.cx.infer_look_end(f, held, f.bool(false));
                     f.ret(h);
                 });
                 f.callv(fun, args)
@@ -687,20 +702,24 @@ impl<'ctx> Cx<'ctx> {
         self.state("jade.infer.has_tasks", State::aligned(Slot::Word(0))).as_pointer_value()
     }
 
-    /// Purpose: This function takes every page of the tables of token ids, whose
-    /// sizes the compiler knows, at the end of the model's setup, so that none is
-    /// taken as a reply fills them. They hold nothing yet.
+    /// Purpose: This function maps every page of the shared record's tables of
+    /// token ids into the program at the end of the model's setup, so that none
+    /// faults as a reply fills them. It only reads them: dovata took their
+    /// memory, and other programs' conversations may be in them.
     fn infer_take_tables(&self, f: &F<'_, 'ctx>) {
         const PAGE_WORDS: i64 = 4096 / 8;
         let p = self.plan();
         let cells = self.kv_entries() * p.page;
-        let mut tables = vec![(self.kv_ids(), cells)];
+        let mut tables = vec![(self.kv_ids(f), cells)];
         if self.rs_rows() > 0 {
             tables.push((self.rs_ids(f, f.i64(0)), self.rs_rows() * p.n_ctx));
         }
+        // What is read is kept, so the reads are not left out.
+        let sum = self.infer_global("jade.infer.record.touched", Slot::Word(0));
         for (table, words) in tables {
             f.for_range(f.i64(0), f.i64((words + PAGE_WORDS - 1) / PAGE_WORDS), |f, i, _| {
-                f.store(f.elem(self.i64t(), table, f.mul(i, f.i64(PAGE_WORDS))), f.i64(0));
+                let word = f.load_i64(f.elem(self.i64t(), table, f.mul(i, f.i64(PAGE_WORDS))));
+                f.store(sum, f.add(f.load_i64(sum), word));
             });
         }
     }
@@ -751,6 +770,7 @@ impl<'ctx> Cx<'ctx> {
                 false,
             ),
             "getpagesize" => i32t.fn_type(&[], false),
+            "ftruncate" => i32t.fn_type(&[i32t.into(), i64t.into()], false),
             other => panic!("inference declares no function named {other}"),
         };
         self.ext(name, ty)

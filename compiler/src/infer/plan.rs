@@ -26,7 +26,7 @@ use std::path::Path;
 use dovata::host::{HeldModel, HostError, Open};
 use dovata::layout::Param;
 use dovata::memplan::address::SCHEMA_VERSION;
-use dovata::memplan::{AddressEntry, ContextBound, Plan, Role, record};
+use dovata::memplan::{AddressEntry, ContextBound, KvRecord, Plan, Role, record};
 
 /// The words in one op record. See [`InferPlan::ops`].
 pub const OP_WORDS: usize = 80;
@@ -376,12 +376,8 @@ pub struct InferPlan {
     pub expert_tensors: Vec<ExpertTensor>,
     /// The region those are paged through, and its tables.
     pub expert_pool: Option<dovata::memplan::ExpertPool>,
-    /// The second instance of the model on: for each, the regions it uses in place of
-    /// instance 0's, as (instance 0's, its own). A program claims an instance when it
-    /// maps the model and maps its regions in place of instance 0's; empty for one.
-    pub instances: Vec<Vec<(i64, i64)>>,
-    /// The model's directory in dovata's run directory, where each instance's lock and
-    /// claim files are: the parent of `clients`.
+    /// The model's directory in dovata's run directory, where the lock programs take
+    /// turns with is: the parent of `clients`.
     pub lock_dir: String,
     /// The model's files, with the SHA-256 of each one's header and its size,
     /// for the key saved prompts are kept under.
@@ -401,6 +397,26 @@ pub struct InferPlan {
     /// The bytes of host memory the scripted model's step inputs and logits
     /// take, 0 on a GPU.
     pub scratch: i64,
+    /// The layout of the record of the KV cache and the rows of state: which
+    /// pages each conversation lists, the id in every cell, and what each row
+    /// has read (design/dovata-shared-kv.md).
+    pub kv_record: KvRecord,
+    /// Where the record every program on the model shares is, from dovata; `None`
+    /// for the scripted model, whose record is the program's own, or a file in
+    /// its `share=` folder.
+    pub kv_shared: Option<SharedRecord>,
+}
+
+/// Purpose: This struct holds where dovata keeps the record of a model's KV
+/// cache that every program on it shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedRecord {
+    /// The shared memory object, which the program maps read-write, whole.
+    pub object: String,
+    /// The socket the program asks dovata for more conversations through.
+    pub socket: String,
+    /// The model's swap file, empty when it has none.
+    pub swap: String,
 }
 
 /// Purpose: This struct holds how the memory of a KV cache and recurrent states
@@ -1386,20 +1402,43 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         None => pages,
     };
     if let Some(r) = &plan.record {
-        let ours = [page, n_ctx, vram_pages, pool_pages, disk_pages];
-        let theirs = [r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.disk_pages].map(|n| n as i64);
+        // The bytes of a page in the swap file count only when there is one.
+        let swap_page = if disk_pages > 0 { page_bytes } else { 0 };
+        let their_swap = if r.disk_pages > 0 { r.page_bytes } else { 0 };
+        let ours = [page, n_ctx, vram_pages, pool_pages, disk_pages, swap_page];
+        let theirs = [r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.disk_pages, their_swap];
+        let theirs = theirs.map(|n| n as i64);
         if ours != theirs {
             return Err(fail(format!(
                 "dovata laid out its KV cache as {theirs:?} (page, cells, VRAM, pool and disk \
-                 pages), and this jade reads {ours:?}; install the dovata that goes with this jade"
+                 pages, bytes of a swap file page), and this jade reads {ours:?}; install the \
+                 dovata that goes with this jade"
             )));
         }
     }
+    let kv_shared = match (&plan.record, &held.record) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(fail(
+                "the dovata that holds it keeps no record of its KV cache for programs to share; \
+                 run `dovata upgrade`, then add the model again"
+                    .into(),
+            ));
+        }
+        (Some(_), Some(r)) => Some(shared_record(r).map_err(fail)?),
+    };
+    let swap_page = if disk_pages > 0 { page_bytes } else { 0 };
+    let rows = states.map_or(0, |s| s.rows);
+    let kv_record = KvRecord::new(
+        page as u64,
+        n_ctx as u64,
+        vram_pages as u64,
+        pool_pages as u64,
+        disk_pages as u64,
+        swap_page as u64,
+        rows as u64,
+    );
     let tok = read_tokenizer(model, plan)?;
-    let mut instances: Vec<Vec<(i64, i64)>> = Vec::new();
-    for i in &plan.instances {
-        instances.push(i.regions.iter().map(|(a, b)| (i64::from(*a), i64::from(*b))).collect());
-    }
     Ok(InferPlan {
         grammar: Default::default(),
         model: model.to_string(),
@@ -1448,7 +1487,6 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         expert_picks: (picked.len() as i64, n_expert),
         expert_tensors,
         expert_pool: plan.experts.clone(),
-        instances,
         lock_dir,
         files: held
             .files
@@ -1461,7 +1499,30 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
         script_ram: 0,
         grows: plan.regions.iter().any(|r| r.start.is_some()).then(Grows::default),
         scratch: 0,
+        kv_record,
+        kv_shared,
     })
+}
+
+/// Purpose: This function reads where dovata keeps a model's shared record,
+/// as paths a program can carry.
+fn shared_record(r: &dovata::host::HeldRecord) -> Result<SharedRecord, String> {
+    let swap = match &r.swap {
+        None => String::new(),
+        Some(path) => carried_path(path).ok_or_else(|| {
+            format!(
+                "{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR",
+                path.display()
+            )
+        })?,
+    };
+    let socket = carried_path(&r.socket).ok_or_else(|| {
+        format!(
+            "{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR",
+            r.socket.display()
+        )
+    })?;
+    Ok(SharedRecord { object: r.object.clone(), socket, swap })
 }
 
 /// Warps of a step of one token's `mul_mat` that keep an RTX 3090's 82 SMs

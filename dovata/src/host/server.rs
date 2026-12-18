@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -877,8 +877,8 @@ fn end_stopped(
     *since = still;
 }
 
-/// Purpose: This function gives the programs that hold the lock of a turn on any of a
-/// model's instances, `instance-<i>.lock` in its directory.
+/// Purpose: This function gives the programs that hold a model's turn lock, `instance-0.lock`
+/// in its directory, or a lock of the same name a program of an older jade took.
 ///
 /// Inputs:
 /// - `dir`: the model's directory.
@@ -900,7 +900,9 @@ fn turn_holders(
     out
 }
 
-/// Purpose: This function gives back what the caches of models no program runs have grown by.
+/// Purpose: This function ends the conversations of programs that are gone, and gives back
+/// what the caches of models no program runs have grown by. Each model's turn lock is taken
+/// without waiting: a model whose turn a program holds is passed over until the next round.
 ///
 /// Inputs:
 /// - `server`: the process's state.
@@ -912,14 +914,47 @@ fn shrink(
 {
     let models: Vec<Arc<Hosted>> = table(server).models.values().map(Arc::clone).collect();
     for m in models {
+        // The turn, which a program takes before it reads the record of the cache: one that
+        // holds it is running, and one that starts meanwhile reads the record once it is
+        // emptied below.
+        let Some(_turn) = take_turn(&server.dir, &m.name) else { continue };
+        // Programs that are gone end no conversation themselves.
+        match m.held.record.as_ref().map(Record::end_gone) {
+            Some(Ok(0)) | None => {}
+            Some(Ok(n)) => eprintln!("dovata: {n} of {}'s conversations ended, as their programs are gone; their pages stay cached", m.name),
+            Some(Err(e)) => eprintln!("dovata: the record of the KV cache of {} could not be read: {e}", m.name),
+        }
         let clients = state::clients_dir(&server.dir, &m.name);
         let is_used = || client::leases(&clients).iter().any(LeaseFile::holds);
         let freed: u64 = m.held.pools().map(|p| p.shrink(&m.plan, is_used)).sum();
         if freed > 0 {
+            // The pages the record lists past the pool's start are gone.
+            if let Some(Err(e)) = m.held.record.as_ref().map(Record::reset) {
+                eprintln!("dovata: the record of the KV cache of {} could not be emptied: {e}", m.name);
+            }
             eprintln!("dovata: no program runs {} any more, so the {freed} bytes its cache grew by are free again", m.name);
             rewrite_record(server, &m);
         }
     }
+}
+
+/// Purpose: This function takes a model's turn, the lock programs take on `instance-0.lock`
+/// in its directory for each step, without waiting.
+///
+/// Inputs:
+/// - `dir`: the run directory.
+/// - `name`: the model.
+///
+/// Outputs: the lock file, held until it is dropped, or `None` when a program has the turn.
+fn take_turn(
+    dir: &Path,
+    name: &str,
+) -> Option<File>
+{
+    let path = state::model_dir(dir, name).join("instance-0.lock");
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 /// Purpose: This function tells whether a program still holds a retired model's VRAM,
@@ -1129,7 +1164,7 @@ fn record(
         files: m.held.parts.iter().map(|p| p.record.clone()).collect(),
         regions,
         tokenizer: m.plan.tokenizer.as_ref().map(|t| TokenizerUse { kind: t.kind.clone(), tokens: t.tokens, stop: t.stop.clone(), sha256: t.sha256.clone() }),
-        record: m.held.record.as_ref().map(|r| HeldRecord { object: r.name().to_owned(), socket: r.socket().to_path_buf() }),
+        record: m.held.record.as_ref().map(|r| HeldRecord { object: r.name().to_owned(), socket: r.socket().to_path_buf(), swap: r.swap().map(Path::to_path_buf) }),
     }
 }
 
@@ -1227,13 +1262,13 @@ fn plan(
         if let Some(cap) = spec.vram {
             *vram_bytes = (*vram_bytes).min(cap);
         }
-        // Room for each instance's program: its CUDA context, kernels and buffers.
+        // Room for a program: its CUDA context, kernels and buffers.
         if let Ok((free, _)) = server.gpu().and_then(|g| g.memory()) {
-            *vram_bytes = (*vram_bytes).min(free.saturating_sub(PROGRAM_VRAM * u64::from(spec.instances.max(1))));
+            *vram_bytes = (*vram_bytes).min(free.saturating_sub(PROGRAM_VRAM));
         }
     }
     let experts = experts_of(spec.offload_experts, spec.expert_order.as_deref()).map_err(HostError::Model)?;
-    let placement = crate::memplan::Placement { experts, instances: spec.instances.max(1), kv: spec.kv };
+    let placement = crate::memplan::Placement { experts, kv: spec.kv };
     let plan = crate::memplan::plan_to_fit_with(&model, &layout, &spec.step, &target, Some(&tokenizer), &placement).map_err(|e| bad(&e))?;
     let meta = model.meta();
     let info = ModelInfo {
@@ -1449,7 +1484,8 @@ impl Held {
         }
         if let Some(layout) = plan.record {
             let (object, socket) = state::record_names(dir, name, &plan.table_hash);
-            match Record::new(&object, socket, layout) {
+            let swap = state::model_dir(dir, name).join("kv-swap");
+            match Record::new(&object, socket, layout, &swap) {
                 Ok(record) => held.record = Some(record),
                 Err(e) => {
                     held.unlink();
@@ -1586,7 +1622,7 @@ impl Held {
             mem.zero()?;
             let weights = weights_in(id);
             let copied = if weights.is_empty() { 0 } else { self.copy_in(mem, &weights, cancelled, &mut progress)? };
-            if let Some(pool) = plan.experts.as_ref().filter(|p| plan.laid_out_by(id as u16) == p.region) {
+            if let Some(pool) = plan.experts.as_ref().filter(|p| id as u16 == p.region) {
                 self.fill_experts(plan, pool, mem, cancelled)?;
             }
             progress(mem.len().saturating_sub(copied));

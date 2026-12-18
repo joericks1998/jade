@@ -38,7 +38,7 @@
 //! It is for tests: the golden examples that dereference prompts build with it
 //! (`src/scripts/golden.sh`), and nothing outside a test should set it.
 
-use dovata::memplan::ContextBound;
+use dovata::memplan::{ContextBound, KvRecord};
 
 use super::plan::{Addr, Gpu, Grows, InferPlan};
 
@@ -360,12 +360,21 @@ pub fn plan(model: &str) -> Result<InferPlan, String> {
         expert_picks: (0, 0),
         expert_tensors: Vec::new(),
         expert_pool: None,
-        instances: Vec::new(),
         lock_dir: sizes.share,
         files: Vec::new(),
         saved: None,
         script,
         script_ram: sizes.ram / page,
+        kv_record: KvRecord::new(
+            page as u64,
+            n_ctx as u64,
+            (sizes.vram / page) as u64,
+            (n_ctx / page) as u64,
+            (sizes.disk / page) as u64,
+            0,
+            states.map_or(0, |s| s.rows) as u64,
+        ),
+        kv_shared: None,
         grows: sizes.start.map(|cells| Grows {
             cells,
             states: sizes.states.min(1),

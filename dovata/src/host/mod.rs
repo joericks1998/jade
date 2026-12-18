@@ -88,18 +88,9 @@ pub struct Spec {
     /// The model's `expert_order` asset: each layer's experts, most picked first.
     #[serde(default)]
     pub expert_order: Option<PathBuf>,
-    /// How many programs may run the model at once, each with a KV cache of its own.
-    #[serde(default = "one")]
-    pub instances: u32,
     /// How programs keep the KV cache in tiers: `--kv-vram`, `--kv-page`, `--kv-disk`.
     #[serde(default, skip_serializing_if = "crate::memplan::KvTiers::is_default")]
     pub kv: crate::memplan::KvTiers,
-}
-
-/// Purpose: This function gives 1, a spec's instances when it names none.
-fn one() -> u32
-{
-    1
 }
 
 /// Purpose: This struct holds the options for starting the dovata process from code.
@@ -143,9 +134,6 @@ pub struct AddOptions {
     /// The model's `expert_order` asset, each layer's experts most picked first, which
     /// the program starts from; `None` starts from id order.
     pub expert_order: Option<PathBuf>,
-    /// How many programs may run the model at once, each with a KV cache, a spilled
-    /// cache and a scratch arena of its own; the weights are shared. 1 by default.
-    pub instances: u32,
     /// How programs keep the KV cache in tiers: its VRAM budget, page and swap file.
     pub kv: crate::memplan::KvTiers,
 }
@@ -171,7 +159,6 @@ impl Default for AddOptions {
             vram: None,
             offload_experts: 0.0,
             expert_order: None,
-            instances: 1,
             kv: crate::memplan::KvTiers::default(),
         }
     }
@@ -383,6 +370,10 @@ pub struct HeldRecord {
     /// The Unix socket a program asks for more conversations through: it sends how many it
     /// needs as one `i64`, and hears how many have memory.
     pub socket: PathBuf,
+    /// The swap file every program moves pages of the cache to and from, for a cache that has
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<PathBuf>,
 }
 
 /// Purpose: This struct holds one part file of a held model, as it was when the process
@@ -1179,7 +1170,7 @@ pub fn spec(
         None => crate::tokenize::find(first, model.meta(), None, &opts.fetch).map_err(|e| HostError::Model(e.to_string()))?,
     };
     let expert_order = opts.expert_order.as_ref().map(absolute).transpose()?;
-    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, instances: opts.instances.max(1), kv: opts.kv })
+    Ok(Spec { name, parts, layout, tokenizer, step: opts.step, cpu: opts.cpu, vram_only: opts.vram_only, vram: opts.vram, offload_experts: opts.offload_experts, expert_order, kv: opts.kv })
 }
 
 /// Purpose: This function makes a path absolute, once it is sure the file is there.
@@ -1358,8 +1349,6 @@ pub fn holds(
     if plan.regions.get(usize::from(region)).is_some_and(|r| matches!(r.backing, Backing::File { .. })) {
         return vec![Holds::Weights];
     }
-    // Another instance's copy of a region holds what instance 0's does.
-    let region = plan.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == region).map_or(region, |(of, _)| *of);
     if plan.experts.as_ref().is_some_and(|p| p.region == region) {
         return vec![Holds::Experts];
     }
@@ -1497,7 +1486,7 @@ mod pure_tests {
                 },
             ],
             tokenizer: None,
-            record: Some(HeldRecord { object: "/dovata.0123456789abcdef.record".into(), socket: PathBuf::from("/r/pools/0123456789abcdef.record") }),
+            record: Some(HeldRecord { object: "/dovata.0123456789abcdef.record".into(), socket: PathBuf::from("/r/pools/0123456789abcdef.record"), swap: Some(PathBuf::from("/r/models/m/kv-swap")) }),
         };
         let text = serde_json::to_string(&held).unwrap();
         assert!(text.contains(r#""open":{"kind":"shared","name":"/dovata.0123456789abcdef.1"}"#), "{text}");
@@ -1525,7 +1514,6 @@ mod pure_tests {
             vram: None,
             offload_experts: 0.25,
             expert_order: Some(PathBuf::from("/m/order.json")),
-            instances: 2,
             kv: crate::memplan::KvTiers { vram: Some(1 << 30), page: Some(64), disk: Some(0), start: None, ram: None },
         };
         let text = serde_json::to_string(&spec).unwrap();

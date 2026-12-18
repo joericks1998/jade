@@ -38,12 +38,6 @@ experts (a mixture-of-experts model on an NVIDIA GPU):
                        first, as JSON with n_layers, n_experts and expert_order, such as
                        dovata::experts writes. By default it starts from id order
 
-instances:
-  --instances N        how many programs may run the model at once, each with a KV
-                       cache and scratch of its own; the weights are shared, and the
-                       VRAM they leave is split among the caches. Default 1; more
-                       programs than that share an instance and take turns on it
-
 KV cache tiers (design/dovata-paged-kv.md): a program keeps the conversations it is
 running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
   --kv-vram SIZE       on an NVIDIA GPU, the most VRAM each instance's KV cache may
@@ -143,8 +137,6 @@ pub(crate) struct Opts {
     pub(crate) offload_experts: f64,
     /// `--expert-order`.
     pub(crate) expert_order: Option<PathBuf>,
-    /// `--instances`.
-    pub(crate) instances: u32,
     /// `--kv-vram`, `--kv-page` and `--kv-disk`.
     pub(crate) kv_tiers: dovata::memplan::KvTiers,
     /// `--ctx`, `--tokens`, `--outputs`, `--kv`, `--kv-k` and `--kv-v`.
@@ -250,7 +242,6 @@ pub(crate) fn parse(
         vram: None,
         offload_experts: 0.0,
         expert_order: None,
-        instances: 1,
         kv_tiers: dovata::memplan::KvTiers::default(),
         step: BindOptions { n_ctx: 0, n_tokens: 512, n_outputs: 0, kv_k: KvType::F16, kv_v: KvType::F16 },
         json: false,
@@ -296,7 +287,9 @@ pub(crate) fn parse(
                 o.offload_experts = v.parse::<f64>().ok().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| format!("{flag} takes a share from 0 to 1, such as 0.25, not {v:?}"))?;
             }
             "--expert-order" => o.expert_order = Some(PathBuf::from(value()?)),
-            "--instances" => o.instances = count(value()?)?,
+            "--instances" => {
+                return Err("--instances is gone: programs on a model share one KV cache, and take turns on it without reading their conversations again".into());
+            }
             "--kv-vram" => o.kv_tiers.vram = Some(parse_size(value()?)?),
             "--kv-page" => {
                 let v = value()?;
@@ -446,7 +439,7 @@ fn run(
         true => Some(dovata::moe::placement(o.expert_order.as_deref(), o.offload_experts).map_err(Fail::Run)?),
         false => None,
     };
-    let placement = dovata::memplan::Placement { experts, instances: o.instances, kv: o.kv_tiers };
+    let placement = dovata::memplan::Placement { experts, kv: o.kv_tiers };
     let plan = dovata::memplan::plan_to_fit_with(&model, &layout, &o.step, &target, Some(&tokenizer), &placement).map_err(|e| Fail::Run(e.to_string()))?;
     if o.json {
         out(&format!("{}\n", json(&plan)));
@@ -562,7 +555,7 @@ fn described(
     }
     let m = dovata::machine::current().map_err(|e| format!("{e}. Describe the machine with --target and --memory instead"))?;
     if let (None | Some(Kind::Cuda), Target::Cuda { ram_bytes, .. }) = (o.kind, m.target(false)) {
-        return Ok(Target::Cuda { vram_bytes: card_room(&m.nvidia[0], o.instances), ram_bytes });
+        return Ok(Target::Cuda { vram_bytes: card_room(&m.nvidia[0]), ram_bytes });
     }
     match o.kind {
         None => Ok(m.target(false)),
@@ -579,23 +572,21 @@ fn described(
 }
 
 /// Purpose: This function gives the VRAM a model added to this machine could take: what is
-/// free now and what the models dovata holds take, less room for each program that runs
-/// the model. `dovata add` counts the same, without the models held.
+/// free now and what the models dovata holds take, less room for a program that runs the
+/// model. `dovata add` counts the same, without the models held.
 ///
 /// Inputs:
 /// - `gpu`: the GPU.
-/// - `instances`: the programs that may run the model at once.
 ///
 /// Outputs: the bytes, or all the GPU's memory when the driver does not say what is free.
 fn card_room(
     gpu: &dovata::machine::Gpu,
-    instances: u32,
 ) -> u64
 {
     let Some(free) = gpu.memory_free_bytes else { return gpu.memory_total_bytes };
     let models = dovata::host::connect().and_then(|p| p.models()).unwrap_or_default();
     let held: u64 = models.iter().flat_map(|m| &m.regions).filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum();
-    (free + held).saturating_sub(PROGRAM_VRAM * u64::from(instances.max(1)))
+    (free + held).saturating_sub(PROGRAM_VRAM)
 }
 
 /// Purpose: This function gets the model's files on disk: it downloads them for a Hub

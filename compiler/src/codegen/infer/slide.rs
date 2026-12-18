@@ -46,7 +46,7 @@ impl<'ctx> Cx<'ctx> {
             }
             Gpu::Scripted => {}
         }
-        let (i64t, ids) = (self.i64t(), self.kv_ids());
+        let (i64t, ids) = (self.i64t(), self.kv_ids(f));
         f.for_range(f.i64(0), n, |f, o, _| {
             let v = f.load_i64(f.elem(i64t, ids, f.add(src, o)));
             f.store(f.elem(i64t, ids, f.add(dst, o)), v);
@@ -85,6 +85,11 @@ impl<'ctx> Cx<'ctx> {
                 f.ret(f.i64(0));
                 return;
             }
+            // Its cells move in place, so a slide cut short leaves every page of it.
+            let pages = f.load_i64(cx.kv_word(f, slot, NPAGES));
+            f.for_range(f.i64(0), pages, |f, i, _| {
+                cx.record_touch(f, f.load_i64(cx.kv_page_at(f, slot, i)));
+            });
             let page = cx.plan().page;
             let held = cx.kv_get(f, slot, SeqWord::Len);
             let fits = f.and(
@@ -127,7 +132,7 @@ impl<'ctx> Cx<'ctx> {
             let gone = f.udiv(r, f.i64(page));
             let np_at = cx.kv_word(f, slot, NPAGES);
             let np = f.load_i64(np_at);
-            let refs = cx.kv_refs();
+            let refs = cx.kv_refs(f);
             // Its pages from the first one it keeps after the drop are written:
             // one another sequence lists is copied first.
             f.for_range(f.add(kp, gone), np, |f, i, _| {

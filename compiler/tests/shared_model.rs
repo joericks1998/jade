@@ -235,3 +235,72 @@ fn a_program_that_never_stops_gives_up_its_turn() {
     assert!(waited > Duration::from_millis(700), "waited {waited:?}");
     assert!(waited < Duration::from_secs(5), "waited {waited:?}");
 }
+
+/// The bytes of the prompt `ask` reads: a token is a byte.
+fn prompt_len() -> usize {
+    let lines: usize = (0..60).map(|i| format!("Line {i} of the report. ").len()).sum();
+    lines + "Why?".len()
+}
+
+#[test]
+fn a_program_reads_only_what_programs_before_it_did_not() {
+    let s = Shared::new("reuse");
+    // The programs `new` ran left the prompt's pages in the record they share.
+    let (_, read) = s.ask();
+    // What a program reads counts its reply, each token of which goes back in.
+    let prompt = read - REPLY;
+    assert!(prompt < prompt_len() / 4, "read {prompt} of {} tokens", prompt_len());
+}
+
+/// Writes the record's header as a program killed in the middle of a change
+/// leaves it: its pid in the change word, and the pages it wrote into, or -1
+/// for more than it could list.
+fn leave_a_change(s: &Shared, touched: &[i64]) {
+    let file = std::fs::File::options().write(true).open(s.sb.path("kv-record")).unwrap();
+    let mut words = vec![99_999_999i64, 0, 0, 0, touched.len() as i64];
+    if touched == [-1] {
+        words[4] = -1;
+    } else {
+        words.extend_from_slice(touched);
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    file.write_all_at(&bytes, 4 * 8).unwrap();
+}
+
+/// The record's change word.
+fn change_word(s: &Shared) -> i64 {
+    let mut bytes = [0u8; 8];
+    std::fs::File::open(s.sb.path("kv-record")).unwrap().read_exact_at(&mut bytes, 4 * 8).unwrap();
+    i64::from_ne_bytes(bytes)
+}
+
+#[test]
+fn a_change_cut_short_that_wrote_no_page_loses_nothing() {
+    let s = Shared::new("nothing-lost");
+    leave_a_change(&s, &[]);
+    let (_, read) = s.ask();
+    assert!(read - REPLY < prompt_len() / 4, "read {} of {} tokens", read - REPLY, prompt_len());
+    assert_eq!(change_word(&s), 0, "the change is over");
+}
+
+#[test]
+fn a_change_cut_short_loses_the_pages_it_wrote_and_what_follows_them() {
+    let s = Shared::new("cut");
+    // Every page a conversation of this size can have.
+    let all: Vec<i64> = (0..100).collect();
+    leave_a_change(&s, &all);
+    let (_, read) = s.ask();
+    assert!(read - REPLY >= prompt_len(), "read {} of {} tokens", read - REPLY, prompt_len());
+    // Counted again, the record serves the next program as before.
+    let (_, read) = s.ask();
+    assert!(read - REPLY < prompt_len() / 4, "read {} of {} tokens", read - REPLY, prompt_len());
+}
+
+#[test]
+fn a_change_too_large_to_list_empties_the_record() {
+    let s = Shared::new("emptied");
+    leave_a_change(&s, &[-1]);
+    let (_, read) = s.ask();
+    assert!(read - REPLY >= prompt_len(), "read {} of {} tokens", read - REPLY, prompt_len());
+    assert_eq!(change_word(&s), 0, "the change is over");
+}

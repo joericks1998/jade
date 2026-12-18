@@ -186,11 +186,10 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.sgt(n, f.i64(p.n_ctx)), |f| f.ret(f.i64(full)));
             let slot = f.call_int(cx.kv_slot_of_fn(), &[seq.into()]);
             f.if_(f.slt(slot, f.i64(0)), |f| {
-                f.fail(&format!(
-                    "a prompt's KV cache was taken back: more than {} prompts held one on this \
-                     model at once",
-                    pages::SEQS
-                ));
+                f.fail(
+                    "a prompt's KV cache was taken back: more prompts held one on this model at \
+                     once than dovata had room to record",
+                );
             });
             // A reply under way finishes before a prompt is read, so only it takes
             // another reply's pages, unless the prompt has waited for one to end.
@@ -214,7 +213,7 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.eq(n, prompt_len), |f| f.store(cx.kv_word(f, slot, pages::PROMPT), n));
             let from = cx.saved_load(f, (seq, slot), data, n, from);
             // The ids of the cells this call fills.
-            let kv_ids = cx.kv_ids();
+            let kv_ids = cx.kv_ids(f);
             f.for_range(from, n, |f, i, _| {
                 let id = f.load_i64(f.elem(i64t, data, i));
                 f.store(f.elem(i64t, kv_ids, cx.kv_phys(f, slot, i)), id);

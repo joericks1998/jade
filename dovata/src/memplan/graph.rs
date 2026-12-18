@@ -180,7 +180,7 @@ pub fn plan_to_fit(
 }
 
 /// Purpose: This function plans a model as [`plan_to_fit`] does, with a MoE model's
-/// experts and instances placed as `placement` says (see [`super::address::place_with`]).
+/// experts and KV cache placed as `placement` says (see [`super::address::place_with`]).
 pub fn plan_to_fit_with(
     model: &Model,
     layout: &Layout,
@@ -289,7 +289,7 @@ pub fn plan_graph(
 }
 
 /// Purpose: This function plans a bound layout as [`plan_graph`] does, with a MoE model's
-/// experts and instances placed as `placement` says (see [`super::address::place_with`]).
+/// experts and KV cache placed as `placement` says (see [`super::address::place_with`]).
 pub fn plan_graph_with(
     model: &Model,
     graph: &BoundGraph,
@@ -520,6 +520,8 @@ mod tests {
         let r = p.record.expect("a model with a cache has a record");
         assert_eq!((r.page, r.n_ctx, r.vram_pages, r.pool_pages, r.rows), (256, 4096, 16, 16, 0));
         assert_eq!(r.disk_pages, 16, "a swap file as large as the cache by default");
+        let row: u64 = p.entries.iter().filter(|e| e.role == Role::Kv).map(|e| e.bytes / 4096).sum();
+        assert_eq!(r.page_bytes, row * 256);
         let parts = [r.refs, r.twins, r.ids, r.row_heads, r.row_ids, r.conversations];
         assert!(parts.windows(2).all(|w| w[0] <= w[1]), "{parts:?}");
         assert_eq!(r.ids - r.twins, r.pool_pages);

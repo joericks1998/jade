@@ -36,7 +36,7 @@
 
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
-use super::pages::{BATCH, ENDED, IN_BATCH, LAST, LIVE, NPAGES, RESIDENT, SEQS, STATE};
+use super::pages::{BATCH, ENDED, IN_BATCH, LAST, LIVE, NPAGES, RESIDENT, STATE};
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
 use crate::infer::plan::{Evict, Gpu};
@@ -140,7 +140,7 @@ impl<'ctx> Cx<'ctx> {
     ) -> IntValue<'ctx> {
         let me = f.call_int(self.kv_slot_of_fn(), &[handle.into()]);
         let found = f.var(f.i64(0));
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, done| {
+        f.for_range(f.i64(0), self.kv_count(f), |f, s, done| {
             f.if_(f.and(f.ne(s, me), self.kv_replying(f, s)), |f| {
                 f.store(found, f.i64(1));
                 f.br(done);
@@ -167,7 +167,7 @@ impl<'ctx> Cx<'ctx> {
             let number = f.add(f.load_i64(count), f.i64(1));
             f.store(count, number);
             let pin = f.call_int(cx.kv_slot_of_fn(), &[f.load_i64(cx.kv_pin()).into()]);
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 let chosen = f.or(f.eq(s, f.param_int(0)), f.eq(s, pin));
                 let kept = f.or(chosen, cx.kv_kept(f, s));
                 f.if_(f.or(kept, cx.kv_replying(f, s)), |f| {
@@ -193,8 +193,8 @@ impl<'ctx> Cx<'ctx> {
     /// Purpose: This function returns where pool page `e` keeps the page it is a copy of,
     /// or that is a copy of it, counted from 1; 0 for none. One of the two is in use.
     fn kv_twin(&self, f: &F<'_, 'ctx>, e: IntValue<'ctx>) -> PointerValue<'ctx> {
-        let words = Slot::Words(self.kv_pages() as u32);
-        f.elem(self.i64t(), self.infer_global("jade.infer.kv.twin", words), e)
+        let twins = self.plan().kv_record.twins as i64;
+        self.record_at(f, f.add(f.i64(twins), e))
     }
 
     /// Purpose: This function gives whether pages are copied to RAM ahead of need.
@@ -255,7 +255,7 @@ impl<'ctx> Cx<'ctx> {
         let best = f.var(f.i64(i64::MAX));
         let chosen = f.var(f.i64(-1));
         let entry = f.var(f.i64(-1));
-        f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+        f.for_range(f.i64(0), self.kv_count(f), |f, s, _| {
             let state = f.load_i64(self.kv_word(f, s, STATE));
             let live = f.eq(state, f.i64(LIVE));
             let (ok, rank) = match pick {
@@ -388,7 +388,7 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.slt(cx.kv_swap_fd(f), f.i64(0)), |f| f.ret(f.i64(-1)));
             }
             let (lo, hi) = cx.kv_tier_range(t);
-            let refs = cx.kv_refs();
+            let refs = cx.kv_refs(f);
             let lru = cx.plan().evict == Evict::Lru;
             let next = cx.kv_next_tier(t);
             f.while_(
@@ -493,7 +493,7 @@ impl<'ctx> Cx<'ctx> {
         let i64t = self.i64t();
         self.support("jade.infer.kv.ready", Some(i64t.into()), &[i64t.into()], |f| {
             let cx = f.cx;
-            let refs = cx.kv_refs();
+            let refs = cx.kv_refs(f);
             let (lo, hi) = cx.kv_tier_range(VRAM);
             let ready = f.var(f.i64(0));
             let one_more = |f: &F<'_, 'ctx>| f.store(ready, f.add(f.load_i64(ready), f.i64(1)));
@@ -504,7 +504,7 @@ impl<'ctx> Cx<'ctx> {
                 let held = f.eq(f.load_i64(cx.kv_held(f, e)), f.param_int(0));
                 f.if_(f.or(free, f.and(copied, f.not(held))), one_more);
             });
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 f.if_(f.eq(f.load_i64(cx.kv_word(f, s, STATE)), f.i64(ENDED)), |f| {
                     let n = f.load_i64(cx.kv_word(f, s, NPAGES));
                     f.for_range(f.i64(0), n, |f, i, _| {
@@ -525,7 +525,7 @@ impl<'ctx> Cx<'ctx> {
         let i64t = self.i64t();
         self.support("jade.infer.kv.spare", Some(i64t.into()), &[i64t.into()], |f| {
             let cx = f.cx;
-            let refs = cx.kv_refs();
+            let refs = cx.kv_refs(f);
             let (lo, hi) = cx.kv_tier_range(RAM);
             let used = f.var(f.i64(-1));
             f.for_range(f.i64(lo), f.i64(hi), |f, e, done| {
@@ -587,7 +587,8 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function copies the ids of page `src`'s cells to page `dst`.
     fn kv_copy_page_ids(&self, f: &F<'_, 'ctx>, src: IntValue<'ctx>, dst: IntValue<'ctx>) {
-        let (i64t, ids, page) = (self.i64t(), self.kv_ids(), self.plan().page);
+        self.record_touch(f, dst);
+        let (i64t, ids, page) = (self.i64t(), self.kv_ids(f), self.plan().page);
         f.for_range(f.i64(0), f.i64(page), |f, o, _| {
             let from = f.elem(i64t, ids, f.add(f.mul(src, f.i64(page)), o));
             let to = f.elem(i64t, ids, f.add(f.mul(dst, f.i64(page)), o));
@@ -648,14 +649,14 @@ impl<'ctx> Cx<'ctx> {
                 cx.kv_copy_page_ids(f, src, dst);
             });
             cx.kv_part(f, src);
-            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+            f.for_range(f.i64(0), cx.kv_count(f), |f, s, _| {
                 let n = f.load_i64(cx.kv_word(f, s, NPAGES));
                 f.for_range(f.i64(0), n, |f, i, _| {
                     let at = cx.kv_page_at(f, s, i);
                     f.if_(f.eq(f.load_i64(at), src), |f| f.store(at, dst));
                 });
             });
-            let refs = cx.kv_refs();
+            let refs = cx.kv_refs(f);
             let (from, to) = (f.elem(i64t, refs, src), f.elem(i64t, refs, dst));
             f.store(to, f.load_i64(from));
             f.store(from, f.i64(0));
@@ -721,7 +722,7 @@ impl<'ctx> Cx<'ctx> {
     /// while the tier has room without letting a conversation go.
     pub(super) fn kv_demote(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>, t: IntValue<'ctx>) {
         let i64t = self.i64t();
-        let refs = self.kv_refs();
+        let refs = self.kv_refs(f);
         f.store(self.kv_word(f, slot, RESIDENT), f.i64(0));
         if !self.kv_movable() {
             return;
@@ -750,7 +751,10 @@ impl<'ctx> Cx<'ctx> {
     /// room can be made without letting a conversation go, and keeps them
     /// there until `kv.release`, for `kv.resident`.
     pub(super) fn kv_make_resident(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>) {
-        f.store(self.kv_word(f, slot, RESIDENT), f.i64(1));
+        // dovata keeps it in VRAM when the program asks it to (record.rs).
+        if !self.record_settings_asked() {
+            f.store(self.kv_word(f, slot, RESIDENT), f.i64(1));
+        }
         if !self.kv_movable() || !self.kv_tier_used(VRAM) {
             return;
         }
@@ -780,15 +784,30 @@ impl<'ctx> Cx<'ctx> {
     }
 
     /// Purpose: This function gives the swap file's descriptor, opening it the
-    /// first time: `kv-swap.<pid>.<model>` in the model's directory in
-    /// dovata's run directory, or `$TMPDIR` for the scripted model, unlinked
+    /// first time. On a model dovata holds it is the model's, `kv-swap` in its
+    /// directory, which every program shares as it shares the record of what
+    /// each page holds. The scripted model makes one of the program's own,
+    /// `kv-swap.<pid>.<model>` in its `share=` folder or `$TMPDIR`, unlinked
     /// once open so it goes when the program does. -2 when it cannot be.
-    ///
-    /// The file is the program's own, not its instance's: what the pool's
-    /// tables say is in it stays true when another program takes a turn on
-    /// the instance (instance.rs).
     pub(super) fn kv_swap_fd(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
         let g = self.infer_global("jade.infer.kv.swap_fd", Slot::Word(-1));
+        let shared =
+            self.plan().kv_shared.as_ref().map(|s| s.swap.as_str()).filter(|s| !s.is_empty());
+        if let Some(path) = shared {
+            f.if_(f.eq(f.load_i64(g), f.i64(-1)), |f| {
+                const O_RDWR: i64 = 2;
+                let o_cloexec: i64 =
+                    if cfg!(target_os = "macos") { 0x0100_0000 } else { 0o2000000 };
+                let flags = f.i32(O_RDWR | o_cloexec);
+                let got = f.call_int(
+                    self.objc_fn("open"),
+                    &[self.cstr(path).into(), flags.into(), f.i32(0).into()],
+                );
+                let fd = f.select_int(f.sge(got, f.i32(0)), f.sext(got, self.i64t()), f.i64(-2));
+                f.store(g, fd);
+            });
+            return f.load_i64(g);
+        }
         f.if_(f.eq(f.load_i64(g), f.i64(-1)), |f| {
             let ptr = self.ptrt();
             let dir = f.var(self.cstr(&self.plan().lock_dir));

@@ -35,15 +35,18 @@ const MESSAGE: i64 = 24;
 
 /// `AF_UNIX`, `SOCK_STREAM | SOCK_CLOEXEC`, and `SOL_SOCKET` and `SCM_RIGHTS`.
 const AF_UNIX: i64 = 1;
-const STREAM: i64 = 1 | 0o2000000;
+/// macOS has no `SOCK_CLOEXEC`; a program dovata starts never inherits the
+/// socket anyway, since it is closed as soon as it is answered.
+const STREAM: i64 = if cfg!(target_os = "macos") { 1 } else { 1 | 0o2000000 };
 const RIGHTS: i64 = 1 | (1 << 32);
 
 /// `MSG_WAITALL | MSG_CMSG_CLOEXEC` and `MSG_NOSIGNAL`.
 const WHOLE: i64 = 0x100 | 0x4000_0000;
 const NO_SIGNAL: i64 = 0x4000;
 
-/// The bytes of a `sockaddr_un`, whose path starts at 2.
-const ADDRESS: i64 = 110;
+/// The bytes of a `sockaddr_un`, whose path starts at 2: on macOS a length
+/// byte, then the family byte; on Linux the family, two bytes.
+const ADDRESS: i64 = if cfg!(target_os = "macos") { 106 } else { 110 };
 
 /// `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, and a `CUmemAccessDesc` for the
 /// device, reading and writing: its type and ordinal, then the flags.
@@ -313,7 +316,7 @@ impl<'ctx> Cx<'ctx> {
 
     /// Purpose: This function returns `jade.cu.connect(path) -> int`: a socket
     /// connected to dovata's at `path`, or -1.
-    fn cu_connect_fn(&self) -> FunctionValue<'ctx> {
+    pub(in crate::codegen::infer) fn cu_connect_fn(&self) -> FunctionValue<'ctx> {
         let (i32t, ptr) = (self.i32t(), self.ptrt());
         self.support("jade.cu.connect", Some(i32t.into()), &[ptr.into()], |f| {
             let cx = f.cx;
@@ -325,7 +328,12 @@ impl<'ctx> Cx<'ctx> {
             );
             f.if_(f.slt(fd, f.i32(0)), |f| f.ret(f.i32(-1)));
             let address = f.alloca(cx.i8t().array_type(ADDRESS as u32));
-            f.store(address, cx.ctx.i16_type().const_int(AF_UNIX as u64, false));
+            if cfg!(target_os = "macos") {
+                f.store(address, f.i8(ADDRESS));
+                f.store(f.at_c(address, 1), f.i8(AF_UNIX));
+            } else {
+                f.store(address, cx.ctx.i16_type().const_int(AF_UNIX as u64, false));
+            }
             let args = [
                 f.at_c(address, 2).into(),
                 f.i64(ADDRESS - 2).into(),

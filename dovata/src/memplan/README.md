@@ -18,7 +18,7 @@ memplan, short for memory plan, takes a model, its bound layout, the size of one
 
 ## Files
 
-- `address.rs`: `place` and `place_with`, which build the regions and entries for a target and check them; the `Plan` types, including `Placement`, `Experts`, `KvTiers`, `InstanceRegions`, `Spill` and `Piece`; `Plan::check` and `Plan::weight_pieces`.
+- `address.rs`: `place` and `place_with`, which build the regions and entries for a target and check them; the `Plan` types, including `Placement`, `Experts`, `KvTiers`, `Spill` and `Piece`; `Plan::check` and `Plan::weight_pieces`.
 - `experts.rs`: `ExpertPool`, the region of VRAM offloaded experts are paged through: each layer's pages, the tables of what is in them, and the buffers prompts stage the others in.
 - `grow.rs`: the KV cache and recurrent state as rows with memory behind the first of them: `Grown`, how many, and the addresses that get memory when it grows.
 - `record.rs`: `KvRecord`, the layout of the record of the KV cache and recurrent state that every program on a model shares, which `plan_graph_with` puts in the plan: the page size, which dovata picks with `page_cells` and `fitting_page`, the pages of the pool and the swap file, the rows of state, and where each part of the record starts, the conversations last since they grow. See design/dovata-shared-kv.md.

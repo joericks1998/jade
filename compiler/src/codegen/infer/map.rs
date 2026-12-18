@@ -40,11 +40,9 @@ impl<'ctx> Cx<'ctx> {
             // `struct stat` is 144 bytes on macOS; eight-byte words keep its fields aligned.
             let st = f.alloca(i64t.array_type(32));
             let page = f.sext(f.call_int(cx.objc_fn("getpagesize"), &[]), i64t);
-            // The model's one instance here, and the lock that lets programs share it.
+            // The lock that lets programs share the model.
             let lock_fd = cx.infer_global("jade.infer.lock_fd", Slot::Word(-1));
-            f.if_(f.slt(f.load_i64(lock_fd), f.i64(0)), |f| {
-                cx.infer_claim_instance(f);
-            });
+            f.if_(f.slt(f.load_i64(lock_fd), f.i64(0)), |f| cx.infer_open_turn(f));
             for (id, r) in plan.regions.iter().enumerate() {
                 let base = f.elem(ptr, cx.infer_regions("base"), f.i64(id as i64));
                 f.if_(f.is_null(f.load_ptr(base)), |f| {

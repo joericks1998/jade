@@ -470,46 +470,19 @@ impl<'ctx> Cx<'ctx> {
             f.store(cx.infer_global("jade.cu.ctx", Slot::Ptr), f.load_ptr(ctx));
             cx.cu_current(f);
 
-            // The instance of the model this program runs: its KV cache, spilled
-            // cells and scratch are mapped where instance 0's would be.
-            let inst = cx.infer_claim_instance(f);
-            let copies: Vec<i64> = plan.instances.iter().flatten().map(|(_, c)| *c).collect();
+            // The lock programs on the model take turns with.
+            cx.infer_open_turn(f);
 
             // Every region, by the socket dovata hands VRAM over through, or by
             // the name of its shared memory.
-            let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
-                if let Some(socket) = &r.pieces {
-                    let ordinal = f.sext(f.load_i32(dev), i64t);
-                    cx.cu_map_growing(f, id, r, socket, ordinal);
-                    return;
-                }
-                match &r.vram_socket {
-                    Some(socket) => {
-                        let ordinal = f.sext(f.load_i32(dev), i64t);
-                        cx.cu_map_vram(f, (id, which), r, socket, ordinal);
-                    }
-                    None => cx.cu_map_host(f, id, r),
-                }
-            };
             for (id, r) in plan.regions.iter().enumerate() {
-                if copies.contains(&(id as i64)) {
-                    continue;
-                }
-                let shared = !plan.instances.iter().flatten().any(|(of, _)| *of == id as i64);
-                if shared {
-                    map_one(f, id, r, id);
-                    continue;
-                }
-                f.if_(f.eq(inst, f.i64(0)), |f| map_one(f, id, r, id));
-                // Another instance maps its own copy in this one's place.
-                for (n, pairs) in plan.instances.iter().enumerate() {
-                    if let Some((_, copy)) = pairs.iter().find(|(of, _)| *of == id as i64) {
-                        let c = *copy as usize;
-                        f.if_(f.eq(inst, f.i64(n as i64 + 1)), |f| map_one(f, id, &plan.regions[c], c));
-                    }
+                let ordinal = f.sext(f.load_i32(dev), i64t);
+                match (&r.pieces, &r.vram_socket) {
+                    (Some(socket), _) => cx.cu_map_growing(f, id, r, socket, ordinal),
+                    (None, Some(socket)) => cx.cu_map_vram(f, (id, id), r, socket, ordinal),
+                    (None, None) => cx.cu_map_host(f, id, r),
                 }
             }
-            let _ = i64t;
             f.store(mapped, f.i64(1));
             f.ret_void();
         })
@@ -650,54 +623,12 @@ impl<'ctx> Cx<'ctx> {
     /// - `f`: the function being written.
     /// - `fd`: the lease, open for writing.
     fn cu_write_start_time(&self, f: &F<'_, 'ctx>, fd: IntValue<'ctx>) {
-        let (i8t, i32t, i64t, ptr) = (self.i8t(), self.i32t(), self.i64t(), self.ptrt());
-        let buf = f.alloca(i8t.array_type(1024));
-        let stat = f.call_int(
-            self.objc_fn("open"),
-            &[
-                self.cstr("/proc/self/stat").into(),
-                f.i32(O_RDONLY | O_CLOEXEC).into(),
-                f.i32(0).into(),
-            ],
-        );
-        f.if_(f.sge(stat, f.i32(0)), |f| {
-            let n = f.call_int(self.libc("read"), &[stat.into(), buf.into(), f.i64(1023).into()]);
-            f.call(self.libc("close"), &[stat.into()]);
-            f.if_(f.sgt(n, f.i64(0)), |f| {
-                f.store(f.at(buf, n), f.i8(0));
-                // The program's name, the second field, may hold spaces and
-                // parentheses, so the fields are counted from the last `)`:
-                // the start time is the 20th after it.
-                let strrchr = self.ext("strrchr", ptr.fn_type(&[ptr.into(), i32t.into()], false));
-                let close = f.call_ptr(strrchr, &[buf.into(), f.i32(i64::from(b')')).into()]);
-                f.if_(f.not(f.is_null(close)), |f| {
-                    let sscanf = self.ext("sscanf", i32t.fn_type(&[ptr.into(), ptr.into()], true));
-                    let start = f.var(f.i64(0));
-                    let skip = "%*s ".repeat(19);
-                    let got = f.call_int(
-                        sscanf,
-                        &[
-                            f.at_c(close, 1).into(),
-                            self.cstr(&format!("{skip}%llu")).into(),
-                            start.into(),
-                        ],
-                    );
-                    f.if_(f.eq(got, f.i32(1)), |f| {
-                        let text = f.alloca(i8t.array_type(32));
-                        let len = f.call_int(
-                            self.libc("snprintf"),
-                            &[
-                                text.into(),
-                                f.i64(32).into(),
-                                self.cstr("%llu").into(),
-                                f.load_i64(start).into(),
-                            ],
-                        );
-                        let len = f.sext(len, i64t);
-                        f.call(self.libc("write"), &[fd.into(), text.into(), len.into()]);
-                    });
-                });
-            });
+        let start = self.record_read_start(f);
+        f.if_(f.sgt(start, f.i64(0)), |f| {
+            let text = f.alloca(self.i8t().array_type(32));
+            let args = [text.into(), f.i64(32).into(), self.cstr("%llu").into(), start.into()];
+            let len = f.sext(f.call_int(self.libc("snprintf"), &args), self.i64t());
+            f.call(self.libc("write"), &[fd.into(), text.into(), len.into()]);
         });
     }
 
@@ -1276,6 +1207,7 @@ impl<'ctx> Cx<'ctx> {
             let cx = f.cx;
             let plan = cx.plan().clone();
             let (src, dst) = (f.param_int(0), f.param_int(1));
+            f.if_(f.sge(dst, f.i64(0)), |f| cx.record_touch(f, dst));
             let page = plan.page;
             let pool = cx.kv_pages();
             let split = plan.spill.as_ref().map_or(0, |s| s.cells);

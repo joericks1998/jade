@@ -36,6 +36,68 @@ pub const H_FORMAT: u64 = 0;
 /// Header word 1: how many conversations have memory. Only dovata writes it.
 pub const H_CONVERSATIONS: u64 = 1;
 
+/// Header word 2: the clock of last use, which every program advances.
+pub const H_TICK: u64 = 2;
+/// Header word 3: the last generation a conversation was given, so a handle to one taken back
+/// is caught.
+pub const H_GEN: u64 = 3;
+/// Header word 4: the process id of the program changing the record, 0 when none is. A
+/// program that takes the turn and finds it set knows the one before died in the middle of a
+/// change.
+pub const H_CHANGE: u64 = 4;
+/// Header words 5, 6 and 7: the cells in VRAM, the cells in RAM and the rows of state the
+/// pool has memory for, as the last program to grow it heard from dovata. A program that finds
+/// more than it has mapped maps the rest before it reads the record.
+pub const H_CELLS: u64 = 5;
+pub const H_RAM: u64 = 6;
+pub const H_STATES: u64 = 7;
+
+/// Header word 8: how many pages the change under way has written into, listed from word 9,
+/// or -1 when it wrote more than [`TOUCHED_MOST`]. A program that finds a change left by
+/// one that died cuts each conversation's pages before the first of them, or empties the
+/// record when there were too many to list.
+pub const H_TOUCHED_N: u64 = 8;
+pub const H_TOUCHED: u64 = 9;
+pub const TOUCHED_MOST: u64 = HEADER_WORDS - H_TOUCHED;
+
+/// A conversation's words that dovata reads as well as programs: its state, free, live or
+/// ended; whether a reply to it is under way; and the pid and start time of the program that
+/// started it, which dovata ends it for once that program is gone.
+pub const C_STATE: u64 = 0;
+pub const C_REPLY: u64 = 10;
+/// A conversation's words dovata writes when a program asks it to: the generation its handle
+/// carries, how many cells hold tokens, how many are pure, how many are the pinned prefix, and
+/// 1 while `kv.resident` keeps it in VRAM.
+pub const C_GEN: u64 = 1;
+pub const C_LEN: u64 = 2;
+pub const C_PURE: u64 = 3;
+pub const C_PINNED: u64 = 4;
+pub const C_RESIDENT: u64 = 7;
+
+/// What a program asks dovata through the record's socket, the first of four `i64` words: room
+/// for more conversations (the second word, how many); to keep a conversation in VRAM or let it
+/// move down (its handle, then 1 or 0); and to pin a conversation's first cells (its handle,
+/// then how many). The answer is one word: how many conversations have room, or 1 when a
+/// setting was made and 0 when the handle names no conversation any more.
+pub const ASK_GROW: i64 = 0;
+pub const ASK_RESIDENT: i64 = 1;
+pub const ASK_PIN: i64 = 2;
+pub const C_PID: u64 = 11;
+pub const C_START: u64 = 12;
+/// [`C_STATE`]'s values for a live conversation and one that ended, whose pages stay cached.
+pub const LIVE: i64 = 1;
+pub const ENDED: i64 = 2;
+
+/// A row head's words: how many ids the row has read, the handle of the conversation going on
+/// in it, the tick it last ran at, and 1 while a reply is under way in it. Words 4 and 5 are
+/// the pid and start time of the program running it.
+pub const R_LEN: u64 = 0;
+pub const R_OWNER: u64 = 1;
+pub const R_LAST: u64 = 2;
+pub const R_BUSY: u64 = 3;
+pub const R_PID: u64 = 4;
+pub const R_START: u64 = 5;
+
 /// The layout [`H_FORMAT`] holds. A program built for another refuses the record.
 pub const FORMAT: i64 = 1;
 
@@ -68,6 +130,9 @@ pub struct KvRecord {
     pub pool_pages: u64,
     /// The pages of the swap file, after the pool's.
     pub disk_pages: u64,
+    /// The bytes of one page in the swap file: every cache tensor's rows for its cells, in
+    /// name order. 0 when the cache's pages cannot be moved, and there is no swap file.
+    pub page_bytes: u64,
     /// The rows of recurrent state, 0 for a model without Mamba layers.
     pub rows: u64,
     /// Where refs start.
@@ -87,6 +152,51 @@ pub struct KvRecord {
 }
 
 impl KvRecord {
+    /// Purpose: This function lays out a record from the cache's shape.
+    ///
+    /// Inputs:
+    /// - `page`, `n_ctx`: the cells in a page, and in a conversation.
+    /// - `vram_pages`, `pool_pages`, `disk_pages`: the pages in VRAM, in the pool, and in the
+    ///   swap file.
+    /// - `page_bytes`: the bytes of a page in the swap file.
+    /// - `rows`: the rows of recurrent state.
+    ///
+    /// Outputs: the record, each part where the one before it ends.
+    pub fn new(
+        page: u64,
+        n_ctx: u64,
+        vram_pages: u64,
+        pool_pages: u64,
+        disk_pages: u64,
+        page_bytes: u64,
+        rows: u64,
+    ) -> KvRecord
+    {
+        let entries = pool_pages + disk_pages;
+        let refs = HEADER_WORDS;
+        let twins = refs + entries;
+        let ids = twins + pool_pages;
+        let row_heads = ids + entries * page;
+        let row_ids = row_heads + rows * ROW_HEAD;
+        let conversations = row_ids + rows * n_ctx;
+        KvRecord {
+            page,
+            n_ctx,
+            vram_pages,
+            pool_pages,
+            disk_pages,
+            page_bytes,
+            rows,
+            refs,
+            twins,
+            ids,
+            row_heads,
+            row_ids,
+            conversations,
+            conversation_words: CONVERSATION_HEAD + pool_pages,
+        }
+    }
+
     /// Purpose: This function gives every page a conversation's table may name: the pool's,
     /// then the swap file's.
     pub fn entries(&self) -> u64
@@ -177,34 +287,14 @@ pub fn layout(
         }
         None => (pages, pages),
     };
-    let disk_pages = match (plan.kv.disk, page_bytes(&cache, asked, page)) {
+    let each = page_bytes(&cache, asked, page);
+    let disk_pages = match (plan.kv.disk, each) {
         (_, None) => 0,
         (Some(bytes), Some(each)) => (bytes / each.max(1)).min(pages * 64),
         (None, Some(_)) => pages,
     };
     let rows = state_rows(plan);
-    let entries = pool_pages + disk_pages;
-    let refs = HEADER_WORDS;
-    let twins = refs + entries;
-    let ids = twins + pool_pages;
-    let row_heads = ids + entries * page;
-    let row_ids = row_heads + rows * ROW_HEAD;
-    let conversations = row_ids + rows * n_ctx;
-    Ok(Some(KvRecord {
-        page,
-        n_ctx,
-        vram_pages,
-        pool_pages,
-        disk_pages,
-        rows,
-        refs,
-        twins,
-        ids,
-        row_heads,
-        row_ids,
-        conversations,
-        conversation_words: CONVERSATION_HEAD + pool_pages,
-    }))
+    Ok(Some(KvRecord::new(page, n_ctx, vram_pages, pool_pages, disk_pages, each.unwrap_or(0), rows)))
 }
 
 /// Purpose: This function gives the bytes one page of the cache takes in every cache tensor,

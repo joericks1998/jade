@@ -216,24 +216,20 @@ impl Spill {
 }
 
 /// Purpose: This struct holds the choices a plan is made with beyond the machine and the
-/// step: how a MoE model's experts are placed, and how many instances of the model may
-/// run at once.
+/// step: how a MoE model's experts are placed, and the KV cache's tiers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Placement {
     /// How a MoE model's experts are placed on CUDA, or `None` for all in VRAM.
     pub experts: Option<Experts>,
-    /// How many programs may run the model at once, each with a KV cache, a spilled
-    /// cache and a scratch arena of its own; the weights are shared. 1 by default.
-    pub instances: u32,
     /// The KV cache's tiers: its VRAM budget, page size and swap file.
     pub kv: KvTiers,
 }
 
 impl Default for Placement {
-    /// Purpose: This function gives one instance, every expert in VRAM.
+    /// Purpose: This function gives every expert in VRAM and the cache's default tiers.
     fn default() -> Placement
     {
-        Placement { experts: None, instances: 1, kv: KvTiers::default() }
+        Placement { experts: None, kv: KvTiers::default() }
     }
 }
 
@@ -272,14 +268,6 @@ impl KvTiers {
     {
         *self == KvTiers::default()
     }
-}
-
-/// Purpose: This struct holds the regions of one more instance of a model: for each
-/// region an instance has its own of, the one this instance uses instead.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InstanceRegions {
-    /// Pairs of (the region instance 0 uses, the one this instance uses instead).
-    pub regions: Vec<(u16, u16)>,
 }
 
 /// The alignment of an offloaded MoE expert tensor in host memory, and of each expert in
@@ -413,10 +401,6 @@ pub struct Plan {
     /// process always give one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<TokenizerPlan>,
-    /// The second instance of the model on, when it may run more than once: the regions
-    /// each uses in place of instance 0's. Empty for one instance.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub instances: Vec<InstanceRegions>,
     /// How programs keep the KV cache in tiers: `dovata add --kv-vram`, `--kv-page` and
     /// `--kv-disk`, which the compiler reads.
     #[serde(default, skip_serializing_if = "KvTiers::is_default")]
@@ -595,7 +579,6 @@ pub fn place_with(
 ) -> Result<Plan, PlanError>
 {
     let experts = placement.experts.as_ref();
-    let instances = u64::from(placement.instances.max(1));
     let mut regions: Vec<Region> = Vec::new();
     let mut entries: Vec<AddressEntry> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
@@ -751,8 +734,7 @@ pub fn place_with(
 
     // On CUDA with host memory, the KV cache keeps the VRAM the weights leave: each
     // cache tensor's first `vram_cells` cells, and its later ones in one host region.
-    let reserved = pool.as_ref().map_or(0, |p| (instances - 1) * regions[usize::from(p.region)].bytes);
-    let kv_cells = kv_split(&regions, others, target, align, reserved, instances, &placement.kv, start);
+    let kv_cells = kv_split(&regions, others, target, align, &placement.kv, start);
     let mut spill_region: Option<u16> = None;
     let page = 4096u64;
     // Persistent tensors, packed in layout order, which is layer order. On Apple a
@@ -912,41 +894,9 @@ pub fn place_with(
         pending = still;
     }
 
-    // ── Instances ────────────────────────────────────────────────────────────────
-    // Every allocated region with no weights in it, the KV cache, its spilled cells and
-    // the scratch arena, once more for each instance after the first.
-    let mut copies: Vec<InstanceRegions> = Vec::new();
-    if instances > 1 && !matches!(target, Target::Cuda { .. }) {
-        notes.push("more than one instance of a model is for an NVIDIA GPU; here every program shares one".into());
-    }
-    if instances > 1 && matches!(target, Target::Cuda { .. }) {
-        let mut local: Vec<Region> = Vec::new();
-        for r in &regions {
-            if r.backing != Backing::Alloc {
-                continue;
-            }
-            if entries.iter().any(|e| e.role == Role::Weight && e.region == r.id) {
-                continue;
-            }
-            local.push(r.clone());
-        }
-        for _ in 1..instances {
-            let mut pairs = Vec::new();
-            for r in &local {
-                let id = next_id(&regions)?;
-                regions.push(Region { id, ..r.clone() });
-                pairs.push((r.id, id));
-            }
-            copies.push(InstanceRegions { regions: pairs });
-        }
-        notes.push(format!(
-            "{instances} programs may run the model at once, each with a KV cache and scratch of its own; the weights are shared"
-        ));
-    }
-
     // ── Totals and fit ───────────────────────────────────────────────────────────
     for r in regions.iter().filter(|r| r.backing == Backing::Alloc) {
-        *totals.allocated.entry(kind_name(r.kind).to_owned()).or_insert(0) += taken_at_add(&entries, &first_of(r, &copies));
+        *totals.allocated.entry(kind_name(r.kind).to_owned()).or_insert(0) += taken_at_add(&entries, r);
     }
     let allocated: u64 = totals.allocated.values().sum();
     match *target {
@@ -1020,7 +970,6 @@ pub fn place_with(
         notes,
         step: None,
         tokenizer: None,
-        instances: copies,
         kv: placement.kv,
         experts: pool,
         record: None,
@@ -1116,17 +1065,6 @@ fn part_file(
         file_name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         identity: id.clone(),
     }
-}
-
-/// Purpose: This function gives the region whose entries say what is in `r`: itself, or for
-/// one a later instance uses, the first instance's it stands for.
-fn first_of(
-    r: &Region,
-    copies: &[InstanceRegions],
-) -> Region
-{
-    let of = copies.iter().flat_map(|c| &c.regions).find(|(_, copy)| *copy == r.id).map_or(r.id, |(of, _)| *of);
-    Region { id: of, ..r.clone() }
 }
 
 /// Purpose: This function gives the bytes a region has when the model is added: all of it,
@@ -1234,8 +1172,6 @@ fn packed_kv_bytes(
 /// - `others`: the layout's non-weight tensors.
 /// - `target`: the machine.
 /// - `align`: the alignment of each tensor's offset in VRAM.
-/// - `reserved`: the VRAM the expert pools of the instances after the first take.
-/// - `instances`: the instances of the model, each with a cache of its own.
 /// - `tiers`: `--kv-vram` caps the VRAM each cache takes, and `--kv-page` is the page
 ///   that always stays there, since a split of 0 cells means no split.
 /// - `start`: what the cache and states start with, when they grow. VRAM holds the cells
@@ -1250,8 +1186,6 @@ fn kv_split(
     others: &[PlanTensor],
     target: &Target,
     align: u64,
-    reserved: u64,
-    instances: u64,
     tiers: &KvTiers,
     start: Option<Grown>,
 ) -> Option<(u64, u64)>
@@ -1265,10 +1199,9 @@ fn kv_split(
     if cells == 0 || kv.iter().any(|t| t.dims.last() != Some(&cells) || t.bytes % cells != 0) {
         return None;
     }
-    let weights: u64 = regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum::<u64>() + reserved;
-    // Each instance has the other state and a cache of its own, so each cache gets its
-    // share of what the weights and the others' state leave.
-    let room = vram_bytes.saturating_sub(weights + instances * cuda_state_bytes(others, align, start)) / instances.max(1);
+    let weights: u64 = regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum();
+    // The cache gets what the weights and the other state leave.
+    let room = vram_bytes.saturating_sub(weights + cuda_state_bytes(others, align, start));
     if let Some(start) = start {
         return grown_split(&kv, cells, room, tiers, start);
     }
@@ -1487,16 +1420,6 @@ impl Plan {
         Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Purpose: This function gives the entries' region that says what is in region `id`: the
-    /// region itself, or the first instance's when `id` is a later instance's.
-    pub(crate) fn laid_out_by(
-        &self,
-        id: u16,
-    ) -> u16
-    {
-        self.instances.iter().flat_map(|i| &i.regions).find(|(_, copy)| *copy == id).map_or(id, |(of, _)| *of)
-    }
-
     /// Purpose: This function gives the bytes a region has when the model is added: all of
     /// it, or the pieces one that grows starts with.
     pub fn taken_at_add(
@@ -1504,7 +1427,7 @@ impl Plan {
         r: &Region,
     ) -> u64
     {
-        taken_at_add(&self.entries, &Region { id: self.laid_out_by(r.id), ..r.clone() })
+        taken_at_add(&self.entries, r)
     }
 
     /// Purpose: This function gives the addresses of a growing region that get memory when
@@ -1516,7 +1439,7 @@ impl Plan {
         to: Grown,
     ) -> Vec<grow::Extent>
     {
-        grow::extents(&self.entries, self.laid_out_by(id), from, to)
+        grow::extents(&self.entries, id, from, to)
     }
 
     /// Purpose: This function gives what a growing region holds with the memory `to` takes
@@ -1527,7 +1450,7 @@ impl Plan {
         to: Grown,
     ) -> Grown
     {
-        grow::whole(&self.entries, self.laid_out_by(id), to)
+        grow::whole(&self.entries, id, to)
     }
 
     /// Purpose: This function finds one tensor's entry in the plan by name.
@@ -2054,7 +1977,7 @@ mod tests {
     {
         let m = moe_model();
         let experts = Experts { order: vec![vec![2, 0, 3, 1], vec![1, 2, 3, 0]], offload: 0.5 };
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), ..Placement::default() }).unwrap();
         let gate = p.entry("blk.0.ffn_gate_exps.weight").unwrap();
         let x = gate.experts.as_ref().expect("its experts are offloaded");
         assert_eq!((x.order.clone(), x.resident, x.stride, gate.bytes), (vec![2, 0, 3, 1], 2, 64, 256));
@@ -2074,23 +1997,19 @@ mod tests {
         assert_eq!((region.kind, region.bytes), (RegionKind::Vram, pool.stages[1] + 6 * EXPERT_ALIGN));
         assert_eq!(p.totals.allocated["vram"], p.regions.iter().filter(|r| r.kind == RegionKind::Vram).map(|r| r.bytes).sum::<u64>());
         let vram = p.totals.allocated["vram"];
-        let tight = place_with(&m, &others(), &Target::cuda(vram - 1, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() });
+        let tight = place_with(&m, &others(), &Target::cuda(vram - 1, 1 << 30), &Placement { experts: Some(experts.clone()), ..Placement::default() });
         assert!(!matches!(tight, Ok(ref t) if t.entries.iter().all(|e| e.spill.is_none())), "the pool counts against VRAM");
-        // Each instance has a pool of its own.
-        let two = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(experts.clone()), instances: 2, ..Placement::default() }).unwrap();
-        let copy = two.instances[0].regions.iter().find(|(of, _)| *of == pool.region).expect("a second pool").1;
-        assert_eq!(two.laid_out_by(copy), pool.region);
 
         // No order: the program starts from id order.
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(Experts { order: Vec::new(), offload: 0.25 }.clone()), instances: 1, ..Placement::default() }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(Experts { order: Vec::new(), offload: 0.25 }.clone()), ..Placement::default() }).unwrap();
         let x = p.entry("blk.1.ffn_down_exps.weight").unwrap().experts.clone().unwrap();
         assert_eq!((x.order, x.resident), (vec![0, 1, 2, 3], 3));
 
         // Nothing offloaded, or no host memory: every tensor is as it was.
         let none = Experts { offload: 0.0, ..experts.clone() };
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(none.clone()), instances: 1, ..Placement::default() }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: Some(none.clone()), ..Placement::default() }).unwrap();
         assert!(p.entries.iter().all(|e| e.experts.is_none()));
-        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 0), &Placement { experts: Some(experts.clone()), instances: 1, ..Placement::default() }).unwrap();
+        let p = place_with(&m, &others(), &Target::cuda(1 << 30, 0), &Placement { experts: Some(experts.clone()), ..Placement::default() }).unwrap();
         assert!(p.entries.iter().all(|e| e.experts.is_none()));
     }
 
@@ -2125,32 +2044,6 @@ mod tests {
         assert_eq!((q4.ggml_type, q4.bytes), (crate::repack::Q4_K_R, 2 * 144), "q4_K_r rows are q4_K's size");
         let apple = place(&m, &others(), &Target::apple(1 << 30, 1 << 30)).unwrap();
         assert_eq!(apple.entry("w.q6").unwrap().ggml_type, 14, "a mapped file keeps its layout");
-    }
-
-    #[test]
-    fn each_instance_has_its_own_cache_and_scratch_and_shares_the_weights()
-    {
-        let m = model(4, 64);
-        let one = place(&m, &others(), &Target::cuda(1 << 30, 1 << 30)).unwrap();
-        let three = place_with(&m, &others(), &Target::cuda(1 << 30, 1 << 30), &Placement { experts: None, instances: 3, ..Placement::default() }).unwrap();
-        assert_eq!(three.instances.len(), 2, "two more instances");
-        let weights: Vec<u16> = three.entries.iter().filter(|e| e.role == Role::Weight).map(|e| e.region).collect();
-        for inst in &three.instances {
-            for (of, copy) in &inst.regions {
-                assert!(!weights.contains(of), "weights are shared");
-                let (a, b) = (&three.regions[usize::from(*of)], &three.regions[usize::from(*copy)]);
-                assert_eq!((a.kind, a.bytes, a.align), (b.kind, b.bytes, b.align));
-                assert!(three.entries.iter().all(|e| e.region != *copy), "a copy is named by no entry");
-            }
-        }
-        let kv = three.entries.iter().find(|e| e.role == Role::Kv).unwrap().region;
-        for i in &three.instances {
-            assert!(i.regions.iter().any(|(of, _)| *of == kv), "every instance has a cache");
-        }
-        let vram = |p: &Plan| p.totals.allocated.get("vram").copied().unwrap_or(0);
-        assert!(vram(&three) > vram(&one), "the copies are counted");
-        let apple = place_with(&m, &others(), &Target::apple(1 << 30, 1 << 30), &Placement { experts: None, instances: 3, ..Placement::default() }).unwrap();
-        assert!(apple.instances.is_empty(), "an NVIDIA GPU's only, for now");
     }
 
     #[test]

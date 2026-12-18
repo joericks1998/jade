@@ -22,13 +22,14 @@ use inkwell::AtomicOrdering;
 use inkwell::AtomicRMWBinOp;
 use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 
-use super::pages::SEQS;
 use crate::codegen::libcache::shared::{Slot, State};
 use crate::codegen::memory::layout::{STR_OWNS_SEQ, STR_TRUST};
 use crate::codegen::{Cx, F};
 
-/// A model's owner entries: as many as its sequences.
-const OWNERS: i64 = SEQS;
+/// A program's owner entries for a model: the prompt strings whose sequences
+/// end with them. A string past them still gets a sequence, which ends when
+/// the program does.
+const OWNERS: i64 = 4096;
 
 impl<'ctx> F<'_, 'ctx> {
     /// Purpose: This function gives a pointer's address as an int.
@@ -131,7 +132,10 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.eq(f.load_i64(cx.owner_at(f, e, 0)), addr), |f| {
                     f.store(cx.owner_at(f, e, 0), f.i64(0));
                     let h = f.load_i64(cx.owner_at(f, e, 1));
+                    // Ending it changes the record every program shares.
+                    let held = cx.infer_look_begin(f);
                     cx.kv_end(f, h);
+                    cx.infer_look_end(f, held, f.bool(false));
                 });
             });
             f.ret_void();
