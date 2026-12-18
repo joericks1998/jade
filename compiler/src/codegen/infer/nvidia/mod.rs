@@ -6,9 +6,11 @@
 //!   links nothing more. It writes the program's lease in the model's clients
 //!   directory and reads dovata's record again, so either dovata sees the
 //!   lease before it frees the model's VRAM, or the program sees the record
-//!   gone and opens nothing. Then it opens each region with
-//!   `cuIpcOpenMemHandle`, from the handle dovata's record gave at build time,
-//!   on the GPU at the record's PCI bus id, in that GPU's primary context.
+//!   gone and opens nothing. Then it asks dovata for each VRAM region, through
+//!   the socket dovata's record gave at build time, and maps the file
+//!   descriptor that comes back on the GPU at the record's PCI bus id, in that
+//!   GPU's primary context: read-only for weights, so no program can change
+//!   what the others read (`grow.rs`).
 //!   The weights that did not fit in VRAM are in a shared memory object
 //!   instead: it maps that with `shm_open` and `mmap`, and registers the
 //!   mapping with `cuMemHostRegister` so the kernels read it over PCIe.
@@ -27,7 +29,8 @@ pub(crate) mod kernels;
 #[cfg(test)]
 mod tests;
 
-use inkwell::attributes::{Attribute, AttributeLoc};
+use std::collections::BTreeSet;
+
 use inkwell::module::Linkage;
 use inkwell::types::{BasicMetadataTypeEnum, FunctionType};
 use inkwell::values::{BasicMetadataValueEnum, FunctionValue, IntValue, PointerValue};
@@ -51,7 +54,6 @@ const DRIVER: &[&str] = &[
     "cuDevicePrimaryCtxRetain",
     "cuDevicePrimaryCtxSetFlags_v2",
     "cuCtxSetCurrent",
-    "cuIpcOpenMemHandle_v2",
     "cuModuleLoadData",
     "cuModuleGetFunction",
     "cuMemAllocHost_v2",
@@ -95,10 +97,6 @@ const MULTIPROCESSOR_COUNT: i64 = 16;
 /// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`: capturing the step's stream stops
 /// no other thread from calling the driver.
 const CAPTURE_THREAD_LOCAL: i64 = 1;
-
-/// `CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS`, the one flag `cuIpcOpenMemHandle`
-/// takes.
-const LAZY_ENABLE_PEER_ACCESS: i64 = 1;
 
 /// Linux's `RTLD_NOW`.
 const RTLD_NOW: i64 = 2;
@@ -266,7 +264,6 @@ impl<'ctx> Cx<'ctx> {
             "cuDevicePrimaryCtxSetFlags_v2" => vec![i32t.into(), i32t.into()],
             "cuCtxSetCurrent" => vec![ptr.into()],
             // The handle, 64 bytes, goes by value: on the stack, as `byval`.
-            "cuIpcOpenMemHandle_v2" => vec![ptr.into(), ptr.into(), i32t.into()],
             "cuModuleLoadData" => vec![ptr.into(), ptr.into()],
             "cuModuleGetFunction" => vec![ptr.into(), ptr.into(), ptr.into()],
             "cuMemAllocHost_v2" => vec![ptr.into(), i64t.into()],
@@ -319,12 +316,6 @@ impl<'ctx> Cx<'ctx> {
     ) -> IntValue<'ctx> {
         let fp = f.load_ptr(self.infer_global(&format!("jade.cu.fn.{name}"), Slot::Ptr));
         let cs = f.b.build_indirect_call(self.cu_type(name), fp, args, "").expect("positioned");
-        if name == "cuIpcOpenMemHandle_v2" {
-            let kind = Attribute::get_named_enum_kind_id("byval");
-            let ty = self.i8t().array_type(64);
-            let attr = self.ctx.create_type_attribute(kind, inkwell::types::AnyTypeEnum::from(ty));
-            cs.add_attribute(AttributeLoc::Param(1), attr);
-        }
         match cs.try_as_basic_value() {
             inkwell::values::ValueKind::Basic(v) => v.into_int_value(),
             inkwell::values::ValueKind::Instruction(_) => unreachable!("a CUresult"),
@@ -427,8 +418,8 @@ impl<'ctx> Cx<'ctx> {
 
             // The record, read again now that the lease is there: dovata
             // removes a model's record before it reads the leases, so a
-            // record that still names every handle means dovata will see this
-            // lease before it frees the memory.
+            // record that still names the socket VRAM is handed over through
+            // means dovata will see this lease before it frees the memory.
             let fd = f.call_int(cx.objc_fn("open"), &[cx.cstr(&plan.record).into(), f.i32(O_RDONLY | O_CLOEXEC).into(), f.i32(0).into()]);
             f.fail_if(f.slt(fd, f.i32(0)), &gone);
             let buf = f.call_ptr(cx.libc("malloc"), &[f.i64(RECORD_BYTES + 1).into()]);
@@ -445,9 +436,9 @@ impl<'ctx> Cx<'ctx> {
             f.call(cx.libc("close"), &[fd.into()]);
             f.store(f.at(buf, f.load_i64(got)), f.i8(0));
             let strstr = cx.ext("strstr", ptr.fn_type(&[ptr.into(), ptr.into()], false));
-            for r in plan.regions.iter().filter(|r| !r.handle.is_empty()) {
-                let hex: String = r.handle.iter().map(|b| format!("{b:02x}")).collect();
-                let found = f.call_ptr(strstr, &[buf.into(), cx.cstr(&hex).into()]);
+            let sockets: BTreeSet<&str> = plan.regions.iter().filter_map(|r| r.vram_socket.as_deref()).collect();
+            for socket in sockets {
+                let found = f.call_ptr(strstr, &[buf.into(), cx.cstr(socket).into()]);
                 f.if_(f.is_null(found), |f| {
                     f.call(cx.libc("free"), &[buf.into()]);
                     f.fail(&gone);
@@ -456,7 +447,7 @@ impl<'ctx> Cx<'ctx> {
             f.call(cx.libc("free"), &[buf.into()]);
 
             // The GPU, by the PCI bus id that names it in every process.
-            let device = plan.regions.iter().find(|r| !r.handle.is_empty()).map_or("", |r| r.device.as_str());
+            let device = plan.regions.iter().find(|r| r.vram_socket.is_some()).map_or("", |r| r.device.as_str());
             cx.cu_check(f, "cuInit", &[f.i32(0).into()], "NVIDIA's driver would not start: ");
             let dev = f.var(f.i32(0));
             cx.cu_check(
@@ -484,28 +475,21 @@ impl<'ctx> Cx<'ctx> {
             let inst = cx.infer_claim_instance(f);
             let copies: Vec<i64> = plan.instances.iter().flatten().map(|(_, c)| *c).collect();
 
-            // Every region, by the handle dovata made for it, or by the name
-            // of its shared memory.
-            let dptr = f.var(f.i64(0));
+            // Every region, by the socket dovata hands VRAM over through, or by
+            // the name of its shared memory.
             let map_one = |f: &F<'_, 'ctx>, id: usize, r: &crate::infer::plan::RegionOpen, which: usize| {
                 if let Some(socket) = &r.pieces {
                     let ordinal = f.sext(f.load_i32(dev), i64t);
                     cx.cu_map_growing(f, id, r, socket, ordinal);
                     return;
                 }
-                if r.handle.is_empty() {
-                    cx.cu_map_host(f, id, r);
-                    return;
+                match &r.vram_socket {
+                    Some(socket) => {
+                        let ordinal = f.sext(f.load_i32(dev), i64t);
+                        cx.cu_map_vram(f, (id, which), r, socket, ordinal);
+                    }
+                    None => cx.cu_map_host(f, id, r),
                 }
-                let handle = cx.cu_handle(which, &r.handle);
-                cx.cu_check(
-                    f,
-                    "cuIpcOpenMemHandle_v2",
-                    &[dptr.into(), handle.into(), f.i32(LAZY_ENABLE_PEER_ACCESS).into()],
-                    &format!("the VRAM of {model}'s region {which} could not be opened; add the model to dovata again: "),
-                );
-                let p = f.b.build_int_to_ptr(f.load_i64(dptr), ptr, "").expect("positioned");
-                f.store(f.elem(ptr, cx.infer_regions("base"), f.i64(id as i64)), p);
             };
             for (id, r) in plan.regions.iter().enumerate() {
                 if copies.contains(&(id as i64)) {
@@ -715,24 +699,6 @@ impl<'ctx> Cx<'ctx> {
                 });
             });
         });
-    }
-
-    /// Purpose: This function returns region `id`'s IPC handle, a constant of
-    /// the program.
-    fn cu_handle(&self, id: usize, bytes: &[u8]) -> PointerValue<'ctx> {
-        let name = self.scoped(&format!("jade.cu.handle.{id}"));
-        if let Some(g) = self.module.get_global(&name) {
-            return g.as_pointer_value();
-        }
-        let vals: Vec<_> =
-            bytes.iter().map(|b| self.i8t().const_int(u64::from(*b), false)).collect();
-        let arr = self.i8t().const_array(&vals);
-        let g = self.module.add_global(arr.get_type(), None, &name);
-        g.set_initializer(&arr);
-        g.set_constant(true);
-        g.set_alignment(8);
-        g.set_linkage(Linkage::Private);
-        g.as_pointer_value()
     }
 
     /// Purpose: This function returns the body of `__infer.setup()` on an

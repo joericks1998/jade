@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -610,16 +611,23 @@ pub(crate) fn map(
         let len = usize::try_from(r.bytes).map_err(|_| HostError::Io(format!("region {}: {} bytes do not fit in memory", r.id, r.bytes)))?;
         let shared: OwnedFd;
         let fd = match &r.open {
-            Open::Vram { device, handle } => {
-                let h = cuda::handle_from_hex(handle).ok_or_else(|| HostError::Record(format!("region {} of {name} has no IPC handle dovata wrote", r.id)))?;
+            Open::Vram { device, socket } => {
+                if socket.as_os_str().is_empty() {
+                    return Err(HostError::Record(format!("an older dovata holds {name}, and shares its VRAM a way this program does not; run `dovata upgrade` and add the model again")));
+                }
                 let gpu = cuda::Gpu::at(device)
                     .map_err(|e| HostError::Unsupported(format!("{name}'s region {} is VRAM on the GPU at {device}, which this program cannot open: {e}", r.id)))?;
-                let mem = gpu.import(&h).map_err(|e| {
+                let refused = |e: String| {
                     HostError::Refused(format!(
-                        "the VRAM of {name}'s region {} cannot be opened ({e}); the process that shares VRAM cannot open it itself, and a model dovata no longer holds must be added again",
+                        "the VRAM of {name}'s region {} cannot be mapped ({e}); the process that shares VRAM cannot map it itself, and a model dovata no longer holds must be added again",
                         r.id
                     ))
-                })?;
+                };
+                let (bytes, fd) = ask_vram(socket, r.id).map_err(|e| refused(e.to_string()))?;
+                if bytes < r.bytes {
+                    return Err(refused(format!("dovata handed over {bytes} bytes, and the region is {}", r.bytes)));
+                }
+                let mem = gpu.import(fd.as_fd(), bytes, r.writable).map_err(refused)?;
                 if r.align > 1 && !mem.device_ptr().is_multiple_of(r.align) {
                     return Err(HostError::Io(format!("region {} was opened at {:#x}, which is not aligned to {}", r.id, mem.device_ptr(), r.align)));
                 }
@@ -681,6 +689,34 @@ fn shared_memory_gone(
         ""
     };
     HostError::Refused(format!("dovata no longer holds the memory of {name}'s region {region} ({object}: {e}); add the model again{linger}"))
+}
+
+/// Purpose: This function asks dovata for one of a model's VRAM regions, which comes as a
+/// file descriptor.
+///
+/// Inputs:
+/// - `socket`: the socket dovata hands the model's VRAM over through.
+/// - `region`: the region's id.
+///
+/// Outputs: the region's bytes as dovata allocated them, and its descriptor, or an error
+/// for a socket that cannot be reached or an answer with no memory.
+fn ask_vram(
+    socket: &Path,
+    region: u16,
+) -> io::Result<(u64, OwnedFd)>
+{
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut message = [0u8; 24];
+    message[..8].copy_from_slice(&i64::from(region).to_ne_bytes());
+    stream.write_all(&message)?;
+    let fd = memory::receive_with_fd(stream.as_fd(), &mut message)?;
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&message[8..16]);
+    match fd {
+        Some(fd) => Ok((u64::from_ne_bytes(bytes), fd)),
+        None => Err(io::Error::other("dovata has no VRAM for it")),
+    }
 }
 
 /// Purpose: This function stops the process and waits until it has gone.

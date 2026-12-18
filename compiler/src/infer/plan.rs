@@ -161,11 +161,12 @@ pub struct RegionOpen {
     pub file_bytes: i64,
     pub modified_sec: i64,
     pub modified_nsec: i64,
-    /// For VRAM on an NVIDIA GPU: the GPU's PCI bus id, and the 64-byte IPC
-    /// handle dovata made for the region, which the program opens with
-    /// `cuIpcOpenMemHandle`. Empty for host memory.
+    /// For VRAM on an NVIDIA GPU: the GPU's PCI bus id. Empty for host memory.
     pub device: String,
-    pub handle: Vec<u8>,
+    /// For VRAM that does not grow: the socket dovata hands it over through, as a
+    /// file descriptor the program maps, read-only unless `writable`
+    /// (codegen/infer/nvidia/grow.rs).
+    pub vram_socket: Option<String>,
     /// For VRAM that grows, whose `bytes` are addresses to reserve: the socket
     /// dovata hands its memory over (codegen/infer/nvidia/grow.rs).
     pub pieces: Option<String>,
@@ -581,20 +582,6 @@ fn int(params: &BTreeMap<String, Param>, key: &str) -> i64 {
     }
 }
 
-/// Purpose: This function reads an IPC handle from the 128 hex digits dovata
-/// writes.
-///
-/// Inputs:
-/// - `text`: the digits.
-///
-/// Outputs: the handle's 64 bytes, or `None` for anything else.
-fn hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() != 128 || !text.is_ascii() {
-        return None;
-    }
-    (0..64).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()).collect()
-}
-
 /// Purpose: This function says where each region of a model's memory is, from
 /// dovata's record of it.
 ///
@@ -643,7 +630,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_sec: f.modified_sec,
                     modified_nsec: f.modified_nsec,
                     device: String::new(),
-                    handle: Vec::new(),
+                    vram_socket: None,
                     pieces: None,
                 }
             }
@@ -657,7 +644,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                 modified_sec: 0,
                 modified_nsec: 0,
                 device: String::new(),
-                handle: Vec::new(),
+                vram_socket: None,
                 pieces: None,
             },
             // Memory that grows, which the program asks dovata for a piece at a time.
@@ -681,16 +668,23 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_sec: 0,
                     modified_nsec: 0,
                     device: device.clone(),
-                    handle: Vec::new(),
+                    vram_socket: None,
                     pieces: Some(socket),
                 }
             }
-            // VRAM dovata shares by IPC handle, which the program opens itself.
-            Open::Vram { device, handle } => {
-                let Some(handle) = hex(handle) else {
+            // VRAM dovata hands over a socket, which the program maps itself.
+            Open::Vram { device, socket } => {
+                if socket.as_os_str().is_empty() {
                     return Err(format!(
-                        "region {i} of {} carries no IPC handle dovata wrote; {again}",
+                        "an older dovata holds {}, and shares its VRAM a way programs no longer \
+                         open; run `dovata upgrade` and {again}",
                         held.name
+                    ));
+                }
+                let Some(socket) = carried_path(socket) else {
+                    return Err(format!(
+                        "{} is not a path a program can carry; run dovata in a plain DOVATA_RUN_DIR",
+                        socket.display()
                     ));
                 };
                 RegionOpen {
@@ -703,7 +697,7 @@ fn regions(held: &HeldModel, plan: &Plan) -> Result<Vec<RegionOpen>, String> {
                     modified_sec: 0,
                     modified_nsec: 0,
                     device: device.clone(),
-                    handle,
+                    vram_socket: Some(socket),
                     pieces: None,
                 }
             }
@@ -916,7 +910,7 @@ pub fn read(held: &HeldModel, plan: &Plan, clients: &Path) -> Result<InferPlan, 
     let regions = regions(held, plan).map_err(fail)?;
     // On an NVIDIA GPU, the experts offloaded from VRAM are in shared memory, which
     // the program maps and lets the GPU read; a part file it would map is not.
-    let vram = regions.iter().any(|r| !r.handle.is_empty());
+    let vram = regions.iter().any(|r| r.vram_socket.is_some());
     let gpu = if !vram {
         Gpu::Apple
     } else if regions.iter().all(|r| !r.device.is_empty() || r.shared) {

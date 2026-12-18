@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,7 +27,7 @@ use super::cuda::{self, Gpu, Locked, Vram};
 use super::memory::{self, Map};
 use super::pool::Pool;
 use super::signal::{Wake, Wakeup};
-use super::state::{self, Op, ProcessRecord, FORMAT, FORMAT_PIECES};
+use super::state::{self, Op, ProcessRecord, FORMAT, FORMAT_PIECES, FORMAT_SOCKETS};
 use super::{check_name, fits, holds, run_dir, HeldFile, Holds, HeldModel, HeldRegion, HostError, ModelInfo, Open, Ready, Spec, State, TokenizerUse};
 
 /// How long the process waits for a signal before it looks for requests anyway, in case
@@ -58,7 +58,7 @@ struct Part {
 }
 
 /// Purpose: This enum holds one allocated region: a named shared memory object, mapped,
-/// or VRAM shared by IPC handle.
+/// or VRAM handed to programs as a file descriptor.
 enum Alloc {
     /// A named shared memory object.
     Shared {
@@ -83,8 +83,6 @@ enum Alloc {
         mem: Vram,
         /// The GPU's PCI bus id.
         device: String,
-        /// The allocation's IPC handle, as hex.
-        handle: String,
     },
     /// VRAM that grows, freed when the model is dropped.
     Pool(Pool),
@@ -116,6 +114,8 @@ struct Held {
     /// Whether any region is a window of a part file, so the files count as memory the
     /// model holds. A model in VRAM only reads its files once, to copy them in.
     maps_files: bool,
+    /// The socket programs are handed the model's VRAM through, one region at a time.
+    vram_socket: PathBuf,
 }
 
 /// Purpose: This struct holds one model the process holds: its plan, its memory, and
@@ -508,8 +508,9 @@ fn add(
     Ok(())
 }
 
-/// Purpose: This function opens the socket of each of a model's growing regions, and starts
-/// a thread for each that answers the programs asking there, until the model is removed.
+/// Purpose: This function opens the socket of each of a model's growing regions, and the one
+/// its VRAM is handed over through, and starts a thread for each that answers the programs
+/// asking there, until the model is removed.
 ///
 /// Inputs:
 /// - `server`: the process's state.
@@ -528,7 +529,102 @@ fn open_pools(
         let (server, model) = (Arc::clone(server), Arc::clone(model));
         std::thread::spawn(move || answer_programs(&server, &model, i, &listener));
     }
+    if model.held.hands_over_vram() {
+        let socket = &model.held.vram_socket;
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket)
+            .map_err(|e| HostError::Io(format!("{}, where programs are handed VRAM: {e}; a shorter DOVATA_RUN_DIR may be needed", socket.display())))?;
+        let model = Arc::clone(model);
+        std::thread::spawn(move || hand_over_vram(&model, &listener));
+    }
     Ok(())
+}
+
+/// A request for VRAM: the region's id, then two words of 0, each an `i64` in the machine's
+/// order. The answer is three words too, the second the region's bytes, with the region as
+/// a file descriptor; or all 0 and no descriptor for a region that is not VRAM, or a model
+/// still loading.
+const VRAM_MESSAGE: usize = 24;
+
+/// How long a program may take to send its next request.
+const VRAM_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Purpose: This function hands a model's VRAM regions to the programs that ask, one after
+/// another, until the model is removed.
+///
+/// Inputs:
+/// - `model`: the model.
+/// - `listener`: its socket.
+///
+/// Outputs: none.
+fn hand_over_vram(
+    model: &Hosted,
+    listener: &UnixListener,
+)
+{
+    for program in listener.incoming() {
+        if model.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut program) = program else { continue };
+        if let Err(e) = answer_vram(model, &mut program) {
+            // It went away, or sent something else; the next one is not its concern.
+            eprintln!("dovata: a program asking for the VRAM of {}: {e}", model.name);
+        }
+    }
+}
+
+/// Purpose: This function answers one program's requests for VRAM regions, until it closes
+/// the socket.
+///
+/// Inputs:
+/// - `model`: the model.
+/// - `program`: the program's connection.
+///
+/// Outputs: `Ok(())` once the program closes it, or the system's or driver's error.
+fn answer_vram(
+    model: &Hosted,
+    program: &mut UnixStream,
+) -> io::Result<()>
+{
+    program.set_read_timeout(Some(VRAM_PATIENCE))?;
+    let mut ask = [0u8; VRAM_MESSAGE];
+    loop {
+        match program.read_exact(&mut ask) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let mut id = [0u8; 8];
+        id.copy_from_slice(&ask[..8]);
+        let mem = match model.ready.load(Ordering::Acquire) {
+            true => vram_region(&model.held, i64::from_ne_bytes(id)),
+            false => None,
+        };
+        let fd = mem.map(Vram::export).transpose().map_err(io::Error::other)?;
+        let mut reply = [0u8; VRAM_MESSAGE];
+        reply[8..16].copy_from_slice(&mem.map_or(0, Vram::len).to_ne_bytes());
+        memory::send_with_fd(program.as_fd(), &reply, fd.as_ref().map(AsFd::as_fd))?;
+    }
+}
+
+/// Purpose: This function finds a VRAM region of a model by its id.
+///
+/// Inputs:
+/// - `held`: the model's memory.
+/// - `id`: the region's id, as a program sent it.
+///
+/// Outputs: the region's memory, or `None` for an id that names no VRAM region.
+fn vram_region(
+    held: &Held,
+    id: i64,
+) -> Option<&Vram>
+{
+    let alloc = held.allocs.get(usize::try_from(id).ok()?)?;
+    match alloc {
+        Some(Alloc::Vram { mem, .. }) => Some(mem),
+        _ => None,
+    }
 }
 
 /// Purpose: This function answers the programs that ask one growing region for memory, one
@@ -922,7 +1018,7 @@ fn record(
     };
     let regions = m.plan.regions.iter().map(|r| held_region(dir, m, r)).collect();
     HeldModel {
-        format: if m.held.pools().next().is_some() { FORMAT_PIECES } else { FORMAT },
+        format: record_format(&m.held),
         name: m.name.clone(),
         added_unix: m.added,
         state,
@@ -932,6 +1028,26 @@ fn record(
         files: m.held.parts.iter().map(|p| p.record.clone()).collect(),
         regions,
         tokenizer: m.plan.tokenizer.as_ref().map(|t| TokenizerUse { kind: t.kind.clone(), tokens: t.tokens, stop: t.stop.clone(), sha256: t.sha256.clone() }),
+    }
+}
+
+/// Purpose: This function gives the oldest format of record that can say how a model's
+/// memory is opened.
+///
+/// Inputs:
+/// - `held`: the model's memory.
+///
+/// Outputs: [`FORMAT_SOCKETS`], [`FORMAT_PIECES`] or [`FORMAT`].
+fn record_format(
+    held: &Held,
+) -> u32
+{
+    if held.hands_over_vram() {
+        return FORMAT_SOCKETS;
+    }
+    match held.pools().next() {
+        Some(_) => FORMAT_PIECES,
+        None => FORMAT,
     }
 }
 
@@ -952,7 +1068,11 @@ fn held_region(
     let (open, offset, writable) = match (r.backing, m.held.allocs.get(usize::from(r.id))) {
         (Backing::File { part, file_start }, _) => (Open::File { part: usize::from(part) }, file_start, false),
         (Backing::Alloc, Some(Some(Alloc::Pool(p)))) => (Open::Pieces { device: p.device().to_owned(), socket: p.socket().to_path_buf(), taken: p.taken(), object: p.object() }, 0, true),
-        (Backing::Alloc, Some(Some(Alloc::Vram { device, handle, .. }))) => (Open::Vram { device: device.clone(), handle: handle.clone() }, 0, true),
+        // VRAM that holds weights is read-only to programs, as weights in RAM are.
+        (Backing::Alloc, Some(Some(Alloc::Vram { device, .. }))) => {
+            let open = Open::Vram { device: device.clone(), socket: m.held.vram_socket.clone() };
+            (open, 0, !holds(&m.plan, r.id).contains(&Holds::Weights))
+        }
         // Weights in host memory, which only an NVIDIA GPU's plans have, are
         // read-only to programs like weights in a file.
         (Backing::Alloc, _) => {
@@ -1145,7 +1265,8 @@ impl Held {
         ram_room(plan)?;
         let page = memory::page_size() as u64;
         let maps_files = plan.regions.iter().any(|r| r.kind == RegionKind::Mmap);
-        let mut held = Held { parts, allocs: Vec::new(), maps_files };
+        let vram_socket = state::vram_socket(dir, name, &plan.table_hash);
+        let mut held = Held { parts, allocs: Vec::new(), maps_files, vram_socket };
         for r in &plan.regions {
             let bad = |m: String| HostError::Model(format!("region {}: {m}", r.id));
             let alloc = match (r.backing, r.kind) {
@@ -1215,8 +1336,7 @@ impl Held {
                     if !mem.device_ptr().is_multiple_of(r.align.max(1)) {
                         return Err(bad(format!("the driver placed it at {:#x}, which is not aligned to {}", mem.device_ptr(), r.align)));
                     }
-                    let handle = cuda::handle_hex(&mem.handle().map_err(cuda)?);
-                    Some(Alloc::Vram { mem, device: gpu.pci_bus_id.clone(), handle })
+                    Some(Alloc::Vram { mem, device: gpu.pci_bus_id.clone() })
                 }
                 (backing, kind) => {
                     held.unlink();
@@ -1260,6 +1380,17 @@ impl Held {
         self.allocs.iter().flatten().any(|a| matches!(a, Alloc::Vram { .. } | Alloc::Pool(_)))
     }
 
+    /// Purpose: This function says whether the model has VRAM regions that do not grow,
+    /// which programs are handed through [`Held::vram_socket`].
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs: `true` when one is.
+    fn hands_over_vram(&self) -> bool
+    {
+        self.allocs.iter().flatten().any(|a| matches!(a, Alloc::Vram { .. }))
+    }
+
     /// Purpose: This function removes the names of the model's shared memory, so no
     /// program can open it again. The process and programs that mapped it keep it.
     ///
@@ -1268,6 +1399,11 @@ impl Held {
     /// Outputs: none.
     fn unlink(&self)
     {
+        if self.hands_over_vram() {
+            // Wakes the thread that hands VRAM over, which then ends.
+            let _ = UnixStream::connect(&self.vram_socket);
+            let _ = std::fs::remove_file(&self.vram_socket);
+        }
         for a in self.allocs.iter().flatten() {
             match a {
                 Alloc::Shared { name, .. } => memory::unlink_shared(name),
