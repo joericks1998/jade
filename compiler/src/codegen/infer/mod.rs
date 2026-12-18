@@ -47,6 +47,7 @@ mod pages;
 mod recurrent;
 mod saved;
 mod scripted;
+mod signals;
 mod slide;
 mod tables;
 mod tiers;
@@ -763,6 +764,7 @@ impl<'ctx> Cx<'ctx> {
             if f.cx.batch_max() > 1 {
                 f.call(f.cx.libc("pthread_cond_init"), &[f.cx.batch_cv().into(), f.null().into()]);
             }
+            f.call(f.cx.signal_install_fn(), &[]);
             f.ret_void();
         })
     }

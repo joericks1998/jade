@@ -375,6 +375,13 @@ impl<'ctx> Cx<'ctx> {
         self.state("jade.sig.fds", State::aligned(Slot::Bytes(65 * 4))).as_pointer_value()
     }
 
+    /// Purpose: This function returns the table of what handled each signal
+    /// before it was routed to a pipe: 65 handlers, null for the default.
+    fn signal_saved(&self) -> PointerValue<'ctx> {
+        use crate::codegen::libcache::shared::{Slot, State};
+        self.state("jade.sig.saved", State::aligned(Slot::Ptrs(65))).as_pointer_value()
+    }
+
     /// Purpose: This function returns the table of the number library code
     /// knows each signal by, Linux's, by the signal's number here.
     fn signal_codes(&self) -> PointerValue<'ctx> {
@@ -413,13 +420,23 @@ impl<'ctx> Cx<'ctx> {
             f.store(f.elem(f.cx.i32t(), f.cx.signal_table(), sig), w);
             f.store(f.elem(f.cx.i8t(), f.cx.signal_codes(), sig), f.trunc(code, f.cx.i8t()));
             let handler = f.cx.signal_handler_fn().as_global_value().as_pointer_value();
-            f.call(f.cx.libc("signal"), &[f.trunc(sig, f.cx.i32t()).into(), handler.into()]);
+            let sig32 = f.trunc(sig, f.cx.i32t());
+            let before = f.call_ptr(f.cx.libc("signal"), &[sig32.into(), handler.into()]);
+            // What handled it before, which a reset puts back: the default, or
+            // the model's handler that makes it wait for a step to end.
+            let i64t = f.cx.i64t();
+            let before_at = f.b.build_ptr_to_int(before, i64t, "").expect("positioned");
+            let handler_at = f.b.build_ptr_to_int(handler, i64t, "").expect("positioned");
+            f.if_(f.ne(before_at, handler_at), |f| {
+                f.store(f.elem(f.cx.ptrt(), f.cx.signal_saved(), sig), before);
+            });
             f.ret(f.to_i64(r));
         })
     }
 
-    /// Purpose: This function returns `jade.sys.signal_reset(sig)`: the
-    /// signal's default action back, and its pipe's write end closed.
+    /// Purpose: This function returns `jade.sys.signal_reset(sig)`: what
+    /// handled the signal before it was routed to a pipe back, and the pipe's
+    /// write end closed.
     pub fn sys_signal_reset_fn(&self) -> FunctionValue<'ctx> {
         let i = self.i64t();
         self.support("jade.sys.signal_reset", None, &[i.into()], |f| {
@@ -427,8 +444,9 @@ impl<'ctx> Cx<'ctx> {
             let bad = f.or(f.slt(sig, f.i64(1)), f.sgt(sig, f.i64(64)));
             f.if_(bad, |f| f.ret_void());
             let sig = f.native_signal(sig);
-            // SIG_DFL is a null handler.
-            f.call(f.cx.libc("signal"), &[f.trunc(sig, f.cx.i32t()).into(), f.null().into()]);
+            // SIG_DFL, a null handler, unless something else handled it first.
+            let before = f.load_ptr(f.elem(f.cx.ptrt(), f.cx.signal_saved(), sig));
+            f.call(f.cx.libc("signal"), &[f.trunc(sig, f.cx.i32t()).into(), before.into()]);
             let slot = f.elem(f.cx.i32t(), f.cx.signal_table(), sig);
             f.close(f.load_i32(slot));
             f.store(slot, f.i32(-1));
