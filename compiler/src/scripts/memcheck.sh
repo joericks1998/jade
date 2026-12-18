@@ -17,7 +17,8 @@
 # which a program may keep until exit on purpose. No suppressions are needed.
 #
 # Output is not compared; golden.sh does that. The exit status is not either,
-# beyond a crash: an example may exit non-zero by design.
+# beyond a crash: an example may exit non-zero by design, and one that ends by a
+# signal on purpose records that status in `<name>.expected-exit`, as for golden.sh.
 #
 # Needs compiler-rt's ASan runtime for LLVM 18, `libclang-rt-18-dev` on Ubuntu,
 # or JADE_ASAN_RUNTIME naming libclang_rt.asan-x86_64.a. Linux only.
@@ -106,7 +107,7 @@ for file in "${examples[@]}"; do
     failures+=("$file:
 $(cat "${reports[@]}")")
     fail=$((fail + 1))
-  elif (( rc >= 124 )); then
+  elif (( rc >= 124 )) && [[ "$rc" != "$(cat "$stem.expected-exit" 2>/dev/null)" ]]; then
     printf '  FAIL  %-52s (exit %d)\n' "$file" "$rc"
     failures+=("$file: exit $rc with no sanitizer report
 $out")
