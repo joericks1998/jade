@@ -4,7 +4,10 @@ Status: proposed 2026-12-17, revised the same day after Joe's review: the KV cac
 model, used by every program and every thread that calls the model. Nothing of it is built.
 
 It is step 3 of [`dovata-shared-pool.md`](dovata-shared-pool.md), "the record in shared memory",
-worked out. Batching across programs, step 4, is left for later; this note only makes it possible.
+worked out. Batching across programs, that note's step 4, is not planned: Joe decided on 2026-12-17
+that batching belongs to one process that handles everything, which a Jade program is for its own
+tasks, and not to separate programs cooperating through shared memory. The pool is worth having
+without it.
 
 ## The problem
 
@@ -182,7 +185,7 @@ With the record shared, a program that gets the turn back finds its conversation
 - *Which string names which conversation* (`jade.infer.owners`): string addresses mean nothing in another
   process. It maps the program's strings to conversation handles in the pool's record. A string in
   another program with the same text finds the same pages through `refs`, not through this map.
-- *Its batch queue,* until batching across programs.
+- *Its batch queue:* a program batches its own tasks, and only those.
 - *Its saved prompts* (`.jade-cache`), which are files beside the program.
 - *The GPU's page table for a step,* built from the record when the step starts, as now.
 
