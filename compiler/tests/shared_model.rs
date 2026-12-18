@@ -235,3 +235,33 @@ fn a_program_that_never_stops_gives_up_its_turn() {
     assert!(waited > Duration::from_millis(700), "waited {waited:?}");
     assert!(waited < Duration::from_secs(5), "waited {waited:?}");
 }
+
+/// The bytes of the prompt `ask` reads: a token is a byte.
+fn prompt_len() -> usize {
+    let lines: usize = (0..60).map(|i| format!("Line {i} of the report. ").len()).sum();
+    lines + "Why?".len()
+}
+
+#[test]
+fn a_program_reads_only_what_programs_before_it_did_not() {
+    let s = Shared::new("reuse");
+    // The programs `new` ran left the prompt's pages in the record they share.
+    let (_, read) = s.ask();
+    // What a program reads counts its reply, each token of which goes back in.
+    let prompt = read - REPLY;
+    assert!(prompt < prompt_len() / 4, "read {prompt} of {} tokens", prompt_len());
+}
+
+#[test]
+fn a_record_left_in_the_middle_of_a_change_is_emptied_by_the_next_program() {
+    let s = Shared::new("repair");
+    // As a program killed in the middle of a step leaves it: its pid in the
+    // record's change word.
+    let file = std::fs::File::options().write(true).open(s.sb.path("kv-record")).unwrap();
+    file.write_all_at(&99_999_999i64.to_ne_bytes(), 4 * 8).unwrap();
+    let (_, read) = s.ask();
+    assert!(read - REPLY >= prompt_len(), "read {} of {} tokens", read - REPLY, prompt_len());
+    let mut bytes = [0u8; 8];
+    std::fs::File::open(s.sb.path("kv-record")).unwrap().read_exact_at(&mut bytes, 4 * 8).unwrap();
+    assert_eq!(i64::from_ne_bytes(bytes), 0, "the change is over");
+}

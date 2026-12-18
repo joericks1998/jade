@@ -1,0 +1,287 @@
+//! The record of the KV cache and the rows of recurrent state, which every
+//! program on a model shares: which pages each conversation lists, the id in
+//! every cell, and what each row has read. Its layout is dovata's
+//! (`dovata/src/memplan/record.rs`); see design/dovata-shared-kv.md.
+//!
+//! dovata makes it when the model is added, and a program maps it whole as it
+//! maps the model. The scripted model's is a file in its `share=` folder, so
+//! programs built with one share it too, or else memory of the program's own.
+//!
+//! Only the program that holds the model's turn, the lock on
+//! `instance-0.lock`, changes it. As it takes the lock it marks the record as
+//! changing, with its pid in the header, and clears the mark as it gives the
+//! lock back. A program that takes the lock and finds the mark set knows the
+//! one before died in the middle of a change, and empties the record: every
+//! program reads its conversation again, as all did at every turn before the
+//! record was shared. It also maps what another program grew the pool by, so
+//! that no page the record lists is one it cannot reach.
+
+use dovata::memplan::record::{
+    FORMAT, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_RAM, H_STATES,
+};
+use inkwell::values::{FunctionValue, IntValue, PointerValue};
+
+use super::pages::SEQS;
+use crate::codegen::libcache::shared::Slot;
+use crate::codegen::{Cx, F};
+use crate::infer::plan::Gpu;
+
+/// `open`'s flags, which differ between Linux and macOS.
+const O_RDWR: i64 = 2;
+const O_CREAT: i64 = if cfg!(target_os = "macos") { 0x200 } else { 0o100 };
+const O_CLOEXEC: i64 = if cfg!(target_os = "macos") { 0x0100_0000 } else { 0o2000000 };
+
+/// `mmap`'s protection and flags: read-write, shared, and memory of the
+/// program's own.
+const PROT_READ_WRITE: i64 = 3;
+const MAP_SHARED: i64 = 1;
+const MAP_PRIVATE_ANON: i64 = if cfg!(target_os = "macos") { 0x1002 } else { 0x22 };
+
+/// Where `struct stat` keeps the mode, the owner and the size: on macOS, on
+/// Linux on ARM, and on Linux on x86.
+const STAT_MODE: i64 = match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
+    (true, _) => 4,
+    (false, true) => 16,
+    (false, false) => 24,
+};
+const STAT_UID: i64 = match (cfg!(target_os = "macos"), cfg!(target_arch = "aarch64")) {
+    (true, _) => 16,
+    (false, true) => 24,
+    (false, false) => 28,
+};
+const STAT_SIZE: i64 = if cfg!(target_os = "macos") { 96 } else { 48 };
+
+impl<'ctx> Cx<'ctx> {
+    /// Purpose: This function returns where the program keeps the record's
+    /// address, null until it is mapped.
+    fn record_base(&self) -> PointerValue<'ctx> {
+        self.infer_global("jade.infer.record", Slot::Ptr)
+    }
+
+    /// Purpose: This function returns word `word` of the record.
+    pub(super) fn record_at(&self, f: &F<'_, 'ctx>, word: IntValue<'ctx>) -> PointerValue<'ctx> {
+        f.elem(self.i64t(), f.load_ptr(self.record_base()), word)
+    }
+
+    /// Purpose: This function returns header word `k` of the record.
+    pub(super) fn record_header(&self, f: &F<'_, 'ctx>, k: u64) -> PointerValue<'ctx> {
+        self.record_at(f, f.i64(k as i64))
+    }
+
+    /// Purpose: This function gives the bytes of the record the program uses:
+    /// every part, with [`SEQS`] conversations.
+    fn record_bytes(&self) -> i64 {
+        self.plan().kv_record.bytes_for(SEQS as u64) as i64
+    }
+
+    /// Purpose: This function returns `jade.infer.record.map()`, which maps the
+    /// record once, before anything reads it.
+    pub(super) fn record_map_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.infer.record.map", None, &[], |f| {
+            let cx = f.cx;
+            let base = cx.record_base();
+            f.if_(f.not(f.is_null(f.load_ptr(base))), |f| f.ret_void());
+            let plan = cx.plan();
+            let mapped = match (&plan.kv_shared, plan.lock_dir.is_empty()) {
+                (Some(shared), _) => cx.record_map_dovata(f, &shared.object),
+                (None, false) => cx.record_map_file(f, &format!("{}/kv-record", plan.lock_dir)),
+                (None, true) => {
+                    cx.record_mmap(f, f.i64(cx.record_bytes()), MAP_PRIVATE_ANON, f.i32(-1))
+                }
+            };
+            f.store(base, mapped);
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function maps the record dovata made for the model, having
+    /// checked that it is dovata's for this user and laid out as this program
+    /// reads it.
+    fn record_map_dovata(&self, f: &F<'_, 'ctx>, object: &str) -> PointerValue<'ctx> {
+        let model = &self.plan().model;
+        let again = format!("add the model {model} to dovata again and build the program again");
+        let flags = f.i32(O_RDWR | O_CLOEXEC);
+        let fd = f.call_int(
+            self.objc_fn("shm_open"),
+            &[self.cstr(object).into(), flags.into(), f.i32(0).into()],
+        );
+        f.fail_if(f.slt(fd, f.i32(0)), &format!("dovata does not hold the record of the KV cache this program was built for ({object}): {again}"));
+        let size = self.record_check_owner(f, fd, object);
+        let short = f.slt(size, f.i64(self.record_bytes()));
+        f.fail_if(short, &format!("dovata's record of the KV cache of {model} is smaller than this program reads: {again}"));
+        let p = self.record_mmap(f, size, MAP_SHARED, fd);
+        f.call(self.libc("close"), &[fd.into()]);
+        let format = f.load_i64(f.elem(self.i64t(), p, f.i64(H_FORMAT as i64)));
+        let conversations = f.load_i64(f.elem(self.i64t(), p, f.i64(H_CONVERSATIONS as i64)));
+        let other = f.or(f.ne(format, f.i64(FORMAT)), f.slt(conversations, f.i64(SEQS)));
+        f.fail_if(other, &format!("dovata keeps the record of the KV cache of {model} in a way this program does not read: install the dovata that goes with this jade, then {again}"));
+        p
+    }
+
+    /// Purpose: This function maps the scripted model's record, a file in its
+    /// `share=` folder that the first program to open it makes.
+    fn record_map_file(&self, f: &F<'_, 'ctx>, path: &str) -> PointerValue<'ctx> {
+        let flags = f.i32(O_RDWR | O_CREAT | O_CLOEXEC);
+        let fd = f.call_int(
+            self.objc_fn("open"),
+            &[self.cstr(path).into(), flags.into(), f.i32(0o600).into()],
+        );
+        f.fail_if(
+            f.slt(fd, f.i32(0)),
+            &format!("the scripted model's record of its KV cache, {path}, could not be opened"),
+        );
+        let size = self.record_check_owner(f, fd, path);
+        let bytes = f.i64(self.record_bytes());
+        f.if_(f.slt(size, bytes), |f| {
+            f.call(self.objc_fn("ftruncate"), &[fd.into(), bytes.into()]);
+        });
+        let p = self.record_mmap(f, bytes, MAP_SHARED, fd);
+        f.call(self.libc("close"), &[fd.into()]);
+        p
+    }
+
+    /// Purpose: This function checks that a record's object or file belongs to
+    /// this user and is open to no one else: names are shared by every user of
+    /// the machine, so another could have made one first.
+    ///
+    /// Outputs: its size in bytes.
+    fn record_check_owner(
+        &self,
+        f: &F<'_, 'ctx>,
+        fd: IntValue<'ctx>,
+        name: &str,
+    ) -> IntValue<'ctx> {
+        let st = f.alloca(self.i64t().array_type(32));
+        let stat_ok = f.call_int(self.objc_fn("fstat"), &[fd.into(), st.into()]);
+        let me = f.call_int(self.objc_fn("geteuid"), &[]);
+        let theirs = f.ne(f.load_i32(f.at_c(st, STAT_UID)), me);
+        let others = f.ne(f.and(f.load_i32(f.at_c(st, STAT_MODE)), f.i32(0o077)), f.i32(0));
+        f.if_(f.or(f.ne(stat_ok, f.i32(0)), f.or(theirs, others)), |f| {
+            f.call(self.libc("close"), &[fd.into()]);
+            f.fail(&format!(
+                "the record of the KV cache, {name}, does not belong to this user alone"
+            ));
+        });
+        f.load_i64(f.at_c(st, STAT_SIZE))
+    }
+
+    /// Purpose: This function maps `bytes` of the record read-write.
+    fn record_mmap(
+        &self,
+        f: &F<'_, 'ctx>,
+        bytes: IntValue<'ctx>,
+        flags: i64,
+        fd: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let args = [
+            f.null().into(),
+            bytes.into(),
+            f.i32(PROT_READ_WRITE).into(),
+            f.i32(flags).into(),
+            fd.into(),
+            f.i64(0).into(),
+        ];
+        let p = f.call_ptr(self.objc_fn("mmap"), &args);
+        let failed = f.eq(f.b.build_ptr_to_int(p, self.i64t(), "").expect("positioned"), f.i64(-1));
+        f.fail_if(failed, "the record of the KV cache could not be mapped");
+        let at = |k: u64| f.elem(self.i64t(), p, f.i64(k as i64));
+        // A record of the program's own, or the scripted model's, is laid out here.
+        if self.plan().kv_shared.is_none() {
+            f.store(at(H_FORMAT), f.i64(FORMAT));
+            f.store(at(H_CONVERSATIONS), f.i64(SEQS));
+        }
+        p
+    }
+
+    /// Purpose: This function readies the record for a program that has just
+    /// taken the model's lock: it empties a record the program before left in
+    /// the middle of a change, marks it as changing, and maps what another
+    /// program grew the pool by.
+    pub(super) fn record_enter(&self, f: &F<'_, 'ctx>) {
+        let change = self.record_header(f, H_CHANGE);
+        f.if_(f.ne(f.load_i64(change), f.i64(0)), |f| self.record_empty(f));
+        let pid = f.sext(f.call_int(self.libc("getpid"), &[]), self.i64t());
+        f.store(change, pid);
+        self.record_catch_up(f);
+    }
+
+    /// Purpose: This function ends what [`Cx::record_enter`] began, before the
+    /// program gives the model's lock back: it says how far the pool has grown,
+    /// and that the record is whole.
+    pub(super) fn record_leave(&self, f: &F<'_, 'ctx>) {
+        for (word, have) in [
+            (H_CELLS, self.grown_cells()),
+            (H_RAM, self.grown_ram()),
+            (H_STATES, self.grown_states()),
+        ] {
+            let at = self.record_header(f, word);
+            let (known, mine) = (f.load_i64(at), f.load_i64(have));
+            f.store(at, f.select_int(f.sgt(mine, known), mine, known));
+        }
+        f.store(self.record_header(f, H_CHANGE), f.i64(0));
+    }
+
+    /// Purpose: This function empties the record, but for its header: no
+    /// conversation, no page held, no row of state that has read anything. The
+    /// clock and the generations go on, so every handle to a conversation is
+    /// stale.
+    fn record_empty(&self, f: &F<'_, 'ctx>) {
+        let r = &self.plan().kv_record;
+        let conversations = f.load_i64(self.record_header(f, H_CONVERSATIONS));
+        let words = f.add(
+            f.i64(r.conversations as i64),
+            f.mul(conversations, f.i64(r.conversation_words as i64)),
+        );
+        let start = self.record_at(f, f.i64(r.refs as i64));
+        let bytes = f.mul(f.sub(words, f.i64(r.refs as i64)), f.i64(8));
+        f.b.build_memset(start, 8, self.i8t().const_zero(), bytes).expect("positioned");
+        f.store(self.kv_pin(), f.i64(0));
+    }
+
+    /// Purpose: This function maps what another program grew the pool by, as
+    /// the record's header says: every page and row the record may list must be
+    /// one this program can reach.
+    fn record_catch_up(&self, f: &F<'_, 'ctx>) {
+        if self.plan().grows.is_none() {
+            return;
+        }
+        let tiers = [
+            (H_CELLS, self.grown_cells()),
+            (H_RAM, self.grown_ram()),
+            (H_STATES, self.grown_states()),
+        ];
+        // For each: what the pool has, and whether this program has less.
+        let mut wants = Vec::new();
+        for (word, have) in tiers {
+            let (known, mine) = (f.load_i64(self.record_header(f, word)), f.load_i64(have));
+            wants.push((f.select_int(f.sgt(known, mine), known, mine), f.sgt(known, mine), have));
+        }
+        let [(cells, more_cells, _), (ram, more_ram, _), (states, more_states, _)] = wants[..]
+        else {
+            unreachable!("three tiers")
+        };
+        let lost =
+            "dovata could not give this program the memory other programs' conversations are in";
+        match self.plan().gpu {
+            Gpu::Nvidia => {
+                f.if_(f.or(more_cells, more_states), |f| {
+                    let rc = f.call_int(self.cu_grow_fn(false), &[cells.into(), states.into()]);
+                    f.fail_if(f.ne(rc, f.i64(0)), lost);
+                });
+                if self.plan().spill.is_some() {
+                    f.if_(more_ram, |f| {
+                        let rc = f.call_int(self.cu_grow_fn(true), &[ram.into(), f.i64(0).into()]);
+                        f.fail_if(f.ne(rc, f.i64(0)), lost);
+                    });
+                }
+            }
+            // The scripted model's cells are only their ids, which are in the record.
+            Gpu::Scripted => {
+                for (want, _, have) in wants {
+                    f.store(have, want);
+                }
+            }
+            Gpu::Apple => {}
+        }
+    }
+}

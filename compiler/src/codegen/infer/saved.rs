@@ -564,7 +564,7 @@ impl<'ctx> Cx<'ctx> {
                 let row = cx.rs_adopt(f, handle, ids, cells);
                 cx.saved_copy_state(f, row, false);
             }
-            let kv_ids = cx.kv_ids();
+            let kv_ids = cx.kv_ids(f);
             f.for_range(from, cells, |f, i, _| {
                 let id = f.load_i64(f.elem(i64t, ids, i));
                 f.store(f.elem(i64t, kv_ids, cx.kv_phys(f, slot, i)), id);

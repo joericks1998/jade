@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::memplan::record::{FORMAT, HEADER_WORDS, H_CONVERSATIONS, H_FORMAT, MOST_CONVERSATIONS, START_CONVERSATIONS};
+use crate::memplan::record::{FORMAT, HEADER_WORDS, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_GEN, H_RAM, H_STATES, H_TICK, MOST_CONVERSATIONS, START_CONVERSATIONS};
 use crate::memplan::KvRecord;
 
 use super::memory::{self, Map};
@@ -158,6 +158,22 @@ impl Record {
         Ok(next)
     }
 
+    /// Purpose: This function empties the record but for its format and how many
+    /// conversations have memory, when the pool it lists pages of has gone back to what it
+    /// started with. Called with the model's turn lock held and no program holding the model.
+    ///
+    /// Outputs: `Ok(())`, or the system's error, after which the record is as it was.
+    pub(crate) fn reset(&self) -> io::Result<()>
+    {
+        let have = *self.lock();
+        let from = HEADER_WORDS * 8;
+        clear(&self.fd, from, self.layout.bytes_for(have) - from)?;
+        for word in [H_TICK, H_GEN, H_CHANGE, H_CELLS, H_RAM, H_STATES] {
+            self.header.store_word(word as usize, 0)?;
+        }
+        Ok(())
+    }
+
     /// Purpose: This function answers the programs that ask for more conversations, one
     /// after another, until `cancelled` is set and the socket is woken.
     ///
@@ -278,6 +294,31 @@ fn take(
     memory::take(fd.as_fd(), offset, bytes)
 }
 
+/// Purpose: This function zeroes part of the record, giving its memory back and taking it
+/// again.
+#[cfg(target_os = "linux")]
+fn clear(
+    fd: &OwnedFd,
+    offset: u64,
+    bytes: u64,
+) -> io::Result<()>
+{
+    memory::give_back(fd.as_fd(), offset, bytes)?;
+    memory::take(fd.as_fd(), offset, bytes)
+}
+
+/// Purpose: This function zeroes part of the record: outside Linux no pool grows, so a
+/// record is never emptied.
+#[cfg(not(target_os = "linux"))]
+fn clear(
+    _fd: &OwnedFd,
+    _offset: u64,
+    _bytes: u64,
+) -> io::Result<()>
+{
+    Ok(())
+}
+
 /// Purpose: This function takes memory for part of the record: an object outside Linux has
 /// it already.
 #[cfg(not(target_os = "linux"))]
@@ -346,6 +387,29 @@ mod tests {
         }
         r.unlink();
         assert!(memory::open_shared(&name, false).is_err(), "the name is gone");
+    }
+
+    #[test]
+    fn emptying_a_record_keeps_its_format_and_conversations_and_clears_the_rest()
+    {
+        let name = format!("/dovata.{:016x}.record", (u64::from(std::process::id()) << 12) + 3);
+        let dir = std::env::temp_dir();
+        let r = Record::new(&name, dir.join("reset.sock"), small(), &dir.join("no-swap")).unwrap();
+        let fd = memory::open_shared(&name, true).unwrap();
+        let map = Map::new(fd.as_fd(), 0, small().bytes_for(1) as usize, true).unwrap();
+        for word in [H_CHANGE, H_GEN, small().refs, small().conversations] {
+            map.store_word(word as usize, 7).unwrap();
+        }
+        r.reset().unwrap();
+        assert_eq!(map.load_word(H_FORMAT as usize).unwrap(), FORMAT);
+        assert_eq!(map.load_word(H_CONVERSATIONS as usize).unwrap(), START_CONVERSATIONS as i64);
+        for word in [H_CHANGE, H_GEN, small().refs, small().conversations] {
+            let left = map.load_word(word as usize).unwrap();
+            if cfg!(target_os = "linux") {
+                assert_eq!(left, 0, "word {word}");
+            }
+        }
+        r.unlink();
     }
 
     #[test]

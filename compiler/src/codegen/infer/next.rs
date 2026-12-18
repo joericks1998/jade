@@ -214,7 +214,7 @@ impl<'ctx> Cx<'ctx> {
             f.if_(f.eq(n, prompt_len), |f| f.store(cx.kv_word(f, slot, pages::PROMPT), n));
             let from = cx.saved_load(f, (seq, slot), data, n, from);
             // The ids of the cells this call fills.
-            let kv_ids = cx.kv_ids();
+            let kv_ids = cx.kv_ids(f);
             f.for_range(from, n, |f, i, _| {
                 let id = f.load_i64(f.elem(i64t, data, i));
                 f.store(f.elem(i64t, kv_ids, cx.kv_phys(f, slot, i)), id);

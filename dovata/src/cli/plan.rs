@@ -38,12 +38,6 @@ experts (a mixture-of-experts model on an NVIDIA GPU):
                        first, as JSON with n_layers, n_experts and expert_order, such as
                        dovata::experts writes. By default it starts from id order
 
-instances:
-  --instances N        how many programs may run the model at once, each with a KV
-                       cache and scratch of its own; the weights are shared, and the
-                       VRAM they leave is split among the caches. Default 1; more
-                       programs than that share an instance and take turns on it
-
 KV cache tiers (design/dovata-paged-kv.md): a program keeps the conversations it is
 running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
   --kv-vram SIZE       on an NVIDIA GPU, the most VRAM each instance's KV cache may
@@ -296,7 +290,9 @@ pub(crate) fn parse(
                 o.offload_experts = v.parse::<f64>().ok().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| format!("{flag} takes a share from 0 to 1, such as 0.25, not {v:?}"))?;
             }
             "--expert-order" => o.expert_order = Some(PathBuf::from(value()?)),
-            "--instances" => o.instances = count(value()?)?,
+            "--instances" => {
+                return Err("--instances is gone: programs on a model share one KV cache, and take turns on it without reading their conversations again".into());
+            }
             "--kv-vram" => o.kv_tiers.vram = Some(parse_size(value()?)?),
             "--kv-page" => {
                 let v = value()?;

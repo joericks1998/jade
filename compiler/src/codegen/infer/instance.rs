@@ -10,15 +10,14 @@
 //! instance claimed it shares one, `pid % N`.
 //!
 //! Programs that share an instance take turns. A step holds the lock on
-//! `instance-<i>.lock`, whose file says which program the cache is for: that
-//! program's mark, when its last step ended, when its turn began, and the
-//! longest step of the turn. A program that takes the turn forgets what it
-//! thought the cache held, and reads its conversation again rather than
-//! trusting cells another program wrote.
+//! `instance-<i>.lock`, whose file says whose turn it is: that program's mark,
+//! when its last step ended, when its turn began, and the longest step of the
+//! turn. Every change to the record of the KV cache that programs share
+//! (record.rs), a step's or an operation's, is made with the lock held, so a
+//! program that takes the turn finds its conversations as it left them.
 //!
-//! Reading again is what a turn costs, so a turn lasts many steps: passed at
-//! every step, two programs would each read their whole prompt for each token.
-//! The turn ends when its program's reply does, when the program has run no
+//! A turn still lasts many steps, as it did when a program that took it had to
+//! read its conversation again. The turn ends when its program's reply does, when the program has run no
 //! step for as long as its longest one, at most [`IDLE_MOST_NS`], or, with
 //! another waiting, after [`TURN_STEPS`] times its longest step. None of it
 //! needs the program that has the turn to do anything, so one that waits for
@@ -243,10 +242,7 @@ impl<'ctx> Cx<'ctx> {
                                     f.store(cx.turn_word(f, SINCE), now);
                                     f.store(cx.turn_word(f, LONGEST), f.i64(0));
                                     f.store(cx.turn_word(f, WAITED), f.i64(0));
-                                    // Before the cache changes, so no program
-                                    // trusts it if this one is killed in the step.
                                     cx.turn_file(f, "pwrite", fd, (MARK, TURN_BYTES));
-                                    cx.kv_forget_all(f);
                                     f.ret_void();
                                 });
                             },
@@ -278,7 +274,10 @@ impl<'ctx> Cx<'ctx> {
     /// held, before the model is set up as well as after.
     pub(super) fn infer_turn_begin(&self, f: &F<'_, 'ctx>) {
         self.infer_step_enter(f);
+        f.call(self.record_map_fn(), &[]);
         f.call(self.turn_begin_fn(), &[]);
+        let fd = f.load_i64(self.infer_global("jade.infer.lock_fd", Slot::Word(-1)));
+        f.if_(f.sge(fd, f.i64(0)), |f| self.record_enter(f));
     }
 
     /// Purpose: This function writes that the program's step is over, and gives
@@ -297,40 +296,28 @@ impl<'ctx> Cx<'ctx> {
             f.store(longest, f.select_int(f.sgt(took, most), took, most));
             f.store(last, now);
             self.turn_file(f, "pwrite", fd, (MARK, WAITED));
+            self.record_leave(f);
             f.call(self.inst_fn("flock"), &[fd.into(), f.i32(LOCK_UN).into()]);
         });
         self.infer_step_leave(f);
     }
 
-    /// Purpose: This function readies an operation that only looks at what the
-    /// program's sequences hold, or lets them go. It waits for no turn: when the
-    /// turn is another program's, the sequences hold nothing.
+    /// Purpose: This function readies an operation that reads or changes the
+    /// record of the KV cache outside a step, such as ending a conversation or
+    /// starting one: it takes the model's lock, waiting for another program's
+    /// step, since the record is every program's.
     ///
-    /// Outputs: 1 when the turn is this program's, and the instance's lock is
-    /// held until [`Cx::infer_look_end`], else 0.
+    /// Outputs: 1 when the lock is held until [`Cx::infer_look_end`], 0 for a
+    /// program with no lock, whose record is its own.
     pub(super) fn infer_look_begin(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+        f.call(self.record_map_fn(), &[]);
         let held = f.var(f.i64(0));
         let fd = f.load_i64(self.infer_global("jade.infer.lock_fd", Slot::Word(-1)));
         f.if_(f.sge(fd, f.i64(0)), |f| {
             let fd = f.trunc(fd, self.i32t());
-            let mark = f.load_i64(self.infer_global("jade.infer.mark", Slot::Word(0)));
-            let mine = |f: &F<'_, 'ctx>| {
-                self.turn_file(f, "pread", fd, (MARK, TURN_BYTES));
-                f.eq(f.load_i64(self.turn_word(f, MARK)), mark)
-            };
-            // Read before the lock is asked for, which another program's step
-            // may hold for long.
-            f.if_(mine(f), |f| {
-                f.call(self.inst_fn("flock"), &[fd.into(), f.i32(LOCK_EX).into()]);
-                f.if_else(
-                    mine(f),
-                    |f| f.store(held, f.i64(1)),
-                    |f| {
-                        f.call(self.inst_fn("flock"), &[fd.into(), f.i32(LOCK_UN).into()]);
-                    },
-                );
-            });
-            f.if_(f.eq(f.load_i64(held), f.i64(0)), |f| self.kv_forget_all(f));
+            f.call(self.inst_fn("flock"), &[fd.into(), f.i32(LOCK_EX).into()]);
+            self.record_enter(f);
+            f.store(held, f.i64(1));
         });
         f.load_i64(held)
     }
@@ -354,6 +341,7 @@ impl<'ctx> Cx<'ctx> {
                 f.store(self.turn_word(f, LAST), f.i64(0));
                 self.turn_file(f, "pwrite", fd, (LAST, SINCE));
             });
+            self.record_leave(f);
             f.call(self.inst_fn("flock"), &[fd.into(), f.i32(LOCK_UN).into()]);
         });
     }

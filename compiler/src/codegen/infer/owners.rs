@@ -131,7 +131,10 @@ impl<'ctx> Cx<'ctx> {
                 f.if_(f.eq(f.load_i64(cx.owner_at(f, e, 0)), addr), |f| {
                     f.store(cx.owner_at(f, e, 0), f.i64(0));
                     let h = f.load_i64(cx.owner_at(f, e, 1));
+                    // Ending it changes the record every program shares.
+                    let held = cx.infer_look_begin(f);
                     cx.kv_end(f, h);
+                    cx.infer_look_end(f, held, f.bool(false));
                 });
             });
             f.ret_void();
