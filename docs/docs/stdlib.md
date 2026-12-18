@@ -645,7 +645,7 @@ ticks.stop()
 
 ### Signals: `sh.signals`
 
-`sh.signals(names)` takes an array of signal names, with or without `SIG`, and gives a handle whose pieces are the names of signals as they arrive. While the handle exists, those signals no longer end the program; `stop()` gives them their default action back. It works on Linux and macOS.
+`sh.signals(names)` takes an array of signal names, with or without `SIG`, and gives a handle whose pieces are the names of signals as they arrive. While the handle exists, those signals no longer end the program; `stop()` gives them back what handled them before, their default action, or, in a program that has run a model, the handler that makes them wait for the model's step to end. It works on Linux and macOS.
 
 ```jade
 // with `take` from above
