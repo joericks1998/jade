@@ -17,6 +17,7 @@
 //!
 //! [`InferPlan::page`]: crate::infer::plan::InferPlan::page
 
+use dovata::memplan::record;
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use crate::codegen::libcache::shared::Slot;
@@ -31,7 +32,7 @@ pub(super) const SEQS: i64 = 128;
 /// below, and the pid and start time of the program running it.
 const HDR: i64 = dovata::memplan::record::CONVERSATION_HEAD as i64;
 /// Word 0: 0 free, 1 live, 2 ended (its pages cached for others).
-pub(super) const STATE: i64 = 0;
+pub(super) const STATE: i64 = record::C_STATE as i64;
 /// Word 1: the generation its handle carries, so a stale handle is caught.
 const GEN: i64 = 1;
 /// Word 2: how many of its cells hold tokens.
@@ -57,7 +58,11 @@ pub(super) const BATCH: i64 = 8;
 pub(super) const PROMPT: i64 = 9;
 /// Word 10: 1 while a reply to it is under way, from the step that reads its
 /// prompt to the one that ends it.
-pub(super) const REPLY: i64 = 10;
+pub(super) const REPLY: i64 = record::C_REPLY as i64;
+/// Words 11 and 12: the pid and start time of the program that started it,
+/// which dovata ends it for once that program is gone.
+const PID: i64 = record::C_PID as i64;
+const START: i64 = record::C_START as i64;
 /// A reply that has run no step for this many ticks no longer counts as under way: a
 /// pipe stage that stops a reply early does not say so.
 const REPLY_TICKS: i64 = 1024;
@@ -65,8 +70,8 @@ const REPLY_TICKS: i64 = 1024;
 /// another member never moves or takes back its pages.
 pub(super) const IN_BATCH: i64 = 2;
 
-pub(super) const LIVE: i64 = 1;
-pub(super) const ENDED: i64 = 2;
+pub(super) const LIVE: i64 = record::LIVE;
+pub(super) const ENDED: i64 = record::ENDED;
 
 impl<'ctx> Cx<'ctx> {
     /// Purpose: This function gives the pages of the pool, VRAM's and RAM's;
@@ -252,6 +257,21 @@ impl<'ctx> Cx<'ctx> {
         })
     }
 
+    /// Purpose: This function keeps only sequence `slot`'s first `keep` pages
+    /// in its table, and its lengths within them. How many tables list each
+    /// page is the caller's to count.
+    pub(super) fn kv_cut(&self, f: &F<'_, 'ctx>, slot: IntValue<'ctx>, keep: IntValue<'ctx>) {
+        let np = self.kv_word(f, slot, NPAGES);
+        let n = f.load_i64(np);
+        f.store(np, f.select_int(f.slt(keep, n), keep, n));
+        let cells = f.mul(f.load_i64(np), f.i64(self.plan().page));
+        for k in [LEN, PURE, PINNED] {
+            let w = self.kv_word(f, slot, k);
+            let v = f.load_i64(w);
+            f.store(w, f.select_int(f.slt(v, cells), v, cells));
+        }
+    }
+
     /// Purpose: This function returns `jade.infer.kv.release(slot, keep)`:
     /// sequence `slot` keeps the first `keep` pages of its table and lets the
     /// rest go, and its counts shrink to what those pages hold.
@@ -269,14 +289,7 @@ impl<'ctx> Cx<'ctx> {
                 f.store(r, left);
                 f.if_(f.eq(left, f.i64(0)), |f| cx.kv_part(f, pg));
             });
-            let n = f.load_i64(np);
-            f.store(np, f.select_int(f.slt(keep, n), keep, n));
-            let cells = f.mul(f.load_i64(np), f.i64(cx.plan().page));
-            for k in [LEN, PURE, PINNED] {
-                let w = cx.kv_word(f, slot, k);
-                let v = f.load_i64(w);
-                f.store(w, f.select_int(f.slt(v, cells), v, cells));
-            }
+            cx.kv_cut(f, slot, keep);
             f.ret_void();
         })
     }
@@ -317,6 +330,9 @@ impl<'ctx> Cx<'ctx> {
                 f.store(cx.kv_word(f, s, k), f.i64(0));
             }
             f.store(cx.kv_word(f, s, LAST), cx.kv_tick(f));
+            let [pid, start] = cx.record_owner(f);
+            f.store(cx.kv_word(f, s, PID), pid);
+            f.store(cx.kv_word(f, s, START), start);
             f.ret(f.add(f.mul(generation, f.i64(SEQS)), f.add(s, f.i64(1))));
         })
     }

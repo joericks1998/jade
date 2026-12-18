@@ -10,18 +10,30 @@
 //! Only the program that holds the model's turn, the lock on
 //! `instance-0.lock`, changes it. As it takes the lock it marks the record as
 //! changing, with its pid in the header, and clears the mark as it gives the
-//! lock back. A program that takes the lock and finds the mark set knows the
-//! one before died in the middle of a change, and empties the record: every
-//! program reads its conversation again, as all did at every turn before the
-//! record was shared. It also maps what another program grew the pool by, so
-//! that no page the record lists is one it cannot reach.
+//! lock back. While it holds it, every page it writes cells or ids into, by
+//! moving a page, copying one ahead, loading a saved prompt or sliding, is
+//! listed in the header too. A step's own writes need no list: it writes
+//! cells past its conversations' lengths, and rows of state whose length it
+//! set to 0, and the lengths only after it.
+//!
+//! A program that takes the lock and finds the mark set knows the one before
+//! died in the middle of a change. It cuts every conversation's pages before
+//! the first listed page, counts again how many conversations list each page,
+//! and forgets which pages are copies of which, since a copy may be half
+//! made. When the list ran over, it empties the record instead, and every
+//! program reads its conversation again. It also maps what another program
+//! grew the pool by, so that no page the record lists is one it cannot reach.
+//!
+//! Each conversation and row of state says which program started it, by pid
+//! and start time, so dovata can end those of a program that is gone.
 
 use dovata::memplan::record::{
-    FORMAT, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_RAM, H_STATES,
+    FORMAT, H_CELLS, H_CHANGE, H_CONVERSATIONS, H_FORMAT, H_RAM, H_STATES, H_TOUCHED, H_TOUCHED_N,
+    TOUCHED_MOST,
 };
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
-use super::pages::SEQS;
+use super::pages::{NPAGES, SEQS, STATE};
 use crate::codegen::libcache::shared::Slot;
 use crate::codegen::{Cx, F};
 use crate::infer::plan::Gpu;
@@ -199,10 +211,132 @@ impl<'ctx> Cx<'ctx> {
     /// program grew the pool by.
     pub(super) fn record_enter(&self, f: &F<'_, 'ctx>) {
         let change = self.record_header(f, H_CHANGE);
-        f.if_(f.ne(f.load_i64(change), f.i64(0)), |f| self.record_empty(f));
-        let pid = f.sext(f.call_int(self.libc("getpid"), &[]), self.i64t());
+        f.if_(f.ne(f.load_i64(change), f.i64(0)), |f| {
+            f.call(self.record_repair_fn(), &[]);
+        });
+        let [pid, _] = self.record_owner(f);
         f.store(change, pid);
+        f.store(self.record_header(f, H_TOUCHED_N), f.i64(0));
         self.record_catch_up(f);
+    }
+
+    /// Purpose: This function lists page `e` as one the change under way
+    /// writes into, before it does.
+    pub(super) fn record_touch(&self, f: &F<'_, 'ctx>, e: IntValue<'ctx>) {
+        if self.plan().kv_shared.is_none() && self.plan().lock_dir.is_empty() {
+            return;
+        }
+        let count = self.record_header(f, H_TOUCHED_N);
+        let n = f.load_i64(count);
+        // A page copied lists itself for its cells and again for its ids.
+        let last = self.record_at(f, f.add(f.i64(H_TOUCHED as i64 - 1), n));
+        let again = f.and(f.sgt(n, f.i64(0)), f.eq(f.load_i64(last), e));
+        let room = f.and(f.sge(n, f.i64(0)), f.slt(n, f.i64(TOUCHED_MOST as i64)));
+        f.if_(f.not(again), |f| {
+            f.if_else(
+                room,
+                |f| {
+                    f.store(self.record_at(f, f.add(f.i64(H_TOUCHED as i64), n)), e);
+                    f.store(count, f.add(n, f.i64(1)));
+                },
+                |f| f.store(count, f.i64(-1)),
+            );
+        });
+    }
+
+    /// Purpose: This function returns `jade.infer.record.repair()`, which
+    /// repairs a record a program left in the middle of a change: what the
+    /// change wrote is let go, and the rest is counted again. A change that
+    /// wrote more pages than it could list empties the record.
+    fn record_repair_fn(&self) -> FunctionValue<'ctx> {
+        self.support("jade.infer.record.repair", None, &[], |f| {
+            let cx = f.cx;
+            let n = f.load_i64(cx.record_header(f, H_TOUCHED_N));
+            f.if_(f.slt(n, f.i64(0)), |f| {
+                cx.record_empty(f);
+                f.ret_void();
+            });
+            let r = &cx.plan().kv_record;
+            let refs = cx.kv_refs(f);
+            let zero = cx.i8t().const_zero();
+            f.b.build_memset(refs, 8, zero, f.i64(r.entries() as i64 * 8)).expect("positioned");
+            let twins = cx.record_at(f, f.i64(r.twins as i64));
+            f.b.build_memset(twins, 8, zero, f.i64(r.pool_pages as i64 * 8)).expect("positioned");
+            f.for_range(f.i64(0), f.i64(SEQS), |f, s, _| {
+                f.if_(f.ne(f.load_i64(cx.kv_word(f, s, STATE)), f.i64(0)), |f| {
+                    cx.kv_cut(f, s, cx.record_first_touched(f, s, n));
+                    let held = f.load_i64(cx.kv_word(f, s, NPAGES));
+                    f.for_range(f.i64(0), held, |f, i, _| {
+                        let at = f.elem(cx.i64t(), refs, f.load_i64(cx.kv_page_at(f, s, i)));
+                        f.store(at, f.add(f.load_i64(at), f.i64(1)));
+                    });
+                });
+            });
+            f.ret_void();
+        })
+    }
+
+    /// Purpose: This function gives where in sequence `s`'s table the first of
+    /// the `n` pages the header lists is, or how many pages it has.
+    fn record_first_touched(
+        &self,
+        f: &F<'_, 'ctx>,
+        s: IntValue<'ctx>,
+        n: IntValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let held = f.load_i64(self.kv_word(f, s, NPAGES));
+        let first = f.var(held);
+        f.for_range(f.i64(0), held, |f, i, done| {
+            let page = f.load_i64(self.kv_page_at(f, s, i));
+            f.for_range(f.i64(0), n, |f, t, _| {
+                let listed = f.load_i64(self.record_at(f, f.add(f.i64(H_TOUCHED as i64), t)));
+                f.if_(f.eq(listed, page), |f| f.store(first, i));
+            });
+            f.if_(f.slt(f.load_i64(first), held), |f| f.br(done));
+        });
+        f.load_i64(first)
+    }
+
+    /// Purpose: This function gives the pid and the start time of this
+    /// program, which every conversation and row of state it starts records:
+    /// field 22 of `/proc/self/stat`, in clock ticks since the machine booted,
+    /// as dovata's leases give it, or 0 on a system without one.
+    pub(super) fn record_owner(&self, f: &F<'_, 'ctx>) -> [IntValue<'ctx>; 2] {
+        let pid = f.sext(f.call_int(self.libc("getpid"), &[]), self.i64t());
+        let known = self.infer_global("jade.infer.started", Slot::Word(-1));
+        f.if_(f.slt(f.load_i64(known), f.i64(0)), |f| {
+            f.store(known, self.record_read_start(f));
+        });
+        [pid, f.load_i64(known)]
+    }
+
+    /// Purpose: This function reads this program's start time from
+    /// `/proc/self/stat`, 0 when it cannot.
+    pub(super) fn record_read_start(&self, f: &F<'_, 'ctx>) -> IntValue<'ctx> {
+        let (i8t, i32t, ptr) = (self.i8t(), self.i32t(), self.ptrt());
+        let start = f.var(f.i64(0));
+        let buf = f.alloca(i8t.array_type(1024));
+        let flags = f.i32(O_CLOEXEC);
+        let path = self.cstr("/proc/self/stat");
+        let stat = f.call_int(self.objc_fn("open"), &[path.into(), flags.into(), f.i32(0).into()]);
+        f.if_(f.sge(stat, f.i32(0)), |f| {
+            let n = f.call_int(self.libc("read"), &[stat.into(), buf.into(), f.i64(1023).into()]);
+            f.call(self.libc("close"), &[stat.into()]);
+            f.if_(f.sgt(n, f.i64(0)), |f| {
+                f.store(f.at(buf, n), f.i8(0));
+                // The program's name, the second field, may hold spaces and
+                // parentheses, so the fields are counted from the last `)`:
+                // the start time is the 20th after it.
+                let strrchr = self.ext("strrchr", ptr.fn_type(&[ptr.into(), i32t.into()], false));
+                let close = f.call_ptr(strrchr, &[buf.into(), f.i32(i64::from(b')')).into()]);
+                f.if_(f.not(f.is_null(close)), |f| {
+                    let sscanf = self.ext("sscanf", i32t.fn_type(&[ptr.into(), ptr.into()], true));
+                    let format = self.cstr(&format!("{}%llu", "%*s ".repeat(19)));
+                    f.call(sscanf, &[f.at_c(close, 1).into(), format.into(), start.into()]);
+                });
+            });
+        });
+        f.load_i64(start)
     }
 
     /// Purpose: This function ends what [`Cx::record_enter`] began, before the

@@ -52,6 +52,25 @@ pub const H_CELLS: u64 = 5;
 pub const H_RAM: u64 = 6;
 pub const H_STATES: u64 = 7;
 
+/// Header word 8: how many pages the change under way has written into, listed from word 9,
+/// or -1 when it wrote more than [`TOUCHED_MOST`]. A program that finds a change left by
+/// one that died cuts each conversation's pages before the first of them, or empties the
+/// record when there were too many to list.
+pub const H_TOUCHED_N: u64 = 8;
+pub const H_TOUCHED: u64 = 9;
+pub const TOUCHED_MOST: u64 = HEADER_WORDS - H_TOUCHED;
+
+/// A conversation's words that dovata reads as well as programs: its state, free, live or
+/// ended; whether a reply to it is under way; and the pid and start time of the program that
+/// started it, which dovata ends it for once that program is gone.
+pub const C_STATE: u64 = 0;
+pub const C_REPLY: u64 = 10;
+pub const C_PID: u64 = 11;
+pub const C_START: u64 = 12;
+/// [`C_STATE`]'s values for a live conversation and one that ended, whose pages stay cached.
+pub const LIVE: i64 = 1;
+pub const ENDED: i64 = 2;
+
 /// A row head's words: how many ids the row has read, the handle of the conversation going on
 /// in it, the tick it last ran at, and 1 while a reply is under way in it. Words 4 and 5 are
 /// the pid and start time of the program running it.
@@ -59,6 +78,8 @@ pub const R_LEN: u64 = 0;
 pub const R_OWNER: u64 = 1;
 pub const R_LAST: u64 = 2;
 pub const R_BUSY: u64 = 3;
+pub const R_PID: u64 = 4;
+pub const R_START: u64 = 5;
 
 /// The layout [`H_FORMAT`] holds. A program built for another refuses the record.
 pub const FORMAT: i64 = 1;

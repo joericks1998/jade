@@ -252,16 +252,55 @@ fn a_program_reads_only_what_programs_before_it_did_not() {
     assert!(prompt < prompt_len() / 4, "read {prompt} of {} tokens", prompt_len());
 }
 
-#[test]
-fn a_record_left_in_the_middle_of_a_change_is_emptied_by_the_next_program() {
-    let s = Shared::new("repair");
-    // As a program killed in the middle of a step leaves it: its pid in the
-    // record's change word.
+/// Writes the record's header as a program killed in the middle of a change
+/// leaves it: its pid in the change word, and the pages it wrote into, or -1
+/// for more than it could list.
+fn leave_a_change(s: &Shared, touched: &[i64]) {
     let file = std::fs::File::options().write(true).open(s.sb.path("kv-record")).unwrap();
-    file.write_all_at(&99_999_999i64.to_ne_bytes(), 4 * 8).unwrap();
-    let (_, read) = s.ask();
-    assert!(read - REPLY >= prompt_len(), "read {} of {} tokens", read - REPLY, prompt_len());
+    let mut words = vec![99_999_999i64, 0, 0, 0, touched.len() as i64];
+    if touched == [-1] {
+        words[4] = -1;
+    } else {
+        words.extend_from_slice(touched);
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    file.write_all_at(&bytes, 4 * 8).unwrap();
+}
+
+/// The record's change word.
+fn change_word(s: &Shared) -> i64 {
     let mut bytes = [0u8; 8];
     std::fs::File::open(s.sb.path("kv-record")).unwrap().read_exact_at(&mut bytes, 4 * 8).unwrap();
-    assert_eq!(i64::from_ne_bytes(bytes), 0, "the change is over");
+    i64::from_ne_bytes(bytes)
+}
+
+#[test]
+fn a_change_cut_short_that_wrote_no_page_loses_nothing() {
+    let s = Shared::new("nothing-lost");
+    leave_a_change(&s, &[]);
+    let (_, read) = s.ask();
+    assert!(read - REPLY < prompt_len() / 4, "read {} of {} tokens", read - REPLY, prompt_len());
+    assert_eq!(change_word(&s), 0, "the change is over");
+}
+
+#[test]
+fn a_change_cut_short_loses_the_pages_it_wrote_and_what_follows_them() {
+    let s = Shared::new("cut");
+    // Every page a conversation of this size can have.
+    let all: Vec<i64> = (0..100).collect();
+    leave_a_change(&s, &all);
+    let (_, read) = s.ask();
+    assert!(read - REPLY >= prompt_len(), "read {} of {} tokens", read - REPLY, prompt_len());
+    // Counted again, the record serves the next program as before.
+    let (_, read) = s.ask();
+    assert!(read - REPLY < prompt_len() / 4, "read {} of {} tokens", read - REPLY, prompt_len());
+}
+
+#[test]
+fn a_change_too_large_to_list_empties_the_record() {
+    let s = Shared::new("emptied");
+    leave_a_change(&s, &[-1]);
+    let (_, read) = s.ask();
+    assert!(read - REPLY >= prompt_len(), "read {} of {} tokens", read - REPLY, prompt_len());
+    assert_eq!(change_word(&s), 0, "the change is over");
 }
