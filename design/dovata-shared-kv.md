@@ -125,17 +125,37 @@ flag, or end other programs' conversations, as it can write the weights today. P
 only, since dovata is per user, but one bad process can still stop every other. Closing it is part of
 the security work Joe set for last, with the writable weights.
 
+## Mamba state
+
+A model with Mamba layers, such as Lightning, keeps rows of state beside the KV cache
+(`recurrent.rs`, design/recurrent-state.md). The rows are pooled with the cache: one set per model,
+for every program and thread.
+
+- *What moves into the record:* for each row, how many ids it has read (`rs.len`), the ids
+  (`rs.ids`), the conversation going on in it (`rs.owner`), when it last ran (`rs.last`), and whether
+  a reply is under way in it (`rs.busy`). The rows the next step reads and writes (`rs.from`, `rs.to`,
+  `rs.member`, `rs.start`) belong to one step, so they stay in each program.
+- *A prompt starts from the row that has read the most of it,* whichever program read it, as it starts
+  from shared KV pages. A row left behind is a saved state for any program.
+- *How many rows* is dovata's, as it is today: the plan says how many rows there are and dovata grows
+  their memory. The record holds a row's entry for every row the plan allows.
+- *A row is written in place.* Unlike a KV cell past a length, a row a step was writing when its program
+  died is neither its old state nor its new one. So the "change under way" word names the step's whole
+  batch, and the repair marks each of its rows as holding nothing (`rs.len` 0). Those conversations
+  read again from their last whole KV page, as a prompt does after a row is taken.
+
 ## When a program dies
 
 A program can die with the turn, in the middle of changing the record (`SIGKILL`, a crash, or
 dovata's 30-second rule for a stopped one). The lock is released by the kernel, so the next program
 gets the turn and must find the record whole.
 
-- *A change is marked before it starts.* The header's "change under way" word holds the conversation
-  being changed and the pid of the program changing it. The program clears it when the change is done.
-- *The next program to take the turn repairs.* If the word is set and its pid is gone, it drops that
-  one conversation, counts `refs` again from every conversation's page table (it is derived, so it can
-  always be rebuilt), and clears the word.
+- *A change is marked before it starts.* The header's "change under way" words hold the pid of the
+  program changing the record and the conversations it is changing, a step's whole batch. The program
+  clears them when the change is done.
+- *The next program to take the turn repairs.* If the words are set and the pid is gone, it drops those
+  conversations, empties their rows of state, counts `refs` again from every conversation's page table
+  (it is derived, so it can always be rebuilt), and clears the words.
 - *A step cut short* may have written cells past a conversation's length. A length is written only after
   its step, so those cells are not counted, as now.
 - *A dead program's conversations* are found the same way, by a running pid that is gone, and ended:
@@ -195,8 +215,9 @@ Each a pull request, checked before the next.
   give the replies each gives alone, word for word, which today they may not.
 - *Read once:* `kv.read()` counts the tokens a program read; with two programs taking turns it equals
   their prompts.
-- *Dying:* programs killed at random in the middle of steps while others run; the others' replies do not
-  change, `refs` matches the page tables, and no page is lost.
+- *Dying:* programs killed at random in the middle of steps while others run, on Qwen3 0.6B and on
+  Lightning for its Mamba rows; the others' replies do not change, `refs` matches the page tables, no
+  page is lost, and no row a dead step wrote is read.
 - *Room:* programs whose conversations together overflow VRAM; the least recently run moves down a tier
   whichever program holds it, and every reply is still worded as alone.
 - *Threads:* threadcheck, and the full signal test from 2026-12-17 run again.
