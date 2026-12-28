@@ -13,7 +13,8 @@ link is the last step of `jade build`: it joins the program's object file, the s
 
 ## Files
 
-- `mod.rs`: `link`, which puts the program's object first, since it defines the state the cached library objects declare, then runs LLD through `run_lld`, which finds it with `find_lld`; the macOS stubs, the search for the C library on Linux, the Rust packages' system libraries and the ASan runtime; and its tests.
+- `mod.rs`: `link`, which puts the program's object first, since it defines the state the cached library objects declare, then runs LLD through `run_lld`, which finds it with `find_lld`; the macOS stubs, the search for the C library on Linux, the Rust packages' system libraries and the ASan runtime.
+- `tests.rs`: the linker's unit tests.
 
 ## Build and test
 

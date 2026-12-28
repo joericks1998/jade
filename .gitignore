@@ -22,6 +22,7 @@ __pycache__/
 !dovata/**/*.txt
 
 */.DS_Store
+.DS_Store
 
 
 # npm never runs at the repo root — the only Node project is docs/, which has its

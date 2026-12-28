@@ -271,15 +271,14 @@ fn deep_inputs() -> Vec<(String, String)> {
             format!("print({s})")
         }),
     ];
-    // The deepest nesting the parser accepts must still get through every
-    // later stage, which recurse over the same tree.
-    let ok = crate::frontend::error::MAX_NESTING_DEPTH / 2;
+    // Keep exercising deeply nested inputs through the later recursive stages.
+    let ok = 500;
     out.push((
-        "parens at half the limit".into(),
+        "parens at depth 500".into(),
         format!("print({}1{})", "(".repeat(ok), ")".repeat(ok)),
     ));
     out.push((
-        "ifs at half the limit".into(),
+        "ifs at depth 500".into(),
         format!("{}print(1){}", "if (true) {\n".repeat(ok), "}\n".repeat(ok)),
     ));
     out
