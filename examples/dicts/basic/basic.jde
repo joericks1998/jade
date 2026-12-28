@@ -3,37 +3,37 @@
 // A dict maps string keys to one kind of value. A record whose fields differ in
 // kind is a class; see examples/classes.
 
-let d = {"name": "jade", "version": "1"}
-print(d["name"])      // jade
-print(d["version"])   // 1
+const d = {"name": "jade", "version": "1"};
+print(d["name"]);      // jade
+print(d["version"]);   // 1
 
 // empty dict
-let empty = {}
-print(len(empty))     // 0
+const empty = {};
+print(len(empty));     // 0
 
 // mutation
-d["version"] = "2"
-print(d["version"])   // 2
+d["version"] = "2";
+print(d["version"]);   // 2
 
 // adding a new key
-d["stable"] = "yes"
-print(d["stable"])    // yes
+d["stable"] = "yes";
+print(d["stable"]);    // yes
 
 // len
-print(len(d))         // 3
+print(len(d));         // 3
 
 // value semantics: assigning copies the dict
-let d2 = d
-d2["name"] = "copy"
-print(d["name"])      // jade  (original unchanged)
-print(d2["name"])     // copy
+const d2 = d;
+d2["name"] = "copy";
+print(d["name"]);      // jade  (original unchanged)
+print(d2["name"]);     // copy
 
 // nested dict
-let outer = {"inner": {"x": 42}}
-let inner = outer["inner"]
-print(inner["x"])     // 42
+const outer = {"inner": {"x": 42}};
+const inner = outer["inner"];
+print(inner["x"]);     // 42
 
 // dict with expression keys
-let key = "hello"
-let greet = {key: "world"}
-print(greet["hello"])  // world
+const key = "hello";
+const greet = {key: "world"};
+print(greet["hello"]);  // world

@@ -4,6 +4,6 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-use std::__sys
+use std::__sys;
 
-print(__sys.now())
+print(__sys.now());

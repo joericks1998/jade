@@ -5,5 +5,5 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let double = |x| x * 2
-print(double(5))
+const double = |x| x * 2;
+print(double(5));

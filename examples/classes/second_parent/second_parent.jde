@@ -7,33 +7,33 @@
 // Finned reaches the Duck's own field.
 
 class Winged {
-    @public span
-    @public fn wings() { return f"wings of {self.span}" }
+    @public span;
+    @public fn wings() { return f"wings of {self.span}" ;}
 }
 
 class Finned {
-    @public fins
-    @public fn swim() { return f"swims with {self.fins} fins" }
+    @public fins;
+    @public fn swim() { return f"swims with {self.fins} fins" ;}
 }
 
 class Duck(Winged, Finned) {
-    @public name
+    @public name;
 }
 
 class Fish(Finned) {
-    @public scales
+    @public scales;
 }
 
 // `f` is a Finned: a Fish, or a Duck read through its second parent.
 fn grow(f) {
-    f.fins = f.fins + 1
-    return f.swim()
+    f.fins = f.fins + 1;
+    return f.swim();
 }
 
-let d = Duck { span: 2, fins: 0, name: "dot" }
-let swimmers = [Fish { fins: 4, scales: true }, Finned(d)]
+const d = Duck { span: 2, fins: 0, name: "dot" };
+const swimmers = [Fish { fins: 4, scales: true }, Finned(d)];
 for s in swimmers {
-    print(grow(s))
+    print(grow(s));
 }
-print(d.fins)
-print(d.wings())
+print(d.fins);
+print(d.wings());

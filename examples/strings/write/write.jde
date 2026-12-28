@@ -6,30 +6,30 @@
 // once. write_removed_error.jde shows the refusal.
 
 // Building a line piece by piece.
-print("a", end = "")
-print("b", end = "")
-print("c", end = "")
-print("")            // just the newline
+print("a", end = "");
+print("b", end = "");
+print("c", end = "");
+print("");            // just the newline
 
 // Every value kind renders exactly as it does with a newline.
-print(42, end = " ")
-print(1.5, end = " ")
-print(true, end = " ")
-print(nil, end = " ")
-print([1, 2], end = " ")
-print({"k": "v"})
+print(42, end = " ");
+print(1.5, end = " ");
+print(true, end = " ");
+print(nil, end = " ");
+print([1, 2], end = " ");
+print({"k": "v"});
 
 // A progress bar.
 fn bar(n) {
-    let i = 0
+    let i = 0;
     while (i < n) {
-        print("#", end = "")
-        i = i + 1
+        print("#", end = "");
+        i = i + 1;
     }
-    print("")
+    print("");
 }
-bar(8)
+bar(8);
 
 // Any ending, not only none.
-print("a", end = ", ")
-print("b", end = ".\n")
+print("a", end = ", ");
+print("b", end = ".\n");

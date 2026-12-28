@@ -6,85 +6,85 @@
 // design/v2-pipe-fns-and-processes.md.
 
 pipe fn numbers() {
-    print("making 1")
-    yield 1
-    print("making 2")
-    yield 2
+    print("making 1");
+    yield 1;
+    print("making 2");
+    yield 2;
 }
 
 pipe fn double(src) {
     for x in src {
-        yield x * 2
+        yield x * 2;
     }
 }
 
 pipe fn add(src, n = 0) {
     for x in src {
-        yield x + n
+        yield x + n;
     }
 }
 
 // Live: each value goes through `print` as it is yielded. A `print` sink
 // writes each piece, then its `end` once.
-numbers() |> print(end = "\n")
+numbers() |> print(end = "\n");
 
 // A call waits: the source runs to the end first, then prints once.
-print(numbers())
+print(numbers());
 
 // A chain is one pipe: each value is doubled and printed before the next.
-numbers() |> double |> print(end = " done\n")
+numbers() |> double |> print(end = " done\n");
 
 // A `let` defers a pipe: nothing runs until `?doubled` heads one, and each
 // use runs it again.
-let doubled = numbers() |> double
-print("nothing made yet")
-?doubled |> add(n = 10) |> print
-print(doubled)
+const doubled = numbers() |> double;
+print("nothing made yet");
+?doubled |> add(n = 10) |> print;
+print(doubled);
 
 // Anything that is not a stream is one piece, an array included.
-print(5 |> double)
-[1, 2, 3] |> print
+print(5 |> double);
+[1, 2, 3] |> print;
 
 // A stage's arguments are worked out when the pipe runs.
-let calls = 0
+const calls = [ 0];
 fn next_offset() {
-    calls = calls + 1
-    return calls * 100
+    calls[0] = calls[0] + 1;
+    return calls[0] * 100;
 }
-numbers() |> add(n = next_offset()) |> print
-print(calls)
+numbers() |> add(n = next_offset()) |> print;
+print(calls[0]);
 
 // A raise in a stage stops the source where it is. The source's own `try`
 // does not catch it; the raise arrives where the pipe is written.
 pipe fn guarded() {
     try {
-        yield 1
-        yield 2
+        yield 1;
+        yield 2;
     } catch e {
-        print("the source caught it")
+        print("the source caught it");
     }
 }
 
 pipe fn refuse_two(src) {
     for x in src {
         if (x == 2) {
-            raise "no twos"
+            raise "no twos";
         }
-        yield x
+        yield x;
     }
 }
 
 try {
-    guarded() |> refuse_two |> print
+    guarded() |> refuse_two |> print;
 } catch e {
-    print(f"the caller caught: {e}")
+    print(f"the caller caught: {e}");
 }
 
 // A `break` in a stage ends its input; the source stops there.
 pipe fn first(src) {
     for x in src {
-        yield x
-        break
+        yield x;
+        break;
     }
 }
-numbers() |> first |> print
+numbers() |> first |> print;

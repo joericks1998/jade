@@ -5,9 +5,9 @@
 // fields have no equivalent, so they are refused.
 
 class Animal {
-    name
+    name;
 }
 
 class Dog(Animal) {
-    name
+    name;
 }

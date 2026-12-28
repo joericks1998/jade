@@ -6,14 +6,14 @@
 // filling it with nil.
 
 class City {
-    @public name,
-    @public let population = 7,
-    @public let country = "unknown"
+    @public name;
+    @public let population = 7;
+    @public let country = "unknown";
 }
 
-prompt p = "Describe a city as JSON."
-let c = City(?p)
+prompt p = "Describe a city as JSON.";
+const c = City(?p);
 
-print(c.name)
-print(c.population)
-print(c.country)
+print(c.name);
+print(c.population);
+print(c.country);

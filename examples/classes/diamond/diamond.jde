@@ -11,26 +11,26 @@
 // _error.jde shows the conflict left unsettled.
 
 class Named {
-    @public name
-    @public fn label() { return f"<{self.name}>" }
+    @public name;
+    @public fn label() { return f"<{self.name}>" ;}
 }
 
 class Pet(Named) {
-    @public owner
-    @public fn kind() { return "pet" }
+    @public owner;
+    @public fn kind() { return "pet" ;}
 }
 
 class Worker(Named) {
-    @public job
-    @public fn kind() { return "worker" }
+    @public job;
+    @public fn kind() { return "worker" ;}
 }
 
 class ServiceDog(Pet, Worker) {
-    @public fn kind() { return Pet::kind() + " and " + Worker::kind() }
+    @public fn kind() { return Pet::kind() + " and " + Worker::kind() ;}
 }
 
-let d = ServiceDog { name: "rex", owner: "ann", job: "guide" }
-print(d.name)
-print(d.label())
-print(d.kind())
-print(f"{d.owner} owns {d.name}, who works as a {d.job}")
+const d = ServiceDog { name: "rex", owner: "ann", job: "guide" };
+print(d.name);
+print(d.label());
+print(d.kind());
+print(f"{d.owner} owns {d.name}, who works as a {d.job}");

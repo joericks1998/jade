@@ -8,14 +8,14 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Counter {
-    @public count
+    @public count;
 
     fn bump(by) {
-        self.count = self.count + by
-        return self.count
+        self.count = self.count + by;
+        return self.count;
     }
 }
 
-let c = Counter { count: 10 }
-let bump = c.bump
-print(bump(5))
+const c = Counter { count: 10 };
+const bump = c.bump;
+print(bump(5));

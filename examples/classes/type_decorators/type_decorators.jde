@@ -18,44 +18,44 @@
 //   default it has.
 
 @int
-let n = 42
-print(n + 1)
+const n = 42;
+print(n + 1);
 
 @float
-let ratio = 1
-print(ratio)
+const ratio = 1;
+print(ratio);
 
 @toString
-let label = 7
-print(label + "!")
+const label = 7;
+print(label + "!");
 
 class Animal {
-    @public name
-    @public fn speak() { return "..." }
+    @public name;
+    @public fn speak() { return "..." ;}
 }
 
 class Dog(Animal) {
-    @public fn speak() { return "woof" }
+    @public fn speak() { return "woof" ;}
 }
 
 class Cat(Animal) {
-    @public fn speak() { return "meow" }
+    @public fn speak() { return "meow" ;}
 }
 
 // Declared as an Animal, so it may later hold a Cat.
 @Animal
-let pet = Dog { name: "rex" }
-print(pet.speak())
-pet = Cat { name: "tom" }
-print(pet.speak())
+const pet = [ Dog { name: "rex" }];
+print(pet[0].speak());
+pet[0] = Cat { name: "tom" };
+print(pet[0].speak());
 
 // A field with a type and no default. A literal must give it a value of that
 // type, and code that reads it knows what it is.
 class Kennel {
-    @public @int capacity
-    @public @Animal resident
+    @public @int capacity;
+    @public @Animal resident;
 }
 
-let k = Kennel { capacity: 2, resident: Dog { name: "ace" } }
-print(k.capacity * 10)
-print(k.resident.speak())
+const k = Kennel { capacity: 2, resident: Dog { name: "ace" } };
+print(k.capacity * 10);
+print(k.resident.speak());

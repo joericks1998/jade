@@ -23,7 +23,7 @@ One folder per language area, with one subfolder per case, each holding the `.jd
 - `closures/`: named functions and the pipe in place of closures, and the closure refusal.
 - [`collections/`](collections/README.md): methods shared by strings, arrays and dicts.
 - [`control_flow/`](control_flow/README.md): `if`, `elif`, `while`, `break`, `continue` and parenthesized conditions.
-- `decorators/`: `@dec` on a `let` and on a `prompt`.
+- `decorators/`: `@dec` on a `const` and on a `prompt`.
 - [`dicts/`](dicts/README.md): dicts, `toDict` and `toString`.
 - [`env/`](env/README.md): `std::env`.
 - `exceptions/`: `try`, `catch`, `raise`, error values and leaving a `try` by `return` or `break`.

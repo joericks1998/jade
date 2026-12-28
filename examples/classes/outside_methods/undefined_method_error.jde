@@ -8,10 +8,10 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Rect {
-    @public width
-    @public height
+    @public width;
+    @public height;
 
-    @public fn area()
+    @public fn area();
 }
 
-print(Rect { width: 2, height: 3 }.area())
+print(Rect { width: 2, height: 3 }.area());

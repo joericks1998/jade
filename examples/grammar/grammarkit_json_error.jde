@@ -2,7 +2,7 @@
 // class of the file, not a value.
 //
 // This file is a fixture: `jade check` must REJECT it.
-use dovata::grammarkit
+use dovata::grammarkit;
 
-prompt p = "Describe a city as JSON."
-?p |> grammarkit.json("City") |> print
+prompt p = "Describe a city as JSON.";
+?p |> grammarkit.json("City") |> print;

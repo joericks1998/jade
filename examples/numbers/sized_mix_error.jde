@@ -5,6 +5,6 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 @short
-let s = 1
-let n = 2
-print(s + n)
+const s = 1;
+const n = 2;
+print(s + n);

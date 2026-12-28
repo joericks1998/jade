@@ -9,103 +9,103 @@
 // many fields come across.
 
 class Config {
-    @public host,
-    @public let port = 80,
-    @public let tls = false,
-    @public let retries = 3
+    @public host;
+    @public let port = 80;
+    @public let tls = false;
+    @public let retries = 3;
 }
 
-let base = Config { host: "a", port: 1234, tls: true }
+const base = Config { host: "a", port: 1234, tls: true };
 
 // One field changes; the other three come across, including the two whose
 // values differ from their defaults.
-let staging = Config { ...base, host: "b" }
-print(staging.host)
-print(staging.port)
-print(staging.tls)
-print(staging.retries)
+const staging = Config { ...base, host: "b" };
+print(staging.host);
+print(staging.port);
+print(staging.tls);
+print(staging.retries);
 
 // Copying nothing but the base is allowed, and gives an equal value.
-let same = Config { ...base }
-print(same.host)
-print(same.port)
+const same = Config { ...base };
+print(same.host);
+print(same.port);
 
 // A class is still reference-semantic, and a copy is a genuinely new one:
 // changing the copy leaves the original alone.
-let moved = Config { ...base, port: 9090 }
-print(base.port)
-print(moved.port)
+const moved = Config { ...base, port: 9090 };
+print(base.port);
+print(moved.port);
 
 // The base expression runs once, not once per field.
-let calls = []
+const calls = [];
 fn source() {
-    calls.push(1)
-    return base
+    calls.push(1);
+    return base;
 }
-let once = Config { ...source(), host: "c" }
-print(len(calls))
-print(once.port)
+const once = Config { ...source(), host: "c" };
+print(len(calls));
+print(once.port);
 
 // Inside a method, `...self` is how a class returns a changed version of
 // itself. `self` has no static type here, which is the reason the copy happens
 // when the program runs rather than when it is compiled.
 class Counter {
-    @public let count = 0,
-    @public let label = "hits"
+    @public let count = 0;
+    @public let label = "hits";
 
     @public fn bump() {
-        return Counter { ...self, count: self.count + 1 }
+        return Counter { ...self, count: self.count + 1 };
     }
 }
 
-let c = Counter { label: "clicks" }
-c = c.bump()
-c = c.bump()
-print(c.count)
-print(c.label)
+const c = [ Counter { label: "clicks" }];
+c[0] = c[0].bump();
+c[0] = c[0].bump();
+print(c[0].count);
+print(c[0].label);
 
 // A field the base does not carry falls back to its declared default, which is
 // what makes copying between two related types work. The empty-array default is
 // the one worth having here: with no base it is filled in while the program
 // compiles, and only a copy asks either engine to produce one while it runs.
 class Bare {
-    @public name
+    @public name;
 }
 
 class Full {
-    @public name,
-    @public let tags = [],
-    @public let seen = {},
-    @public let rank = 7
+    @public name;
+    @public let tags = [];
+    @public let seen = {};
+    @public let rank = 7;
 }
 
-let bare = Bare { name: "n" }
-let full = Full { ...bare }
-print(full.name)
-print(full.tags)
-print(full.seen)
-print(full.rank)
+const bare = Bare { name: "n" };
+const full = Full { ...bare };
+print(full.name);
+print(full.tags);
+print(full.seen);
+print(full.rank);
 
 // Each copy gets its own collection rather than sharing one.
-let one = Full { ...bare }
-let two = Full { ...bare }
-one.tags.push("x")
-print(len(one.tags))
-print(len(two.tags))
+const one = Full { ...bare };
+const two = Full { ...bare };
+one.tags.push("x");
+print(len(one.tags));
+print(len(two.tags));
 
 // Inherited fields come across the same way, because by the time the copy runs
 // they are the child's own fields.
 class Animal {
-    @public name,
-    @public let legs = 4
+    @public name;
+    @public let legs = 4;
 }
 
 class Dog(Animal) {
-    @public breed
+    @public breed;
 }
 
-let rex = Dog { name: "rex", breed: "corgi", legs: 3 }
-let pug = Dog { ...rex, breed: "pug" }
-print(pug.name)
-print(pug.legs)
-print(pug.breed)
+const rex = Dog { name: "rex", breed: "corgi", legs: 3 };
+const pug = Dog { ...rex, breed: "pug" };
+print(pug.name);
+print(pug.legs);
+print(pug.breed);

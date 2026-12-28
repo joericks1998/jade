@@ -17,48 +17,48 @@
 // exactly what they were; only the cost changed.
 
 class Cursor {
-    @public x
-    @public y
+    @public x;
+    @public y;
 }
 
-fn write_dict(d) { d["x"] = 99 }
-fn push_array(a) { a.push(99) }
-fn write_struct(s) { s.x = 99 }
+fn write_dict(d) { d["x"] = 99 ;}
+fn push_array(a) { a.push(99) ;}
+fn write_struct(s) { s.x = 99 ;}
 
 // A dict parameter is a copy — the caller is untouched.
-let d = {"x": 1}
-write_dict(d)
-print(d["x"])
+const d = {"x": 1};
+write_dict(d);
+print(d["x"]);
 
 // An array parameter is the caller's array.
-let a = [1]
-push_array(a)
-print(a.len())
+const a = [1];
+push_array(a);
+print(a.len());
 
 // A class value parameter is the caller's object.
-let s = Cursor { x: 1, y: 0 }
-write_struct(s)
-print(s.x)
+const s = Cursor { x: 1, y: 0 };
+write_struct(s);
+print(s.x);
 
 // Plain assignment follows the same three rules, with no function involved.
-let d2 = d
-d2["x"] = 7
-print(d["x"])
+const d2 = d;
+d2["x"] = 7;
+print(d["x"]);
 
-let a2 = a
-a2.push(7)
-print(a.len())
+const a2 = a;
+a2.push(7);
+print(a.len());
 
 // Reading a dict out of a dict is an assignment, so it copies too.
-let outer = {"inner": {"y": 1}}
-let inner = outer["inner"]
-inner["y"] = 42
-print(outer["inner"]["y"])
+const outer = {"inner": {"y": 1}};
+const inner = outer["inner"];
+inner["y"] = 42;
+print(outer["inner"]["y"]);
 
 // What to write when the caller has to see the change: a class.
-fn advance(c, dy) { c.y = c.y + dy }
+fn advance(c, dy) { c.y = c.y + dy ;}
 
-let cur = Cursor { x: 0, y: 0 }
-advance(cur, 10)
-advance(cur, 10)
-print(cur.y)
+const cur = Cursor { x: 0, y: 0 };
+advance(cur, 10);
+advance(cur, 10);
+print(cur.y);

@@ -6,37 +6,37 @@
 
 pipe fn double(src) {
     for x in src {
-        yield x * 2
+        yield x * 2;
     }
 }
 
 pipe fn add(src, n = 0) {
     for x in src {
-        yield x + n
+        yield x + n;
     }
 }
 
 pipe fn greet(src) {
     for name in src {
-        yield f"hello, {name}!"
+        yield f"hello, {name}!";
     }
 }
 
 // Simple pipe: value |> stage
-let n = 5 |> double
-print(n)   // [10]
+const n = [ 5 |> double];
+print(n[0]);   // [10]
 
 // A chain runs left to right
-print(3 |> double |> double)   // [12]
+print(3 |> double |> double);   // [12]
 
 // Pipe directly to print, the built-in sink
-"piped string" |> print
+"piped string" |> print;
 
 // A stage's own arguments are keyword arguments
-print(5 |> add(n = 3))   // [8]
+print(5 |> add(n = 3));   // [8]
 
 // Pipe works with strings
-"Jade" |> greet |> print   // hello, Jade!
+"Jade" |> greet |> print;   // hello, Jade!
 
 // Pipe with arithmetic on the left
-(2 + 3) |> double |> print   // 10
+(2 + 3) |> double |> print;   // 10

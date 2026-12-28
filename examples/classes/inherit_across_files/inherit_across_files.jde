@@ -7,29 +7,29 @@
 // after this program was already emitted, so the same fold happens when the
 // import lands. Both have to end up with the same class.
 
-use creatures
+use creatures;
 
 class Dog(creatures.Animal, creatures.Trainable) {
-    @public breed
+    @public breed;
 
-    @public fn speak()
+    @public fn speak();
 }
 
-let d = Dog { name: "rex", breed: "corgi" }
-print(d.name)
-print(d.legs)
-print(d.tricks)
-print(d.breed)
+const d = Dog { name: "rex", breed: "corgi" };
+print(d.name);
+print(d.legs);
+print(d.tricks);
+print(d.breed);
 
 // A parent's default applies, and can still be given a value.
-print(Dog { name: "ace", breed: "mutt", legs: 3 }.legs)
+print(Dog { name: "ace", breed: "mutt", legs: 3 }.legs);
 
 // A parent's methods come too, and a local child still overrides one. A
 // method defined outside its class, as `fn Dog::speak()`, is collected before
 // anything runs, so where it sits does not matter.
 fn Dog::speak() {
-    return "woof"
+    return "woof";
 }
 
-print(d.describe())
-print(d.speak())
+print(d.describe());
+print(d.speak());

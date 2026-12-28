@@ -12,12 +12,12 @@
 //
 // What is left here is the other half of the old guard: the real methods still
 // work on the kinds that have them.
-let d = {"k": "v"}
-print(d.keys())      // [k]
-print(d.values())    // [v]
-let a = [3, 1, 2]
-a.push(4)
-a.sort()
-print(a)             // [1, 2, 3, 4]
-print("  pad  ".trim())          // pad
-print("a-b".replace("-", "+"))   // a+b
+const d = {"k": "v"};
+print(d.keys());      // [k]
+print(d.values());    // [v]
+const a = [3, 1, 2];
+a.push(4);
+a.sort();
+print(a);             // [1, 2, 3, 4]
+print("  pad  ".trim());          // pad
+print("a-b".replace("-", "+"));   // a+b

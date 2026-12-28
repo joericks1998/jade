@@ -5,8 +5,8 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Resource {
-    @public name
-    fn drop(reason) { print(reason) }
+    @public name;
+    fn drop(reason) { print(reason) ;}
 }
 
-print(Resource { name: "x" }.name)
+print(Resource { name: "x" }.name);

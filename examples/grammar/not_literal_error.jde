@@ -2,7 +2,7 @@
 // errors before the program runs.
 //
 // This file is a fixture: `jade check` must REJECT it.
-use std::gbnf
+use std::gbnf;
 
-let text = "\"yes\" | \"no\""
-grammar YesNo = gbnf.compile(text)
+const text = "\"yes\" | \"no\"";
+grammar YesNo = gbnf.compile(text);

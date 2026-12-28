@@ -1,36 +1,36 @@
-use std::fs
+use std::fs;
 
-let path = "/tmp/jade_eval_fs_basic.txt"
+const path = "/tmp/jade_eval_fs_basic.txt";
 
 // write and read back: print to a file `fs.open` gives
-let f = fs.open(path)
-print("jade fs eval", to = f, end = "")
-f.close()
-let content = fs.read(path)
-print(content)                          // jade fs eval
+const f = fs.open(path);
+print("jade fs eval", to = f, end = "");
+f.close();
+const content = fs.read(path);
+print(content);                          // jade fs eval
 
 // exists
-let yes = fs.exists(path)
-let no  = fs.exists("/tmp/jade_no_such_file_xyz.txt")
-print(yes)                              // true
-print(no)                               // false
+const yes = fs.exists(path);
+const no  = fs.exists("/tmp/jade_no_such_file_xyz.txt");
+print(yes);                              // true
+print(no);                               // false
 
 // append
-let g = fs.open(path, append = true)
-print(" appended", to = g, end = "")
-g.close()
-let content2 = fs.read(path)
-print(content2)                         // jade fs eval appended
+const g = fs.open(path, append = true);
+print(" appended", to = g, end = "");
+g.close();
+const content2 = fs.read(path);
+print(content2);                         // jade fs eval appended
 
 // list_dir
-let entries = fs.list_dir("/tmp")
-print(len(entries) > 0)                 // true
+const entries = fs.list_dir("/tmp");
+print(len(entries) > 0);                 // true
 
 // mkdir
-let dir = "/tmp/jade_eval_fs_dir"
-fs.mkdir(dir)
-print(fs.exists(dir))                   // true
+const dir = "/tmp/jade_eval_fs_dir";
+fs.mkdir(dir);
+print(fs.exists(dir));                   // true
 
 // delete
-fs.delete(path)
-print(fs.exists(path))                  // false
+fs.delete(path);
+print(fs.exists(path));                  // false

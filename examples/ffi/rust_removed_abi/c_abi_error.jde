@@ -3,4 +3,4 @@
 //   abi = "c" was removed in jade 2.0.5: a C library is reached through a Rust
 //   crate that wraps it, such as its -sys crate, named with abi = "rust"
 
-print("never runs")
+print("never runs");

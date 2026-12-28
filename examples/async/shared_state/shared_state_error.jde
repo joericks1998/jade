@@ -7,16 +7,16 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let counter = 0
+const counter = [ 0];
 
 async fn bump() {
     // Writing a global from a task. The two engines do not even agree on what
     // this means — the VM gives each task a snapshot of globals, so the write
     // is invisible to the parent, while the AOT backend shares one cell and
     // races on it.
-    counter = counter + 1
+    counter[0] = counter[0] + 1;
 }
 
-let f = bump()
-await f
-print(counter)
+const f = bump();
+await f;
+print(counter[0]);

@@ -12,12 +12,12 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let limit = 2
+const limit = [ 2];
 
 async fn read() {
-    return limit
+    return limit[0];
 }
 
-let f = read()
-limit = 10
-print(await f)
+const f = read();
+limit[0] = 10;
+print(await f);

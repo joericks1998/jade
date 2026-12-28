@@ -2,6 +2,6 @@
 // checked, with the closest exported name suggested:
 //   the Rust package 'values' exports nothing named 'ad' — did you mean 'add'?
 
-use values
+use values;
 
-print(values.ad(1, 2))
+print(values.ad(1, 2));

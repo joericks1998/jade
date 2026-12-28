@@ -14,64 +14,64 @@
 // compiled binary has no span at run time, so printing one would fail the
 // parity gate on plumbing rather than on behavior.
 
-use std::bytes
+use std::bytes;
 
 // A zeroed buffer of a known size.
-let buf = bytes.zeros(4)
-print(len(buf))
-print(buf[0])
-print(buf)
+const buf = bytes.zeros(4);
+print(len(buf));
+print(buf[0]);
+print(buf);
 
 // Zero length is allowed and gives an empty blob.
-print(len(bytes.zeros(0)))
+print(len(bytes.zeros(0)));
 
 // A blob from explicit octet values.
-let px = bytes.from_ints([255, 0, 128, 64])
-print(len(px))
-print(px[0])
-print(px[1])
-print(px[2])
-print(px)
+const px = bytes.from_ints([255, 0, 128, 64]);
+print(len(px));
+print(px[0]);
+print(px[1]);
+print(px[2]);
+print(px);
 
 // An empty array gives an empty blob.
-print(len(bytes.from_ints([])))
+print(len(bytes.from_ints([])));
 
 // Joining two blobs gives a third, and neither input changes.
-let head = bytes.from_ints([137, 80])
-let body = bytes.from_ints([1, 2, 3])
-let whole = bytes.concat(head, body)
-print(len(whole))
-print(whole)
-print(len(head))
+const head = bytes.from_ints([137, 80]);
+const body = bytes.from_ints([1, 2, 3]);
+const whole = bytes.concat(head, body);
+print(len(whole));
+print(whole);
+print(len(head));
 
 // Concatenating an empty blob is the identity, and a blob may be joined to
 // itself.
-print(len(bytes.concat(whole, bytes.zeros(0))))
-print(bytes.concat(head, head))
+print(len(bytes.concat(whole, bytes.zeros(0))));
+print(bytes.concat(head, head));
 
 // A blob built this way decodes when the octets happen to be text.
-print(bytes.from_ints([106, 97, 100, 101]).decode())
+print(bytes.from_ints([106, 97, 100, 101]).decode());
 
 // Every failure is catchable.
 try {
-    bytes.zeros(-1)
-    print("NOT RAISED: a negative length")
+    bytes.zeros(-1);
+    print("NOT RAISED: a negative length");
 } catch e {
-    print("refused a negative length")
+    print("refused a negative length");
 }
 
 try {
-    bytes.from_ints([1, 300, 3])
-    print("NOT RAISED: an element above 255")
+    bytes.from_ints([1, 300, 3]);
+    print("NOT RAISED: an element above 255");
 } catch e {
-    print("refused an element above 255")
+    print("refused an element above 255");
 }
 
 try {
-    bytes.from_ints([1, -5, 3])
-    print("NOT RAISED: a negative element")
+    bytes.from_ints([1, -5, 3]);
+    print("NOT RAISED: a negative element");
 } catch e {
-    print("refused a negative element")
+    print("refused a negative element");
 }
 
 // An element that is not an int, an argument that is not an array, and joining

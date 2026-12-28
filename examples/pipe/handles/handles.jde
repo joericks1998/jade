@@ -7,58 +7,58 @@
 // `yield` raises `Cancelled` inside it. See design/v2-pipe-fns-and-processes.md.
 
 async pipe fn count(to) {
-    let i = 1
+    let i = 1;
     while (i <= to) {
-        yield i
-        i = i + 1
+        yield i;
+        i = i + 1;
     }
 }
 
 pipe fn squared(src) {
     for x in src {
-        yield x * x
+        yield x * x;
     }
 }
 
 pipe fn lines(src) {
     for x in src {
-        print(x)
+        print(x);
     }
 }
 
-let h = count(4)
-?h |> squared |> lines
+const h = count(4);
+?h |> squared |> lines;
 // The producer has finished, so a second `?h` gives nothing.
-?h |> lines
+?h |> lines;
 
 // A stage that stops early lets go of the handle; the producer is still
 // running until it is stopped.
 pipe fn first(src, n = 1) {
-    let k = 0
+    let k = 0;
     for x in src {
-        yield x
-        k = k + 1
+        yield x;
+        k = k + 1;
         if (k == n) {
-            break
+            break;
         }
     }
 }
-let big = count(1000000)
-?big |> first(n = 3) |> lines
-print(big.running())
-big.stop()
+const big = count(1000000);
+?big |> first(n = 3) |> lines;
+print(big.running());
+big.stop();
 
 // A raise in the producer reaches the consumer.
 async pipe fn flaky() {
-    yield "ok"
-    raise "the producer failed"
+    yield "ok";
+    raise "the producer failed";
 }
-let f = flaky()
+const f = flaky();
 try {
-    ?f |> lines
+    ?f |> lines;
 } catch e {
-    print(f"caught: {e}")
+    print(f"caught: {e}");
 }
 
 // With no stages, `?h` waits for everything.
-print(?count(3))
+print(?count(3));

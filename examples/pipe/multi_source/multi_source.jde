@@ -4,10 +4,10 @@
 // read with an ordinary `for` loop, in whatever order the stage likes.
 
 async pipe fn count(lo, hi) {
-    let i = lo
+    let i = lo;
     while (i <= hi) {
-        yield i
-        i = i + 1
+        yield i;
+        i = i + 1;
     }
 }
 
@@ -15,78 +15,78 @@ async pipe fn count(lo, hi) {
 // they are never sources.
 async pipe fn both(a, b, scale = 10) {
     for x in a {
-        yield x
+        yield x;
     }
     for y in b {
-        yield y * scale
+        yield y * scale;
     }
 }
 
 pipe fn lines(src) {
     for x in src {
-        print(x)
+        print(x);
     }
 }
 
-let low = count(1, 3)
-let high = count(4, 5)
-?low, ?high |> both(scale = 100) |> lines
+const low = count(1, 3);
+const high = count(4, 5);
+?low, ?high |> both(scale = 100) |> lines;
 
 // A `for` loop reads a handle anywhere, and `break` lets go of it early.
-let total = 0
+const total = [ 0];
 for n in count(1, 1000) {
-    total = total + n
+    total[0] = total[0] + n;
     if (n == 10) {
-        break
+        break;
     }
 }
-print(total)
+print(total[0]);
 
 // What a producer raises reaches the loop reading it.
 async pipe fn flaky() {
-    yield 1
-    raise "the producer failed"
+    yield 1;
+    raise "the producer failed";
 }
 try {
     for n in flaky() {
-        print(n)
+        print(n);
     }
 } catch e {
-    print(f"caught: {e}")
+    print(f"caught: {e}");
 }
 
 // Three sources, three parameters.
 async pipe fn sum3(a, b, c) {
-    let s = 0
+    let s = 0;
     for x in a {
-        s = s + x
+        s = s + x;
     }
     for x in b {
-        s = s + x
+        s = s + x;
     }
     for x in c {
-        s = s + x
+        s = s + x;
     }
-    yield s
+    yield s;
 }
-let one = count(1, 2)
-let two = count(3, 4)
-let three = count(5, 6)
-let sums = ?one, ?two, ?three |> sum3
-print(sums)
+const one = count(1, 2);
+const two = count(3, 4);
+const three = count(5, 6);
+const sums = ?one, ?two, ?three |> sum3;
+print(sums);
 
 // A stage may pass on what it reads as it is: the channel takes a reference
 // of its own to each value, so the loop variable can let go of it.
 async pipe fn words() {
-    let i = 0
+    let i = 0;
     while (i < 3) {
-        yield "word" + toString(i)
-        i = i + 1
+        yield "word" + toString(i);
+        i = i + 1;
     }
 }
 async pipe fn relay(a) {
     for w in a {
-        yield w
+        yield w;
     }
 }
-?relay(words()) |> lines
+?relay(words()) |> lines;

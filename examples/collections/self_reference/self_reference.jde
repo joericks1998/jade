@@ -9,23 +9,23 @@
 // belongs to, and a cycle through one is an ordinary live value.
 
 class Node {
-    @public name
-    @public let children = []
+    @public name;
+    @public let children = [];
 }
 
-let root = Node { name: "root" }
-root.children.push(root)
+const root = Node { name: "root" };
+root.children.push(root);
 
 // The value is intact, and reaching it back through itself works.
-print(len(root.children))
-print(root.children[0].name)
+print(len(root.children));
+print(root.children[0].name);
 // → 1
 // → root
 
 // Ordinary nesting writes out and prints as before.
-print(toString([[1], [2, 3]]))
-print([[1], [2, 3]])
-print({"k": [1, 2]})
+print(toString([[1], [2, 3]]));
+print([[1], [2, 3]]);
+print({"k": [1, 2]});
 // → [[1], [2, 3]]
 // → [[1], [2, 3]]
 // → {"k": [1, 2]}

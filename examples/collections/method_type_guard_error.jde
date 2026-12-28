@@ -3,12 +3,12 @@
 // each call gives it, and a string has no `keys`.
 fn is_dict(v) {
     try {
-        v.keys()
-        return true
+        v.keys();
+        return true;
     } catch e {
-        return false
+        return false;
     }
 }
 
-print(is_dict({"x": 1}))
-print(is_dict("str"))
+print(is_dict({"x": 1}));
+print(is_dict("str"));

@@ -10,39 +10,39 @@
 // raised "key not found" off freed memory. `jade run` was always correct, so
 // only running both engines caught it.
 
-let TABLE = {
+const TABLE = {
     "a": {"host": "one", "port": "1"},
     "b": {"host": "two", "port": "2"},
-}
+};
 
 fn host_of(name) {
-    let entry = TABLE.get(name)
+    let entry = TABLE.get(name);
     if (entry == nil) {
-        return "none"
+        return "none";
     }
-    return entry["host"]
+    return entry["host"];
 }
 
 // Far more reads than owners: with the retain missing this is well past a free.
-print(host_of("a"))    // one
-print(host_of("b"))    // two
-print(host_of("a"))    // one
-print(host_of("b"))    // two
-print(host_of("a"))    // one
-print(host_of("b"))    // two
+print(host_of("a"));    // one
+print(host_of("b"));    // two
+print(host_of("a"));    // one
+print(host_of("b"));    // two
+print(host_of("a"));    // one
+print(host_of("b"));    // two
 
 // The table itself must survive all of it intact.
-print(len(TABLE))      // 2
+print(len(TABLE));      // 2
 
 // A miss still answers nil rather than raising, and retaining nil is a no-op.
-print(TABLE.get("nope"))   // nil
+print(TABLE.get("nope"));   // nil
 
 // has() shares the lookup but returns a bool, so it owns nothing.
-print(TABLE.has("a"))      // true
-print(TABLE.has("nope"))   // false
+print(TABLE.has("a"));      // true
+print(TABLE.has("nope"));   // false
 
 // The borrowed entry is a real dict, still mutable as a value copy.
-let copy = TABLE["a"]
-copy["host"] = "changed"
-print(copy["host"])            // changed
-print(TABLE["a"]["host"])     // one  (the table is unchanged)
+const copy = TABLE["a"];
+copy["host"] = "changed";
+print(copy["host"]);            // changed
+print(TABLE["a"]["host"]);     // one  (the table is unchanged)

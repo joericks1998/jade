@@ -1,44 +1,44 @@
 // A conversation takes memory as it grows, up to the model's trained length.
 // Idle conversations make room first; when the machine still has none left,
 // the dereference raises OutOfMemory. See design/dovata-context-limits.md.
-use dovata::kv
+use dovata::kv;
 
 fn drop_half(sig) {
     // The first page stays, since the reply depends on it.
-    kv.slide(16, sig.held / 2)
-    return kv.RESUME
+    kv.slide(16, sig.held / 2);
+    return kv.RESUME;
 }
 
-prompt a = "Alpha: a prompt that takes three whole pages."
-prompt b = "Bravo: a prompt that takes three whole pages."
-print(?a)
+prompt a = "Alpha: a prompt that takes three whole pages.";
+prompt b = "Bravo: a prompt that takes three whole pages.";
+print(?a);
 // Six pages of memory hold both only because an idle one makes room.
-print(?b)
-print(?a)
+print(?b);
+print(?a);
 
-prompt long = "Ramble."
+prompt long = "Ramble.";
 try {
-    print(?long)
+    print(?long);
 } catch OutOfMemory e {
     // The cache could be 64 pages long, but the machine has memory for 6.
-    print(f"{e.held} tokens, {e.needed} bytes, {len(e.partial)} chars so far")
-    print(kv.capacity())
+    print(f"{e.held} tokens, {e.needed} bytes, {len(e.partial)} chars so far");
+    print(kv.capacity());
 }
 
 // A handler can make room and carry on. The scripted model repeats what a slide
 // dropped, so its reply would not end, and the pipe takes the start of it.
 // Passes on the first `n` pieces of a reply; the model then stops writing.
 pipe fn first(src, n = 1) {
-    let k = 0
+    let k = 0;
     for piece in src {
-        yield piece
-        k = k + 1
+        yield piece;
+        k = k + 1;
         if (k >= n) {
-            return
+            return;
         }
     }
 }
 
-kv.handle(kv.MEMORY, drop_half)
-prompt again = "Ramble on."
-print(len(?again |> first(n = 200)))
+kv.handle(kv.MEMORY, drop_half);
+prompt again = "Ramble on.";
+print(len(?again |> first(n = 200)));

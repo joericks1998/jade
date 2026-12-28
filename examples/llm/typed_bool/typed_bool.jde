@@ -1,9 +1,9 @@
 // Typed dereference: the reply converted to a bool by toBool around it.
 
-prompt p = "Is 5 greater than 3? Respond with only: true or false"
-let result = toBool(?p)
+prompt p = "Is 5 greater than 3? Respond with only: true or false";
+const result = toBool(?p);
 if (result) {
-    print("correct!")
+    print("correct!");
 } else {
-    print("unexpected!")
+    print("unexpected!");
 }

@@ -4,22 +4,22 @@
 // compiled runtime — so every non-ASCII string differed. `len("café")` was 4
 // interpreted and 5 compiled; `.upper()` left accented letters alone.
 
-let s = "café"
-print(len(s))
-print(s.upper())
+const s = "café";
+print(len(s));
+print(s.upper());
 // → 4
 // → CAFÉ
 
 // Case mapping is not a per-byte operation: ß uppercases to SS, one character
 // becoming two. The old byte-wise version could not express this at all.
-print("größe".upper())
+print("größe".upper());
 // → GRÖSSE
 
-print("HÉLLO".lower())
+print("HÉLLO".lower());
 // → héllo
 
 // ASCII is unchanged.
-print("hello".upper())
-print(len("hello"))
+print("hello".upper());
+print(len("hello"));
 // → HELLO
 // → 5

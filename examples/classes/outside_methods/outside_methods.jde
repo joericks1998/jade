@@ -9,20 +9,20 @@
 // outside definition safe: a method the body does not declare cannot be added
 // from here. undeclared_method_error.jde pins that refusal.
 
-use geometry
+use geometry;
 
 fn geometry.Rect::area() {
-    return self.width * self.height
+    return self.width * self.height;
 }
 
 fn geometry.Rect::scale(by) {
-    self.width = self.width * by
-    self.height = self.height * by
+    self.width = self.width * by;
+    self.height = self.height * by;
 }
 
-let r = geometry.Rect { width: 3, height: 4 }
-print(r.describe())
-print(r.area())
-r.scale(2)
-print(r.describe())
-print(r.area())
+const r = geometry.Rect { width: 3, height: 4 };
+print(r.describe());
+print(r.area());
+r.scale(2);
+print(r.describe());
+print(r.area());

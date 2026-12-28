@@ -5,25 +5,25 @@
 // program has to say which it meant.
 
 class Swimmer {
-    depth
+    depth;
 
-    fn go()
+    fn go();
 }
 
 class Runner {
-    pace
+    pace;
 
-    fn go()
+    fn go();
 }
 
 fn Swimmer::go() {
-    return "swim"
+    return "swim";
 }
 
 fn Runner::go() {
-    return "run"
+    return "run";
 }
 
 class Triathlete(Swimmer, Runner) {
-    name
+    name;
 }

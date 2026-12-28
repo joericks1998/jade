@@ -5,13 +5,13 @@
 // inherits, however many steps away the other declaration is.
 
 class Winged {
-    span
+    span;
 }
 
 class Finned {
-    span
+    span;
 }
 
 class Griffin(Winged, Finned) {
-    name
+    name;
 }

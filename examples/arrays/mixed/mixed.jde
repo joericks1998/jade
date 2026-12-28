@@ -11,37 +11,37 @@
 
 class Frame {}
 class Token(Frame) {
-    @public let text = ""
+    @public let text = "";
 
-    fn describe()
+    fn describe();
 }
 class Done(Frame) {
-    @public let count = 0
+    @public let count = 0;
 
-    fn describe()
+    fn describe();
 }
 
 fn Token::describe() {
-    return f"token '{self.text}'"
+    return f"token '{self.text}'";
 }
 
 fn Done::describe() {
-    return f"done after {self.count}"
+    return f"done after {self.count}";
 }
 
-let frames = [Token { text: "hi" }, Token { text: " there" }, Done { count: 2 }]
-print(len(frames))
+const frames = [Token { text: "hi" }, Token { text: " there" }, Done { count: 2 }];
+print(len(frames));
 for fr in frames {
-    print(fr.describe())
+    print(fr.describe());
 }
 
 // Numbers of one kind sort as numbers. Writing 3.0 rather than 3 keeps every
 // element a float.
-let nums = [3.0, 1.5, 2.0]
-nums.sort()
-print(nums)
+const nums = [3.0, 1.5, 2.0];
+nums.sort();
+print(nums);
 
 // An array of arrays is one kind too.
-let nested = [[1, 2], [3]]
-print(nested)
-print(nested[0][1])
+const nested = [[1, 2], [3]];
+print(nested);
+print(nested[0][1]);

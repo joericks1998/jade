@@ -9,12 +9,12 @@
 // which is what kept it hidden. Both engines now share one renderer.
 
 // The values that broke.
-print(10.0)
-print(100.0)
-print(110.0)
-print(48000.0)
-print(44100.0)
-print(-10.0)
+print(10.0);
+print(100.0);
+print(110.0);
+print(48000.0);
+print(44100.0);
+print(-10.0);
 // → 10.0
 // → 100.0
 // → 110.0
@@ -24,21 +24,21 @@ print(-10.0)
 
 // The neighbours that always worked, so a regression shows as a change rather
 // than a whole category going quiet.
-print(1024.0)
-print(10.5)
-print(0.001)
-print(0.0)
+print(1024.0);
+print(10.5);
+print(0.001);
+print(0.0);
 // → 1024.0
 // → 10.5
 // → 0.001
 // → 0.0
 
 // toString() and f-strings take the same path as print.
-print(toString(48000.0))
-print(f"rate {44100.0} hz")
+print(toString(48000.0));
+print(f"rate {44100.0} hz");
 // → 48000.0
 // → rate 44100.0 hz
 
 // Inside a container, which was always correct — the two paths must agree.
-print([10.0, 20.0])
+print([10.0, 20.0]);
 // → [10.0, 20.0]

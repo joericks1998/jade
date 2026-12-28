@@ -8,25 +8,25 @@
 // 2^62 until the tagged backend, whose ints are 63-bit, is removed. For the same
 // reason this example runs only on the static backend.
 
-let hi = 4611686018427387903 * 2 + 1
-let lo = -hi - 1
+const hi = 4611686018427387903 * 2 + 1;
+const lo = -hi - 1;
 
-print(lo)
-print(hi)
-print(lo + 1)
-print(hi - 1)
-print(lo < hi)
+print(lo);
+print(hi);
+print(lo + 1);
+print(hi - 1);
+print(lo < hi);
 
 try {
-    let x = lo - 1
-    print(x)
+    let x = lo - 1;
+    print(x);
 } catch e {
-    print("underflow caught")
+    print("underflow caught");
 }
 
 try {
-    let x = hi + 1
-    print(x)
+    let x = hi + 1;
+    print(x);
 } catch e {
-    print("overflow caught")
+    print("overflow caught");
 }

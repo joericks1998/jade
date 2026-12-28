@@ -7,23 +7,23 @@
 // gate runs it on the scripted model, whose tokens are bytes, so its counts
 // are larger; several_models.replies gives each model its own answer.
 
-use dovata::promptkit
-use dovata::kv
+use dovata::promptkit;
+use dovata::kv;
 
-let qwen = promptkit.model("qwen3-0.6b")
-let smol = promptkit.model("smollm2-360m")
+const qwen = promptkit.model("qwen3-0.6b");
+const smol = promptkit.model("smollm2-360m");
 
 @promptkit.system_prompt(model = qwen)
-prompt rules = "Be brief."
+prompt rules = "Be brief.";
 
 @promptkit.user(model = qwen)
-prompt q = "What is the capital of France? One word."
+prompt q = "What is the capital of France? One word.";
 
 // SmolLM2's template adds its own system turn when a prompt has none, and
 // promptkit does too.
 @promptkit.user(model = smol)
-prompt s = "What is the capital of France? One word."
+prompt s = "What is the capital of France? One word.";
 
-?(rules + q) |> promptkit.mask |> print
-?s |> promptkit.mask |> print
-print(f"qwen holds {kv.held(model = qwen)} tokens, smollm2 {kv.held(model = smol)}")
+?(rules + q) |> promptkit.mask |> print;
+?s |> promptkit.mask |> print;
+print(f"qwen holds {kv.held(model = qwen)} tokens, smollm2 {kv.held(model = smol)}");

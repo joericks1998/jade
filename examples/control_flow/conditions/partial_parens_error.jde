@@ -6,8 +6,8 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let a = true
-let b = false
+const a = true;
+const b = false;
 if (a) and (b) {
-    print("both")
+    print("both");
 }

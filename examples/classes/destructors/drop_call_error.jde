@@ -6,9 +6,9 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Resource {
-    @public name
-    fn drop() { print("closed") }
+    @public name;
+    fn drop() { print("closed") ;}
 }
 
-let r = Resource { name: "x" }
-r.drop()
+const r = Resource { name: "x" };
+r.drop();

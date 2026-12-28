@@ -4,10 +4,10 @@
 // the model has finished it. To show a reply as the model writes it, pipe it:
 // `?p |> write` calls write once per piece.
 
-prompt p = "What is 3 + 4? Respond with only the number."
+prompt p = "What is 3 + 4? Respond with only the number.";
 
 // The int arrives complete, then prints.
-print(toInt(?p))
+print(toInt(?p));
 
 // The whole reply, printed once.
-print(?p)
+print(?p);

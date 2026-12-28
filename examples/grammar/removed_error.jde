@@ -3,4 +3,4 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let g = Grammar.new("\"yes\" | \"no\"")
+const g = Grammar.new("\"yes\" | \"no\"");

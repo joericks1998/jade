@@ -5,4 +5,4 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-print(0x1g)
+print(0x1g);

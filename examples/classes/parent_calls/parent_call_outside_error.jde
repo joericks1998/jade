@@ -6,8 +6,8 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Animal {
-    @public name
-    @public fn speak() { return "..." }
+    @public name;
+    @public fn speak() { return "..." ;}
 }
 
-print(Animal::speak())
+print(Animal::speak());

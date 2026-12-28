@@ -2,14 +2,14 @@
 // writing for it to shape.
 //
 // This file is a fixture: `jade check` must REJECT it.
-use std::gbnf
+use std::gbnf;
 
 pipe fn shout(src) {
     for s in src {
-        yield s.upper()
+        yield s.upper();
     }
 }
 
-grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
-prompt p = "Is the sky blue?"
-?p |> shout |> YesNo |> print
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
+prompt p = "Is the sky blue?";
+?p |> shout |> YesNo |> print;

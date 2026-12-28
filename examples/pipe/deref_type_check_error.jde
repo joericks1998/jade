@@ -5,5 +5,5 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-prompt p = "What is 3 + 4? Respond with only the number."
-print(int(?p))
+prompt p = "What is 3 + 4? Respond with only the number.";
+print(int(?p));

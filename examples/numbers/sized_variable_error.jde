@@ -3,7 +3,7 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let n = 5
+const n = 5;
 @uint32
-let y = n
-print(y)
+const y = n;
+print(y);

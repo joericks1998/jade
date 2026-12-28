@@ -12,84 +12,84 @@
 // a local modified between `setjmp` and `longjmp`.
 
 fn writes_then_raises() {
-    let a = 0
-    let b = 0
-    let c = 0
+    let a = 0;
+    let b = 0;
+    let c = 0;
     try {
-        a = 1
-        b = 2
-        c = 3
-        raise "stop"
+        a = 1;
+        b = 2;
+        c = 3;
+        raise "stop";
     } catch e {
     }
-    return a + b + c
+    return a + b + c;
 }
 
-print(writes_then_raises())
+print(writes_then_raises());
 
 // The same thing with heap values, which is where the reverted slot turns into
 // a double free rather than a wrong answer.
 fn heap_writes_then_raises() {
-    let xs = [0]
-    let i = 0
+    let xs = [0];
+    let i = 0;
     while (i < 50) {
-        xs = [i, i]
+        xs = [i, i];
         try {
-            xs = [i, i, i]
-            raise "stop"
+            xs = [i, i, i];
+            raise "stop";
         } catch e {
         }
-        i = i + 1
+        i = i + 1;
     }
-    return len(xs)
+    return len(xs);
 }
 
-print(heap_writes_then_raises())
+print(heap_writes_then_raises());
 
 // A raise caught in the frame that made it. The raiser's own slot still holds
 // the value, so the handler has to take its own reference rather than sharing
 // that one — otherwise both release it and the second release frees twice.
 class Payload {
-    @public items
+    @public items;
 }
 
-let round = 0
-let seen = 0
-while (round < 200) {
+const round = [ 0];
+const seen = [ 0];
+while (round[0] < 200) {
     try {
-        raise Payload { items: [round, round] }
+        raise Payload { items: [round[0], round[0]] };
     } catch Payload p {
-        seen = seen + p.items[0]
+        seen[0] = seen[0] + p.items[0];
     }
-    round = round + 1
+    round[0] = round[0] + 1;
 }
-print(seen)
+print(seen[0]);
 
 // And a raise from deeper in, caught after several frames have been skipped.
 fn level3(n) {
-    raise Payload { items: [n] }
+    raise Payload { items: [n] };
 }
 
 fn level2(n) {
-    let scratch = [n, n, n]
-    level3(n)
-    return len(scratch)
+    let scratch = [n, n, n];
+    level3(n);
+    return len(scratch);
 }
 
 fn level1(n) {
-    let held = [n]
-    level2(n)
-    return len(held)
+    let held = [n];
+    level2(n);
+    return len(held);
 }
 
-let deep = 0
-let k = 0
-while (k < 200) {
+const deep = [ 0];
+const k = [ 0];
+while (k[0] < 200) {
     try {
-        level1(k)
+        level1(k[0]);
     } catch Payload p {
-        deep = deep + p.items[0]
+        deep[0] = deep[0] + p.items[0];
     }
-    k = k + 1
+    k[0] = k[0] + 1;
 }
-print(deep)
+print(deep[0]);

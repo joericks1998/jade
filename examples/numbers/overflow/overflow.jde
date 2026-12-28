@@ -6,10 +6,10 @@
 // integer large enough, so the backend-parity gate never compared the two.
 
 // Ordinary arithmetic is unaffected.
-print(2 + 3)
-print(10 * 10)
-print(100 - 250)
-print(-7)
+print(2 + 3);
+print(10 * 10);
+print(100 - 250);
+print(-7);
 // → 5
 // → 100
 // → -150
@@ -17,12 +17,12 @@ print(-7)
 
 // Overflow is an error, not a wrapped value. `try`/`catch` sees it like any
 // other runtime error.
-let big = 3037000500
+const big = 3037000500;
 
 try {
-    let square = big * big
-    print(square)
+    let square = big * big;
+    print(square);
 } catch e {
-    print("overflow caught")
+    print("overflow caught");
 }
 // → overflow caught

@@ -9,18 +9,18 @@
 
 fn attempt(label, s) {
     try {
-        let v = toDict(s)
-        print(f"{label}: ok {v}")
+        let v = toDict(s);
+        print(f"{label}: ok {v}");
     } catch e {
-        print(f"{label}: raised")
+        print(f"{label}: raised");
     }
 }
 
-attempt("object     ", "{\"a\": 1}")
-attempt("unterminated", "{\"typ")
+attempt("object     ", "{\"a\": 1}");
+attempt("unterminated", "{\"typ");
 // A good read after a bad one: a stale failure would raise here.
-attempt("object again", "{\"a\": 1}")
-attempt("trailing junk", "{} oops")
-attempt("empty       ", "")
+attempt("object again", "{\"a\": 1}");
+attempt("trailing junk", "{} oops");
+attempt("empty       ", "");
 // toDict reads an object; an array is refused.
-attempt("array       ", "[1, 2, 3]")
+attempt("array       ", "[1, 2, 3]");

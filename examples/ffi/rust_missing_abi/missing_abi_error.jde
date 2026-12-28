@@ -3,4 +3,4 @@
 //   dependency 'geo' has no abi in jade.toml; write abi = "source" for a Jade
 //   source package or abi = "rust" for a Rust crate
 
-print("never runs")
+print("never runs");

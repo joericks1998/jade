@@ -11,37 +11,37 @@
 // is measured by `jade-heap` and pinned by a codegen test.
 
 class Halt {
-    @public message
+    @public message;
 }
 
 fn innermost() {
-    raise Halt { message: "stopped" }
+    raise Halt { message: "stopped" };
 }
 
 fn middle() {
-    let scratch = [1, 2, 3]
-    let notes = { "where": "middle" }
-    innermost()
-    return scratch
+    let scratch = [1, 2, 3];
+    let notes = { "where": "middle" };
+    innermost();
+    return scratch;
 }
 
 fn outer() {
-    let mine = ["a", "b"]
-    middle()
-    return mine
+    let mine = ["a", "b"];
+    middle();
+    return mine;
 }
 
-let caught = 0
-let i = 0
-while (i < 50) {
+const caught = [ 0];
+const i = [ 0];
+while (i[0] < 50) {
     try {
-        outer()
+        outer();
     } catch Halt e {
-        caught = caught + 1
+        caught[0] = caught[0] + 1;
     }
-    i = i + 1
+    i[0] = i[0] + 1;
 }
-print(caught)
+print(caught[0]);
 // → 50
 
 
@@ -49,9 +49,9 @@ print(caught)
 // which is the one frame guaranteed to be erased.
 
 try {
-    innermost()
+    innermost();
 } catch Halt e {
-    print(e.message)
+    print(e.message);
 }
 // → stopped
 
@@ -59,15 +59,15 @@ try {
 // A frame that catches keeps its own locals: it is staying, not leaving.
 
 fn recovers() {
-    let kept = [7, 8]
+    let kept = [7, 8];
     try {
-        innermost()
+        innermost();
     } catch Halt e {
     }
-    return kept
+    return kept;
 }
 
-print(recovers())
+print(recovers());
 // → [7, 8]
 
 
@@ -75,22 +75,22 @@ print(recovers())
 // the rethrowing frame on its way past.
 
 class Other {
-    message
+    message;
 }
 
 fn wrong_arm() {
-    let temp = ["x"]
+    let temp = ["x"];
     try {
-        innermost()
+        innermost();
     } catch Other e {
-        return ["unreachable"]
+        return ["unreachable"];
     }
-    return temp
+    return temp;
 }
 
 try {
-    wrong_arm()
+    wrong_arm();
 } catch Halt e {
-    print("rethrown: " + e.message)
+    print("rethrown: " + e.message);
 }
 // → rethrown: stopped

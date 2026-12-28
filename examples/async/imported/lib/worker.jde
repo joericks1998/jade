@@ -2,9 +2,9 @@
 // it from the function itself.
 
 async fn work(n) {
-    return n * 3
+    return n * 3;
 }
 
 async fn slow_sum(a, b) {
-    return a + b
+    return a + b;
 }

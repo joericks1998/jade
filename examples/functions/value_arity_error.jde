@@ -2,11 +2,11 @@
 // refused when the program is checked. `apply_two` calls its parameter with two
 // arguments, and `exactly_one` takes one.
 fn exactly_one(a) {
-    return a
+    return a;
 }
 
 fn apply_two(f) {
-    return f(3, 2)
+    return f(3, 2);
 }
 
-print(apply_two(exactly_one))
+print(apply_two(exactly_one));

@@ -3,5 +3,5 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 @byte
-let c = 300
-print(c)
+const c = 300;
+print(c);

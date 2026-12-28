@@ -8,6 +8,6 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-prompt p = "What is 3 + 4? Respond with only the number."
-let n = ?p |> toInt
-print(n)
+prompt p = "What is 3 + 4? Respond with only the number.";
+const n = ?p |> toInt;
+print(n);
