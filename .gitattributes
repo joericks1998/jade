@@ -1,0 +1,2 @@
+# Classify Jade source as Rust for GitHub language statistics and highlighting.
+*.jde linguist-language=Rust
