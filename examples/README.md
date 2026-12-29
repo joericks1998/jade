@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Every `.jde` file here is a test fixture that pins what the language accepts, refuses and prints, and a language change starts by writing the fixture, then making the compiler match it. Executable statements live in `fn main()`, and only file-scope bindings use `const`. Local bindings use `let` and public class members start with `pub`. `<name>.jde` must pass `jade check`, build, and print exactly its `<name>.expected` (exiting with the status in `<name>.expected-exit`, when there is one), while `<name>_error.jde` must fail `jade check` with the message recorded in `<name>.stderr`; a panic fails any fixture. A prompt dereference runs on the scripted model, which answers from `<name>.replies` beside the fixture or else echoes the prompt, so no fixture needs dovata or a GPU.
+Every `.jde` file here is a test fixture that pins what the language accepts, refuses and prints, and a language change starts by writing the fixture, then making the compiler match it. Executable statements live in `fn main()`, and only file-scope bindings use `const`. Functions called from another file use `pub fn`. Local bindings use `let` and public class members start with `pub`. `<name>.jde` must pass `jade check`, build, and print exactly its `<name>.expected` (exiting with the status in `<name>.expected-exit`, when there is one), while `<name>_error.jde` must fail `jade check` with the message recorded in `<name>.stderr`; a panic fails any fixture. A prompt dereference runs on the scripted model, which answers from `<name>.replies` beside the fixture or else echoes the prompt, so no fixture needs dovata or a GPU.
 
 ## Dependencies
 

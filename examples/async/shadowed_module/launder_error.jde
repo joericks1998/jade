@@ -11,20 +11,20 @@
 // through. Two tasks then mutated one array at the same time, on a shared heap,
 // which is the race the whole pass exists to refuse.
 
-use bytes;
+use bytes
 
 async fn f(buf) {
-    let out = bytes.concat(buf, buf);
-    out[0] = 77;
-    return out;
+    let out = bytes.concat(buf, buf)
+    out[0] = 77
+    return out
 }
 
 fn main() {
 
-    let shared = [1, 2, 3];
-    let one = f(shared);
-    let two = f(shared);
-    let a = await one;
-    let b = await two;
-    print(shared);
+    let shared = [1, 2, 3]
+    let one = f(shared)
+    let two = f(shared)
+    let a = await one
+    let b = await two
+    print(shared)
 }

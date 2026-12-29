@@ -1,0 +1,3 @@
+from math_lib use sum
+
+fn main() {}

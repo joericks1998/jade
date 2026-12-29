@@ -1,0 +1,1 @@
+examples/imports/basic/private_function_error.jde: [1:1] function 'sum' is private to 'math_lib'. Mark it `pub` in its defining file
