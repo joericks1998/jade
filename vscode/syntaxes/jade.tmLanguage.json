@@ -324,14 +324,14 @@
       }
     },
     "decorator": {
-      "comment": "@public on a class member, a type such as @int or @Animal, or any other decorator such as @tools::register or @retry(3). A decorator may share its line with what it decorates, `@public @int count`, so the rule stops at the end of the name; an argument list is left to the other rules.",
+      "comment": "Class fields may combine pub and a type decorator, as in pub @int count.",
       "match": "(@)\\s*(?:(public)\\b|(int|float|bool|str|char)\\b|((?:[A-Za-z_][A-Za-z0-9_]*\\s*::\\s*)*[A-Za-z_][A-Za-z0-9_]*))",
       "captures": {
         "1": {
           "name": "punctuation.decorator.jade"
         },
         "2": {
-          "name": "storage.modifier.visibility.jade"
+          "name": "invalid.deprecated.removed.jade"
         },
         "3": {
           "name": "storage.type.jade"
@@ -530,8 +530,12 @@
           "match": "\\b(if|elif|else|while|for|in|return|break|continue|yield|try|catch|raise|await)\\b"
         },
         {
+          "name": "storage.modifier.visibility.jade",
+          "match": "\\bpub\\b"
+        },
+        {
           "name": "keyword.declaration.jade",
-          "match": "\\b(let|fn|class|use|from|async|grammar)\\b"
+          "match": "\\b(const|let|fn|class|use|from|async|grammar)\\b"
         },
         {
           "comment": "The same jade green as ? and ~>.",

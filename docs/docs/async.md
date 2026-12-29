@@ -221,7 +221,7 @@ If one task raises, `join` passes that exception on to the call site. The other 
 
 ```jade
 class TaskError {
-    @public message
+    pub message
 }
 
 async fn safe(n) { return n }
@@ -332,7 +332,7 @@ An exception raised inside an async function travels out through `await`, and or
 
 ```jade
 class TaskError {
-    @public message
+    pub message
 }
 
 async fn risky(n) {

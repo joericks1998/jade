@@ -10,9 +10,9 @@ You can give a file constant, class field or parameter a type after its name. Wr
 const step: int = 2
 
 class Counter {
-    @public const value: int = 0
+    pub let value: int = 0
 
-    @public fn plus(amount: int) -> int {
+    pub fn plus(amount: int) -> int {
         return self.value + amount
     }
 }
@@ -30,7 +30,7 @@ fn main() {
 }
 ```
 
-A required field can use `@public value: int`. A field with a default can use the same syntax as a file constant. The field follows Jade's usual visibility and assignment rules. For a method defined outside the class, put the types on the definition.
+A required field can use `pub value: int`. A field with a default can use `pub let value: int = 0`. Only file scope allows `const`. The field follows Jade's usual visibility and assignment rules. For a method defined outside the class, put the types on the definition.
 
 Annotations accept numeric types, `bool`, `char`, `str`, `bytes`, `nil` and class names. Use a qualified name such as `shapes.Point` for an imported class. Jade checks values against the declared types without converting them.
 
@@ -465,7 +465,7 @@ Nothing warns you, and the call reports success. So the search for the bug usual
 *Use a class when a function needs to change something the caller can see.* That is the shape the language is built for. Declare the fields, and the change travels back.
 
 ```jade
-class Cursor { @public x, @public y }
+class Cursor { pub x, pub y }
 
 fn advance(c, dy) { c.y = c.y + dy }
 

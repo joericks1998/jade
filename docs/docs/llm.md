@@ -209,9 +209,9 @@ The compiled backend does not decode a reply into a class yet, so this program s
 
 ```jade
 class City {
-    @public name,
-    @public let population = 7,
-    @public let country = "unknown"
+    pub name,
+    pub let population = 7,
+    pub let country = "unknown"
 }
 
 prompt p = "Describe a city as JSON."
@@ -364,9 +364,9 @@ print(toInt(?legs |> grammarkit.int))   // 8
 use dovata::grammarkit
 
 class City {
-    @public name,
-    @public @int population,
-    @public let coastal = false
+    pub name,
+    pub @int population,
+    pub let coastal = false
 }
 
 prompt p = "Tell me about the capital of Norway."
@@ -382,7 +382,7 @@ The prefix `?` is for bare prompts. A prompt held in a struct field uses one of 
 
 ```jade
 class Agent {
-    @public prompt system = "You are a helpful assistant"
+    pub prompt system = "You are a helpful assistant"
 }
 
 let a = Agent {}

@@ -14,7 +14,7 @@ Read a field with dot syntax, written `obj.field`. Write one with field assignme
 
 Methods are declared in the class body. Inside a method, `self` is the instance it was called on. `self` is implicit: a method lists only its real parameters, and the caller writes `obj.method(args)`.
 
-Members are private unless marked `@public`. A private field or method can be used by the class's own methods and by the methods of every class that inherits from it, and nowhere else.
+Members are private unless marked `pub`. A private field or method can be used by the class's own methods and by the methods of every class that inherits from it, and nowhere else.
 
 ## Syntax
 
@@ -22,11 +22,11 @@ Members are private unless marked `@public`. A private field or method can be us
 
 ```jade
 class <TypeName> {
-    @public <field>,
-    @public let <field> = <expr>,
+    pub <field>,
+    pub let <field> = <expr>,
     <field>
 
-    @public fn <method>(<param>, ...) { <body> }
+    pub fn <method>(<param>, ...) { <body> }
     fn <method>(<param>, ...)
 }
 ```
@@ -34,9 +34,9 @@ class <TypeName> {
 - `<TypeName>` is an identifier naming the type. Classes are defined at the top level of a file.
 - `<field>` is a field name. Fields are separated by commas or line breaks. A class with no fields at all, such as `class Done {}`, is legal and useful as a marker or an exception type.
 - `let <field> = <expr>` gives a field a default, which makes it optional in a literal.
-- A field may carry a type instead of a default, as in `@public @int capacity`. A literal must then give it a value of that type.
+- A field may carry a type instead of a default, as in `pub @int capacity`. A literal must then give it a value of that type.
 - `fn <method>(...) { ... }` defines a method in the body. `fn <method>(...)` with no body declares it, and `fn TypeName::method(...) { ... }` defines it outside the class, even in another file.
-- `@public` makes a member visible outside the class. A class itself takes no decorators.
+- `pub` makes a member visible outside the class. A class itself takes no decorators.
 
 ### Class Instantiation
 
@@ -79,8 +79,8 @@ The instance becomes `self` inside the method, and you supply only the method's 
 
 ```jade
 class Point {
-    @public x,
-    @public y
+    pub x,
+    pub y
 }
 
 let p = Point { x: 10, y: 20 }
@@ -92,8 +92,8 @@ print(p.y)   // 20
 
 ```jade
 class Point {
-    @public x,
-    @public y
+    pub x,
+    pub y
 }
 
 let p = Point { x: 10, y: 20 }
@@ -109,10 +109,10 @@ Write `...base` first inside the braces to build an instance out of one you alre
 
 ```jade
 class Config {
-    @public host,
-    @public let port = 80,
-    @public let tls = false,
-    @public let retries = 3
+    pub host,
+    pub let port = 80,
+    pub let tls = false,
+    pub let retries = 3
 }
 
 let base = Config { host: "a", port: 1234, tls: true }
@@ -131,10 +131,10 @@ Inside a method, `...self` is how a class hands back a changed version of itself
 
 ```jade
 class Counter {
-    @public let count = 0,
-    @public let label = "hits"
+    pub let count = 0,
+    pub let label = "hits"
 
-    @public fn bump() {
+    pub fn bump() {
         return Counter { ...self, count: self.count + 1 }
     }
 }
@@ -151,8 +151,8 @@ The result is a new instance, so changing it leaves the base alone. One thing wo
 
 ```jade
 class Config {
-    @public let host = "localhost"
-    @public let port = 8080
+    pub let host = "localhost"
+    pub let port = 8080
 }
 
 let c = Config {}
@@ -168,9 +168,9 @@ One class can mix fields with defaults and fields without them:
 
 ```jade
 class Mixed {
-    @public x,
-    @public y,
-    @public let label = "origin"
+    pub x,
+    pub y,
+    pub let label = "origin"
 }
 
 let m = Mixed { x: 1, y: 2 }
@@ -183,7 +183,7 @@ A class with no fields works as a marker type, or as a bare exception type.
 
 ```jade
 class Done {
-    @public fn tag() { return "done" }
+    pub fn tag() { return "done" }
 }
 
 let d = Done {}
@@ -196,10 +196,10 @@ A method declared in the body without one can be defined as `fn TypeName::method
 
 ```jade
 class Counter {
-    @public count
+    pub count
 
-    @public fn increment()
-    @public fn value()
+    pub fn increment()
+    pub fn value()
 }
 
 fn Counter::increment() {
@@ -224,12 +224,12 @@ A change made through `self` inside a method shows up on the original instance, 
 
 ```jade
 class Accumulator {
-    @public total
+    pub total
 
-    @public fn add(n) {
+    pub fn add(n) {
         self.total = self.total + n
     }
-    @public fn result() {
+    pub fn result() {
         return self.total
     }
 }
@@ -249,14 +249,14 @@ A literal outside the class cannot set a private field. A class whose private fi
 
 ```jade
 class Account {
-    @public owner
+    pub owner
     balance
 
-    @public fn new(owner, opening)
-    @public fn deposit(n) {
+    pub fn new(owner, opening)
+    pub fn deposit(n) {
         self.balance = self.balance + n
     }
-    @public fn text() { return f"{self.owner}: {self.balance}" }
+    pub fn text() { return f"{self.owner}: {self.balance}" }
 }
 
 fn Account::new(owner, opening) {
@@ -269,7 +269,7 @@ print(a.text())    // ann: 15
 print(a.owner)     // ann
 ```
 
-Reading `a.balance` here is refused: `field 'balance' is private to Account; mark it @public in the class to use it here`.
+Reading `a.balance` here is refused: `field 'balance' is private to Account; mark it pub in the class to use it here`.
 
 ### Destructors
 
@@ -277,7 +277,7 @@ A member `fn drop()` runs when the last reference to an instance goes: when its 
 
 ```jade
 class Resource {
-    @public name
+    pub name
     fn drop()
 }
 
@@ -303,12 +303,12 @@ A class can name parents in parentheses after its own name. It takes their field
 
 ```jade
 class Animal {
-    @public name,
-    @public let legs = 4
+    pub name,
+    pub let legs = 4
 }
 
 class Dog(Animal) {
-    @public breed
+    pub breed
 }
 
 let d = Dog { name: "rex", breed: "corgi" }
@@ -321,11 +321,11 @@ You may name as many parents as you like, and inheritance is transitive: a grand
 
 ```jade
 class Trainable {
-    @public let tricks = []
+    pub let tricks = []
 }
 
 class Puppy(Dog, Trainable) {
-    @public let weeks = 0
+    pub let weeks = 0
 }
 ```
 
@@ -346,17 +346,17 @@ Inside a method, `Parent::method()` calls a parent's version on the same `self`:
 
 ```jade
 class Animal {
-    @public name
-    @public fn speak() { return "..." }
-    @public fn intro() { return f"{self.name} says {self.speak()}" }
+    pub name
+    pub fn speak() { return "..." }
+    pub fn intro() { return f"{self.name} says {self.speak()}" }
 }
 
 class Dog(Animal) {
-    @public fn speak() { return "woof" }
+    pub fn speak() { return "woof" }
 }
 
 class Puppy(Dog) {
-    @public fn speak() { return Dog::speak() + "!" }
+    pub fn speak() { return Dog::speak() + "!" }
 }
 
 print(Dog { name: "rex" }.speak())     // woof
@@ -375,7 +375,7 @@ Write the parent the way you write any imported type, qualified with its module.
 use creatures
 
 class Dog(creatures.Animal) {
-    @public breed
+    pub breed
 }
 ```
 
@@ -387,15 +387,15 @@ Everything works the same: fields, defaults, and methods all come across, and a 
 
 ```jade
 class Animal {
-    @public name
+    pub name
 }
 
 class Dog(Animal) {
-    @public breed
+    pub breed
 }
 
 class Cat(Animal) {
-    @public indoor
+    pub indoor
 }
 
 let animals = [Dog { name: "rex", breed: "corgi" }, Cat { name: "tom", indoor: true }]
@@ -415,16 +415,16 @@ A class name as a decorator declares a variable's class, which may be a parent o
 
 ```jade
 class Animal {
-    @public name
-    @public fn speak() { return "..." }
+    pub name
+    pub fn speak() { return "..." }
 }
 
 class Dog(Animal) {
-    @public fn speak() { return "woof" }
+    pub fn speak() { return "woof" }
 }
 
 class Cat(Animal) {
-    @public fn speak() { return "meow" }
+    pub fn speak() { return "meow" }
 }
 
 @Animal
@@ -449,11 +449,11 @@ Each of these is a compile error, reported by `jade check` before anything runs.
 | Error | Trigger | Example |
 |-------|---------|---------|
 | `undefined class 'Foo'` | A class literal uses a type name that has not been defined | `let p = Foo { x: 1 }` when no `class Foo` exists |
-| `missing required field 'y' in class literal` | A class literal omits a field that has no default | `class Point { @public x, @public y }` then `let p = Point { x: 1 }` |
+| `missing required field 'y' in class literal` | A class literal omits a field that has no default | `class Point { pub x, pub y }` then `let p = Point { x: 1 }` |
 | `class 'Point' has no field 'z'` | A class literal or dot access names a field the class does not have | `Point { x: 1, y: 2, z: 3 }` |
 | `int has no field 'foo'` | Dot access on a value that is not a class | `let x = 5` then `x.foo` |
 | `cannot set field 'foo' on int; only a class value has fields` | Field assignment on a value that is not a class | `let x = 5` then `x.foo = 1` |
-| `field 'balance' is private to Account` | Code outside the class and its descendants uses a private member | `a.balance` with `balance` not `@public` |
+| `field 'balance' is private to Account` | Code outside the class and its descendants uses a private member | `a.balance` with `balance` not `pub` |
 | `'add' takes 2 arguments, got 3` | A method called with the wrong number of arguments | `fn add(n)` in the class body, then `c.add(1, 2)` |
 | `a method is called, not passed` | A method read without calling it | `let bump = c.bump` |
 | `` `self` is implicit in 2.0.1 `` | A method lists `self` among its parameters | `fn add(self, n) { … }` |
