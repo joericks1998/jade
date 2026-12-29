@@ -8,8 +8,8 @@ fn main() {
     //
     // This file is a fixture: `jade check` must REJECT it.
 
-    const a = true;
-    const b = false;
+    let a = true;
+    let b = false;
     if (a) and (b) {
         print("both");
     }

@@ -53,7 +53,7 @@ fn main() {
     print(sh.run("true"));
     print(sh.run("kill -9 $$"));
 
-    const o = sh.output("echo out; echo err >&2; exit 2");
+    let o = sh.output("echo out; echo err >&2; exit 2");
     print(o.stdout);
     print(o.stderr);
     print(o.code);
@@ -61,15 +61,15 @@ fn main() {
     print(sh.output("kill -9 $$").code);
 
     // A command that fills both pipes at once does not stall.
-    const fill = "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; ";
-    const big = sh.output(fill + "echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy >&2; i=$((i+1)); done");
+    let fill = "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; ";
+    let big = sh.output(fill + "echo yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy >&2; i=$((i+1)); done");
     print(len(big.stdout));
     print(len(big.stderr));
 
     // ── Trust ────────────────────────────────────────────────────────────────────
 
     // The refusal names the function a tainted command reached.
-    const tainted = sh.exec("echo echo hi");
+    let tainted = sh.exec("echo echo hi");
     try {
         sh.exec(tainted);
     } catch e {

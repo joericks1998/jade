@@ -8,7 +8,7 @@ grammar Number = gbnf.compile("\"-\"? [0-9]+");
 fn main() {
 
     prompt q = "What is 6 times 7?";
-    const n = toInt(?q |> Number);
+    let n = toInt(?q |> Number);
     print(n + 1);
     print(toString(?q |> Number) == "42");
 }

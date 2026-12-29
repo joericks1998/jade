@@ -12,7 +12,7 @@ fn main() {
     // Nothing below uses city's values as anything but text, so every value fits:
     // a number, true and null as the text the file wrote, a string unescaped, and
     // a nested object or array as its JSON text.
-    const city = toDict(
+    let city = toDict(
         '{"name": "Paris", "population": 2100000, "capital": true, "mayor": null, "location": {"lat": 48.85, "lon": 2.35}, "tags": ["art", "food"]}'
     );
     print(city["name"]);
@@ -35,13 +35,13 @@ fn main() {
     }
 
     // A nested object read as text is a dict again through toDict.
-    const location = toDict(city["location"]);
+    let location = toDict(city["location"]);
     print(toFloat(location["lat"]) > 48.0);
 
     // ── A dict of ints, settled by use ───────────────────────────────────────────
     // `+ 1` makes the values ints. Adding two values alone would not: neither side
     // says what they are, so the dict would stay a dict of strings and join them.
-    const scores = toDict('{"ana": 3, "bo": 5}');
+    let scores = toDict('{"ana": 3, "bo": 5}');
     print(scores["ana"] + 1);
     print(scores["ana"] + scores["bo"]);
     print(scores);
@@ -62,7 +62,7 @@ fn main() {
 
     // ── Nested objects read as dicts ─────────────────────────────────────────────
     // Indexing into a value makes it a dict, whose own values follow the same rule.
-    const servers = toDict(
+    let servers = toDict(
         '{"web": {"port": 8080, "workers": 4}, "db": {"port": 5432, "workers": 1}}'
     );
     print(servers["web"]["port"] + 1);
@@ -78,16 +78,16 @@ fn main() {
     }
 
     // A key written twice keeps its last value.
-    const twice = toDict('{"k": "first", "k": "second"}');
+    let twice = toDict('{"k": "first", "k": "second"}');
     print(twice["k"]);
 
     // ── Writing ──────────────────────────────────────────────────────────────────
     // toString writes a dict as JSON: a string inside it is quoted and escaped, and
     // a string on its own still prints bare.
-    const quoted = toDict('{"say": "she said \\"hi\\"", "lines": "one\\ntwo"}');
+    let quoted = toDict('{"say": "she said \\"hi\\"", "lines": "one\\ntwo"}');
     print(quoted["say"]);
     print(quoted);
-    const text = toString(quoted);
+    let text = toString(quoted);
     print(toDict(text)["lines"] == quoted["lines"]);
     print(toString({"n": "2100000"}));
 }

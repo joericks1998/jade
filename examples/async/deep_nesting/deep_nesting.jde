@@ -50,7 +50,7 @@ async fn identity(n) {
 // caller's own `yield`s still land where they should.
 
 class Halt {
-    @public message;
+    pub message;
 }
 
 pipe fn partial() {
@@ -79,7 +79,7 @@ fn main() {
 
     print(await depth_probe(500));
 
-    const fanned = join(identity(1), identity(2), identity(3), identity(4));
+    let fanned = join(identity(1), identity(2), identity(3), identity(4));
     print(fanned);
 
     print(bracket());

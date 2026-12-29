@@ -8,7 +8,7 @@ fn risky() {
 
 // 2. Custom exception class with typed catch
 class ValueError {
-    @public message;
+    pub message;
 }
 
 fn parse_age(n) {
@@ -21,8 +21,8 @@ fn parse_age(n) {
 
 // 3. Multiple typed catch arms — first match wins
 class NetworkError {
-    @public code;
-    @public message;
+    pub code;
+    pub message;
 }
 // → plain string error
 

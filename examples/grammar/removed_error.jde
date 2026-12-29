@@ -5,5 +5,5 @@ fn main() {
     //
     // This file is a fixture: `jade check` must REJECT it.
 
-    const g = Grammar.new("\"yes\" | \"no\"");
+    let g = Grammar.new("\"yes\" | \"no\"");
 }

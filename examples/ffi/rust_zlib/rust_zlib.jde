@@ -7,8 +7,8 @@ use zlib;
 
 fn main() {
 
-    const text = "a repeated line, a repeated line, a repeated line, a repeated line";
-    const packed = zlib.compress(text.encode(), 9);
+    let text = "a repeated line, a repeated line, a repeated line, a repeated line";
+    let packed = zlib.compress(text.encode(), 9);
     print(len(packed) < len(text.encode()));
     print(zlib.decompress(packed).decode());
 

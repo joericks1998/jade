@@ -30,7 +30,7 @@ async fn slow(n) {
 // A task that raised is finished too, and the `await` re-raises.
 
 class Failed {
-    @public message;
+    pub message;
 }
 
 async fn breaks() {
@@ -39,13 +39,13 @@ async fn breaks() {
 
 fn main() {
 
-    const started = time.monotonic();
-    const f = slow(21);
+    let started = time.monotonic();
+    let f = slow(21);
 
     // The loop keeps going while the task runs, and asks on each pass. Nothing
     // about how many passes it gets is printed, because that is the machine's
     // business and not the language's.
-    const passes = [ 0];
+    let passes = [ 0];
     while (!f.ready()) {
         passes[0] = passes[0] + 1;
     }
@@ -69,7 +69,7 @@ fn main() {
 
     print(f.ready());
 
-    const bad = breaks();
+    let bad = breaks();
     while (!bad.ready()) {
         passes[0] = passes[0] + 1;
     }
@@ -85,7 +85,7 @@ fn main() {
 
     // Futures kept in a collection answer the same way.
 
-    const pending = [slow(1), slow(2)];
+    let pending = [slow(1), slow(2)];
     while (!(pending[0].ready() && pending[1].ready())) {
         passes[0] = passes[0] + 1;
     }

@@ -12,10 +12,10 @@ pipe fn double(src) {
 
 fn main() {
 
-    const ok = 5 |> double;
+    let ok = 5 |> double;
     print(ok);
 
     // The stage is an int, not something callable.
-    const bad = 5 |> 3;
+    let bad = 5 |> 3;
     print(bad);
 }

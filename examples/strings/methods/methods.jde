@@ -59,7 +59,7 @@ fn main() {
     print(string.slice("hello", 0, 2));
 
     // The same method on a blob, in the same program — this is the dispatch test.
-    const blob = "hello world".encode();
+    let blob = "hello world".encode();
     print(blob.slice(0, 5).decode());
 
     // Padding counts characters, never truncates, and cuts a multi-character pad

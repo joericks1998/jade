@@ -14,7 +14,7 @@ use dovata::promptkit;
 
 fn main() {
 
-    const qwen = promptkit.model("qwen3-0.6b");
+    let qwen = promptkit.model("qwen3-0.6b");
 
     @promptkit.system_prompt(model = qwen)
     prompt rules = "Be brief.";
@@ -22,13 +22,13 @@ fn main() {
     @promptkit.user(model = qwen)
     prompt ask = "What is 17 * 3? Answer with the number.";
 
-    const raw = "";
+    let raw = "";
     ?(rules + ask) |> ?raw |> promptkit.mask |> print;
     print(raw);
 
     // A conversation built in a loop, with the model's earlier answer in it.
-    const history = [["user", "Name a primary color."], ["assistant", "Red."], ["user", "Name another."]];
-    const convo = [ promptkit.turn("Answer in one word.", role = "system", model = qwen)];
+    let history = [["user", "Name a primary color."], ["assistant", "Red."], ["user", "Name another."]];
+    let convo = [ promptkit.turn("Answer in one word.", role = "system", model = qwen)];
     for t in history {
         convo[0] = convo[0] + promptkit.turn(t[1], role = t[0], model = qwen);
     }

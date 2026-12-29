@@ -46,7 +46,7 @@ pipe fn show(src, label = "") {
 fn main() {
 
     @tagged(tag = "p")
-    const para = "hello";
+    let para = "hello";
     print(para);
     print(tagged("called", tag = "b"));
 

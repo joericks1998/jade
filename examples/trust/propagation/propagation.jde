@@ -16,7 +16,7 @@ use std::sh;
 
 fn main() {
 
-    const untrusted = sh.exec("echo hello");
+    let untrusted = sh.exec("echo hello");
 
     // Deriving does not launder: every one of these is still untrusted.
     print(untrusted.upper());
@@ -34,6 +34,6 @@ fn main() {
     print(len(untrusted));
 
     // A string built purely from source is trusted and may reach a sink.
-    const trusted = "echo" + " " + "from source";
+    let trusted = "echo" + " " + "from source";
     print(sh.exec(trusted));
 }

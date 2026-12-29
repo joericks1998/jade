@@ -2,34 +2,34 @@ use std::fs;
 
 fn main() {
 
-    const path = "/tmp/jade_eval_fs_basic.txt";
+    let path = "/tmp/jade_eval_fs_basic.txt";
 
     // write and read back: print to a file `fs.open` gives
-    const f = fs.open(path);
+    let f = fs.open(path);
     print("jade fs eval", to = f, end = "");
     f.close();
-    const content = fs.read(path);
+    let content = fs.read(path);
     print(content);                          // jade fs eval
 
     // exists
-    const yes = fs.exists(path);
-    const no  = fs.exists("/tmp/jade_no_such_file_xyz.txt");
+    let yes = fs.exists(path);
+    let no  = fs.exists("/tmp/jade_no_such_file_xyz.txt");
     print(yes);                              // true
     print(no);                               // false
 
     // append
-    const g = fs.open(path, append = true);
+    let g = fs.open(path, append = true);
     print(" appended", to = g, end = "");
     g.close();
-    const content2 = fs.read(path);
+    let content2 = fs.read(path);
     print(content2);                         // jade fs eval appended
 
     // list_dir
-    const entries = fs.list_dir("/tmp");
+    let entries = fs.list_dir("/tmp");
     print(len(entries) > 0);                 // true
 
     // mkdir
-    const dir = "/tmp/jade_eval_fs_dir";
+    let dir = "/tmp/jade_eval_fs_dir";
     fs.mkdir(dir);
     print(fs.exists(dir));                   // true
 

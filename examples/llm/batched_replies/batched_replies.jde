@@ -10,7 +10,7 @@ async fn ask(word) {
 
 fn main() {
 
-    const replies = join(ask("word amber"), ask("word birch"), ask("word cedar"), ask("word dune"), ask("word ember"), ask("word fjord"));
+    let replies = join(ask("word amber"), ask("word birch"), ask("word cedar"), ask("word dune"), ask("word ember"), ask("word fjord"));
     for r in replies {
         let words = r.split(" ");
         print(f"{words[0]} x {len(words)}");

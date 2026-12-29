@@ -4,6 +4,6 @@ fn main() {
     // Requires a provider: run `jade register` to install and configure one.
 
     prompt p = "Say exactly: Hello from Jade!";
-    const response = ?p;
+    let response = ?p;
     print(response);
 }

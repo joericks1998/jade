@@ -19,19 +19,19 @@ fn main() {
     // The monotonic clock has no epoch — only the gap between two readings means
     // anything. It never goes backwards, which is why it, and not `now_ms`, is what
     // you measure a duration with.
-    const start = time.monotonic();
+    let start = time.monotonic();
     time.sleep(0.01);
-    const elapsed = time.monotonic() - start;
+    let elapsed = time.monotonic() - start;
     print(elapsed >= 0.01);
 
     // ── A timestamp to calendar fields ────────────────────────────────────────────
 
     // 2026-08-16 14:03:22 UTC. A Sunday, and day 228 of the year.
-    const ts = 1786889002;
+    let ts = 1786889002;
 
     print(time.utc(ts));
 
-    const p = time.parts(ts);
+    let p = time.parts(ts);
     print(p["year"]);
     print(p["month"]);
     print(p["day"]);

@@ -22,23 +22,23 @@ fn main() {
     // Text and bytes, lent to Rust for the call.
     print(values.greet("Jade"));
     print(values.first_word("hello wide world"));
-    const reversed = values.reversed("abc".encode());
+    let reversed = values.reversed("abc".encode());
     print(reversed.decode());
 
     // Arrays both ways.
     print(values.lengths(["one", "three", "日本"]));
 
     // A struct is a class with public fields.
-    const a = values.Point { x: 0.0, y: 0.0, name: "a" };
-    const b = values.Point { x: 2.0, y: 4.0, name: "b" };
-    const m = values.midpoint(a, b);
+    let a = values.Point { x: 0.0, y: 0.0, name: "a" };
+    let b = values.Point { x: 2.0, y: 4.0, name: "b" };
+    let m = values.midpoint(a, b);
     print(m.x);
     print(m.y);
     print(m.name);
 
     // Arrays of structs, and a struct holding arrays, an optional and a bool, both
     // ways.
-    const tri = values.polygon("tri", [a, b, values.Point { x: 4.0, y: 0.0, name: "c" }]);
+    let tri = values.polygon("tri", [a, b, values.Point { x: 4.0, y: 0.0, name: "c" }]);
     print(tri.name);
     print(len(tri.corners));
     print(tri.corners[2].name);
@@ -53,7 +53,7 @@ fn main() {
     print(values.marks([true, false, true]));
 
     // An optional comes back as nil or a value.
-    const found = values.find(["apple", "banana"], "ban");
+    let found = values.find(["apple", "banana"], "ban");
     if (found != nil) {
         print(found);
     }

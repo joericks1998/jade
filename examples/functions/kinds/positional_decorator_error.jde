@@ -5,5 +5,5 @@ decorator fn fence(s, tag = "div") {
 
 fn main() {
     @fence("p")
-    const x = "hi";
+    let x = "hi";
 }

@@ -21,7 +21,7 @@ fn take_one(line) {
 
 fn main() {
 
-    const status = uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", on_event);
+    let status = uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", on_event);
     print(status);                               // 200 (once the stream closes)
 
     uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", take_one);

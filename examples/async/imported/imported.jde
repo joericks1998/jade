@@ -16,7 +16,7 @@ fn main() {
     print(await worker.work(7));
     // → 21
 
-    const futures = [worker.work(1), worker.work(2)];
+    let futures = [worker.work(1), worker.work(2)];
     print(await futures[1]);
     // → 6
 

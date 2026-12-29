@@ -11,6 +11,6 @@ fn main() {
     // This file is a fixture: `jade check` must REJECT it.
 
     prompt p = "What is 3 + 4? Respond with only the number.";
-    const n = ?p |> toInt;
+    let n = ?p |> toInt;
     print(n);
 }

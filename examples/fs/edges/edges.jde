@@ -13,7 +13,7 @@ use std::sh;
 
 fn main() {
 
-    const dir = "/tmp/jade_fs_edges";
+    let dir = "/tmp/jade_fs_edges";
     sh.run("rm -rf /tmp/jade_fs_edges");
 
     // ── mkdir ────────────────────────────────────────────────────────────────────
@@ -99,10 +99,10 @@ fn main() {
     }
 
     // Appending to a file that is not there makes it.
-    const one = fs.open(dir + "/new.txt", append = true);
+    let one = fs.open(dir + "/new.txt", append = true);
     print("one", to = one, end = "");
     one.close();
-    const two = fs.open(dir + "/new.txt", append = true);
+    let two = fs.open(dir + "/new.txt", append = true);
     print(" two", to = two, end = "");
     two.close();
     print(fs.read(dir + "/new.txt"));
@@ -165,7 +165,7 @@ fn main() {
 
     // Entry names, without . and .., in an order that depends on the file
     // system, so sorted here.
-    const names = fs.list_dir(dir);
+    let names = fs.list_dir(dir);
     names.sort();
     print(names);
     print(fs.list_dir(dir + "/a/b/c"));
@@ -189,7 +189,7 @@ fn main() {
     print(sh.exec(fs.read_bytes(dir + "/file", trust = true).decode()));
 
     // A tainted path is refused for reading, unless the call says the same.
-    const tainted = sh.exec("echo /tmp/jade_fs_edges/file");
+    let tainted = sh.exec("echo /tmp/jade_fs_edges/file");
     try {
         fs.read(tainted);
     } catch e {

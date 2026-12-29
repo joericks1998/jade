@@ -4,6 +4,6 @@ use std::json;
 
 fn main() {
 
-    const v = json.parse("{\"a\": 1}");
+    let v = json.parse("{\"a\": 1}");
     print(v);
 }

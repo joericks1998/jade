@@ -25,7 +25,7 @@ fn main() {
     print("a" + "b" + "c" + "d");
 
     // ── a string long enough to exercise allocation rather than a small buffer ───
-    const long = "0123456789012345678901234567890123456789012345678901234567890123456789";
+    let long = "0123456789012345678901234567890123456789012345678901234567890123456789";
     print(len(long));
     print(long);
     print(len(long + long));
@@ -38,7 +38,7 @@ fn main() {
     print(len("a\tb"));
 
     // ── indexing, including the last character ───────────────────────────────────
-    const s = "hello";
+    let s = "hello";
     print(s[0]);
     print(s[4]);
     print(len(s[0]));
@@ -63,7 +63,7 @@ fn main() {
     print("no match here".replace("zzz", "!"));
 
     // split returns an array; print its parts so the contents are compared
-    const parts = "a,b,c".split(",");
+    let parts = "a,b,c".split(",");
     print(len(parts));
     print(parts[0]);
     print(parts[2]);
@@ -80,14 +80,14 @@ fn main() {
     print("mixed ascii ÿ".upper());
 
     // ── strings as dict keys ─────────────────────────────────────────────────────
-    const d = {"key": 1, "": 2, "unicode é": 3};
+    let d = {"key": 1, "": 2, "unicode é": 3};
     print(d["key"]);
     print(d[""]);
     print(d["unicode é"]);
 
     // ── interpolation ────────────────────────────────────────────────────────────
-    const name = "world";
-    const n = 42;
+    let name = "world";
+    let n = 42;
     print(f"hello {name}");
     print(f"{n} and {name}");
     print(f"{name}{name}");

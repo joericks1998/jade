@@ -9,9 +9,9 @@
 use dovata::grammarkit;
 
 class City {
-    @public name;
-    @public @int population;
-    @public let coastal = false;
+    pub name;
+    pub @int population;
+    pub let coastal = false;
 }
 
 grammar CityJson = grammarkit.json(City);

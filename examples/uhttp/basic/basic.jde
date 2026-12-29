@@ -8,12 +8,12 @@ fn main() {
     // Every function returns an HttpResponse { status, body }, mirroring std/http.
 
     // GET — list running containers
-    const r = uhttp.get("unix:///var/run/docker.sock:/v1.43/containers/json");
+    let r = uhttp.get("unix:///var/run/docker.sock:/v1.43/containers/json");
     print(r["status"]);                          // 200
     // The body is a JSON array of objects. toDict reads an object, so the array
     // goes under a key; indexing into it below makes it an array of dicts.
-    const listing = toDict("{\"containers\": " + r["body"] + "}");
-    const containers = listing["containers"];
+    let listing = toDict("{\"containers\": " + r["body"] + "}");
+    let containers = listing["containers"];
     print(len(containers));
     if (len(containers) > 0) {
         print(containers[0]["Image"]);
@@ -22,8 +22,8 @@ fn main() {
     // POST with body — create a container (JSON payload + Content-Type header)
     // The payload is written out as JSON text: a dict holds one kind of value, and
     // this object mixes a string with an array.
-    const spec = "{\"Image\": \"alpine\", \"Cmd\": [\"echo\", \"hi\"]}";
-    const c = uhttp.post(
+    let spec = "{\"Image\": \"alpine\", \"Cmd\": [\"echo\", \"hi\"]}";
+    let c = uhttp.post(
         "unix:///var/run/docker.sock:/v1.43/containers/create",
         spec,
         {"Content-Type": "application/json"}
@@ -31,16 +31,16 @@ fn main() {
     print(c["status"]);                          // 201
 
     // DELETE — remove a container by id
-    const d = uhttp.delete("unix:///var/run/docker.sock:/v1.43/containers/deadbeef?force=true");
+    let d = uhttp.delete("unix:///var/run/docker.sock:/v1.43/containers/deadbeef?force=true");
     print(d["status"]);                          // 204
 
     // HEAD — body is empty, status reflects the resource
-    const h = uhttp.head("unix:///var/run/docker.sock:/_ping");
+    let h = uhttp.head("unix:///var/run/docker.sock:/_ping");
     print(h["status"]);                          // 200
     print(h["body"]);                            // (empty string)
 
     // GET with a request path that defaults to "/" when omitted
-    const ping = uhttp.get("unix:///var/run/docker.sock:/_ping");
+    let ping = uhttp.get("unix:///var/run/docker.sock:/_ping");
     print(ping["body"]);                         // OK
 
     // ── Bodies that are not text ────────────────────────────────────────────────
@@ -50,15 +50,15 @@ fn main() {
     // rules: invalid sequences become "?" and the body is cut at its first NUL. So
     // those use get_bytes / post_bytes, whose `body` is a `bytes` value instead.
 
-    const img = uhttp.get_bytes("unix:///var/run/docker.sock:/v1.43/images/alpine/get");
+    let img = uhttp.get_bytes("unix:///var/run/docker.sock:/v1.43/images/alpine/get");
     print(img["status"]);                        // 200
     print(len(img["body"]));                     // octets, not characters
     print(img["body"][0]);                       // an int in 0..=255, not a char
 
     // Sending octets works the same way round: the body must be a `bytes` value,
     // and a str is a type error rather than a silent encode.
-    const wav = fs.read_bytes("clip.wav");
-    const up = uhttp.post_bytes(
+    let wav = fs.read_bytes("clip.wav");
+    let up = uhttp.post_bytes(
         "unix:///var/run/audiod.sock:/play",
         wav,
         {"Content-Type": "audio/wav"}

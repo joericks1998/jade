@@ -17,8 +17,8 @@
 // exactly what they were; only the cost changed.
 
 class Cursor {
-    @public x;
-    @public y;
+    pub x;
+    pub y;
 }
 
 fn write_dict(d) { d["x"] = 99 ;}
@@ -46,21 +46,21 @@ fn main() {
     print(s.x);
 
     // Plain assignment follows the same three rules, with no function involved.
-    const d2 = d;
+    let d2 = d;
     d2["x"] = 7;
     print(d["x"]);
 
-    const a2 = a;
+    let a2 = a;
     a2.push(7);
     print(a.len());
 
     // Reading a dict out of a dict is an assignment, so it copies too.
-    const outer = {"inner": {"y": 1}};
-    const inner = outer["inner"];
+    let outer = {"inner": {"y": 1}};
+    let inner = outer["inner"];
     inner["y"] = 42;
     print(outer["inner"]["y"]);
 
-    const cur = Cursor { x: 0, y: 0 };
+    let cur = Cursor { x: 0, y: 0 };
     advance(cur, 10);
     advance(cur, 10);
     print(cur.y);

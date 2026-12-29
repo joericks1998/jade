@@ -40,8 +40,8 @@ fn main() {
     kv.handle(kv.FULL, on_full);
 
     prompt p = "Count from one to twelve, in words please.";
-    const before = kv.tokens_read();
-    const r = ?p;
+    let before = kv.tokens_read();
+    let r = ?p;
     // The slide drops the prompt's first two pages, its question with them, so
     // the scripted model, which finds its reply in the prompt, stops there.
     print(len(r));
@@ -52,16 +52,16 @@ fn main() {
     prompt zebra = "Zebra stripes come in many patterns; name a few kinds.";
 
     ?zebra |> first(n = 4) |> print;
-    const before_mid = kv.tokens_read();
+    let before_mid = kv.tokens_read();
     // A string that starts as `zebra` does takes its whole pages.
-    const mid = ?("Zebra stripes come in many patterns; name a few kinds.");
+    let mid = ?("Zebra stripes come in many patterns; name a few kinds.");
     print(len(mid));
     print(len(slid));
     // Its prompt's last 6 tokens past the shared pages, once, and one token a
     // step for the reply.
     print(kv.tokens_read() - before_mid - len(mid));
     // `zebra` reads its prompt again, all 54 tokens, and its reply.
-    const before_again = kv.tokens_read();
-    const again = ?zebra;
+    let before_again = kv.tokens_read();
+    let again = ?zebra;
     print(kv.tokens_read() - before_again - len(again));
 }

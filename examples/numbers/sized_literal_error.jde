@@ -5,6 +5,6 @@ fn main() {
     // This file is a fixture: `jade check` must REJECT it.
 
     @byte
-    const c = 300;
+    let c = 300;
     print(c);
 }

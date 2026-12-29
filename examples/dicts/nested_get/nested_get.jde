@@ -44,7 +44,7 @@ fn main() {
     print(TABLE.has("nope"));   // false
 
     // The borrowed entry is a real dict, still mutable as a value copy.
-    const copy = TABLE["a"];
+    let copy = TABLE["a"];
     copy["host"] = "changed";
     print(copy["host"]);            // changed
     print(TABLE["a"]["host"]);     // one  (the table is unchanged)

@@ -2,7 +2,7 @@
 // is reached only through the [lib.shared] entry in the jade.toml above.
 
 class Distance {
-    @public let meters = 0;
+    pub let meters = 0;
 }
 
 fn feet(d) {

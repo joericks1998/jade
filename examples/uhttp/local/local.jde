@@ -57,8 +57,8 @@ fn try_to_run(line) {
 
 fn main() {
 
-    const root = "/tmp/jade_uhttp_local";
-    const fake = [
+    let root = "/tmp/jade_uhttp_local";
+    let fake = [
         "#!/bin/sh",
         "dir=/tmp/jade_uhttp_local",
         ": > $dir/args",
@@ -101,7 +101,7 @@ fn main() {
     // The socket runs to the first colon after the scheme, the rest is the
     // request path, and a missing path is "/".
     mode("text");
-    const r = [ uhttp.get("unix:///tmp/d.sock:/v1.43/containers/json")];
+    let r = [ uhttp.get("unix:///tmp/d.sock:/v1.43/containers/json")];
     print(f"{r[0].status} {r[0].body}");
     args();
     uhttp.get("unix:///tmp/d.sock");
@@ -134,7 +134,7 @@ fn main() {
     args();
     r[0] = uhttp.put("unix:///tmp/d.sock:/put", "put body");
     print(f"{r[0].status} {r[0].body}");
-    const sent = uhttp.post_bytes("unix:///tmp/d.sock:/play", bytes.from_ints([1, 0, 2]), {"Z": "1", "A": "2"});
+    let sent = uhttp.post_bytes("unix:///tmp/d.sock:/play", bytes.from_ints([1, 0, 2]), {"Z": "1", "A": "2"});
     print(f"{sent.status} {len(fs.read_bytes("/tmp/jade_uhttp_local/stdin"))}");
     args();
     mode("text");
@@ -145,7 +145,7 @@ fn main() {
     print(f"{r[0].status} [{r[0].body}]");
     args();
     mode("nul");
-    const img = uhttp.get_bytes("unix:///tmp/d.sock:/img", {"Accept": "image/png"});
+    let img = uhttp.get_bytes("unix:///tmp/d.sock:/img", {"Accept": "image/png"});
     print(f"{img.status} {len(img.body)} {img.body[3]}");
     print(uhttp.get("unix:///tmp/d.sock:/img").body);
     args();
@@ -192,12 +192,12 @@ fn main() {
     // False stops the stream and curl with it, so this does not wait out the
     // stand-in's sleep.
     mode("stop");
-    const t0 = time.monotonic();
+    let t0 = time.monotonic();
     uhttp.stream("unix:///tmp/d.sock:/events", stop_at_two);
     print(time.monotonic() - t0 < 2.0);
 
     // A handler that raises stops it too, and the error reaches the caller.
-    const t1 = time.monotonic();
+    let t1 = time.monotonic();
     try {
         uhttp.stream("unix:///tmp/d.sock:/events", give_up_at_two);
     } catch e {

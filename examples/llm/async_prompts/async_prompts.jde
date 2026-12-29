@@ -87,17 +87,17 @@ fn main() {
     // p holds "Respond in a formal tone: ..." — tone reassignment has no effect
     print(?p[0]);
 
-    const p1 = analysis_prompt("the sun");
-    const p2 = analysis_prompt("the moon");
+    let p1 = analysis_prompt("the sun");
+    let p2 = analysis_prompt("the moon");
     // No LLM calls yet — p1 and p2 are plain Prompt values
 
     print(?p1);
     print(?p2);
 
-    const doc = "Jade is a language for LLM-native computing on custom operating systems.";
+    let doc = "Jade is a language for LLM-native computing on custom operating systems.";
     print(chain_analysis(doc));
 
-    const results = join(
+    let results = join(
         summarize("The sky is blue and full of clouds."),
         summarize("The ocean is deep and covers most of the Earth."),
         summarize("Mountains rise above the treeline into cold air.")
@@ -106,10 +106,10 @@ fn main() {
     print(results[1]);
     print(results[2]);
 
-    const f1 = classify_sentiment("I love this language.");
-    const f2 = classify_sentiment("This is frustrating.");
+    let f1 = classify_sentiment("I love this language.");
+    let f2 = classify_sentiment("This is frustrating.");
 
-    const sentiments = join(f1, f2);
+    let sentiments = join(f1, f2);
     print(sentiments[0]);
     print(sentiments[1]);
 

@@ -4,8 +4,8 @@ fn main() {
 
     prompt p1 = "Say exactly: alpha";
     prompt p2 = "Say exactly: beta";
-    const a = ?p1;
-    const b = ?p2;
+    let a = ?p1;
+    let b = ?p2;
     print(a);
     print(b);
 }

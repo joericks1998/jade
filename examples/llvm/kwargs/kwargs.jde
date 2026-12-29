@@ -17,7 +17,7 @@ fn triple(a, b = 2, c = 3) {
 }
 
 fn main() {
-    const r = sub(b = 1, a = 10);
+    let r = sub(b = 1, a = 10);
     print(r);
 
     print(tag("x"));

@@ -19,18 +19,18 @@ decorator fn shout(s) {
 fn main() {
 
     @shout
-    const greeting = "hello";
+    let greeting = "hello";
 
     // A decorator's own arguments are keyword arguments.
     @fence(tag = "note")
-    const body = "keep it short";
+    let body = "keep it short";
 
     // Two decorators. The one written first is applied first, so `shout` runs on
     // the bare text and `fence` wraps the result — the same nesting order a `fn`
     // decorator uses.
     @shout
     @fence(tag = "p")
-    const loud = "hello";
+    let loud = "hello";
 
     print(greeting);
     print(body);

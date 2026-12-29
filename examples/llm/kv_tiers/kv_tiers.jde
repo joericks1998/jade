@@ -21,8 +21,8 @@ fn main() {
 
     // Asked again, `a` comes back from where it went: only the last token of its
     // prompt and the reply are read.
-    const before = kv.tokens_read();
-    const again = ?a;
+    let before = kv.tokens_read();
+    let again = ?a;
     print(f"{again} {kv.tier(a)}");
     print(kv.tokens_read() - before - len(again));
 

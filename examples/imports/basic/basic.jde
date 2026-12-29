@@ -4,6 +4,6 @@ use math_lib;
 
 fn main() {
 
-    const x = math_lib.add(2, 3);
-    const y = math_lib.mul(4, 5);
+    let x = math_lib.add(2, 3);
+    let y = math_lib.mul(4, 5);
 }

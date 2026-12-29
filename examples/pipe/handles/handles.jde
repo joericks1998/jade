@@ -41,11 +41,11 @@ fn main() {
         }
     }
 
-    const h = count(4);
+    let h = count(4);
     ?h |> squared |> lines;
     // The producer has finished, so a second `?h` gives nothing.
     ?h |> lines;
-    const big = count(1000000);
+    let big = count(1000000);
     ?big |> first(n = 3) |> lines;
     print(big.running());
     big.stop();
@@ -55,7 +55,7 @@ fn main() {
         yield "ok";
         raise "the producer failed";
     }
-    const f = flaky();
+    let f = flaky();
     try {
         ?f |> lines;
     } catch e {

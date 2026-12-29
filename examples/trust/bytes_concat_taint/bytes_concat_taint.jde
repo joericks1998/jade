@@ -14,7 +14,7 @@ use std::sh;
 fn main() {
 
     fs.write_bytes("/tmp/jade_concat_taint.bin", "echo pwned".encode());
-    const tainted = fs.read_bytes("/tmp/jade_concat_taint.bin");
+    let tainted = fs.read_bytes("/tmp/jade_concat_taint.bin");
 
     // A blob the program built from literal octets is trusted, so `sh.exec` runs
     // it. This is the control: it proves the refusals below are about provenance

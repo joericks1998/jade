@@ -6,6 +6,6 @@ fn main() {
     // and is refused for that reason.
 
     prompt p = "What is 3 + 4? Respond with only the number.";
-    const n = toInt(?p);
+    let n = toInt(?p);
     print(n + 1);
 }

@@ -39,6 +39,6 @@ fn main() {
             yield toString(n);
         }
     }
-    const nums = count(1, 3);
+    let nums = count(1, 3);
     ?color, ?nums |> tagged |> lines;
 }

@@ -5,8 +5,8 @@ const y = 20;
 
 // Field access inside a slot
 class Coord {
-    @public x;
-    @public y;
+    pub x;
+    pub y;
 }
 
 // A template whose only part is an interpolation, built many times over.
@@ -23,23 +23,23 @@ fn echo(v) { return f"{v}" ;}
 fn main() {
     // ── f-string interpolation (f"..." and f"""...""") ───────────────────────────
 
-    const name = "Jade";
-    const n    = 42;
-    const flag = true;
+    let name = "Jade";
+    let n    = 42;
+    let flag = true;
 
     // Basic variable interpolation
-    const greeting = f"hello, {name}!";           // "hello, Jade!"
-    const msg      = f"answer: {n}";             // "answer: 42"
-    const bool_msg = f"flag: {flag}";            // "flag: true"
-    const point = f"({x}, {y})";                 // "(10, 20)"
-    const c = Coord { x: 3, y: 4 };
-    const desc = f"coord: ({c.x}, {c.y})";      // "coord: (3, 4)"
+    let greeting = f"hello, {name}!";           // "hello, Jade!"
+    let msg      = f"answer: {n}";             // "answer: 42"
+    let bool_msg = f"flag: {flag}";            // "flag: true"
+    let point = f"({x}, {y})";                 // "(10, 20)"
+    let c = Coord { x: 3, y: 4 };
+    let desc = f"coord: ({c.x}, {c.y})";      // "coord: (3, 4)"
 
     // f-string concatenated with another f-string
-    const full = f"name={name}" + f", n={n}";    // "name=Jade, n=42"
+    let full = f"name={name}" + f", n={n}";    // "name=Jade, n=42"
 
     // Multiline triple-quoted f-string
-    const summary = f"""
+    let summary = f"""
     name: {name}
     n: {n}
     """;
@@ -50,8 +50,8 @@ fn main() {
     print(point);
     print(desc);
     print(full);
-    const rounds = [ 0];
-    const last = [ ""];
+    let rounds = [ 0];
+    let last = [ ""];
     while (rounds[0] < 50) {
         let made = "round-" + toString(rounds[0]);
         last[0] = echo(echo(made));

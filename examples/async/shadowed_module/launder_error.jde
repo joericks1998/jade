@@ -21,10 +21,10 @@ async fn f(buf) {
 
 fn main() {
 
-    const shared = [1, 2, 3];
-    const one = f(shared);
-    const two = f(shared);
-    const a = await one;
-    const b = await two;
+    let shared = [1, 2, 3];
+    let one = f(shared);
+    let two = f(shared);
+    let a = await one;
+    let b = await two;
     print(shared);
 }

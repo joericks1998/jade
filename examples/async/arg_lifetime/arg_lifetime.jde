@@ -8,8 +8,8 @@
 // printed the right answer.
 
 class Pair {
-    @public a;
-    @public b;
+    pub a;
+    pub b;
 }
 
 async fn add_pair(p) {
@@ -39,8 +39,8 @@ fn main() {
 
     // In bulk, so a released argument lands on memory something else has already
     // taken, rather than on bytes that happen to still read correctly.
-    const i = [ 0];
-    const wrong = [ 0];
+    let i = [ 0];
+    let wrong = [ 0];
     while (i[0] < 200) {
         if ((await start_struct(i[0])) != i[0] + i[0]) {
             wrong[0] = wrong[0] + 1;

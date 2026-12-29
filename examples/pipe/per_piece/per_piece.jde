@@ -73,7 +73,7 @@ fn main() {
 
     // A `let` defers a pipe: nothing runs until `?doubled` heads one, and each
     // use runs it again.
-    const doubled = numbers() |> double;
+    let doubled = numbers() |> double;
     print("nothing made yet");
     ?doubled |> add(n = 10) |> print;
     print(doubled);

@@ -16,19 +16,19 @@ fn multiply(a, b, c) {
 
 fn main() {
 
-    const sum = add(3, 4);
+    let sum = add(3, 4);
     // sum == 7
     // a, b are local to add — not visible here
 
-    const sq = square(5);
+    let sq = square(5);
     // sq == 25
     // x is local to square — not visible here
 
-    const triple = multiply(2, 3, 4);
+    let triple = multiply(2, 3, 4);
     // triple == 24
     // a, b, c are local to multiply — not visible here
 
-    const chained = add(square(2), square(3));
+    let chained = add(square(2), square(3));
     // square(2) → 4, square(3) → 9, add(4, 9) → 13
     // chained == 13
 }

@@ -18,7 +18,7 @@ fn main() {
     }
     // Both conversations are still where they were.
     print(f"{kv.tier(a)} {kv.tier(b)}");
-    const before = kv.tokens_read();
-    const again = ?a;
+    let before = kv.tokens_read();
+    let again = ?a;
     print(kv.tokens_read() - before - len(again));
 }

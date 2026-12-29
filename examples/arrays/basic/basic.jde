@@ -14,18 +14,18 @@ fn main() {
     // ── arrays ────────────────────────────────────────────────────────────────────
 
     // Array literal
-    const a = [1, 2, 3];
+    let a = [1, 2, 3];
     print(a);   // [1, 2, 3]
 
     // Empty array
-    const empty = [];
+    let empty = [];
     print(empty);   // []
 
     // Arrays are homogeneous — every element must share one type. Mixing them is a
     // compile-time error, caught by type inference before the program runs:
     //   let mixed = [1, 2.0, true]   // error: heterogeneous array:
     //                                //        first element is int, found float
-    const floats = [1.0, 2.0, 3.0];
+    let floats = [1.0, 2.0, 3.0];
     print(floats);   // [1.0, 2.0, 3.0]
 
     // Indexing — zero-based
@@ -39,7 +39,7 @@ fn main() {
 
     // Index assignment — REFERENCE semantics: assignment creates an alias, it does
     // not copy. Mutating through one name is visible through the other.
-    const b = a;
+    let b = a;
     b[0] = 42;
     print(b[0]);   // 42
     print(a[0]);   // 42  (a sees the write — a and b are the same array)
@@ -49,14 +49,14 @@ fn main() {
     print(a[1]);   // 99
 
     // Trailing comma is allowed
-    const t = [10, 20, 30,];
+    let t = [10, 20, 30,];
     print(len(t));   // 3
 
     // Nested arrays
-    const matrix = [[1, 2], [3, 4]];
+    let matrix = [[1, 2], [3, 4]];
     print(matrix[0][1]);   // 2
     print(matrix[1][0]);   // 3
 
-    const nums = [10, 20, 30];
+    let nums = [10, 20, 30];
     print(sum(nums, len(nums)));   // 60
 }

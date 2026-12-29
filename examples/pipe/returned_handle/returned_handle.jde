@@ -26,7 +26,7 @@ fn main() {
         }
     }
 
-    const h = checked_squares(4);
+    let h = checked_squares(4);
     ?h |> print;
     ?three_squares() |> print;
 }

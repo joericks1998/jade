@@ -8,7 +8,7 @@
 // generator stack the same way it unwinds the handler stack.
 
 class Stop {
-    @public message;
+    pub message;
 }
 
 pipe fn counts_then_fails() {

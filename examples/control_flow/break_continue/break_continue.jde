@@ -18,7 +18,7 @@ fn main() {
 
     // A `while true` with `break` is the shape you want when the exit condition
     // only becomes known part-way through the body.
-    const mut_n = [ 0];
+    let mut_n = [ 0];
     while (true) {
         mut_n[0] = mut_n[0] + 1;
         if (mut_n[0] < 3) { continue ;}

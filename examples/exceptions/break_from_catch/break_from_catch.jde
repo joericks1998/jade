@@ -14,8 +14,8 @@ fn step(n) {
 
 fn main() {
 
-    const mut_i = [ 0];
-    const mut_seen = [ 0];
+    let mut_i = [ 0];
+    let mut_seen = [ 0];
     while (true) {
         mut_i[0] = mut_i[0] + 1;
         try {

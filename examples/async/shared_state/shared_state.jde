@@ -22,12 +22,12 @@ async fn build(n) {
 fn main() {
 
     // Each task owns its input and returns its own result.
-    const results = join(bump(0), bump(10), bump(100));
+    let results = join(bump(0), bump(10), bump(100));
     print(results[0]);
     print(results[1]);
     print(results[2]);
 
-    const r = await build(3);
+    let r = await build(3);
     print(r[0]);
     print(r[1]);
     // → 3

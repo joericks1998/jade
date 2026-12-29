@@ -30,16 +30,16 @@ fn main() {
 
 
     // Bound to a name, then called through it.
-    const f = double;
+    let f = double;
     print(await f(21));
     // → 42
 
 
     // Stored in a collection.
-    const fns = [double];
+    let fns = [double];
     print(await fns[0](21));
 
-    const by_name = { "double": double };
+    let by_name = { "double": double };
     print(await by_name["double"](21));
 
     print(await pick()(21));
@@ -48,11 +48,11 @@ fn main() {
 
     // Handed to `map`, which calls it once per element. Each call starts its own
     // task, so what comes back is an array of futures.
-    const futures = [1, 2, 3].map(double);
+    let futures = [1, 2, 3].map(double);
     print(await futures[0]);
     print(await futures[2]);
 
-    const s = scale;
+    let s = scale;
     print(await s(7));
     print(await s(7, 10));
     // → 21

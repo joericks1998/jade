@@ -9,13 +9,13 @@
 // belongs to, and a cycle through one is an ordinary live value.
 
 class Node {
-    @public name;
-    @public let children = [];
+    pub name;
+    pub let children = [];
 }
 
 fn main() {
 
-    const root = Node { name: "root" };
+    let root = Node { name: "root" };
     root.children.push(root);
 
     // The value is intact, and reaching it back through itself works.

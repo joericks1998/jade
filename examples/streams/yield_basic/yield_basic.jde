@@ -40,7 +40,7 @@ pipe fn outer() {
 
 fn main() {
 
-    const s = doubles(4);
+    let s = doubles(4);
 
     // A stream answers len and indexes, because a buffer does.
     print(len(s));
