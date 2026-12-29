@@ -2562,12 +2562,12 @@ mod error {
 #[test]
 fn declaration_types_stay_out_of_local_bindings() {
     for src in [
-        "fn f() { let x: int = 1; }",
-        "fn f() { const x: int = 1; }",
-        "const x: = 1;",
+        "fn f() { let x: int = 1 }",
+        "fn f() { const x: int = 1 }",
+        "const x: = 1",
         "fn f(x:) {}",
         "fn f() -> {}",
-        "class A { x: ; }",
+        "class A { x: }",
     ] {
         let tokens = super::lexer::tokenize(src).unwrap();
         assert!(super::parser::parse(tokens).is_err(), "{src}");
