@@ -17,9 +17,9 @@ use std::bytes
 
 // What `output` returns.
 class ShOutput {
-    @public stdout
-    @public stderr
-    @public code
+    pub stdout
+    pub stderr
+    pub code
 }
 
 // Purpose: This function runs a command and returns what it printed, without
@@ -66,8 +66,8 @@ fn output(cmd) {
 // What `?h` raises after the last line of a child that exited with a code
 // other than 0, or that a signal ended (code -1).
 class ProcessFailed {
-    @public message
-    @public code
+    pub message
+    pub code
 }
 
 // Purpose: This function starts a command and gives a handle to its standard
@@ -200,8 +200,8 @@ async pipe fn _signal_stream(fds, nums) {
 
 // The signals `signals` knows, by name, and their numbers on Linux; the
 // hooks give each its own number on macOS.
-let _SIGNAL_NAMES = ["HUP", "INT", "QUIT", "USR1", "USR2", "TERM", "WINCH", "ALRM", "PIPE", "CHLD"]
-let _SIGNAL_NUMBERS = [1, 2, 3, 10, 12, 15, 28, 14, 13, 17]
+const _SIGNAL_NAMES = ["HUP", "INT", "QUIT", "USR1", "USR2", "TERM", "WINCH", "ALRM", "PIPE", "CHLD"]
+const _SIGNAL_NUMBERS = [1, 2, 3, 10, 12, 15, 28, 14, 13, 17]
 
 // Purpose: This function gives a signal's number by its name, with or without
 // `SIG`, or -1.

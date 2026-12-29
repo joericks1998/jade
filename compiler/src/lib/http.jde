@@ -18,14 +18,14 @@ use std::__sys
 
 // What every request but `get_bytes` returns.
 class HttpResponse {
-    @public status
-    @public body
+    pub status
+    pub body
 }
 
 // What `get_bytes` returns: the body as octets.
 class HttpBytesResponse {
-    @public status
-    @public body
+    pub status
+    pub body
 }
 
 // Purpose: This function sends a GET request.

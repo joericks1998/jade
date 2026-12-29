@@ -34,8 +34,8 @@ fn read_added() {
     return out
 }
 
-let ADDED = read_added()
-let ADDED_TEXT = ADDED.keys()
+const ADDED = read_added()
+const ADDED_TEXT = ADDED.keys()
 
 // Purpose: This function gives the chars an added token starts with.
 fn read_added_starts() {
@@ -46,11 +46,11 @@ fn read_added_starts() {
     return out
 }
 
-let ADDED_STARTS = read_added_starts()
+const ADDED_STARTS = read_added_starts()
 // Which pre-tokenizer splits the text: 1 for Qwen 2's, 2 for Llama 3's, 3 for
 // GPT-2's, 4 for Tekken, Mistral's and Nemotron 3's. They differ in how they
 // group digits and spaces, and Tekken's splits words by case.
-let SPLIT = __infer.config(0)
+const SPLIT = __infer.config(0)
 
 // ── splitting text into words ───────────────────────────────────────────────
 
