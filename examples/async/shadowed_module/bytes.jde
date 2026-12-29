@@ -9,3 +9,6 @@
 fn concat(a, b) {
     return a;
 }
+
+fn main() {
+}

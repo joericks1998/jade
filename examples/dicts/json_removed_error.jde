@@ -2,5 +2,8 @@
 // toDict(text) reads JSON text into a dict, and toString(d) writes one.
 use std::json;
 
-const v = json.parse("{\"a\": 1}");
-print(v);
+fn main() {
+
+    const v = json.parse("{\"a\": 1}");
+    print(v);
+}

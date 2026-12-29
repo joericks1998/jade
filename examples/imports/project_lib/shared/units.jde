@@ -8,3 +8,6 @@ class Distance {
 fn feet(d) {
     return d.meters * 3;
 }
+
+fn main() {
+}

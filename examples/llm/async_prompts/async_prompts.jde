@@ -15,8 +15,6 @@ fn get_greeting(name) {
     let p = prompt "Say exactly: Hello, " + name + "!";
     return ?p;
 }
-
-print(get_greeting("Jade"));
 // → Hello, Jade!
 
 
@@ -25,9 +23,6 @@ print(get_greeting("Jade"));
 
 const tone = [ "formal"];
 const p = [ prompt "Respond in a " + tone[0] + " tone: introduce yourself in one sentence."];
-tone[0] = "casual";
-// p holds "Respond in a formal tone: ..." — tone reassignment has no effect
-print(?p[0]);
 // → (formal-style introduction)
 
 
@@ -37,13 +32,6 @@ print(?p[0]);
 fn analysis_prompt(subject) {
     return prompt "Describe " + subject + " in exactly five words.";
 }
-
-const p1 = analysis_prompt("the sun");
-const p2 = analysis_prompt("the moon");
-// No LLM calls yet — p1 and p2 are plain Prompt values
-
-print(?p1);
-print(?p2);
 // → (five-word description of the sun)
 // → (five-word description of the moon)
 
@@ -56,9 +44,6 @@ fn chain_analysis(data) {
     let insights = ?prompt "Give one key insight for each of these topics: " + topics;
     return insights;
 }
-
-const doc = "Jade is a language for LLM-native computing on custom operating systems.";
-print(chain_analysis(doc));
 // → (multi-step analysis)
 
 
@@ -68,15 +53,6 @@ print(chain_analysis(doc));
 async fn summarize(text) {
     return ?prompt "Summarize in one sentence: " + text;
 }
-
-const results = join(
-    summarize("The sky is blue and full of clouds."),
-    summarize("The ocean is deep and covers most of the Earth."),
-    summarize("Mountains rise above the treeline into cold air.")
-);
-print(results[0]);
-print(results[1]);
-print(results[2]);
 // → (summary of sky sentence)
 // → (summary of ocean sentence)
 // → (summary of mountains sentence)
@@ -88,13 +64,6 @@ print(results[2]);
 async fn classify_sentiment(text) {
     return toBool(?prompt "Is this positive? " + text + " Respond with only true or false.");
 }
-
-const f1 = classify_sentiment("I love this language.");
-const f2 = classify_sentiment("This is frustrating.");
-
-const sentiments = join(f1, f2);
-print(sentiments[0]);
-print(sentiments[1]);
 // → true
 // → false
 
@@ -111,5 +80,39 @@ async fn build_summary(text) {
     return summary;
 }
 
-print(await build_summary("Neural networks learn patterns from large datasets."));
-// → (one sentence summary using extracted keywords)
+fn main() {
+
+    print(get_greeting("Jade"));
+    tone[0] = "casual";
+    // p holds "Respond in a formal tone: ..." — tone reassignment has no effect
+    print(?p[0]);
+
+    const p1 = analysis_prompt("the sun");
+    const p2 = analysis_prompt("the moon");
+    // No LLM calls yet — p1 and p2 are plain Prompt values
+
+    print(?p1);
+    print(?p2);
+
+    const doc = "Jade is a language for LLM-native computing on custom operating systems.";
+    print(chain_analysis(doc));
+
+    const results = join(
+        summarize("The sky is blue and full of clouds."),
+        summarize("The ocean is deep and covers most of the Earth."),
+        summarize("Mountains rise above the treeline into cold air.")
+    );
+    print(results[0]);
+    print(results[1]);
+    print(results[2]);
+
+    const f1 = classify_sentiment("I love this language.");
+    const f2 = classify_sentiment("This is frustrating.");
+
+    const sentiments = join(f1, f2);
+    print(sentiments[0]);
+    print(sentiments[1]);
+
+    print(await build_summary("Neural networks learn patterns from large datasets."));
+    // → (one sentence summary using extracted keywords)
+}

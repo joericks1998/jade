@@ -38,13 +38,16 @@ fn between(x, lo, hi) {
     }
 }
 
-const s1 = sign(10);               // 1
-const s2 = sign(-5);               // -1
-const s3 = sign(0);                // 0
-const q1 = quadrant(1, 1);         // 1
-const q2 = quadrant(-1, 1);        // 2
-const q3 = quadrant(-1, -1);       // 3
-const q4 = quadrant(1, -1);        // 4
-const in_range = between(5, 1, 10);    // true
-const below = between(0, 1, 10);       // false
-const above = between(11, 1, 10);      // false
+fn main() {
+
+    const s1 = sign(10);               // 1
+    const s2 = sign(-5);               // -1
+    const s3 = sign(0);                // 0
+    const q1 = quadrant(1, 1);         // 1
+    const q2 = quadrant(-1, 1);        // 2
+    const q3 = quadrant(-1, -1);       // 3
+    const q4 = quadrant(1, -1);        // 4
+    const in_range = between(5, 1, 10);    // true
+    const below = between(0, 1, 10);       // false
+    const above = between(11, 1, 10);      // false
+}

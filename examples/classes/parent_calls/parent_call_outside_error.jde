@@ -10,4 +10,7 @@ class Animal {
     @public fn speak() { return "..." ;}
 }
 
-print(Animal::speak());
+fn main() {
+
+    print(Animal::speak());
+}

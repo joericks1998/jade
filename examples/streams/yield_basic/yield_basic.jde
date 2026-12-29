@@ -14,24 +14,6 @@ pipe fn doubles(n = 0) {
     }
 }
 
-const s = doubles(4);
-
-// A stream answers len and indexes, because a buffer does.
-print(len(s));
-print(s[0]);
-print(s[3]);
-
-// Iterating twice gives the same values twice.
-for x in s {
-    print(x);
-}
-for x in s {
-    print(x);
-}
-
-// Printing one shows its contents.
-print(s);
-
 // A bare `return` stops a pipe fn early. It carries no value — a function
 // that yields produces a stream, so returning a value as well would ask it to
 // be two things at once, and that is a compile error.
@@ -46,8 +28,6 @@ pipe fn upto(limit = 0) {
     }
 }
 
-print(upto(3));
-
 // A stream holds one kind of value, the way an array does, so yields of
 // different kinds are a compile error; yield_mixed_error.jde pins that.
 
@@ -58,4 +38,27 @@ pipe fn outer() {
     yield len(inner);
 }
 
-print(outer());
+fn main() {
+
+    const s = doubles(4);
+
+    // A stream answers len and indexes, because a buffer does.
+    print(len(s));
+    print(s[0]);
+    print(s[3]);
+
+    // Iterating twice gives the same values twice.
+    for x in s {
+        print(x);
+    }
+    for x in s {
+        print(x);
+    }
+
+    // Printing one shows its contents.
+    print(s);
+
+    print(upto(3));
+
+    print(outer());
+}

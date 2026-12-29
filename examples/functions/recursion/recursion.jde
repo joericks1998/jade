@@ -22,14 +22,17 @@ fn sum_to(n) {
     return n + sum_to(n - 1);
 }
 
-const f0 = factorial(0);    // 1
-const f1 = factorial(1);    // 1
-const f5 = factorial(5);    // 120
-const f7 = factorial(7);    // 5040
+fn main() {
 
-const fib0  = fib(0);       // 0
-const fib1  = fib(1);       // 1
-const fib10 = fib(10);      // 55
+    const f0 = factorial(0);    // 1
+    const f1 = factorial(1);    // 1
+    const f5 = factorial(5);    // 120
+    const f7 = factorial(7);    // 5040
 
-const s0  = sum_to(0);      // 0
-const s10 = sum_to(10);     // 55
+    const fib0  = fib(0);       // 0
+    const fib1  = fib(1);       // 1
+    const fib10 = fib(10);      // 55
+
+    const s0  = sum_to(0);      // 0
+    const s10 = sum_to(10);     // 55
+}

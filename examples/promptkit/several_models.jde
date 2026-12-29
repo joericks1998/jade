@@ -10,20 +10,23 @@
 use dovata::promptkit;
 use dovata::kv;
 
-const qwen = promptkit.model("qwen3-0.6b");
-const smol = promptkit.model("smollm2-360m");
+fn main() {
 
-@promptkit.system_prompt(model = qwen)
-prompt rules = "Be brief.";
+    const qwen = promptkit.model("qwen3-0.6b");
+    const smol = promptkit.model("smollm2-360m");
 
-@promptkit.user(model = qwen)
-prompt q = "What is the capital of France? One word.";
+    @promptkit.system_prompt(model = qwen)
+    prompt rules = "Be brief.";
 
-// SmolLM2's template adds its own system turn when a prompt has none, and
-// promptkit does too.
-@promptkit.user(model = smol)
-prompt s = "What is the capital of France? One word.";
+    @promptkit.user(model = qwen)
+    prompt q = "What is the capital of France? One word.";
 
-?(rules + q) |> promptkit.mask |> print;
-?s |> promptkit.mask |> print;
-print(f"qwen holds {kv.held(model = qwen)} tokens, smollm2 {kv.held(model = smol)}");
+    // SmolLM2's template adds its own system turn when a prompt has none, and
+    // promptkit does too.
+    @promptkit.user(model = smol)
+    prompt s = "What is the capital of France? One word.";
+
+    ?(rules + q) |> promptkit.mask |> print;
+    ?s |> promptkit.mask |> print;
+    print(f"qwen holds {kv.held(model = qwen)} tokens, smollm2 {kv.held(model = smol)}");
+}

@@ -2,10 +2,13 @@
 // module, and its exports are reached through the name.
 use geometry;
 
-const r = geometry.Rect { w: 3, h: 4, label: "rect" };
-print(geometry.area(r));
-print(geometry.describe(r));
+fn main() {
 
-// One function, two element types: each call gets its own checked copy.
-print(geometry.largest([3, 9, 2]));
-print(geometry.largest([1.5, 0.5]));
+    const r = geometry.Rect { w: 3, h: 4, label: "rect" };
+    print(geometry.area(r));
+    print(geometry.describe(r));
+
+    // One function, two element types: each call gets its own checked copy.
+    print(geometry.largest([3, 9, 2]));
+    print(geometry.largest([1.5, 0.5]));
+}

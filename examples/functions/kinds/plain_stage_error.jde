@@ -2,4 +2,7 @@
 fn double(x) {
     return x * 2;
 }
-5 |> double |> print;
+
+fn main() {
+    5 |> double |> print;
+}

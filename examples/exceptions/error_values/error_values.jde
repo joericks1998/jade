@@ -42,9 +42,6 @@ fn kind_of(f) {
     }
 }
 
-print(kind_of(divzero));      // RuntimeError
-print(kind_of(overflow));     // RuntimeError
-
 // The message field is readable, and carries the same wording on both engines.
 fn message_of(f) {
     try {
@@ -55,31 +52,37 @@ fn message_of(f) {
     }
 }
 
-print(message_of(divzero).contains("division by zero"));            // true
-print(message_of(overflow).contains("integer overflow"));           // true
-
 // A raised string becomes a RuntimeError carrying it as the message, so it
 // prints as the string it was. A raised class keeps its own type.
 class MyError {
     @public message;
 }
 
-try {
-    raise "just a string";
-} catch e {
-    print(e);                   // just a string
+fn main() {
+
+    print(kind_of(divzero));      // RuntimeError
+    print(kind_of(overflow));     // RuntimeError
+
+    print(message_of(divzero).contains("division by zero"));            // true
+    print(message_of(overflow).contains("integer overflow"));           // true
+
+    try {
+        raise "just a string";
+    } catch e {
+        print(e);                   // just a string
+    }
+
+    try {
+        raise MyError { message: "mine" };
+    } catch MyError e {
+        print(f"MyError: {e.message}");   // MyError: mine
+    } catch e {
+        print("wrong arm");
+    }
+
+    // `RuntimeError` is the runtime's own type, not a declarable one — user code
+    // catches it but does not construct it, so there is no `raise RuntimeError`
+    // case here to test.
+
+    print("done");
 }
-
-try {
-    raise MyError { message: "mine" };
-} catch MyError e {
-    print(f"MyError: {e.message}");   // MyError: mine
-} catch e {
-    print("wrong arm");
-}
-
-// `RuntimeError` is the runtime's own type, not a declarable one — user code
-// catches it but does not construct it, so there is no `raise RuntimeError`
-// case here to test.
-
-print("done");

@@ -6,3 +6,6 @@ class Shape {
 fn kind(s) {
     return s.label;
 }
+
+fn main() {
+}

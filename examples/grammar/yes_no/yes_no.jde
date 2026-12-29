@@ -8,13 +8,16 @@ use std::gbnf;
 
 grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
 
-prompt sky = "Is the sky blue?";
-prompt grass = "Is the grass red?";
+fn main() {
 
-// Each piece streams as the model writes it.
-?sky |> YesNo |> print;
+    prompt sky = "Is the sky blue?";
+    prompt grass = "Is the grass red?";
 
-// "Maybe, it depends." is ruled out from its first letter.
-const answer = "";
-?grass |> YesNo |> ?answer |> print;
-print(answer == "no");
+    // Each piece streams as the model writes it.
+    ?sky |> YesNo |> print;
+
+    // "Maybe, it depends." is ruled out from its first letter.
+    const answer = "";
+    ?grass |> YesNo |> ?answer |> print;
+    print(answer == "no");
+}

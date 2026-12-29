@@ -8,11 +8,14 @@ async fn ask(word) {
     return ?p;
 }
 
-const replies = join(ask("word amber"), ask("word birch"), ask("word cedar"), ask("word dune"), ask("word ember"), ask("word fjord"));
-for r in replies {
-    let words = r.split(" ");
-    print(f"{words[0]} x {len(words)}");
-}
+fn main() {
 
-// Tokens generated in steps shared by more than one reply.
-print(kv.batched() > 0);
+    const replies = join(ask("word amber"), ask("word birch"), ask("word cedar"), ask("word dune"), ask("word ember"), ask("word fjord"));
+    for r in replies {
+        let words = r.split(" ");
+        print(f"{words[0]} x {len(words)}");
+    }
+
+    // Tokens generated in steps shared by more than one reply.
+    print(kv.batched() > 0);
+}

@@ -4,3 +4,6 @@ class Animal {
     @public name;
     @public let legs = 4;
 }
+
+fn main() {
+}

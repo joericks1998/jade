@@ -13,5 +13,8 @@ class Dog(Animal) { }
 
 class Cat(Animal) { }
 
-const d = Dog { name: "rex" };
-print(d is Cat);
+fn main() {
+
+    const d = Dog { name: "rex" };
+    print(d is Cat);
+}

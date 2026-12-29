@@ -6,4 +6,7 @@
 
 use std::__sys;
 
-print(__sys.now());
+fn main() {
+
+    print(__sys.now());
+}

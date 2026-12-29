@@ -7,6 +7,9 @@ root  ::= "[" ( item ( ", " item )* )? "]"
 item  ::= [0-9]+ | root
 """);
 
-prompt q = "List some numbers.";
-?q |> List |> print;
-print("");
+fn main() {
+
+    prompt q = "List some numbers.";
+    ?q |> List |> print;
+    print("");
+}

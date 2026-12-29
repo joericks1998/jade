@@ -15,20 +15,23 @@ fn compose(f, g, x) {
 
 const f = double;
 
-const a = f(5);
-// x == 5 (bound globally by double)
-// a == 10
+fn main() {
 
-const b = apply(double, 6);
-// f == double, x == 6 (params of apply, bound globally)
-// b == 12
+    const a = f(5);
+    // x == 5 (bound globally by double)
+    // a == 10
 
-const c = apply(f, 7);
-// f == double, x == 7 (params of apply overwrite previous f and x)
-// c == 14
+    const b = apply(double, 6);
+    // f == double, x == 6 (params of apply, bound globally)
+    // b == 12
 
-const d = compose(double, double, 3);
-// f == double, g == double, x == 3 (params of compose, bound globally)
-// g(x) = double(3) → x == 3, returns 6
-// f(6) = double(6) → x == 6, returns 12
-// d == 12
+    const c = apply(f, 7);
+    // f == double, x == 7 (params of apply overwrite previous f and x)
+    // c == 14
+
+    const d = compose(double, double, 3);
+    // f == double, g == double, x == 3 (params of compose, bound globally)
+    // g(x) = double(3) → x == 3, returns 6
+    // f(6) = double(6) → x == 6, returns 12
+    // d == 12
+}

@@ -13,6 +13,9 @@ class Dog(Animal) { }
 
 class Cat(Animal) { }
 
-@Cat
-const pet = Dog { name: "rex" };
-print(pet.name);
+fn main() {
+
+    @Cat
+    const pet = Dog { name: "rex" };
+    print(pet.name);
+}

@@ -10,5 +10,8 @@ class Account {
     balance;
 }
 
-const a = Account { owner: "ann" };
-print(a.owner);
+fn main() {
+
+    const a = Account { owner: "ann" };
+    print(a.owner);
+}

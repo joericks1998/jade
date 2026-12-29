@@ -4,4 +4,7 @@
 
 use values;
 
-print(values.add("one", 2));
+fn main() {
+
+    print(values.add("one", 2));
+}

@@ -1,3 +1,6 @@
 pipe fn words() { yield "a" ;}
-const raw = "";
-words() |> ?raw;
+
+fn main() {
+    const raw = "";
+    words() |> ?raw;
+}

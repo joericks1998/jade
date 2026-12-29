@@ -23,9 +23,6 @@ fn maybe(c) {
         return 1;
     }
 }
-
-print(maybe(true));
-print(maybe(false));
 // → 1
 // → nil
 
@@ -33,9 +30,6 @@ print(maybe(false));
 fn double(x) {
     x * 2;
 }
-
-print(double(5));
-print(double(5) + 1);
 // → 10
 // → 11
 
@@ -46,8 +40,6 @@ fn always_int(c) {
     }
     return 2;
 }
-
-print(always_int(true) + always_int(false));
 // → 3
 
 // A return through a catch arm counts as a path.
@@ -62,7 +54,18 @@ fn caught(c) {
     }
 }
 
-print(caught(false));
-print(caught(true));
-// → 1
-// → recovered
+fn main() {
+
+    print(maybe(true));
+    print(maybe(false));
+
+    print(double(5));
+    print(double(5) + 1);
+
+    print(always_int(true) + always_int(false));
+
+    print(caught(false));
+    print(caught(true));
+    // → 1
+    // → recovered
+}

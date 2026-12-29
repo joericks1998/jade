@@ -24,10 +24,13 @@ fn clamp(x, lo, hi) {
     return x;
 }
 
-const m1 = max(3, 7);              // 7
-const m2 = max(10, 2);             // 10
-const pos = is_positive(5);        // true
-const neg = is_positive(-3);       // false
-const clamped_lo = clamp(1, 5, 10);    // 5
-const clamped_mid = clamp(7, 5, 10);   // 7
-const clamped_hi = clamp(15, 5, 10);   // 10
+fn main() {
+
+    const m1 = max(3, 7);              // 7
+    const m2 = max(10, 2);             // 10
+    const pos = is_positive(5);        // true
+    const neg = is_positive(-3);       // false
+    const clamped_lo = clamp(1, 5, 10);    // 5
+    const clamped_mid = clamp(7, 5, 10);   // 7
+    const clamped_hi = clamp(15, 5, 10);   // 10
+}

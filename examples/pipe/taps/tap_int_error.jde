@@ -1,3 +1,6 @@
 pipe fn words() { yield "a" ;}
-const n = 3;
-words() |> ?n |> print;
+
+fn main() {
+    const n = 3;
+    words() |> ?n |> print;
+}

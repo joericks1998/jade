@@ -22,12 +22,15 @@ fn grade(score) {
     }
 }
 
-const pos = classify(5);       // 1
-const neg = classify(-3);      // -1
-const zero = classify(0);      // 0
+fn main() {
 
-const a = grade(95);           // 4
-const b = grade(85);           // 3
-const c = grade(75);           // 2
-const d = grade(65);           // 1
-const f = grade(50);           // 0
+    const pos = classify(5);       // 1
+    const neg = classify(-3);      // -1
+    const zero = classify(0);      // 0
+
+    const a = grade(95);           // 4
+    const b = grade(85);           // 3
+    const c = grade(75);           // 2
+    const d = grade(65);           // 1
+    const f = grade(50);           // 0
+}

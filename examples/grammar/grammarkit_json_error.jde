@@ -4,5 +4,8 @@
 // This file is a fixture: `jade check` must REJECT it.
 use dovata::grammarkit;
 
-prompt p = "Describe a city as JSON.";
-?p |> grammarkit.json("City") |> print;
+fn main() {
+
+    prompt p = "Describe a city as JSON.";
+    ?p |> grammarkit.json("City") |> print;
+}

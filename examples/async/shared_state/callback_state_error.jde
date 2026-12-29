@@ -19,4 +19,7 @@ fn record() {
     readings.push(3);
 }
 
-print(await run(record));
+fn main() {
+
+    print(await run(record));
+}

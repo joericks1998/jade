@@ -5,10 +5,13 @@ use dovata::promptkit;
 
 grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
 
-const m = promptkit.model("scripted");
+fn main() {
 
-@promptkit.user(model = m, think = true)
-prompt q = "Is the grass red?";
+    const m = promptkit.model("scripted");
 
-?q |> YesNo |> promptkit.mask(think = true) |> print;
-print("");
+    @promptkit.user(model = m, think = true)
+    prompt q = "Is the grass red?";
+
+    ?q |> YesNo |> promptkit.mask(think = true) |> print;
+    print("");
+}

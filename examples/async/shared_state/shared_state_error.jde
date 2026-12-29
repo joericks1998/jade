@@ -17,6 +17,9 @@ async fn bump() {
     counter[0] = counter[0] + 1;
 }
 
-const f = bump();
-await f;
-print(counter[0]);
+fn main() {
+
+    const f = bump();
+    await f;
+    print(counter[0]);
+}

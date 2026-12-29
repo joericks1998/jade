@@ -29,19 +29,22 @@ fn Done::describe() {
     return f"done after {self.count}";
 }
 
-const frames = [Token { text: "hi" }, Token { text: " there" }, Done { count: 2 }];
-print(len(frames));
-for fr in frames {
-    print(fr.describe());
+fn main() {
+
+    const frames = [Token { text: "hi" }, Token { text: " there" }, Done { count: 2 }];
+    print(len(frames));
+    for fr in frames {
+        print(fr.describe());
+    }
+
+    // Numbers of one kind sort as numbers. Writing 3.0 rather than 3 keeps every
+    // element a float.
+    const nums = [3.0, 1.5, 2.0];
+    nums.sort();
+    print(nums);
+
+    // An array of arrays is one kind too.
+    const nested = [[1, 2], [3]];
+    print(nested);
+    print(nested[0][1]);
 }
-
-// Numbers of one kind sort as numbers. Writing 3.0 rather than 3 keeps every
-// element a float.
-const nums = [3.0, 1.5, 2.0];
-nums.sort();
-print(nums);
-
-// An array of arrays is one kind too.
-const nested = [[1, 2], [3]];
-print(nested);
-print(nested[0][1]);

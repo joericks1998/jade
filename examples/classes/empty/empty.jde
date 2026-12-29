@@ -17,11 +17,6 @@ fn Unit::tag() {
 }
 
 const tag = u.tag();
-// tag == "unit"
-
-// Empty classes can be collected
-const units = [Unit {}, Unit {}, Unit {}];
-const count = len(units);
 // count == 3
 
 // Empty classes work as exception types
@@ -32,12 +27,20 @@ fn must_be_positive(n) {
     return n;
 }
 
-try {
-    let r = must_be_positive(-1);
-} catch MyError e {
-    let caught = true;
-    // caught == true
-}
+fn main() {
+    // tag == "unit"
 
-// Empty class extra field is an error
-// let bad = Unit { x: 1 }  // → UndefinedField
+    // Empty classes can be collected
+    const units = [Unit {}, Unit {}, Unit {}];
+    const count = len(units);
+
+    try {
+        let r = must_be_positive(-1);
+    } catch MyError e {
+        let caught = true;
+        // caught == true
+    }
+
+    // Empty class extra field is an error
+    // let bad = Unit { x: 1 }  // → UndefinedField
+}

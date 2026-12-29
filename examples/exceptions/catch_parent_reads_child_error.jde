@@ -8,8 +8,11 @@ class NotFound(Failure) {
     @public path;
 }
 
-try {
-    raise NotFound { reason: "gone", path: "/tmp/x" };
-} catch Failure e {
-    print(e.path);
+fn main() {
+
+    try {
+        raise NotFound { reason: "gone", path: "/tmp/x" };
+    } catch Failure e {
+        print(e.path);
+    }
 }

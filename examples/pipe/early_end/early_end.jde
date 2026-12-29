@@ -50,4 +50,7 @@ fn run() {
     print("returning");
 }
 
-run();
+fn main() {
+
+    run();
+}

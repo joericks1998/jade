@@ -1,4 +1,7 @@
-const add = 1 + 1;              // 2
-const result = add * 2;         // 4
 
-const float_var = 0.22;         // 0.22
+fn main() {
+    const add = 1 + 1;              // 2
+    const result = add * 2;         // 4
+
+    const float_var = 0.22;         // 0.22
+}

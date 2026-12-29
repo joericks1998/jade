@@ -13,8 +13,6 @@ async fn countdown(n) {
     }
     return 1 + await countdown(n - 1);
 }
-
-print(await countdown(2000));
 // → 2000
 
 
@@ -34,8 +32,6 @@ fn countable(n) {
     }
     return countable(n + 1);
 }
-
-print(await depth_probe(500));
 // → 200
 
 
@@ -46,9 +42,6 @@ print(await depth_probe(500));
 async fn identity(n) {
     return n;
 }
-
-const fanned = join(identity(1), identity(2), identity(3), identity(4));
-print(fanned);
 // → [1, 2, 3, 4]
 
 
@@ -80,6 +73,16 @@ pipe fn bracket() {
     yield 2;
 }
 
-print(bracket());
-// → stopped early
-// → [1, 2]
+fn main() {
+
+    print(await countdown(2000));
+
+    print(await depth_probe(500));
+
+    const fanned = join(identity(1), identity(2), identity(3), identity(4));
+    print(fanned);
+
+    print(bracket());
+    // → stopped early
+    // → [1, 2]
+}

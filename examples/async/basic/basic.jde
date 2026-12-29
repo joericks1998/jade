@@ -4,11 +4,6 @@
 async fn double(x) {
     return x * 2;
 }
-
-const f = double(21);
-// f is a Future — double() is already running
-const result = await f;
-print(result);
 // → 42
 
 
@@ -17,8 +12,6 @@ print(result);
 async fn add(a, b) {
     return a + b;
 }
-
-print(await add(10, 32));
 // → 42
 
 
@@ -28,11 +21,6 @@ print(await add(10, 32));
 async fn square(n) {
     return n * n;
 }
-
-const squares = join(square(2), square(3), square(4));
-print(squares[0]);
-print(squares[1]);
-print(squares[2]);
 // → 4
 // → 9
 // → 16
@@ -48,8 +36,6 @@ async fn double_then_increment(x) {
     let d = await double(x);
     return await increment(d);
 }
-
-print(await double_then_increment(5));
 // double(5) → 10, increment(10) → 11
 // → 11
 
@@ -61,12 +47,6 @@ print(await double_then_increment(5));
 async fn slow_add(a, b) {
     return a + b;
 }
-
-const fa = slow_add(3, 4);
-const fb = slow_add(100, 200);
-// Both tasks are in flight here
-print(await fa);
-print(await fb);
 // → 7
 // → 300
 
@@ -84,16 +64,6 @@ async fn risky(n) {
     }
     return n * 10;
 }
-
-try {
-    let r = await risky(-1);
-} catch TaskError e {
-    print(e.message);
-}
-// → negative input
-
-// Successful path is unaffected
-print(await risky(5));
 // → 50
 
 
@@ -103,9 +73,42 @@ print(await risky(5));
 async fn safe(n) { return n ;}
 async fn fail() { raise TaskError { message: "task failed" ;} }
 
-try {
-    let results = join(safe(1), fail(), safe(3));
-} catch TaskError e {
-    print(e.message);
+fn main() {
+
+    const f = double(21);
+    // f is a Future — double() is already running
+    const result = await f;
+    print(result);
+
+    print(await add(10, 32));
+
+    const squares = join(square(2), square(3), square(4));
+    print(squares[0]);
+    print(squares[1]);
+    print(squares[2]);
+
+    print(await double_then_increment(5));
+
+    const fa = slow_add(3, 4);
+    const fb = slow_add(100, 200);
+    // Both tasks are in flight here
+    print(await fa);
+    print(await fb);
+
+    try {
+        let r = await risky(-1);
+    } catch TaskError e {
+        print(e.message);
+    }
+    // → negative input
+
+    // Successful path is unaffected
+    print(await risky(5));
+
+    try {
+        let results = join(safe(1), fail(), safe(3));
+    } catch TaskError e {
+        print(e.message);
+    }
+    // → task failed
 }
-// → task failed

@@ -2,4 +2,7 @@
 fn numbers() {
     yield 1;
 }
-print(numbers());
+
+fn main() {
+    print(numbers());
+}

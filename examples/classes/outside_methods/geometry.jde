@@ -9,3 +9,6 @@ class Rect {
     @public fn scale(by);
     @public fn describe() { return f"{self.width} by {self.height}" ;}
 }
+
+fn main() {
+}

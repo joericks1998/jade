@@ -11,12 +11,15 @@
 
 use lib::worker;
 
-print(await worker.work(7));
-// → 21
+fn main() {
 
-const futures = [worker.work(1), worker.work(2)];
-print(await futures[1]);
-// → 6
+    print(await worker.work(7));
+    // → 21
 
-print(join(worker.slow_sum(1, 2), worker.slow_sum(10, 20)));
-// → [3, 30]
+    const futures = [worker.work(1), worker.work(2)];
+    print(await futures[1]);
+    // → 6
+
+    print(join(worker.slow_sum(1, 2), worker.slow_sum(10, 20)));
+    // → [3, 30]
+}

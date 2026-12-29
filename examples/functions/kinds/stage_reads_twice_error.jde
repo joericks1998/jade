@@ -7,4 +7,7 @@ pipe fn twice(src) {
         yield x;
     }
 }
-5 |> twice |> print;
+
+fn main() {
+    5 |> twice |> print;
+}

@@ -14,4 +14,7 @@ async fn outer(n) {
     return await inner();
 }
 
-print(await outer(5));
+fn main() {
+
+    print(await outer(5));
+}

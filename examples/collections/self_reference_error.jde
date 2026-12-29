@@ -1,5 +1,8 @@
-// An array cannot contain itself: its element type would have to contain its own
-// type. A structure that points back at itself goes through a class field.
-const a = [];
-a.push(a);
-print(a);
+
+fn main() {
+    // An array cannot contain itself: its element type would have to contain its own
+    // type. A structure that points back at itself goes through a class field.
+    const a = [];
+    a.push(a);
+    print(a);
+}

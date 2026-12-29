@@ -1,13 +1,16 @@
 // A prompt goes to one model: joining prompts for two is a compile error.
 use dovata::promptkit;
 
-const qwen = promptkit.model("qwen3-0.6b");
-const smol = promptkit.model("smollm2-360m");
+fn main() {
 
-@promptkit.system_prompt(model = qwen)
-prompt rules = "Be brief.";
+    const qwen = promptkit.model("qwen3-0.6b");
+    const smol = promptkit.model("smollm2-360m");
 
-@promptkit.user(model = smol)
-prompt ask = "Hi";
+    @promptkit.system_prompt(model = qwen)
+    prompt rules = "Be brief.";
 
-print(?(rules + ask));
+    @promptkit.user(model = smol)
+    prompt ask = "Hi";
+
+    print(?(rules + ask));
+}

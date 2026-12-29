@@ -6,21 +6,6 @@
 // ordinary globals, and the answer is the same on a laptop and a build server.
 
 use std::time;
-
-print(max_tasks());
-// → 32
-
-
-// The setter answers with what is actually in force, because the request is
-// clamped to 1..=512. Asking for more than the thread supply allows tells you
-// so rather than pretending.
-print(set_max_tasks(4));
-print(max_tasks());
-// → 4
-// → 4
-
-print(set_max_tasks(9999));
-print(set_max_tasks(0));
 // → 512
 // → 1
 
@@ -31,41 +16,6 @@ async fn nap() {
     time.sleep(0.20);
     return 1;
 }
-
-print(set_max_tasks(4));
-const t0 = time.monotonic();
-const fs = [];
-const i = [ 0];
-while (i[0] < 8) {
-    fs.push(nap());
-    i[0] = i[0] + 1;
-}
-const done = [ 0];
-for f in fs {
-    done[0] = done[0] + (await f);
-}
-print(done[0]);
-print(time.monotonic() - t0 > 0.35);
-// → 4
-// → 8
-// → true
-
-
-// Raise it and the same eight finish in one wave.
-print(set_max_tasks(16));
-const t1 = time.monotonic();
-const gs = [];
-const j = [ 0];
-while (j[0] < 8) {
-    gs.push(nap());
-    j[0] = j[0] + 1;
-}
-const done2 = [ 0];
-for g in gs {
-    done2[0] = done2[0] + (await g);
-}
-print(done2[0]);
-print(time.monotonic() - t1 < 0.35);
 // → 16
 // → 8
 // → true
@@ -77,7 +27,60 @@ async fn outer() {
     return await nap();
 }
 
-print(set_max_tasks(1));
-print(await outer());
-// → 1
-// → 1
+fn main() {
+
+    print(max_tasks());
+    // → 32
+
+
+    // The setter answers with what is actually in force, because the request is
+    // clamped to 1..=512. Asking for more than the thread supply allows tells you
+    // so rather than pretending.
+    print(set_max_tasks(4));
+    print(max_tasks());
+    // → 4
+    // → 4
+
+    print(set_max_tasks(9999));
+    print(set_max_tasks(0));
+
+    print(set_max_tasks(4));
+    const t0 = time.monotonic();
+    const fs = [];
+    const i = [ 0];
+    while (i[0] < 8) {
+        fs.push(nap());
+        i[0] = i[0] + 1;
+    }
+    const done = [ 0];
+    for f in fs {
+        done[0] = done[0] + (await f);
+    }
+    print(done[0]);
+    print(time.monotonic() - t0 > 0.35);
+    // → 4
+    // → 8
+    // → true
+
+
+    // Raise it and the same eight finish in one wave.
+    print(set_max_tasks(16));
+    const t1 = time.monotonic();
+    const gs = [];
+    const j = [ 0];
+    while (j[0] < 8) {
+        gs.push(nap());
+        j[0] = j[0] + 1;
+    }
+    const done2 = [ 0];
+    for g in gs {
+        done2[0] = done2[0] + (await g);
+    }
+    print(done2[0]);
+    print(time.monotonic() - t1 < 0.35);
+
+    print(set_max_tasks(1));
+    print(await outer());
+    // → 1
+    // → 1
+}

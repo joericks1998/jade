@@ -7,13 +7,6 @@
 // such as sh.output's, is a class now, so both spellings still read it.
 use std::sh;
 
-const r = sh.output("printf hi");
-print(r.code);
-print(r.stdout);
-
-// Bracket and dot are the same read on a class.
-print(r["code"] == r.code);
-
 // Nested classes read through one dot each.
 class Inner {
     @public deep;
@@ -22,13 +15,23 @@ class Outer {
     @public code;
     @public nested;
 }
-const d = Outer { code: 0, nested: Inner { deep: 7 } };
-print(d.nested.deep);
 
-// A dict key that is not there is an error, not a nil.
-const m = {"k": 1};
-try {
-    print(m["missing"]);
-} catch e {
-    print("missing key raises");
+fn main() {
+
+    const r = sh.output("printf hi");
+    print(r.code);
+    print(r.stdout);
+
+    // Bracket and dot are the same read on a class.
+    print(r["code"] == r.code);
+    const d = Outer { code: 0, nested: Inner { deep: 7 } };
+    print(d.nested.deep);
+
+    // A dict key that is not there is an error, not a nil.
+    const m = {"k": 1};
+    try {
+        print(m["missing"]);
+    } catch e {
+        print("missing key raises");
+    }
 }

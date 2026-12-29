@@ -5,4 +5,7 @@ fn band(a, b) {
     return a & b;
 }
 
-print(band("x", 1));
+fn main() {
+
+    print(band("x", 1));
+}

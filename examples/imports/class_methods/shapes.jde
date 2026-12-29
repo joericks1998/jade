@@ -6,3 +6,6 @@ class Point {
         return f"({self.x}, {self.y})";
     }
 }
+
+fn main() {
+}

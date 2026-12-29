@@ -2,17 +2,20 @@
 // parameter can't be called with prompts for two.
 use dovata::promptkit;
 
-const qwen = promptkit.model("qwen3-0.6b");
-const smol = promptkit.model("smollm2-360m");
-
-@promptkit.user(model = qwen)
-prompt a = "hi";
-@promptkit.user(model = smol)
-prompt b = "hi";
-
 fn ask(p) {
     return ?p;
 }
 
-print(ask(a));
-print(ask(b));
+fn main() {
+
+    const qwen = promptkit.model("qwen3-0.6b");
+    const smol = promptkit.model("smollm2-360m");
+
+    @promptkit.user(model = qwen)
+    prompt a = "hi";
+    @promptkit.user(model = smol)
+    prompt b = "hi";
+
+    print(ask(a));
+    print(ask(b));
+}

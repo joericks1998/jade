@@ -18,4 +18,7 @@ class Counter {
 
 const c = Counter { count: 10 };
 const bump = c.bump;
-print(bump(5));
+
+fn main() {
+    print(bump(5));
+}

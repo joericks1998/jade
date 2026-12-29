@@ -16,20 +16,23 @@ decorator fn shout(s) {
     return s.upper();
 }
 
-@shout
-const greeting = "hello";
+fn main() {
 
-// A decorator's own arguments are keyword arguments.
-@fence(tag = "note")
-const body = "keep it short";
+    @shout
+    const greeting = "hello";
 
-// Two decorators. The one written first is applied first, so `shout` runs on
-// the bare text and `fence` wraps the result — the same nesting order a `fn`
-// decorator uses.
-@shout
-@fence(tag = "p")
-const loud = "hello";
+    // A decorator's own arguments are keyword arguments.
+    @fence(tag = "note")
+    const body = "keep it short";
 
-print(greeting);
-print(body);
-print(loud);
+    // Two decorators. The one written first is applied first, so `shout` runs on
+    // the bare text and `fence` wraps the result — the same nesting order a `fn`
+    // decorator uses.
+    @shout
+    @fence(tag = "p")
+    const loud = "hello";
+
+    print(greeting);
+    print(body);
+    print(loud);
+}

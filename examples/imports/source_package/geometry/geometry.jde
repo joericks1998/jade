@@ -27,3 +27,6 @@ fn largest(xs) {
 fn describe(r) {
     return f"{shapes.kind(r)} {r.w}x{r.h}";
 }
+
+fn main() {
+}

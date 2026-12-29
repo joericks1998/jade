@@ -6,5 +6,8 @@ fn shout(s) {
     return s.upper();
 }
 
-@shout
-print("hello");
+fn main() {
+
+    @shout
+    print("hello");
+}

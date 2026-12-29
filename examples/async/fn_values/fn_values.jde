@@ -8,20 +8,6 @@
 async fn double(n) {
     return n * 2;
 }
-
-
-// Bound to a name, then called through it.
-const f = double;
-print(await f(21));
-// → 42
-
-
-// Stored in a collection.
-const fns = [double];
-print(await fns[0](21));
-
-const by_name = { "double": double };
-print(await by_name["double"](21));
 // → 42
 // → 42
 
@@ -30,16 +16,6 @@ print(await by_name["double"](21));
 fn pick() {
     return double;
 }
-
-print(await pick()(21));
-// → 42
-
-
-// Handed to `map`, which calls it once per element. Each call starts its own
-// task, so what comes back is an array of futures.
-const futures = [1, 2, 3].map(double);
-print(await futures[0]);
-print(await futures[2]);
 // → 2
 // → 6
 
@@ -50,13 +26,40 @@ async fn scale(n, factor = 3) {
     return n * factor;
 }
 
-const s = scale;
-print(await s(7));
-print(await s(7, 10));
-// → 21
-// → 70
+fn main() {
 
 
-// A wrong argument count through a function value is a compile error, since a
-// function value has one type: its parameters, its result and whether it is
-// async. functions/value_arity_error.jde pins that.
+    // Bound to a name, then called through it.
+    const f = double;
+    print(await f(21));
+    // → 42
+
+
+    // Stored in a collection.
+    const fns = [double];
+    print(await fns[0](21));
+
+    const by_name = { "double": double };
+    print(await by_name["double"](21));
+
+    print(await pick()(21));
+    // → 42
+
+
+    // Handed to `map`, which calls it once per element. Each call starts its own
+    // task, so what comes back is an array of futures.
+    const futures = [1, 2, 3].map(double);
+    print(await futures[0]);
+    print(await futures[2]);
+
+    const s = scale;
+    print(await s(7));
+    print(await s(7, 10));
+    // → 21
+    // → 70
+
+
+    // A wrong argument count through a function value is a compile error, since a
+    // function value has one type: its parameters, its result and whether it is
+    // async. functions/value_arity_error.jde pins that.
+}

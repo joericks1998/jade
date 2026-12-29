@@ -16,11 +16,14 @@ pipe fn describe(src) {
     }
 }
 
-prompt p = "What is 21 + 21? Respond with only the number.";
+fn main() {
 
-// The model is asked for an integer, and `double` receives a real int rather
-// than a string.
-toInt(?p) |> double |> print;
+    prompt p = "What is 21 + 21? Respond with only the number.";
 
-// Chains keep going, left to right.
-toInt(?p) |> double |> describe |> print;
+    // The model is asked for an integer, and `double` receives a real int rather
+    // than a string.
+    toInt(?p) |> double |> print;
+
+    // Chains keep going, left to right.
+    toInt(?p) |> double |> describe |> print;
+}

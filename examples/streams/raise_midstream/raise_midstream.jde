@@ -24,8 +24,6 @@ pipe fn steady() {
     }
     yield 2;
 }
-
-print(steady());
 // → [1, 2]
 
 
@@ -52,8 +50,6 @@ pipe fn outermost() {
     }
     yield 6;
 }
-
-print(outermost());
 // → [5, 6]
 
 
@@ -71,5 +67,12 @@ pipe fn recovers() {
     yield 10;
 }
 
-print(recovers());
-// → [7, 8, 9, 10]
+fn main() {
+
+    print(steady());
+
+    print(outermost());
+
+    print(recovers());
+    // → [7, 8, 9, 10]
+}

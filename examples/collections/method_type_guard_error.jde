@@ -10,5 +10,8 @@ fn is_dict(v) {
     }
 }
 
-print(is_dict({"x": 1}));
-print(is_dict("str"));
+fn main() {
+
+    print(is_dict({"x": 1}));
+    print(is_dict("str"));
+}

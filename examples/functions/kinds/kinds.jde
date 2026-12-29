@@ -9,11 +9,6 @@ decorator fn tagged(body, tag = "note") {
     return f"<{tag}>{body}</{tag}>";
 }
 
-@tagged(tag = "p")
-const para = "hello";
-print(para);
-print(tagged("called", tag = "b"));
-
 // A source: no parameter without a default.
 pipe fn count(to = 3) {
     let i = 1;
@@ -48,8 +43,16 @@ pipe fn show(src, label = "") {
     }
 }
 
-count(to = 5) |> running_total |> odd_only |> show(label = "odd total: ");
+fn main() {
 
-// Called as a function, a pipe fn runs to the end and gives a stream.
-print(count());
-print(running_total([1, 2, 3]));
+    @tagged(tag = "p")
+    const para = "hello";
+    print(para);
+    print(tagged("called", tag = "b"));
+
+    count(to = 5) |> running_total |> odd_only |> show(label = "odd total: ");
+
+    // Called as a function, a pipe fn runs to the end and gives a stream.
+    print(count());
+    print(running_total([1, 2, 3]));
+}

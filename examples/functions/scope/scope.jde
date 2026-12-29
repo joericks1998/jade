@@ -10,12 +10,6 @@ fn double_param(n) {
     let result = n * 2;
     return result;
 }
-
-const a = set_value();
-// a == 42
-// x is NOT visible here — it was local to set_value
-
-const b = double_param(7);
 // b == 14
 // n and result are NOT visible here — they were local to double_param
 
@@ -25,8 +19,6 @@ const outer = [ 100];
 fn read_outer() {
     return outer[0];
 }
-
-const c = read_outer();
 // c == 100
 
 // Bare assignment inside a function mutates a binding in an enclosing scope
@@ -35,6 +27,17 @@ fn bump(x) {
     return outer[0];
 }
 
-const d = bump(5);
-// outer == 105
-// d == 105
+fn main() {
+
+    const a = set_value();
+    // a == 42
+    // x is NOT visible here — it was local to set_value
+
+    const b = double_param(7);
+
+    const c = read_outer();
+
+    const d = bump(5);
+    // outer == 105
+    // d == 105
+}

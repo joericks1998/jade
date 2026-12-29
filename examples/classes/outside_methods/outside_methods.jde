@@ -20,9 +20,12 @@ fn geometry.Rect::scale(by) {
     self.height = self.height * by;
 }
 
-const r = geometry.Rect { width: 3, height: 4 };
-print(r.describe());
-print(r.area());
-r.scale(2);
-print(r.describe());
-print(r.area());
+fn main() {
+
+    const r = geometry.Rect { width: 3, height: 4 };
+    print(r.describe());
+    print(r.area());
+    r.scale(2);
+    print(r.describe());
+    print(r.area());
+}

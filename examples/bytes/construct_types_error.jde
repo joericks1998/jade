@@ -3,4 +3,7 @@
 // the program is checked.
 use std::bytes;
 
-print(bytes.from_ints(["one", "two"]));
+fn main() {
+
+    print(bytes.from_ints(["one", "two"]));
+}

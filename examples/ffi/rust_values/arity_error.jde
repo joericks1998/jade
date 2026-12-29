@@ -3,4 +3,7 @@
 
 use values;
 
-print(values.add(1));
+fn main() {
+
+    print(values.add(1));
+}

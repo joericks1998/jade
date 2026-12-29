@@ -4,10 +4,13 @@
 
 use shapes;
 
-const p = shapes.Point { x: 3, y: 4 };
-print(p.to_str());
+fn main() {
 
-// `y` is omitted, so the default declared in shapes_lib applies.
-const q = shapes.Point { x: 1 };
-print(q.y);
-print(q.to_str());
+    const p = shapes.Point { x: 3, y: 4 };
+    print(p.to_str());
+
+    // `y` is omitted, so the default declared in shapes_lib applies.
+    const q = shapes.Point { x: 1 };
+    print(q.y);
+    print(q.to_str());
+}

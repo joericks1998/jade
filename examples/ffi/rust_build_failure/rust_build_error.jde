@@ -6,4 +6,7 @@
 
 use badpkg;
 
-print(badpkg.counts(["a", "b", "a"]));
+fn main() {
+
+    print(badpkg.counts(["a", "b", "a"]));
+}

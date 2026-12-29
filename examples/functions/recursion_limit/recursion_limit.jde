@@ -17,12 +17,6 @@ fn depth(n) {
     return 1 + depth(n - 1);
 }
 
-// Comfortably below the limit: an ordinary recursive function just works.
-print(depth(5000)); // 5000
-
-// Exactly at the limit: the 10000th nested call is still allowed.
-print(depth(9999)); // 9999
-
 // Mutual recursion counts frames the same way direct recursion does — the
 // limit is about call depth, not about a function calling itself by name.
 fn ping(n) {
@@ -38,8 +32,6 @@ fn pong(n) {
     }
     return ping(n - 1);
 }
-
-print(ping(5000)); // done
 
 // Past the limit, `try`/`catch` sees an ordinary `RuntimeError`, matching the
 // shape every other built-in error uses (see exceptions/error_values/).
@@ -58,8 +50,6 @@ fn kind_of(f) {
     }
 }
 
-print(kind_of(too_deep)); // RuntimeError
-
 fn message_of(f) {
     try {
         f();
@@ -69,13 +59,26 @@ fn message_of(f) {
     }
 }
 
-print(message_of(too_deep).contains("recursion limit exceeded")); // true
+fn main() {
 
-// The process is still alive afterward — a caught recursion limit is not
-// fatal, and code after the `try` still runs.
-try {
-    too_deep();
-} catch e {
-    print("caught");
+    // Comfortably below the limit: an ordinary recursive function just works.
+    print(depth(5000)); // 5000
+
+    // Exactly at the limit: the 10000th nested call is still allowed.
+    print(depth(9999)); // 9999
+
+    print(ping(5000)); // done
+
+    print(kind_of(too_deep)); // RuntimeError
+
+    print(message_of(too_deep).contains("recursion limit exceeded")); // true
+
+    // The process is still alive afterward — a caught recursion limit is not
+    // fatal, and code after the `try` still runs.
+    try {
+        too_deep();
+    } catch e {
+        print("caught");
+    }
+    print("after");
 }
-print("after");

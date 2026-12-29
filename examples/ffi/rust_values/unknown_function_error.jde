@@ -4,4 +4,7 @@
 
 use values;
 
-print(values.ad(1, 2));
+fn main() {
+
+    print(values.ad(1, 2));
+}

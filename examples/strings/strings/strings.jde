@@ -1,33 +1,36 @@
-// ── literals ──────────────────────────────────────────────────────────────────
-const hello = "hello";
-const world = "world";
 
-// ── concatenation ─────────────────────────────────────────────────────────────
-const hw = hello + " " + world;       // "hello world"
+fn main() {
+    // ── literals ──────────────────────────────────────────────────────────────────
+    const hello = "hello";
+    const world = "world";
 
-// ── equality ──────────────────────────────────────────────────────────────────
-const same = "abc" == "abc";          // true
-const diff = "abc" == "xyz";          // false
-const ne   = "abc" != "xyz";          // true
+    // ── concatenation ─────────────────────────────────────────────────────────────
+    const hw = hello + " " + world;       // "hello world"
 
-// ── ordering (lexicographic) ──────────────────────────────────────────────────
-const lt = "abc" < "abd";             // true
-const gt = "b" > "a";                 // true
-const le = "abc" <= "abc";            // true
-const ge = "z" >= "a";                // true
+    // ── equality ──────────────────────────────────────────────────────────────────
+    const same = "abc" == "abc";          // true
+    const diff = "abc" == "xyz";          // false
+    const ne   = "abc" != "xyz";          // true
 
-// ── indexing ──────────────────────────────────────────────────────────────────
-const s = "hello";
-const h = s[0];                       // "h"
-const o = s[4];                       // "o"
+    // ── ordering (lexicographic) ──────────────────────────────────────────────────
+    const lt = "abc" < "abd";             // true
+    const gt = "b" > "a";                 // true
+    const le = "abc" <= "abc";            // true
+    const ge = "z" >= "a";                // true
 
-// ── escape sequences ──────────────────────────────────────────────────────────
-const tab     = "a\tb";               // "a<TAB>b"
-const escaped = "say \"hi\"";        // say "hi"
-const newline = "line1\nline2";       // line1<NL>line2
+    // ── indexing ──────────────────────────────────────────────────────────────────
+    const s = "hello";
+    const h = s[0];                       // "h"
+    const o = s[4];                       // "o"
 
-// ── print builtin ─────────────────────────────────────────────────────────────
-print("hello from jade");           // prints: hello from jade
-print(42);                          // prints: 42
-print(true);                        // prints: true
-print(hw);                          // prints: hello world
+    // ── escape sequences ──────────────────────────────────────────────────────────
+    const tab     = "a\tb";               // "a<TAB>b"
+    const escaped = "say \"hi\"";        // say "hi"
+    const newline = "line1\nline2";       // line1<NL>line2
+
+    // ── print builtin ─────────────────────────────────────────────────────────────
+    print("hello from jade");           // prints: hello from jade
+    print(42);                          // prints: 42
+    print(true);                        // prints: true
+    print(hw);                          // prints: hello world
+}

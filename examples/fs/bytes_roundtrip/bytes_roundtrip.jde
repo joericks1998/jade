@@ -10,32 +10,35 @@
 
 use std::fs;
 
-// A blob with the two things that break a string: a NUL, and a byte sequence
-// that is not valid UTF-8.
-const text = "ab";
-const raw = text.encode();
-print(raw);
-print(len(raw));
+fn main() {
 
-// Indexing gives an octet as an int in 0..=255, not a char. A byte is not a
-// Unicode scalar, so the two are deliberately different operations.
-print(raw[0]);
-print(raw[1]);
+    // A blob with the two things that break a string: a NUL, and a byte sequence
+    // that is not valid UTF-8.
+    const text = "ab";
+    const raw = text.encode();
+    print(raw);
+    print(len(raw));
 
-// Round trip through the filesystem.
-fs.write_bytes("/tmp/jade_bytes_fixture.bin", raw);
-const back = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
-print(len(back));
-print(back.decode());
+    // Indexing gives an octet as an int in 0..=255, not a char. A byte is not a
+    // Unicode scalar, so the two are deliberately different operations.
+    print(raw[0]);
+    print(raw[1]);
 
-// Appending extends the file rather than replacing it.
-fs.append_bytes("/tmp/jade_bytes_fixture.bin", "cd".encode());
-const grown = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
-print(len(grown));
-print(grown.decode());
+    // Round trip through the filesystem.
+    fs.write_bytes("/tmp/jade_bytes_fixture.bin", raw);
+    const back = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
+    print(len(back));
+    print(back.decode());
 
-// A slice is a blob, clamped rather than raising, and keeps its source's trust.
-print(grown.slice(0, 2).decode());
-print(len(grown.slice(2, 999)));
+    // Appending extends the file rather than replacing it.
+    fs.append_bytes("/tmp/jade_bytes_fixture.bin", "cd".encode());
+    const grown = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
+    print(len(grown));
+    print(grown.decode());
 
-fs.delete("/tmp/jade_bytes_fixture.bin");
+    // A slice is a blob, clamped rather than raising, and keeps its source's trust.
+    print(grown.slice(0, 2).decode());
+    print(len(grown.slice(2, 999)));
+
+    fs.delete("/tmp/jade_bytes_fixture.bin");
+}

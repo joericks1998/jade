@@ -1,39 +1,42 @@
-// basic dict operations
-//
-// A dict maps string keys to one kind of value. A record whose fields differ in
-// kind is a class; see examples/classes.
 
-const d = {"name": "jade", "version": "1"};
-print(d["name"]);      // jade
-print(d["version"]);   // 1
+fn main() {
+    // basic dict operations
+    //
+    // A dict maps string keys to one kind of value. A record whose fields differ in
+    // kind is a class; see examples/classes.
 
-// empty dict
-const empty = {};
-print(len(empty));     // 0
+    const d = {"name": "jade", "version": "1"};
+    print(d["name"]);      // jade
+    print(d["version"]);   // 1
 
-// mutation
-d["version"] = "2";
-print(d["version"]);   // 2
+    // empty dict
+    const empty = {};
+    print(len(empty));     // 0
 
-// adding a new key
-d["stable"] = "yes";
-print(d["stable"]);    // yes
+    // mutation
+    d["version"] = "2";
+    print(d["version"]);   // 2
 
-// len
-print(len(d));         // 3
+    // adding a new key
+    d["stable"] = "yes";
+    print(d["stable"]);    // yes
 
-// value semantics: assigning copies the dict
-const d2 = d;
-d2["name"] = "copy";
-print(d["name"]);      // jade  (original unchanged)
-print(d2["name"]);     // copy
+    // len
+    print(len(d));         // 3
 
-// nested dict
-const outer = {"inner": {"x": 42}};
-const inner = outer["inner"];
-print(inner["x"]);     // 42
+    // value semantics: assigning copies the dict
+    const d2 = d;
+    d2["name"] = "copy";
+    print(d["name"]);      // jade  (original unchanged)
+    print(d2["name"]);     // copy
 
-// dict with expression keys
-const key = "hello";
-const greet = {key: "world"};
-print(greet["hello"]);  // world
+    // nested dict
+    const outer = {"inner": {"x": 42}};
+    const inner = outer["inner"];
+    print(inner["x"]);     // 42
+
+    // dict with expression keys
+    const key = "hello";
+    const greet = {key: "world"};
+    print(greet["hello"]);  // world
+}

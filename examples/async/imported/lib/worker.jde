@@ -8,3 +8,6 @@ async fn work(n) {
 async fn slow_sum(a, b) {
     return a + b;
 }
+
+fn main() {
+}

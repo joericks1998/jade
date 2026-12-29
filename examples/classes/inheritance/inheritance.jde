@@ -26,11 +26,6 @@ class Cat(Animal) {
     @public indoor;
 }
 
-const c = Cat { name: "mog", indoor: true };
-print(c.name);
-print(c.legs);
-print(c.indoor);
-
 // Two parents. Neither declares a field the other does.
 class Dog(Animal, Trainable) {
     @public breed;
@@ -38,27 +33,12 @@ class Dog(Animal, Trainable) {
     @public fn speak();
 }
 
-const d = Dog { name: "rex", breed: "corgi" };
-print(d.name);
-print(d.legs);
-print(d.tricks);
-print(d.breed);
-
-// A parent's default is inherited, and can still be given a value.
-print(Dog { name: "ace", breed: "mutt", legs: 3 }.legs);
-
 // Inheritance is transitive: a grandparent's fields arrive too.
 class Puppy(Dog) {
     @public let weeks = 0;
 
     @public fn speak();
 }
-
-const p = Puppy { name: "bit", breed: "corgi", weeks: 6 };
-print(p.name);
-print(p.legs);
-print(p.breed);
-print(p.weeks);
 
 // Methods are inherited the same way. A method declared in its class and defined
 // outside it, as below, is collected before anything runs, so where the
@@ -84,11 +64,34 @@ fn Puppy::speak() {
     return "yip";
 }
 
-print(c.speak());
-print(d.speak());
-print(p.speak());
+fn main() {
 
-// `describe` is overridden nowhere, so every one of them uses `Animal`'s.
-print(c.describe());
-print(d.describe());
-print(p.describe());
+    const c = Cat { name: "mog", indoor: true };
+    print(c.name);
+    print(c.legs);
+    print(c.indoor);
+
+    const d = Dog { name: "rex", breed: "corgi" };
+    print(d.name);
+    print(d.legs);
+    print(d.tricks);
+    print(d.breed);
+
+    // A parent's default is inherited, and can still be given a value.
+    print(Dog { name: "ace", breed: "mutt", legs: 3 }.legs);
+
+    const p = Puppy { name: "bit", breed: "corgi", weeks: 6 };
+    print(p.name);
+    print(p.legs);
+    print(p.breed);
+    print(p.weeks);
+
+    print(c.speak());
+    print(d.speak());
+    print(p.speak());
+
+    // `describe` is overridden nowhere, so every one of them uses `Animal`'s.
+    print(c.describe());
+    print(d.describe());
+    print(p.describe());
+}

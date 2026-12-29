@@ -1,26 +1,29 @@
 use std::http;
 
-// GET — returns Dict { "status": int, "body": str }
-const r = http.get("https://httpbin.org/get");
-print(r["status"]);                          // 200
+fn main() {
 
-// POST with body
-const p = http.post("https://httpbin.org/post", "{\"key\":\"value\"}");
-print(p["status"]);                          // 200
+    // GET — returns Dict { "status": int, "body": str }
+    const r = http.get("https://httpbin.org/get");
+    print(r["status"]);                          // 200
 
-// PUT with body
-const u = http.put("https://httpbin.org/put", "update");
-print(u["status"]);                          // 200
+    // POST with body
+    const p = http.post("https://httpbin.org/post", "{\"key\":\"value\"}");
+    print(p["status"]);                          // 200
 
-// DELETE
-const d = http.delete("https://httpbin.org/delete");
-print(d["status"]);                          // 200
+    // PUT with body
+    const u = http.put("https://httpbin.org/put", "update");
+    print(u["status"]);                          // 200
 
-// HEAD — body is empty, status reflects the resource
-const h = http.head("https://httpbin.org/get");
-print(h["status"]);                          // 200
-print(h["body"]);                            // (empty string)
+    // DELETE
+    const d = http.delete("https://httpbin.org/delete");
+    print(d["status"]);                          // 200
 
-// GET with custom headers
-const auth = http.get("https://httpbin.org/headers", {"X-Jade-Test": "hello"});
-print(auth["status"]);                       // 200
+    // HEAD — body is empty, status reflects the resource
+    const h = http.head("https://httpbin.org/get");
+    print(h["status"]);                          // 200
+    print(h["body"]);                            // (empty string)
+
+    // GET with custom headers
+    const auth = http.get("https://httpbin.org/headers", {"X-Jade-Test": "hello"});
+    print(auth["status"]);                       // 200
+}

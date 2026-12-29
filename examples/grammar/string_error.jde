@@ -3,3 +3,6 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 grammar YesNo = "\"yes\" | \"no\"";
+
+fn main() {
+}

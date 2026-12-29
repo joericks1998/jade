@@ -3,4 +3,7 @@
 
 use values;
 
-print(values.widths(300, 2, 3, 4, 5, 6));
+fn main() {
+
+    print(values.widths(300, 2, 3, 4, 5, 6));
+}

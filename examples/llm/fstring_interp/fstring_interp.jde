@@ -1,6 +1,9 @@
-// f-string variable interpolation inside a prompt.
 
-const lang = "Jade";
-prompt p = f"Name exactly one benefit of the {lang} programming language in five words or fewer.";
-const result = ?p;
-print(result);
+fn main() {
+    // f-string variable interpolation inside a prompt.
+
+    const lang = "Jade";
+    prompt p = f"Name exactly one benefit of the {lang} programming language in five words or fewer.";
+    const result = ?p;
+    print(result);
+}

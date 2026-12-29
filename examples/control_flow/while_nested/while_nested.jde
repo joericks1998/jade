@@ -1,38 +1,10 @@
-// Nested while loops
-
-// 3x3 grid: count total iterations
-const total = [ 0];
 const i = [ 0];
-while (i[0] < 3) {
-    let j = 0;
-    while (j < 3) {
-        total[0] = total[0] + 1;
-        j = j + 1;
-    }
-    i[0] = i[0] + 1;
-}
 // total == 9
 
 // Dot product of two "vectors" via iteration
 // a = [1, 2, 3], b = [4, 5, 6] — encoded as steps
 fn dot3(a1, a2, a3, b1, b2, b3) {
     return a1 * b1 + a2 * b2 + a3 * b3;
-}
-
-const dp = dot3(1, 2, 3, 4, 5, 6);   // 4 + 10 + 18 = 32
-
-// Outer loop accumulates inner loop results
-const outer_sum = [ 0];
-const a = [ 1];
-while (a <= 3) {
-    let inner_sum = 0;
-    let b = 1;
-    while (b <= a[0]) {
-        inner_sum = inner_sum + b;
-        b = b + 1;
-    }
-    outer_sum[0] = outer_sum[0] + inner_sum;
-    a[0] = a[0] + 1;
 }
 // a=1: inner_sum=1
 // a=2: inner_sum=1+2=3
@@ -50,6 +22,37 @@ fn mul_by_add(x, y) {
     return result;
 }
 
-const m1 = mul_by_add(6, 7);    // 42
-const m2 = mul_by_add(0, 5);    // 0
-const m3 = mul_by_add(3, 0);    // 0
+fn main() {
+    // Nested while loops
+
+    // 3x3 grid: count total iterations
+    const total = [ 0];
+    while (i[0] < 3) {
+        let j = 0;
+        while (j < 3) {
+            total[0] = total[0] + 1;
+            j = j + 1;
+        }
+        i[0] = i[0] + 1;
+    }
+
+    const dp = dot3(1, 2, 3, 4, 5, 6);   // 4 + 10 + 18 = 32
+
+    // Outer loop accumulates inner loop results
+    const outer_sum = [ 0];
+    const a = [ 1];
+    while (a <= 3) {
+        let inner_sum = 0;
+        let b = 1;
+        while (b <= a[0]) {
+            inner_sum = inner_sum + b;
+            b = b + 1;
+        }
+        outer_sum[0] = outer_sum[0] + inner_sum;
+        a[0] = a[0] + 1;
+    }
+
+    const m1 = mul_by_add(6, 7);    // 42
+    const m2 = mul_by_add(0, 5);    // 0
+    const m3 = mul_by_add(3, 0);    // 0
+}

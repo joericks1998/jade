@@ -5,3 +5,6 @@
 // `_error` suffix asserts.
 
 yield 1;
+
+fn main() {
+}

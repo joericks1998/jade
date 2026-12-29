@@ -5,3 +5,6 @@
 use std::gbnf;
 
 grammar Answer = gbnf.compile("root ::= yes | no");
+
+fn main() {
+}

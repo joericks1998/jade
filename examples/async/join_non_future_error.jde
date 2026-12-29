@@ -4,4 +4,7 @@ async fn fetch(n) {
     return n * 10;
 }
 
-print(join(fetch(1), 5, settle = true));
+fn main() {
+
+    print(join(fetch(1), 5, settle = true));
+}

@@ -24,19 +24,22 @@ pipe fn greet(src) {
 
 // Simple pipe: value |> stage
 const n = [ 5 |> double];
-print(n[0]);   // [10]
 
-// A chain runs left to right
-print(3 |> double |> double);   // [12]
+fn main() {
+    print(n[0]);   // [10]
 
-// Pipe directly to print, the built-in sink
-"piped string" |> print;
+    // A chain runs left to right
+    print(3 |> double |> double);   // [12]
 
-// A stage's own arguments are keyword arguments
-print(5 |> add(n = 3));   // [8]
+    // Pipe directly to print, the built-in sink
+    "piped string" |> print;
 
-// Pipe works with strings
-"Jade" |> greet |> print;   // hello, Jade!
+    // A stage's own arguments are keyword arguments
+    print(5 |> add(n = 3));   // [8]
 
-// Pipe with arithmetic on the left
-(2 + 3) |> double |> print;   // 10
+    // Pipe works with strings
+    "Jade" |> greet |> print;   // hello, Jade!
+
+    // Pipe with arithmetic on the left
+    (2 + 3) |> double |> print;   // 10
+}

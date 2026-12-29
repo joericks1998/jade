@@ -11,9 +11,12 @@ class City {
     @public let country = "unknown";
 }
 
-prompt p = "Describe a city as JSON.";
-const c = City(?p);
+fn main() {
 
-print(c.name);
-print(c.population);
-print(c.country);
+    prompt p = "Describe a city as JSON.";
+    const c = City(?p);
+
+    print(c.name);
+    print(c.population);
+    print(c.country);
+}

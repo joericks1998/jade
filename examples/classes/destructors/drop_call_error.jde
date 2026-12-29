@@ -10,5 +10,8 @@ class Resource {
     fn drop() { print("closed") ;}
 }
 
-const r = Resource { name: "x" };
-r.drop();
+fn main() {
+
+    const r = Resource { name: "x" };
+    r.drop();
+}

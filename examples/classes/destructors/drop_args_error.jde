@@ -9,4 +9,7 @@ class Resource {
     fn drop(reason) { print(reason) ;}
 }
 
-print(Resource { name: "x" }.name);
+fn main() {
+
+    print(Resource { name: "x" }.name);
+}

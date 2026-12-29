@@ -18,6 +18,9 @@ async fn read() {
     return limit[0];
 }
 
-const f = read();
-limit[0] = 10;
-print(await f);
+fn main() {
+
+    const f = read();
+    limit[0] = 10;
+    print(await f);
+}

@@ -6,3 +6,6 @@ use std::gbnf;
 
 const text = "\"yes\" | \"no\"";
 grammar YesNo = gbnf.compile(text);
+
+fn main() {
+}

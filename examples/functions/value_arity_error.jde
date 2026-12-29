@@ -9,4 +9,7 @@ fn apply_two(f) {
     return f(3, 2);
 }
 
-print(apply_two(exactly_one));
+fn main() {
+
+    print(apply_two(exactly_one));
+}

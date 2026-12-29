@@ -11,3 +11,6 @@ class Animal {
 class Dog(Animal) {
     name;
 }
+
+fn main() {
+}

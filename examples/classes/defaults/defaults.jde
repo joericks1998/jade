@@ -4,17 +4,6 @@ class Config {
     @public let host = "localhost";
     @public let port = 8080;
 }
-
-const c = Config {};
-const h = c.host;
-// h == "localhost"
-const p = c.port;
-// p == 8080
-
-const c2 = Config { host: "example.com" };
-const h2 = c2.host;
-// h2 == "example.com"
-const p2 = c2.port;
 // p2 == 8080 (default used)
 
 class Mixed {
@@ -23,10 +12,24 @@ class Mixed {
     @public let label = "origin";
 }
 
-const m = Mixed { x: 1, y: 2 };
-const lbl = m.label;
-// lbl == "origin" (default)
+fn main() {
 
-const m2 = Mixed { x: 3, y: 4, label: "custom" };
-const lbl2 = m2.label;
-// lbl2 == "custom" (override)
+    const c = Config {};
+    const h = c.host;
+    // h == "localhost"
+    const p = c.port;
+    // p == 8080
+
+    const c2 = Config { host: "example.com" };
+    const h2 = c2.host;
+    // h2 == "example.com"
+    const p2 = c2.port;
+
+    const m = Mixed { x: 1, y: 2 };
+    const lbl = m.label;
+    // lbl == "origin" (default)
+
+    const m2 = Mixed { x: 3, y: 4, label: "custom" };
+    const lbl2 = m2.label;
+    // lbl2 == "custom" (override)
+}

@@ -7,4 +7,7 @@
 
 use std::path;
 
-print(path.join(5, "b"));
+fn main() {
+
+    print(path.join(5, "b"));
+}

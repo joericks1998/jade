@@ -9,4 +9,7 @@ pipe fn double(src) {
         yield x * 2;
     }
 }
-5 |> show |> double;
+
+fn main() {
+    5 |> show |> double;
+}

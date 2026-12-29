@@ -15,3 +15,6 @@ class Finned {
 class Griffin(Winged, Finned) {
     name;
 }
+
+fn main() {
+}

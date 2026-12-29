@@ -6,23 +6,11 @@
 use dovata::kv;
 
 const slid = [0];
-slid.pop();
 fn on_full(sig) {
     slid.push(sig.held);
     kv.slide(0, sig.held / 3);
     return kv.RESUME;
 }
-kv.handle(kv.FULL, on_full);
-
-prompt p = "Count from one to twelve, in words please.";
-const before = kv.tokens_read();
-const r = ?p;
-// The slide drops the prompt's first two pages, its question with them, so
-// the scripted model, which finds its reply in the prompt, stops there.
-print(len(r));
-print(len(slid));
-// The prompt's tokens, once, and one token a step for the reply.
-print(kv.tokens_read() - before - len(r));
 
 // A slide whose kept tokens end inside a page, over pages a live prompt
 // shares: the cells before the cut join the page after the drop, and a page
@@ -35,8 +23,6 @@ fn on_full_mid(sig) {
     kv.slide(4, sig.held / 6);
     return kv.RESUME;
 }
-kv.handle(kv.FULL, on_full_mid);
-prompt zebra = "Zebra stripes come in many patterns; name a few kinds.";
 // Passes on the first `n` pieces of a reply; the model then stops writing.
 pipe fn first(src, n = 1) {
     let k = 0;
@@ -49,16 +35,33 @@ pipe fn first(src, n = 1) {
     }
 }
 
-?zebra |> first(n = 4) |> print;
-const before_mid = kv.tokens_read();
-// A string that starts as `zebra` does takes its whole pages.
-const mid = ?("Zebra stripes come in many patterns; name a few kinds.");
-print(len(mid));
-print(len(slid));
-// Its prompt's last 6 tokens past the shared pages, once, and one token a
-// step for the reply.
-print(kv.tokens_read() - before_mid - len(mid));
-// `zebra` reads its prompt again, all 54 tokens, and its reply.
-const before_again = kv.tokens_read();
-const again = ?zebra;
-print(kv.tokens_read() - before_again - len(again));
+fn main() {
+    slid.pop();
+    kv.handle(kv.FULL, on_full);
+
+    prompt p = "Count from one to twelve, in words please.";
+    const before = kv.tokens_read();
+    const r = ?p;
+    // The slide drops the prompt's first two pages, its question with them, so
+    // the scripted model, which finds its reply in the prompt, stops there.
+    print(len(r));
+    print(len(slid));
+    // The prompt's tokens, once, and one token a step for the reply.
+    print(kv.tokens_read() - before - len(r));
+    kv.handle(kv.FULL, on_full_mid);
+    prompt zebra = "Zebra stripes come in many patterns; name a few kinds.";
+
+    ?zebra |> first(n = 4) |> print;
+    const before_mid = kv.tokens_read();
+    // A string that starts as `zebra` does takes its whole pages.
+    const mid = ?("Zebra stripes come in many patterns; name a few kinds.");
+    print(len(mid));
+    print(len(slid));
+    // Its prompt's last 6 tokens past the shared pages, once, and one token a
+    // step for the reply.
+    print(kv.tokens_read() - before_mid - len(mid));
+    // `zebra` reads its prompt again, all 54 tokens, and its reply.
+    const before_again = kv.tokens_read();
+    const again = ?zebra;
+    print(kv.tokens_read() - before_again - len(again));
+}

@@ -2,5 +2,8 @@
 // program is checked: a string can never reach `buf[i] = …`.
 use std::bytes;
 
-const buf = bytes.zeros(3);
-buf[0] = "x";
+fn main() {
+
+    const buf = bytes.zeros(3);
+    buf[0] = "x";
+}

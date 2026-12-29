@@ -4,4 +4,7 @@ pipe fn mixed() {
     yield "two";
 }
 
-print(mixed());
+fn main() {
+
+    print(mixed());
+}

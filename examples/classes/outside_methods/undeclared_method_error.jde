@@ -15,4 +15,7 @@ fn Rect::area() {
     return self.width * self.height;
 }
 
-print(Rect { width: 2, height: 3 }.area());
+fn main() {
+
+    print(Rect { width: 2, height: 3 }.area());
+}

@@ -14,3 +14,6 @@ fn log(v) {
 class Account {
     @public balance;
 }
+
+fn main() {
+}

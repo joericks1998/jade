@@ -19,3 +19,6 @@ fn Animal::describe() {
 fn Animal::speak() {
     return "...";
 }
+
+fn main() {
+}

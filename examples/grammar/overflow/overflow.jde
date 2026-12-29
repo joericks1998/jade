@@ -6,14 +6,17 @@ use dovata::promptkit;
 
 grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
 
-const m = promptkit.model("scripted");
+fn main() {
 
-@promptkit.user(model = m, think = true)
-prompt q = "Is the sky green?";
+    const m = promptkit.model("scripted");
 
-try {
-    ?q |> YesNo |> print;
-} catch PromptOverflow e {
-    print("");
-    print(f"never answered: {e.partial}");
+    @promptkit.user(model = m, think = true)
+    prompt q = "Is the sky green?";
+
+    try {
+        ?q |> YesNo |> print;
+    } catch PromptOverflow e {
+        print("");
+        print(f"never answered: {e.partial}");
+    }
 }

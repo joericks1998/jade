@@ -12,17 +12,6 @@ class Counter {
     @public fn increment();
     @public fn value();
 }
-
-// Instantiation and field access
-const p = Point { x: 10, y: 20 };
-const px = p.x;
-// px == 10
-const py = p.y;
-// py == 20
-
-// Field mutation
-p.x = 99;
-const updated_x = p.x;
 // updated_x == 99
 
 // Methods declared in the class and defined outside it. `self` is the receiver,
@@ -35,8 +24,22 @@ fn Counter::value() {
     return self.count;
 }
 
-const c = Counter { count: 0 };
-c.increment();
-c.increment();
-const v = c.value();
-// v == 2
+fn main() {
+
+    // Instantiation and field access
+    const p = Point { x: 10, y: 20 };
+    const px = p.x;
+    // px == 10
+    const py = p.y;
+    // py == 20
+
+    // Field mutation
+    p.x = 99;
+    const updated_x = p.x;
+
+    const c = Counter { count: 0 };
+    c.increment();
+    c.increment();
+    const v = c.value();
+    // v == 2
+}

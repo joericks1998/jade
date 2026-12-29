@@ -27,3 +27,6 @@ fn Runner::go() {
 class Triathlete(Swimmer, Runner) {
     name;
 }
+
+fn main() {
+}

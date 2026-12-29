@@ -11,5 +11,8 @@ pipe fn shout(src) {
 }
 
 grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
-prompt p = "Is the sky blue?";
-?p |> shout |> YesNo |> print;
+
+fn main() {
+    prompt p = "Is the sky blue?";
+    ?p |> shout |> YesNo |> print;
+}

@@ -16,11 +16,14 @@ fn attempt(label, s) {
     }
 }
 
-attempt("object     ", "{\"a\": 1}");
-attempt("unterminated", "{\"typ");
-// A good read after a bad one: a stale failure would raise here.
-attempt("object again", "{\"a\": 1}");
-attempt("trailing junk", "{} oops");
-attempt("empty       ", "");
-// toDict reads an object; an array is refused.
-attempt("array       ", "[1, 2, 3]");
+fn main() {
+
+    attempt("object     ", "{\"a\": 1}");
+    attempt("unterminated", "{\"typ");
+    // A good read after a bad one: a stale failure would raise here.
+    attempt("object again", "{\"a\": 1}");
+    attempt("trailing junk", "{} oops");
+    attempt("empty       ", "");
+    // toDict reads an object; an array is refused.
+    attempt("array       ", "[1, 2, 3]");
+}

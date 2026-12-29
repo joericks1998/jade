@@ -17,34 +17,12 @@ class Config {
 
 const base = Config { host: "a", port: 1234, tls: true };
 
-// One field changes; the other three come across, including the two whose
-// values differ from their defaults.
-const staging = Config { ...base, host: "b" };
-print(staging.host);
-print(staging.port);
-print(staging.tls);
-print(staging.retries);
-
-// Copying nothing but the base is allowed, and gives an equal value.
-const same = Config { ...base };
-print(same.host);
-print(same.port);
-
-// A class is still reference-semantic, and a copy is a genuinely new one:
-// changing the copy leaves the original alone.
-const moved = Config { ...base, port: 9090 };
-print(base.port);
-print(moved.port);
-
 // The base expression runs once, not once per field.
 const calls = [];
 fn source() {
     calls.push(1);
     return base;
 }
-const once = Config { ...source(), host: "c" };
-print(len(calls));
-print(once.port);
 
 // Inside a method, `...self` is how a class returns a changed version of
 // itself. `self` has no static type here, which is the reason the copy happens
@@ -57,12 +35,6 @@ class Counter {
         return Counter { ...self, count: self.count + 1 };
     }
 }
-
-const c = [ Counter { label: "clicks" }];
-c[0] = c[0].bump();
-c[0] = c[0].bump();
-print(c[0].count);
-print(c[0].label);
 
 // A field the base does not carry falls back to its declared default, which is
 // what makes copying between two related types work. The empty-array default is
@@ -79,20 +51,6 @@ class Full {
     @public let rank = 7;
 }
 
-const bare = Bare { name: "n" };
-const full = Full { ...bare };
-print(full.name);
-print(full.tags);
-print(full.seen);
-print(full.rank);
-
-// Each copy gets its own collection rather than sharing one.
-const one = Full { ...bare };
-const two = Full { ...bare };
-one.tags.push("x");
-print(len(one.tags));
-print(len(two.tags));
-
 // Inherited fields come across the same way, because by the time the copy runs
 // they are the child's own fields.
 class Animal {
@@ -104,8 +62,53 @@ class Dog(Animal) {
     @public breed;
 }
 
-const rex = Dog { name: "rex", breed: "corgi", legs: 3 };
-const pug = Dog { ...rex, breed: "pug" };
-print(pug.name);
-print(pug.legs);
-print(pug.breed);
+fn main() {
+
+    // One field changes; the other three come across, including the two whose
+    // values differ from their defaults.
+    const staging = Config { ...base, host: "b" };
+    print(staging.host);
+    print(staging.port);
+    print(staging.tls);
+    print(staging.retries);
+
+    // Copying nothing but the base is allowed, and gives an equal value.
+    const same = Config { ...base };
+    print(same.host);
+    print(same.port);
+
+    // A class is still reference-semantic, and a copy is a genuinely new one:
+    // changing the copy leaves the original alone.
+    const moved = Config { ...base, port: 9090 };
+    print(base.port);
+    print(moved.port);
+    const once = Config { ...source(), host: "c" };
+    print(len(calls));
+    print(once.port);
+
+    const c = [ Counter { label: "clicks" }];
+    c[0] = c[0].bump();
+    c[0] = c[0].bump();
+    print(c[0].count);
+    print(c[0].label);
+
+    const bare = Bare { name: "n" };
+    const full = Full { ...bare };
+    print(full.name);
+    print(full.tags);
+    print(full.seen);
+    print(full.rank);
+
+    // Each copy gets its own collection rather than sharing one.
+    const one = Full { ...bare };
+    const two = Full { ...bare };
+    one.tags.push("x");
+    print(len(one.tags));
+    print(len(two.tags));
+
+    const rex = Dog { name: "rex", breed: "corgi", legs: 3 };
+    const pug = Dog { ...rex, breed: "pug" };
+    print(pug.name);
+    print(pug.legs);
+    print(pug.breed);
+}

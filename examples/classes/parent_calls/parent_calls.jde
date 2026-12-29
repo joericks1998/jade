@@ -21,5 +21,8 @@ class Puppy(Dog) {
     @public fn speak() { return Dog::speak() + "!" ;}
 }
 
-print(Dog { name: "rex" }.both());
-print(Puppy { name: "bit" }.intro());
+fn main() {
+
+    print(Dog { name: "rex" }.both());
+    print(Puppy { name: "bit" }.intro());
+}

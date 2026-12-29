@@ -15,37 +15,40 @@ class Agent {
     @public prompt system = "You are a helpful assistant";
 }
 
-const a = Agent {};
-const n = a.name;
-print(n);          // Assistant
-const s = a.system;
-print(s);          // <prompt>
+fn main() {
 
-const a2 = Agent { name: "Claude" };
-print(a2.name);    // Claude
-print(a2.system);  // <prompt> — the default, since only `name` was given
+    const a = Agent {};
+    const n = a.name;
+    print(n);          // Assistant
+    const s = a.system;
+    print(s);          // <prompt>
 
-// Override the prompt field with a custom string (it is wrapped as a prompt).
-const a3 = Agent { system: "You are a coding assistant" };
-print(a3.system);  // <prompt>
+    const a2 = Agent { name: "Claude" };
+    print(a2.name);    // Claude
+    print(a2.system);  // <prompt> — the default, since only `name` was given
 
-// A prompt is a value like any other: it goes in a collection, comes back out,
-// and keeps its type.
-const held = [a.system, a3.system];
-print(len(held));
-print(held);       // [<prompt>, <prompt>]
+    // Override the prompt field with a custom string (it is wrapped as a prompt).
+    const a3 = Agent { system: "You are a coding assistant" };
+    print(a3.system);  // <prompt>
 
-// Dereference a prompt field directly (requires API key). Two forms, same
-// operation — `~>` is the terser spelling, the way C's `p->x` beats `(*p).x`:
-//   let response = a.(?system)
-//   let response = a~>system
-//   let n        = toInt(a.(?system))          // constraints work as usual
-//   let r        = build(cfg).agent.(?system)
-//
-// Or extract first, then deref the bare prompt:
-//   let p = a.system
-//   let response = ?p
-//
-// Plain `.` is unaffected: `a.system` still just reads the field.
-// Note `?a.system` and `a.?system` are both syntax errors — prefix `?` is for
-// bare prompts only, and the parentheses in `.(?…)` are required.
+    // A prompt is a value like any other: it goes in a collection, comes back out,
+    // and keeps its type.
+    const held = [a.system, a3.system];
+    print(len(held));
+    print(held);       // [<prompt>, <prompt>]
+
+    // Dereference a prompt field directly (requires API key). Two forms, same
+    // operation — `~>` is the terser spelling, the way C's `p->x` beats `(*p).x`:
+    //   let response = a.(?system)
+    //   let response = a~>system
+    //   let n        = toInt(a.(?system))          // constraints work as usual
+    //   let r        = build(cfg).agent.(?system)
+    //
+    // Or extract first, then deref the bare prompt:
+    //   let p = a.system
+    //   let response = ?p
+    //
+    // Plain `.` is unaffected: `a.system` still just reads the field.
+    // Note `?a.system` and `a.?system` are both syntax errors — prefix `?` is for
+    // bare prompts only, and the parentheses in `.(?…)` are required.
+}

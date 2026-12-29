@@ -36,14 +36,6 @@ fn returns_from_catch() {
     }
 }
 
-try {
-    print(returns_from_try());      // returned out of the try
-    print(returns_from_catch());    // returned out of the catch
-    raise "boom";
-} catch e {
-    print(f"caught: {e}");          // caught: boom
-}
-
 // Many leaks, then the same test — the handler stack is bounded, so a leak per
 // call would also eventually overflow it outright.
 fn leak(i) {
@@ -52,17 +44,6 @@ fn leak(i) {
     } catch e {
         return -1;
     }
-}
-
-try {
-    let i = 0;
-    while (i < 200) {
-        leak(i);
-        i = i + 1;
-    }
-    raise "after many";
-} catch e {
-    print(f"caught: {e}");          // caught: after many
 }
 
 // Nested try, returning from the inner one: both frames must come off.
@@ -78,11 +59,33 @@ fn nested() {
     }
 }
 
-try {
-    print(nested());                // from the inner try
-    raise "still fine";
-} catch e {
-    print(f"caught: {e}");          // caught: still fine
-}
+fn main() {
 
-print("done");
+    try {
+        print(returns_from_try());      // returned out of the try
+        print(returns_from_catch());    // returned out of the catch
+        raise "boom";
+    } catch e {
+        print(f"caught: {e}");          // caught: boom
+    }
+
+    try {
+        let i = 0;
+        while (i < 200) {
+            leak(i);
+            i = i + 1;
+        }
+        raise "after many";
+    } catch e {
+        print(f"caught: {e}");          // caught: after many
+    }
+
+    try {
+        print(nested());                // from the inner try
+        raise "still fine";
+    } catch e {
+        print(f"caught: {e}");          // caught: still fine
+    }
+
+    print("done");
+}

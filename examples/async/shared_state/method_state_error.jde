@@ -20,6 +20,9 @@ async fn absorb(b) {
     return 0;
 }
 
-const readings = [1, 2];
+fn main() {
 
-print(await absorb(Batch { items: readings }));
+    const readings = [1, 2];
+
+    print(await absorb(Batch { items: readings }));
+}

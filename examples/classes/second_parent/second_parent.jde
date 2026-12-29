@@ -30,10 +30,13 @@ fn grow(f) {
     return f.swim();
 }
 
-const d = Duck { span: 2, fins: 0, name: "dot" };
-const swimmers = [Fish { fins: 4, scales: true }, Finned(d)];
-for s in swimmers {
-    print(grow(s));
+fn main() {
+
+    const d = Duck { span: 2, fins: 0, name: "dot" };
+    const swimmers = [Fish { fins: 4, scales: true }, Finned(d)];
+    for s in swimmers {
+        print(grow(s));
+    }
+    print(d.fins);
+    print(d.wings());
 }
-print(d.fins);
-print(d.wings());

@@ -19,9 +19,12 @@ async fn f(buf) {
     return out;
 }
 
-const shared = [1, 2, 3];
-const one = f(shared);
-const two = f(shared);
-const a = await one;
-const b = await two;
-print(shared);
+fn main() {
+
+    const shared = [1, 2, 3];
+    const one = f(shared);
+    const two = f(shared);
+    const a = await one;
+    const b = await two;
+    print(shared);
+}

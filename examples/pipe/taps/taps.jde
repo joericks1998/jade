@@ -15,23 +15,26 @@ pipe fn hide(src) {
     }
 }
 
-const raw = "";
-const clean = "";
-words() |> ?raw |> hide |> ?clean |> print(end = ";\n");
-print(raw);
-print(clean);
-
-// A File as the tap: the raw stream goes to disk.
-const log = fs.open("taps.log");
-words() |> ?log |> hide |> print;
-log.close();
-print(fs.read("taps.log"));
-fs.delete("taps.log");
-
 // A local inside a function.
 fn kept() {
     let s = "";
     words() |> ?s |> hide |> print;
     return s;
 }
-print(kept());
+
+fn main() {
+
+    const raw = "";
+    const clean = "";
+    words() |> ?raw |> hide |> ?clean |> print(end = ";\n");
+    print(raw);
+    print(clean);
+
+    // A File as the tap: the raw stream goes to disk.
+    const log = fs.open("taps.log");
+    words() |> ?log |> hide |> print;
+    log.close();
+    print(fs.read("taps.log"));
+    fs.delete("taps.log");
+    print(kept());
+}

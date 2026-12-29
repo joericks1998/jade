@@ -16,20 +16,23 @@ class City {
 
 grammar CityJson = grammarkit.json(City);
 
-prompt legs = "How many legs?";
-prompt sure = "Is it so?";
-prompt part = "What fraction?";
-prompt letter = "Which letter?";
-prompt count = "How many sides?";
-prompt tokyo = "Describe Tokyo.";
-prompt oslo = "Describe Oslo.";
+fn main() {
 
-?count |> grammarkit.int |> print;
-print("");
-print(toInt(?legs |> grammarkit.int) + 1);
-print(toBool(?sure |> grammarkit.bool));
-print(toFloat(?part |> grammarkit.float) * 4.0);
-print(toChar(?letter |> grammarkit.char));
-?tokyo |> grammarkit.json(City) |> print;
-print("");
-print(toString(?oslo |> CityJson));
+    prompt legs = "How many legs?";
+    prompt sure = "Is it so?";
+    prompt part = "What fraction?";
+    prompt letter = "Which letter?";
+    prompt count = "How many sides?";
+    prompt tokyo = "Describe Tokyo.";
+    prompt oslo = "Describe Oslo.";
+
+    ?count |> grammarkit.int |> print;
+    print("");
+    print(toInt(?legs |> grammarkit.int) + 1);
+    print(toBool(?sure |> grammarkit.bool));
+    print(toFloat(?part |> grammarkit.float) * 4.0);
+    print(toChar(?letter |> grammarkit.char));
+    ?tokyo |> grammarkit.json(City) |> print;
+    print("");
+    print(toString(?oslo |> CityJson));
+}

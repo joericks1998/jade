@@ -12,31 +12,34 @@ use std::array;
 use std::string;
 use std::fs;
 
-// join renders non-string elements the way print does, so a mixed array works
-// rather than raising.
-print(["a", "b", "c"].join("-"));
-print([1, 2, 3].join(", "));
-print([].join("-"));
-print(["solo"].join("-"));
-print(array.join(["x", "y"], "+"));
+fn main() {
 
-// lines tolerates both line endings and drops no content.
-print("a\nb\nc".lines());
-print("a\r\nb".lines());
-print("".lines());
-print(string.lines("p\nq"));
+    // join renders non-string elements the way print does, so a mixed array works
+    // rather than raising.
+    print(["a", "b", "c"].join("-"));
+    print([1, 2, 3].join(", "));
+    print([].join("-"));
+    print(["solo"].join("-"));
+    print(array.join(["x", "y"], "+"));
 
-// The reason lines is not split. A trailing newline yields no empty element.
-print("a\nb\n".lines());
-print("a\nb\n".split("\n"));
+    // lines tolerates both line endings and drops no content.
+    print("a\nb\nc".lines());
+    print("a\r\nb".lines());
+    print("".lines());
+    print(string.lines("p\nq"));
 
-// Which is what makes reading a file back sane — `fs.read` hands over content
-// ending in a newline, and this composes to exactly what `read_lines` would be.
-const path = "/tmp/jade_eval_join_lines.txt";
-fs.write_bytes(path, "one\ntwo\nthree\n".encode());
-print(fs.read(path).lines());
-print(fs.read(path).lines().len());
-fs.delete(path);
+    // The reason lines is not split. A trailing newline yields no empty element.
+    print("a\nb\n".lines());
+    print("a\nb\n".split("\n"));
 
-// Round trip: join undoes lines.
-print("alpha\nbeta".lines().join(" | "));
+    // Which is what makes reading a file back sane — `fs.read` hands over content
+    // ending in a newline, and this composes to exactly what `read_lines` would be.
+    const path = "/tmp/jade_eval_join_lines.txt";
+    fs.write_bytes(path, "one\ntwo\nthree\n".encode());
+    print(fs.read(path).lines());
+    print(fs.read(path).lines().len());
+    fs.delete(path);
+
+    // Round trip: join undoes lines.
+    print("alpha\nbeta".lines().join(" | "));
+}

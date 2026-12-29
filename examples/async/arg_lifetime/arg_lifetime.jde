@@ -32,20 +32,23 @@ fn start_array(n) {
     return sum_pair(xs);
 }
 
-print(await start_struct(21));
-print(await start_array(21));
+fn main() {
 
-// In bulk, so a released argument lands on memory something else has already
-// taken, rather than on bytes that happen to still read correctly.
-const i = [ 0];
-const wrong = [ 0];
-while (i[0] < 200) {
-    if ((await start_struct(i[0])) != i[0] + i[0]) {
-        wrong[0] = wrong[0] + 1;
+    print(await start_struct(21));
+    print(await start_array(21));
+
+    // In bulk, so a released argument lands on memory something else has already
+    // taken, rather than on bytes that happen to still read correctly.
+    const i = [ 0];
+    const wrong = [ 0];
+    while (i[0] < 200) {
+        if ((await start_struct(i[0])) != i[0] + i[0]) {
+            wrong[0] = wrong[0] + 1;
+        }
+        if ((await start_array(i[0])) != i[0] + i[0]) {
+            wrong[0] = wrong[0] + 1;
+        }
+        i[0] = i[0] + 1;
     }
-    if ((await start_array(i[0])) != i[0] + i[0]) {
-        wrong[0] = wrong[0] + 1;
-    }
-    i[0] = i[0] + 1;
+    print(wrong[0]);
 }
-print(wrong[0]);

@@ -5,5 +5,8 @@
 use std::gbnf;
 
 grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
-prompt p = "Is the sky blue?";
-print(YesNo(?p));
+
+fn main() {
+    prompt p = "Is the sky blue?";
+    print(YesNo(?p));
+}

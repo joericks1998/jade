@@ -3,5 +3,8 @@
 
 use values;
 
-const p = values.Point { x: 1.0 };
-print(p.x);
+fn main() {
+
+    const p = values.Point { x: 1.0 };
+    print(p.x);
+}

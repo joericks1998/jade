@@ -1,5 +1,8 @@
-const d = {"x": 1, "y": 2};
-const r = "x" in d;
-print(r);
-const s = "z" in d;
-print(s);
+
+fn main() {
+    const d = {"x": 1, "y": 2};
+    const r = "x" in d;
+    print(r);
+    const s = "z" in d;
+    print(s);
+}

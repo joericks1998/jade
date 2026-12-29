@@ -11,9 +11,6 @@ fn on_event(line) {
     print(event["Action"]);
 }
 
-const status = uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", on_event);
-print(status);                               // 200 (once the stream closes)
-
 // A handler that returns `false` stops the stream early and closes the socket.
 // Here we grab only the first event, then bail out.
 const first = [ {}];
@@ -22,5 +19,11 @@ fn take_one(line) {
     return false;
 }
 
-uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", take_one);
-print(first[0]["Type"]);
+fn main() {
+
+    const status = uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", on_event);
+    print(status);                               // 200 (once the stream closes)
+
+    uhttp.stream("unix:///var/run/docker.sock:/v1.43/events", take_one);
+    print(first[0]["Type"]);
+}

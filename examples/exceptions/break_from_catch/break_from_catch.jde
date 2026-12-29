@@ -12,31 +12,34 @@ fn step(n) {
     return n * 10;
 }
 
-const mut_i = [ 0];
-const mut_seen = [ 0];
-while (true) {
-    mut_i[0] = mut_i[0] + 1;
-    try {
-        print(step(mut_i[0]));
-        mut_seen[0] = mut_seen[0] + 1;
-    } catch e {
-        break;
-    }
-}
-print(mut_seen[0]);
+fn main() {
 
-// Leaving from the `try` body itself pops the handler too.
-for i in [1, 2, 3] {
-    try {
-        if (i == 2) { break ;}
-        print(i);
-    } catch e {
-        print("not reached");
+    const mut_i = [ 0];
+    const mut_seen = [ 0];
+    while (true) {
+        mut_i[0] = mut_i[0] + 1;
+        try {
+            print(step(mut_i[0]));
+            mut_seen[0] = mut_seen[0] + 1;
+        } catch e {
+            break;
+        }
     }
-}
+    print(mut_seen[0]);
 
-try {
-    raise "the handler stack is intact";
-} catch e {
-    print(e);
+    // Leaving from the `try` body itself pops the handler too.
+    for i in [1, 2, 3] {
+        try {
+            if (i == 2) { break ;}
+            print(i);
+        } catch e {
+            print("not reached");
+        }
+    }
+
+    try {
+        raise "the handler stack is intact";
+    } catch e {
+        print(e);
+    }
 }

@@ -17,13 +17,16 @@ decorator fn instructions(body) {
     return framed;
 }
 
-@instructions
-prompt summarize = "Summarize the document in one sentence.";
+fn main() {
 
-@instructions
-prompt extract = "List every date you find.";
+    @instructions
+    prompt summarize = "Summarize the document in one sentence.";
 
-const a = ?summarize;
-const b = ?extract;
-print(a);
-print(b);
+    @instructions
+    prompt extract = "List every date you find.";
+
+    const a = ?summarize;
+    const b = ?extract;
+    print(a);
+    print(b);
+}

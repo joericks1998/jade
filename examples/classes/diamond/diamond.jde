@@ -29,8 +29,11 @@ class ServiceDog(Pet, Worker) {
     @public fn kind() { return Pet::kind() + " and " + Worker::kind() ;}
 }
 
-const d = ServiceDog { name: "rex", owner: "ann", job: "guide" };
-print(d.name);
-print(d.label());
-print(d.kind());
-print(f"{d.owner} owns {d.name}, who works as a {d.job}");
+fn main() {
+
+    const d = ServiceDog { name: "rex", owner: "ann", job: "guide" };
+    print(d.name);
+    print(d.label());
+    print(d.kind());
+    print(f"{d.owner} owns {d.name}, who works as a {d.job}");
+}

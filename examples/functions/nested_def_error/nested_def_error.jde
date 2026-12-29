@@ -5,4 +5,7 @@ fn outer(x) {
     return inner(x);
 }
 
-const result = outer(5);
+fn main() {
+
+    const result = outer(5);
+}
