@@ -23,29 +23,29 @@ class TimeParts {
 }
 
 // Purpose: This function reads the wall clock in whole seconds since 1970.
-fn now() {
+pub fn now() {
     return __sys.now()
 }
 
 // Purpose: This function reads the wall clock in whole milliseconds.
-fn now_ms() {
+pub fn now_ms() {
     return __sys.now_ms()
 }
 
 // Purpose: This function reads the monotonic clock in seconds, which mean
 // something only as the gap between two readings.
-fn monotonic() {
+pub fn monotonic() {
     return __sys.monotonic()
 }
 
 // Purpose: This function pauses the running task. A delay that is not
 // positive returns at once.
-fn sleep(secs) {
+pub fn sleep(secs) {
     __sys.sleep(float(secs))
 }
 
 // Purpose: This function starts a task that finishes with nil after a delay.
-fn after(secs) {
+pub fn after(secs) {
     return __sys.after(float(secs))
 }
 
@@ -58,7 +58,7 @@ fn after(secs) {
 // a named zone both set `TZ` to it, so they agree. With nil, a task that
 // changes `TZ` through `env.set` between the two could make them disagree;
 // `env.set` takes no lock, so it races with the C library reading `TZ` anyway.
-fn local(tz) {
+pub fn local(tz) {
     let ts = __sys.now()
     let p = parts(ts + __sys.local_offset(tz, ts))
     let zone = __sys.local_zone(tz, ts)
@@ -69,14 +69,14 @@ fn local(tz) {
 
 // Purpose: This function formats a timestamp as ISO 8601 in UTC, such as
 // `2026-08-16T14:03:22Z`.
-fn utc(ts) {
+pub fn utc(ts) {
     let p = parts(ts)
     let date = f"{_year(p.year)}-{_two(p.month)}-{_two(p.day)}"
     return f"{date}T{_two(p.hour)}:{_two(p.minute)}:{_two(p.second)}Z"
 }
 
 // Purpose: This function breaks a timestamp into its UTC calendar fields.
-fn parts(ts) {
+pub fn parts(ts) {
     let days = int(ts) / 86400
     let secs = int(ts) % 86400
     if (secs < 0) {
@@ -101,7 +101,7 @@ fn parts(ts) {
 // last day of the month before. The sum saturates at the ends of the int
 // range. Fields so far out of range that the calendar sums overflow wrap, as
 // v1's did, so any fields give an answer and none raises.
-fn stamp(year, month, day, hour = 0, minute = 0, second = 0) {
+pub fn stamp(year, month, day, hour = 0, minute = 0, second = 0) {
     let m = __sys.wrap_sub(int(month), 1)
     let carry = m / 12
     m = m % 12

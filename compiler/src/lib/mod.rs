@@ -93,8 +93,7 @@ impl Library {
     }
 
     /// Purpose: This function lists the functions a program can call, in the
-    /// order the source defines them: every top-level `fn` whose name does
-    /// not start with `_`. A name starting with `_` is the module's own.
+    /// order the source defines them, as marked by `pub`.
     ///
     /// Outputs: the names, read from the source the first time they are asked
     /// for. A source that does not parse has none; building with it reports why.
@@ -156,7 +155,9 @@ fn read_public(lib: &Library, values: bool) -> Vec<String> {
     ast.stmts
         .iter()
         .filter_map(|s| match s {
-            Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } if !name.starts_with('_') => {
+            Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. }
+                if signature.public =>
+            {
                 Some(name.clone())
             }
             Stmt::Let { name, .. } | Stmt::GrammarDecl { name, .. }

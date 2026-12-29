@@ -13,8 +13,7 @@ fn every_library_module_compiles_on_its_own() {
     }
 }
 
-/// A package's public functions are its top-level `fn`s without a leading
-/// underscore, in source order, which is the order a message lists them in.
+/// A package lists its `pub fn` declarations in source order.
 #[test]
 fn public_functions_come_from_the_source_in_order() {
     let path = find("std/path").expect("path is written in Jade");
@@ -83,7 +82,7 @@ fn only_library_code_reaches_a_modules_private_functions() {
     assert!(stmts.iter().any(|s| matches!(s, Stmt::FnDef { name, .. } if *name == fetch)));
     assert_eq!(display(&fetch).as_deref(), Some("http._fetch"));
 
-    let src = "use std::http\nhttp._fetch(\"GET\", \"x\", nil, nil, false)\n";
+    let src = "use std::http\nfn main() { http._fetch(\"GET\", \"x\", nil, nil, false) }\n";
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let ast = crate::frontend::parser::parse(tokens).expect("parses");
     let e = crate::typechecker::resolve::resolve(ast).map(|_| ()).expect_err("refused");

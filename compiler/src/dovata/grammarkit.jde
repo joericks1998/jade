@@ -31,6 +31,6 @@ grammar char = gbnf.compile("[^\\x00-\\x1F\\x7F]")
 // bool field true or false, a char field a one-character string, and any
 // other field a string. The compiler builds it from the class; this function
 // only gives the name, and is never called.
-fn json(of) {
+pub fn json(of) {
     return of
 }
