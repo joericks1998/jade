@@ -218,6 +218,7 @@ struct Registry {
     next_id: u32,
     id: HashMap<PathBuf, u32>,
     values: HashMap<PathBuf, HashSet<String>>,
+    private_fns: HashMap<u32, HashSet<String>>,
     types: HashMap<PathBuf, HashSet<String>>,
     loaded: HashSet<PathBuf>,
     /// Inlined, mangled statements from imported files, in dependency order.
@@ -265,6 +266,7 @@ impl Registry {
             next_id: 0,
             id: HashMap::new(),
             values: HashMap::new(),
+            private_fns: HashMap::new(),
             types: HashMap::new(),
             loaded: HashSet::new(),
             out: Vec::new(),
@@ -415,6 +417,13 @@ fn module_id(reg: &Registry, dep: &Path, path: &str, span: Span) -> Result<u32, 
     }
 }
 
+fn private_function(module: &str, name: &str, span: Span) -> String {
+    format!(
+        "[{}:{}] function '{name}' is private to '{module}'. Mark it `pub` in its defining file",
+        span.line, span.col
+    )
+}
+
 /// Ensure `dep_canon` is loaded: parse, assign an id, record its globals, mangle
 /// its body, and append it to `reg.out`. Idempotent (diamond imports inline once).
 fn load_dep(reg: &mut Registry, dep_canon: &Path) -> Result<(), ResolveError> {
@@ -428,7 +437,21 @@ fn load_dep(reg: &mut Registry, dep_canon: &Path) -> Result<(), ResolveError> {
     reg.id.insert(dep_canon.to_path_buf(), id);
 
     let (values, types) = collect_globals(&stmts);
-    reg.values.insert(dep_canon.to_path_buf(), values.clone());
+    // Internal calls still need every name. Only the importing file sees the filtered set.
+    let mut exported = values.clone();
+    let mut private = HashSet::new();
+    for stmt in &stmts {
+        if let Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. } = stmt
+        {
+            // Constructors inherit visibility from their class declaration.
+            if !signature.public && !name.contains("::") {
+                exported.remove(name);
+                private.insert(name.clone());
+            }
+        }
+    }
+    reg.private_fns.insert(id, private);
+    reg.values.insert(dep_canon.to_path_buf(), exported);
     reg.types.insert(dep_canon.to_path_buf(), types.clone());
 
     let dep_dir = dep_canon.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
@@ -486,6 +509,7 @@ fn process_file(
     let mut native_aliases: HashMap<String, u32> = HashMap::new();
     let mut native_from: HashMap<String, u32> = HashMap::new();
     // Alias → the source package and the names it does not export.
+    let mut private_fns = HashMap::new();
     let mut hidden: HashMap<String, (String, HashSet<String>)> = HashMap::new();
     let mut catchable: HashMap<String, String> = HashMap::new();
     let mut kept: Vec<Stmt> = Vec::new();
@@ -536,6 +560,7 @@ fn process_file(
                         load_dep(reg, &dep)?;
                         let alias = as_name.unwrap_or_else(|| stem(&path));
                         let id = module_id(reg, &dep, &path, span)?;
+                        private_fns.insert(alias.clone(), reg.private_fns[&id].clone());
                         let (mut values, mut types) =
                             (reg.values[&dep].clone(), reg.types[&dep].clone());
                         if let Some(ex) = exports {
@@ -626,6 +651,11 @@ fn process_file(
                             ));
                         }
                         for n in &names {
+                            if reg.private_fns[&id].contains(n) {
+                                return Err(ResolveError::Program(private_function(
+                                    &path, n, span,
+                                )));
+                            }
                             if reg.values[&dep].contains(n) {
                                 from_value.insert(n.clone(), mangle(n, id));
                             }
@@ -656,6 +686,7 @@ fn process_file(
         native_aliases,
         native_from,
         hidden,
+        private_fns,
         native_symbols: reg.native_symbols.clone(),
         errors: Vec::new(),
         locals: Vec::new(),
@@ -664,9 +695,7 @@ fn process_file(
     for s in kept.iter_mut() {
         renamer.rename_stmt(s, true);
     }
-    // Report the first undeclared FFI symbol, in source order. One at a time
-    // rather than all of them: they are usually the same typo, and the message
-    // names the fix.
+    // Report the first inaccessible or missing import in source order.
     if let Some(first) = renamer.errors.into_iter().next() {
         return Err(ResolveError::Program(first));
     }
@@ -902,6 +931,7 @@ struct Renamer {
     /// Import alias → the source package it names and the top-level names the
     /// package keeps to itself.
     hidden: HashMap<String, (String, HashSet<String>)>,
+    private_fns: HashMap<String, HashSet<String>>,
     /// Rust package alias → the classes its package exports, by the name
     /// written after the alias.
     native_types: HashMap<String, HashMap<String, String>>,
@@ -1020,6 +1050,10 @@ impl Renamer {
     /// Outputs: none.
     fn check_exported(&mut self, alias: &str, field: &str, span: Span) {
         if self.is_shadowed(alias) {
+            return;
+        }
+        if self.private_fns.get(alias).is_some_and(|names| names.contains(field)) {
+            self.errors.push(private_function(alias, field, span));
             return;
         }
         let name = field.split_once("::").map_or(field, |(class, _)| class);
@@ -1141,10 +1175,10 @@ impl Renamer {
                     *name = m;
                 }
             }
-            Stmt::FnDef { name, params, body, decorators, signature, .. }
-            | Stmt::AsyncFnDef { name, params, body, decorators, signature, .. } => {
+            Stmt::FnDef { name, params, body, decorators, signature, span, .. }
+            | Stmt::AsyncFnDef { name, params, body, decorators, signature, span, .. } => {
                 self.rename_signature(signature);
-                self.rename_decorators(decorators);
+                self.rename_decorators(decorators, *span);
                 if top {
                     if let Some(m) = self.def_value(name) {
                         *name = m;
@@ -1197,19 +1231,19 @@ impl Renamer {
                     *name = m;
                 }
             }
-            Stmt::ExtendBlock { type_name, methods, decorators, .. } => {
-                self.rename_decorators(decorators);
+            Stmt::ExtendBlock { type_name, methods, decorators, span, .. } => {
+                self.rename_decorators(decorators, *span);
                 if let Some(m) = self.ref_type(type_name) {
                     *type_name = m;
                 }
                 // Methods are FnDefs; their names are NOT globals (they key as
                 // `Type$id__method` off the already-mangled type_name).
                 for meth in methods.iter_mut() {
-                    if let Stmt::FnDef { params, body, decorators, signature, .. }
-                    | Stmt::AsyncFnDef { params, body, decorators, signature, .. } = meth
+                    if let Stmt::FnDef { params, body, decorators, signature, span, .. }
+                    | Stmt::AsyncFnDef { params, body, decorators, signature, span, .. } = meth
                     {
                         self.rename_signature(signature);
-                        self.rename_decorators(decorators);
+                        self.rename_decorators(decorators, *span);
                         self.push_scope();
                         for (pname, default) in params.iter_mut() {
                             if let Some(d) = default {
@@ -1318,8 +1352,11 @@ impl Renamer {
         self.pop_scope();
     }
 
-    fn rename_decorators(&mut self, decorators: &mut [Decorator]) {
+    fn rename_decorators(&mut self, decorators: &mut [Decorator], span: Span) {
         for (dname, dargs) in decorators.iter_mut() {
+            if let Some((alias, field)) = dname.split_once('.') {
+                self.check_exported(alias, field, span);
+            }
             if let Some(m) = self.ref_decorator(dname) {
                 *dname = m;
             }
@@ -1518,6 +1555,55 @@ fn fold_long_call(callee: &Expr, args: &mut Vec<Expr>, kwargs: &[(String, Expr)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn jade_function_visibility() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/imports/basic/basic.jde");
+        for src in [
+            include_str!("../../../examples/imports/basic/basic.jde"),
+            "from math_lib use add\nfn main() { print(add(2, 3)) }",
+            "use math_lib\nfn main() { let f = math_lib.add\nprint(f(1, 2)) }",
+            "use math_lib\nclass C { pub sum }\nfn main() { let math_lib = C { sum: 5 }\nprint(math_lib.sum) }",
+        ] {
+            crate::cli::check::check_source(src, &path).unwrap_or_else(|e| panic!("{src}: {e}"));
+        }
+        for src in [
+            "use math_lib\nfn main() { print(math_lib.sum(2, 3)) }",
+            "use math_lib\nconst f = math_lib.sum",
+            "use math_lib\n@math_lib.sum\nfn f() {}",
+            "from math_lib use sum\nfn main() {}",
+            "from math_lib use add, sum\nfn main() {}",
+        ] {
+            let err = crate::cli::check::check_source(src, &path).unwrap_err();
+            assert!(err.contains("function 'sum' is private"), "{src}: {err}");
+        }
+    }
+
+    #[test]
+    fn public_functions_cross_module_paths() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples");
+        for file in ["async/imported/imported.jde", "imports/project_lib/app/project_lib.jde"] {
+            let path = root.join(file);
+            let src = std::fs::read_to_string(&path).unwrap();
+            crate::cli::check::check_source(&src, &path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
+    }
+
+    #[test]
+    fn package_exports_still_limit_public_functions() {
+        let app =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/imports/source_package/app");
+        let path = app.join("source_package.jde");
+        let src = std::fs::read_to_string(&path).unwrap();
+        crate::cli::check::check_source(&src, &path).unwrap();
+        let err = crate::cli::check::check_source(
+            "use geometry\nfn main() { geometry.scale(1, 2) }",
+            &path,
+        )
+        .unwrap_err();
+        assert!(err.contains("does not export 'scale'"), "{err}");
+    }
+
     /// Build a `Renamer` for an importing module (`self_id`) that imports one or
     /// more modules under aliases, each exporting the given type names.
     fn renamer(self_id: Option<u32>, imports: &[(&str, u32, &[&str])]) -> Renamer {
@@ -1536,6 +1622,7 @@ mod tests {
             native_aliases: HashMap::new(),
             native_from: HashMap::new(),
             hidden: HashMap::new(),
+            private_fns: HashMap::new(),
             native_types: HashMap::new(),
             native_symbols: HashMap::new(),
             errors: Vec::new(),
@@ -1648,6 +1735,7 @@ mod rust_symbol_tests {
             native_aliases,
             native_from: HashMap::new(),
             hidden: HashMap::new(),
+            private_fns: HashMap::new(),
             native_types,
             native_symbols,
             errors: Vec::new(),
