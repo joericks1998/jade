@@ -16,8 +16,8 @@
 // drop_call_error.jde and drop_args_error.jde show the two refusals.
 
 class Resource {
-    @public name;
-    @public fn new(name);
+    pub name;
+    pub fn new(name);
     fn drop();
 }
 
@@ -44,7 +44,7 @@ fn work() {
 const kept = [];
 
 class Stubborn {
-    @public name;
+    pub name;
     fn drop();
 }
 
@@ -63,7 +63,7 @@ fn main() {
     print("after work");
 
     // A loop's variable is freed at the end of each pass, and when `break` leaves.
-    const i = [ 0];
+    let i = [ 0];
     while (i[0] < 3) {
         let t = Resource::new(f"pass {i[0]}");
         i[0] = i[0] + 1;
@@ -74,11 +74,11 @@ fn main() {
     print("after the loop");
 
     // Giving a variable a new value frees the old one.
-    const slot = [ Resource::new("first")];
+    let slot = [ Resource::new("first")];
     slot[0] = Resource::new("second");
 
     // A child runs its own destructor, then its parent's.
-    const child = Logged { name: "audit" };
+    let child = Logged { name: "audit" };
 
     make();
     print(f"{len(kept[0])} kept, still named {kept[0][0].name}");

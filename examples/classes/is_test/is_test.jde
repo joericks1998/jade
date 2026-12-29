@@ -7,24 +7,24 @@
 // shows a test that could never be true refused.
 
 class Animal {
-    @public name;
+    pub name;
 }
 
 class Dog(Animal) {
-    @public breed;
+    pub breed;
 }
 
 class Puppy(Dog) {
-    @public weeks;
+    pub weeks;
 }
 
 class Cat(Animal) {
-    @public indoor;
+    pub indoor;
 }
 
 fn main() {
 
-    const animals = [
+    let animals = [
         Animal { name: "a" },
         Dog { name: "rex", breed: "corgi" },
         Puppy { name: "bit", breed: "pug", weeks: 6 },

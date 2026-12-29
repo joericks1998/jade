@@ -6,7 +6,7 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Animal {
-    @public name;
+    pub name;
 }
 
 class Dog(Animal) { }
@@ -16,6 +16,6 @@ class Cat(Animal) { }
 fn main() {
 
     @Cat
-    const pet = Dog { name: "rex" };
+    let pet = Dog { name: "rex" };
     print(pet.name);
 }

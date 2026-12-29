@@ -1,0 +1,1 @@
+examples/classes/const_field_error.jde: parse error: [2:9] syntax error: `const` is only allowed at file scope. Use `let` here

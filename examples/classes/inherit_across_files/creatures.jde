@@ -1,15 +1,15 @@
 // The module the fixture beside this one inherits from.
 
 class Animal {
-    @public name;
-    @public let legs = 4;
+    pub name;
+    pub let legs = 4;
 
-    @public fn describe();
+    pub fn describe();
     fn speak();
 }
 
 class Trainable {
-    @public let tricks = [];
+    pub let tricks = [];
 }
 
 fn Animal::describe() {

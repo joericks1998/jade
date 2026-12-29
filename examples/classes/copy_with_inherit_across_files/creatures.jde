@@ -1,8 +1,8 @@
 // The module the fixture beside this one inherits from.
 
 class Animal {
-    @public name;
-    @public let legs = 4;
+    pub name;
+    pub let legs = 4;
 }
 
 fn main() {

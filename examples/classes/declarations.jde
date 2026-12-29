@@ -1,9 +1,9 @@
 const step: int = 2
 
 class Counter {
-    @public const value: int = 0
+    pub let value: int = 0
 
-    @public fn plus(amount: int) -> int {
+    pub fn plus(amount: int) -> int {
         return self.value + amount
     }
 }

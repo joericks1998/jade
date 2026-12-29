@@ -1,6 +1,6 @@
 // No decorator works on a class.
 //
-// A class's members take decorators, @public and a type such as @int, but the
+// A class member can use pub and a type such as @int, but the
 // class itself takes none: not a function, a type or another class. The
 // parser refuses it where it is written.
 //
@@ -12,7 +12,7 @@ fn log(v) {
 
 @log
 class Account {
-    @public balance;
+    pub balance;
 }
 
 fn main() {

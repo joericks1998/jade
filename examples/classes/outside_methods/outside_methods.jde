@@ -22,7 +22,7 @@ fn geometry.Rect::scale(by) {
 
 fn main() {
 
-    const r = geometry.Rect { width: 3, height: 4 };
+    let r = geometry.Rect { width: 3, height: 4 };
     print(r.describe());
     print(r.area());
     r.scale(2);

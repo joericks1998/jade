@@ -7,8 +7,8 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Rect {
-    @public width;
-    @public height;
+    pub width;
+    pub height;
 }
 
 fn Rect::area() {

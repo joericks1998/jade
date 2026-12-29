@@ -2,7 +2,7 @@
 // Useful as marker/tag types, unit types, or exception types.
 
 class Unit {
-    @public fn tag();
+    pub fn tag();
 }
 class Done {}
 class MyError {}
@@ -31,8 +31,8 @@ fn main() {
     // tag == "unit"
 
     // Empty classes can be collected
-    const units = [Unit {}, Unit {}, Unit {}];
-    const count = len(units);
+    let units = [Unit {}, Unit {}, Unit {}];
+    let count = len(units);
 
     try {
         let r = must_be_positive(-1);

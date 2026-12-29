@@ -5,7 +5,7 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Resource {
-    @public name;
+    pub name;
     fn drop(reason) { print(reason) ;}
 }
 

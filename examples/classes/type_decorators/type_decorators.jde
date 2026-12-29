@@ -1,22 +1,22 @@
 
 class Animal {
-    @public name;
-    @public fn speak() { return "..." ;}
+    pub name;
+    pub fn speak() { return "..." ;}
 }
 
 class Dog(Animal) {
-    @public fn speak() { return "woof" ;}
+    pub fn speak() { return "woof" ;}
 }
 
 class Cat(Animal) {
-    @public fn speak() { return "meow" ;}
+    pub fn speak() { return "meow" ;}
 }
 
 // A field with a type and no default. A literal must give it a value of that
 // type, and code that reads it knows what it is.
 class Kennel {
-    @public @int capacity;
-    @public @Animal resident;
+    pub @int capacity;
+    pub @Animal resident;
 }
 
 fn main() {
@@ -40,25 +40,25 @@ fn main() {
     //   default it has.
 
     @int
-    const n = 42;
+    let n = 42;
     print(n + 1);
 
     @float
-    const ratio = 1;
+    let ratio = 1;
     print(ratio);
 
     @toString
-    const label = 7;
+    let label = 7;
     print(label + "!");
 
     // Declared as an Animal, so it may later hold a Cat.
     @Animal
-    const pet = [ Dog { name: "rex" }];
+    let pet = [ Dog { name: "rex" }];
     print(pet[0].speak());
     pet[0] = Cat { name: "tom" };
     print(pet[0].speak());
 
-    const k = Kennel { capacity: 2, resident: Dog { name: "ace" } };
+    let k = Kennel { capacity: 2, resident: Dog { name: "ace" } };
     print(k.capacity * 10);
     print(k.resident.speak());
 }
