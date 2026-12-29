@@ -1041,7 +1041,9 @@ mod tree {
     #[test]
     fn a_program_round_trips_through_serde() {
         let expr = Expr::new(ExprKind::Integer(42), sp());
-        let prog = Program { stmts: vec![Stmt::Let { name: "x".into(), value: expr, span: sp() }] };
+        let prog = Program {
+            stmts: vec![Stmt::Let { annotation: None, name: "x".into(), value: expr, span: sp() }],
+        };
         let json = serde_json::to_string(&prog).expect("serialize program");
         let back: Program = serde_json::from_str(&json).expect("deserialize program");
         assert_eq!(back.stmts.len(), 1);

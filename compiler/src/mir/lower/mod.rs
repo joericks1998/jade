@@ -1400,7 +1400,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             {
                 Ok(())
             }
-            ast::Stmt::Let { name, value, span }
+            ast::Stmt::Let { name, value, span, .. }
             | ast::Stmt::PromptDecl { name, body: value, span } => {
                 let (v, vt) = self.expr(value)?;
                 // A prompt's text is a string of its own, which owns the

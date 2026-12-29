@@ -375,7 +375,7 @@ impl Checker<'_> {
 
     fn stmt(&mut self, st: &Stmt, mut s: Names) -> Result<Option<Names>, JadeError> {
         match st {
-            Stmt::Let { name, value, span } | Stmt::Assign { name, value, span } => {
+            Stmt::Let { name, value, span, .. } | Stmt::Assign { name, value, span } => {
                 self.consume(value, &mut s, name, *span)?;
                 self.bind(name, self.is_prompt(value), &mut s);
             }

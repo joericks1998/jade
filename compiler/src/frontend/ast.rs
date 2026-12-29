@@ -250,11 +250,17 @@ pub struct Program {
     pub stmts: Vec<Stmt>,
 }
 
-/// A statement is a top-level action.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Signature {
+    pub params: Vec<(usize, String)>,
+    pub result: Option<String>,
+}
+
 /// Purpose: This struct holds what a class body says about its members
 /// beyond their definitions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassMembers {
+    pub field_types: Vec<(String, String)>,
     /// Each decorated member, by name, with the names of its decorators in
     /// written order. `public` makes a member visible outside the class; a type
     /// name gives a field its type.
@@ -285,6 +291,7 @@ impl ClassMembers {
 pub enum Stmt {
     /// `let name = expr`
     Let {
+        annotation: Option<String>,
         name: String,
         value: Expr,
         span: Span,
@@ -301,6 +308,7 @@ pub enum Stmt {
         /// `fn`, `decorator fn` or `pipe fn`.
         #[serde(default)]
         kind: FnKind,
+        signature: Signature,
         span: Span,
     },
 
@@ -479,6 +487,7 @@ pub enum Stmt {
         /// `Plain` for `async fn`, `Pipe` for `async pipe fn`.
         #[serde(default)]
         kind: FnKind,
+        signature: Signature,
         span: Span,
     },
 
