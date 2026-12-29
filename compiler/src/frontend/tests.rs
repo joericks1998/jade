@@ -1240,6 +1240,29 @@ mod parser {
     }
 
     #[test]
+    fn pub_marks_file_functions() {
+        for src in [
+            "pub fn f(x: int) -> int { x }",
+            "pub async fn f() {}",
+            "pub pipe fn f(xs) {}",
+            "pub async pipe fn f(xs) {}",
+            "pub decorator fn f(x) { x }",
+            "@trace\npub fn f() {}",
+        ] {
+            let program = parse_src(src);
+            match &program.stmts[0] {
+                Stmt::FnDef { signature, .. } | Stmt::AsyncFnDef { signature, .. } => {
+                    assert!(signature.public)
+                }
+                _ => panic!("{src}"),
+            }
+        }
+        for src in ["pub class C {}", "pub fn A::f() {}", "fn f() { pub fn g() {} }"] {
+            parse_src_err(src);
+        }
+    }
+
+    #[test]
     fn pub_is_a_class_modifier() {
         let p = parse_src(
             "class A { pub @int x, pub let count: int = 0, pub prompt task = \"go\", pub async fn run() {} }",
@@ -1247,7 +1270,7 @@ mod parser {
         let Stmt::StructDef { members, .. } = &p.stmts[0] else { panic!() };
         assert_eq!(members.public, ["x", "count", "task", "run"]);
         assert_eq!(members.decorators, vec![("x".into(), vec!["int".into()])]);
-        for src in ["pub fn f() {}", "fn f() { pub let x = 1 }", "class A { pub pub x }"] {
+        for src in ["pub const x = 1", "fn f() { pub let x = 1 }", "class A { pub pub x }"] {
             parse_src_err(src);
         }
         for src in ["class A { @public x }", "class A { @public fn f() {} }"] {
@@ -2079,7 +2102,10 @@ mod parser {
             assert!(e.to_string().contains("a class takes no decorators"), "{src}: {e}");
         }
         let e = parse_src_err("pub\nclass A {\n    x\n}");
-        assert!(e.to_string().contains("`pub` marks a class member"), "got: {e}");
+        assert!(
+            e.to_string().contains("`pub` marks a top-level function or class member"),
+            "got: {e}"
+        );
     }
 
     /// A decorator on a `let` still works; only the class target is refused.

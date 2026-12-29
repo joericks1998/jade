@@ -82,7 +82,7 @@ pub enum JadeError {
     /// A class field or local binding used the file scope keyword.
     LocalConst { span: Span },
 
-    /// A visibility modifier appeared outside a class.
+    /// A visibility modifier appeared on an unsupported declaration.
     MisplacedPub { span: Span },
 
     /// A stdlib package was asked for a function it does not have.
@@ -352,7 +352,11 @@ impl std::fmt::Display for JadeError {
                 span.line, span.col
             ),
             JadeError::MisplacedPub { span } => {
-                write!(f, "[{}:{}] syntax error: `pub` marks a class member", span.line, span.col)
+                write!(
+                    f,
+                    "[{}:{}] syntax error: `pub` marks a top-level function or class member",
+                    span.line, span.col
+                )
             }
             JadeError::TopLevelCode { span } => write!(
                 f,

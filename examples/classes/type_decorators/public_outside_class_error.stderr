@@ -1,1 +1,1 @@
-examples/classes/type_decorators/public_outside_class_error.jde: parse error: [1:1] syntax error: `pub` marks a class member
+examples/classes/type_decorators/public_outside_class_error.jde: parse error: [1:1] syntax error: `pub` marks a top-level function or class member
