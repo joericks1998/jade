@@ -257,17 +257,17 @@ pub(crate) fn try_compile_file(
         Ok(t) => t,
         Err(e) => return Err(format!("{path}: lexer error: {e}")),
     };
-    let program = match crate::frontend::parser::parse(tokens) {
+    let mut program = match crate::frontend::parser::parse(tokens) {
         Ok(p) => p,
         Err(e) => return Err(format!("{path}: parse error: {e}")),
     };
+    let abs_source = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    crate::project::prepare_project_entry(&mut program, &abs_source)
+        .map_err(|error| format!("{path}: {error}"))?;
     let program = match crate::typechecker::resolve::resolve(program) {
         Ok(p) => p,
         Err(e) => return Err(format!("{path}: type error: {e}")),
     };
-
-    // Absolute source path so imports resolve relative to it, not the CWD.
-    let abs_source = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
 
     // Install the project's source packages before resolving imports. Without
     // this a fresh clone builds against nothing at all, and an edited local

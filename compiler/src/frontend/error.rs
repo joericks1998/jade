@@ -76,6 +76,9 @@ pub enum JadeError {
     /// Parser hit the end of the token stream unexpectedly.
     UnexpectedEof { span: Span },
 
+    /// Executable code appeared at file scope, or a global used `let`.
+    TopLevelCode { span: Span },
+
     /// A stdlib package was asked for a function it does not have.
     UnknownPackageFn { package: String, name: String, available: Vec<String>, span: Span },
 
@@ -335,6 +338,11 @@ impl std::fmt::Display for JadeError {
             JadeError::UnexpectedEof { span } => write!(
                 f,
                 "[{}:{}] syntax error: unexpected end of file — did you forget a closing `}}`?",
+                span.line, span.col
+            ),
+            JadeError::TopLevelCode { span } => write!(
+                f,
+                "[{}:{}] syntax error: executable code must be inside a function; global declarations use `const`",
                 span.line, span.col
             ),
             JadeError::UnknownPackageFn { package, name, available, span } => {

@@ -141,7 +141,8 @@ impl Parser {
         }
     }
 
-    /// Parse zero or more statements until Eof.
+    /// Parse file-scope declarations until Eof; executable statements belong
+    /// inside a function, and file-scope bindings use `const`.
     /// Semicolons between top-level statements are skipped; they can appear
     /// after any closing `}` now that `RBrace` is a line-terminator.
     fn parse_program(&mut self) -> Result<Program> {
@@ -163,7 +164,23 @@ impl Parser {
                 stmts.push(self.parse_grammar_decl()?);
                 continue;
             }
-            stmts.push(self.parse_stmt()?);
+            let span = self.peek().span;
+            let is_const = self.peek().kind == TokenKind::Const;
+            let stmt = self.parse_stmt()?;
+            let is_declaration = match &stmt {
+                Stmt::Let { .. } => is_const,
+                Stmt::FnDef { .. }
+                | Stmt::AsyncFnDef { .. }
+                | Stmt::StructDef { .. }
+                | Stmt::ExtendBlock { .. }
+                | Stmt::Use { .. }
+                | Stmt::FromUse { .. } => true,
+                _ => false,
+            };
+            if !is_declaration {
+                return Err(JadeError::TopLevelCode { span });
+            }
+            stmts.push(stmt);
         }
         Ok(Program { stmts })
     }
@@ -252,7 +269,7 @@ impl Parser {
             });
         }
         if !decorators.is_empty() {
-            // Decorators are valid on fn, async fn, let, and prompt.
+            // Decorators are valid on fn, async fn, bindings, and prompt.
             return match self.peek().kind {
                 TokenKind::Fn => self.parse_fn_with_decorators(decorators),
                 TokenKind::Async => self.parse_async_fn_with_decorators(decorators),
@@ -262,12 +279,14 @@ impl Parser {
                     reason: "a class takes no decorators; decorate its members instead, such as `@public name`".to_string(),
                     span: self.peek().span,
                 }),
-                TokenKind::Let => self.parse_let_with_decorators(decorators),
+                TokenKind::Let | TokenKind::Const => {
+                    self.parse_let_with_decorators(decorators)
+                }
                 TokenKind::Prompt => self.parse_prompt_decl_with_decorators(decorators),
                 _ => {
                     let t = self.peek().clone();
                     Err(JadeError::UnexpectedToken {
-                        expected: "`fn`, `async fn`, `let`, or `prompt` after decorator".to_string(),
+                        expected: "`fn`, `async fn`, `const`, `let`, or `prompt` after decorator".to_string(),
                         got: token_kind_desc(&t.kind),
                         span: t.span,
                     })
@@ -275,7 +294,7 @@ impl Parser {
             };
         }
         match self.peek().kind {
-            TokenKind::Let => self.parse_let_with_decorators(vec![]),
+            TokenKind::Let | TokenKind::Const => self.parse_let_with_decorators(vec![]),
             TokenKind::Fn => self.parse_fn_with_decorators(vec![]),
             TokenKind::Async => self.parse_async_fn_with_decorators(vec![]),
             TokenKind::Return => self.parse_return(),
@@ -365,10 +384,10 @@ impl Parser {
         Ok(Stmt::Assign { name, value, span })
     }
 
-    /// Parse `let <ident> = <expr> ;`
+    /// Parse `let` or `const`, followed by `<ident> = <expr> ;`.
     fn parse_let_with_decorators(&mut self, decorators: Decorators) -> Result<Stmt> {
         let span = self.peek().span;
-        self.advance(); // consume `let`
+        self.advance(); // consume `let` or `const`
 
         let name_token = self.peek().clone();
         let name = match &name_token.kind {

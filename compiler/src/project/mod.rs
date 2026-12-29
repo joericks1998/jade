@@ -734,6 +734,58 @@ pub fn find_project_root_from(start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Add the project entry call when `source` is the configured project entry.
+/// Standalone files and imported modules do not need an entry function.
+pub fn prepare_project_entry(
+    program: &mut crate::frontend::ast::Program,
+    source: &Path,
+) -> Result<bool, String> {
+    use crate::frontend::ast::{Expr, ExprKind, Stmt};
+
+    let Some(source) = source.canonicalize().ok() else { return Ok(false) };
+    let Some(dir) = source.parent() else { return Ok(false) };
+    let Some(root) = find_project_root_from(dir) else { return Ok(false) };
+    let manifest = load_project(&root).map_err(|error| error.to_string())?;
+    if manifest.project.is_none() {
+        return Ok(false);
+    }
+
+    let entry = root.join(manifest.entry_file());
+    if entry.canonicalize().ok().as_ref() != Some(&source) {
+        return Ok(false);
+    }
+
+    let mut main = None;
+    for stmt in &program.stmts {
+        match stmt {
+            Stmt::FnDef { name, span, .. } if name == "main" => {
+                if main.replace((*span, false)).is_some() {
+                    return Err("the project entry can define `main` only once".to_string());
+                }
+            }
+            Stmt::AsyncFnDef { name, span, .. } if name == "main" => {
+                if main.replace((*span, true)).is_some() {
+                    return Err("the project entry can define `main` only once".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some((span, is_async)) = main else {
+        return Err("the project entry file must define a `main` function".to_string());
+    };
+
+    let callee = Expr::new(ExprKind::Identifier("main".to_string()), span);
+    let call = Expr::new(
+        ExprKind::Call { callee: Box::new(callee), args: Vec::new(), kwargs: Vec::new() },
+        span,
+    );
+    let entry =
+        if is_async { Expr::new(ExprKind::Await { expr: Box::new(call) }, span) } else { call };
+    program.stmts.push(Stmt::Expr(entry));
+    Ok(true)
+}
+
 /// Purpose: This function finds the model a program in `start` runs: the `[model] name`
 /// of the nearest `jade.toml` at or above it that gives one, whether or not that file
 /// declares a `[project]`, as a config-only file of just `[model]` does.
