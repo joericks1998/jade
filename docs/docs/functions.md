@@ -6,6 +6,8 @@ sidebar_label: Functions
 
 You define a Jade function with `fn`. It takes zero or more parameters and returns a value in one of two ways: an explicit `return` statement, or an implicit return of the last bare expression in the body. Functions are first-class values, so you can pass one to another function or assign it to a variable.
 
+A function is private to its file by default. Write `pub fn` to let other Jade files import it. Place `pub` before any other function keyword, as in `pub async fn`. See [Imports](imports).
+
 ## Overview
 
 A function is a named, reusable block of statements. Write the `fn` keyword, then a name, then a parameter list in parentheses, then a body in braces. Calling a function runs its body in a new scope and produces a value.
