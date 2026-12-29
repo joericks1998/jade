@@ -19,7 +19,7 @@ One folder per language area, with one subfolder per case, each holding the `.jd
 - `assignment/`: assigning booleans, comparisons and arithmetic.
 - `async/`: `async fn`, `await`, task limits, deep nesting, `async fn` values and shared state.
 - [`bytes/`](bytes/README.md): `std::bytes` buffers and construction.
-- `classes/`: classes, inheritance, visibility, outside methods, type decorators, destructors and their refusals.
+- `classes/`: classes, inheritance, visibility, outside methods, type decorators, typed declarations, destructors and their refusals.
 - `closures/`: named functions and the pipe in place of closures, and the closure refusal.
 - [`collections/`](collections/README.md): methods shared by strings, arrays and dicts.
 - [`control_flow/`](control_flow/README.md): `if`, `elif`, `while`, `break`, `continue` and parenthesized conditions.
