@@ -87,9 +87,9 @@ fn a_function_that_can_fall_off_returns_nil() {
 
 #[test]
 fn a_method_on_a_parent_dispatches_on_the_type_id() {
-    let src = "class Shape {\n    @public name\n}\n\
-               class Sq(Shape) {\n    @public side\n    @public fn area() { return self.side * self.side }\n}\n\
-               class Ci(Shape) {\n    @public r\n    @public fn area() { return self.r * 3 }\n}\n\
+    let src = "class Shape {\n    pub name\n}\n\
+               class Sq(Shape) {\n    pub side\n    pub fn area() { return self.side * self.side }\n}\n\
+               class Ci(Shape) {\n    pub r\n    pub fn area() { return self.r * 3 }\n}\n\
                let shapes = [Sq { name: \"s\", side: 2 }, Ci { name: \"c\", r: 1 }]\n\
                for s in shapes { print(s.area()) }\n";
     let t = text(src);
@@ -105,8 +105,7 @@ fn a_for_loop_over_a_string_walks_its_characters() {
 
 #[test]
 fn features_from_later_phases_say_so() {
-    let class_prompt =
-        "class C {\n    @public x\n}\nprompt p = \"hi\"\nlet c = C(?p)\nprint(c.x)\n";
+    let class_prompt = "class C {\n    pub x\n}\nprompt p = \"hi\"\nlet c = C(?p)\nprint(c.x)\n";
     for (src, what) in [(class_prompt, "decoded into C")] {
         match lower(src) {
             Err(JadeError::NotYetStatic { what: w, .. }) => {
@@ -142,7 +141,7 @@ fn an_operation_that_can_raise_is_followed_by_a_check() {
 #[test]
 fn a_catch_arm_tests_the_raised_class() {
     let t = text(
-        "class E {\n    @public message\n}\ntry {\n    raise E { message: \"x\" }\n} catch E e {\n    print(e.message)\n}\n",
+        "class E {\n    pub message\n}\ntry {\n    raise E { message: \"x\" }\n} catch E e {\n    print(e.message)\n}\n",
     );
     assert!(t.contains("takeerr"), "{t}");
     assert!(t.contains("isa"), "{t}");

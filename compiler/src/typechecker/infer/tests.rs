@@ -168,21 +168,21 @@ fn mixed_arrays_are_an_error() {
 
 #[test]
 fn structs_join_to_their_common_parent() {
-    let src = "class Frame {}\nclass Token(Frame) {\n    @public text\n}\nclass Done(Frame) {\n    @public reason\n}\n\
+    let src = "class Frame {}\nclass Token(Frame) {\n    pub text\n}\nclass Done(Frame) {\n    pub reason\n}\n\
                let frames = [Token { text: \"hi\" }, Done { reason: \"stop\" }]\n";
     let t = ok(src);
     assert_eq!(global(&t, "frames"), Ty::Array(Box::new(Ty::Struct("Frame".into()))));
     rejects(
-        "class A {\n    @public x\n}\nclass B {\n    @public y\n}\nlet m = [A { x: 1 }, B { y: 2 }]\n",
+        "class A {\n    pub x\n}\nclass B {\n    pub y\n}\nlet m = [A { x: 1 }, B { y: 2 }]\n",
         "shared parent",
     );
 }
 
 #[test]
 fn a_method_dispatches_on_the_actual_struct() {
-    let src = "class Animal {\n    @public name\n}\n\
-               class Dog(Animal) {\n    @public fn speak() { return \"woof\" }\n}\n\
-               class Cat(Animal) {\n    @public fn speak() { return \"meow\" }\n}\n\
+    let src = "class Animal {\n    pub name\n}\n\
+               class Dog(Animal) {\n    pub fn speak() { return \"woof\" }\n}\n\
+               class Cat(Animal) {\n    pub fn speak() { return \"meow\" }\n}\n\
                let pets = [Dog { name: \"rex\" }, Cat { name: \"tom\" }]\n\
                for p in pets {\n    print(p.speak())\n}\n";
     ok(src);
@@ -190,7 +190,7 @@ fn a_method_dispatches_on_the_actual_struct() {
 
 #[test]
 fn a_struct_field_is_typed_by_every_literal() {
-    rejects("class P {\n    @public let x = 0\n}\nlet p = P { x: \"s\" }\n", "do not mix");
+    rejects("class P {\n    pub let x = 0\n}\nlet p = P { x: \"s\" }\n", "do not mix");
 }
 
 #[test]
@@ -236,7 +236,7 @@ fn different_functions_in_one_array_share_a_function_type() {
 #[test]
 fn raise_takes_a_struct_or_a_string() {
     ok(
-        "class Oops {\n    @public code\n}\ntry {\n    raise Oops { code: 1 }\n} catch Oops e {\n    print(e.code)\n} catch e {\n    print(e.message)\n}\n",
+        "class Oops {\n    pub code\n}\ntry {\n    raise Oops { code: 1 }\n} catch Oops e {\n    print(e.code)\n} catch e {\n    print(e.message)\n}\n",
     );
     rejects("raise 5\n", "cannot raise int");
 }
@@ -269,7 +269,7 @@ fn std_results_are_structs_that_read_both_ways() {
     // The class is the package's own: a program's class of the same name is
     // another class.
     ok(
-        "use std::http\nclass HttpResponse {\n    @public n\n}\nlet mine = HttpResponse { n: 1 }\nprint(mine.n)\n",
+        "use std::http\nclass HttpResponse {\n    pub n\n}\nlet mine = HttpResponse { n: 1 }\nprint(mine.n)\n",
     );
 }
 
@@ -364,7 +364,7 @@ fn type_functions_check_and_converters_convert() {
     rejects("let c = char(\"j\")\n", "convert one with toChar()");
     rejects("let x = float(\"1.5\")\n", "float() needs a float or an int, got str");
     rejects(
-        "class Rate {\n    @public @int let count = \"3\"\n}\nprint(Rate {}.count)\n",
+        "class Rate {\n    pub @int let count = \"3\"\n}\nprint(Rate {}.count)\n",
         "int() needs an int, got str",
     );
 }
@@ -437,7 +437,7 @@ fn a_trailing_expression_is_the_return_value() {
 #[test]
 fn a_method_used_without_a_call_is_refused() {
     rejects(
-        "class C {\n    @public n\n\n    @public fn get() { return self.n }\n}\nlet c = C { n: 1 }\nlet g = c.get\n",
+        "class C {\n    pub n\n\n    pub fn get() { return self.n }\n}\nlet c = C { n: 1 }\nlet g = c.get\n",
         "a method is called, not passed",
     );
     rejects("let s = \"a\"\nlet u = s.upper\n", "a method is called, not passed");
@@ -448,11 +448,11 @@ fn a_method_used_without_a_call_is_refused() {
 #[test]
 fn a_private_field_is_refused_outside_its_class() {
     rejects(
-        "class A {\n    @public n\n    let secret = 1\n}\nlet a = A { n: 1 }\nprint(a.secret)\n",
+        "class A {\n    pub n\n    let secret = 1\n}\nconst a = A { n: 1 }\nfn main() { print(a.secret) }\n",
         "field 'secret' is private to A",
     );
     rejects(
-        "class A {\n    @public n\n    let secret = 1\n}\nlet a = A { n: 1 }\na.secret = 2\n",
+        "class A {\n    pub n\n    let secret = 1\n}\nconst a = A { n: 1 }\nfn main() { a.secret = 2 }\n",
         "field 'secret' is private to A",
     );
 }
@@ -460,7 +460,7 @@ fn a_private_field_is_refused_outside_its_class() {
 #[test]
 fn a_private_method_is_refused_outside_its_class() {
     rejects(
-        "class A {\n    @public n\n    fn hidden() { return 1 }\n}\nlet a = A { n: 1 }\nprint(a.hidden())\n",
+        "class A {\n    pub n\n    fn hidden() { return 1 }\n}\nconst a = A { n: 1 }\nfn main() { print(a.hidden()) }\n",
         "method 'hidden' is private to A",
     );
 }
@@ -468,18 +468,18 @@ fn a_private_method_is_refused_outside_its_class() {
 #[test]
 fn a_child_sees_its_parents_private_members() {
     ok("class A {\n    let secret = 1\n    fn hidden() { return self.secret }\n}\n\
-        class B(A) {\n    @public fn peek() { return self.secret + self.hidden() }\n}\n\
-        let b = B {}\nprint(b.peek())\n");
+        class B(A) {\n    pub fn peek() { return self.secret + self.hidden() }\n}\n\
+        const b = B {}\nconst result = b.peek()\n");
 }
 
 #[test]
 fn a_literal_outside_the_class_sets_only_public_fields() {
     rejects(
-        "class A {\n    @public n\n    let secret = 1\n}\nlet a = A { n: 1, secret: 2 }\n",
+        "class A {\n    pub n\n    let secret = 1\n}\nconst a = A { n: 1, secret: 2 }\n",
         "field 'secret' is private to A, so a literal outside the class cannot set it",
     );
     rejects(
-        "class A {\n    @public n\n    secret\n}\nlet a = A { n: 1 }\n",
+        "class A {\n    pub n\n    secret\n}\nconst a = A { n: 1 }\n",
         "A's private field 'secret' has no default",
     );
 }
@@ -487,26 +487,26 @@ fn a_literal_outside_the_class_sets_only_public_fields() {
 #[test]
 fn a_constructor_builds_private_state_from_inside() {
     let t = ok(
-        "class A {\n    @public n\n    secret\n    @public fn new(n)\n    @public fn read() { return self.secret }\n}\n\
+        "class A {\n    pub n\n    secret\n    pub fn new(n)\n    pub fn read() { return self.secret }\n}\n\
                 fn A::new(n) { return A { n: n, secret: n * 2 } }\n\
-                let a = A::new(3)\nlet r = a.read()\n",
+                const a = A::new(3)\nconst r = a.read()\n",
     );
     assert_eq!(global(&t, "r"), Ty::Int);
 }
 
 #[test]
 fn an_outside_definition_needs_a_declaration() {
-    rejects("class A {\n    @public n\n}\nfn A::area() { return self.n }\n", "does not declare");
+    rejects("class A {\n    pub n\n}\nfn A::area() { return self.n }\n", "does not declare");
     ok(
-        "class A {\n    @public n\n    @public fn area()\n}\nfn A::area() { return self.n }\nprint(A { n: 2 }.area())\n",
+        "class A {\n    pub n\n    pub fn area()\n}\nfn A::area() { return self.n }\nprint(A { n: 2 }.area())\n",
     );
 }
 
 #[test]
 fn a_declared_method_is_refused_only_where_it_is_called() {
-    ok("class A {\n    @public n\n    @public fn area()\n}\nprint(A { n: 2 }.n)\n");
+    ok("class A {\n    pub n\n    pub fn area()\n}\nprint(A { n: 2 }.n)\n");
     rejects(
-        "class A {\n    @public n\n    @public fn area()\n}\nprint(A { n: 2 }.area())\n",
+        "class A {\n    pub n\n    pub fn area()\n}\nprint(A { n: 2 }.area())\n",
         "declares `fn area` but nothing defines it",
     );
 }
@@ -514,11 +514,11 @@ fn a_declared_method_is_refused_only_where_it_is_called() {
 #[test]
 fn a_method_defined_twice_is_refused() {
     rejects(
-        "class A {\n    @public n\n    @public fn area() { return 1 }\n}\nfn A::area() { return 2 }\n",
+        "class A {\n    pub n\n    pub fn area() { return 1 }\n}\nfn A::area() { return 2 }\n",
         "does not declare",
     );
     rejects(
-        "class A {\n    @public n\n    @public fn area()\n}\nfn A::area() { return 1 }\nfn A::area() { return 2 }\n",
+        "class A {\n    pub n\n    pub fn area()\n}\nfn A::area() { return 1 }\nfn A::area() { return 2 }\n",
         "defined more than once",
     );
 }
@@ -555,9 +555,9 @@ fn refused(src: &str, want: &str) {
     }
 }
 
-const ANIMALS: &str = "class Animal {\n    @public name\n    @public fn speak() { return \"...\" }\n}\n\
-                       class Dog(Animal) {\n    @public breed\n    @public fn speak() { return Animal::speak() + \"woof\" }\n}\n\
-                       class Cat(Animal) {\n    @public fn speak() { return \"meow\" }\n}\n";
+const ANIMALS: &str = "class Animal {\n    pub name\n    pub fn speak() { return \"...\" }\n}\n\
+                       class Dog(Animal) {\n    pub breed\n    pub fn speak() { return Animal::speak() + \"woof\" }\n}\n\
+                       class Cat(Animal) {\n    pub fn speak() { return \"meow\" }\n}\n";
 
 #[test]
 fn a_class_decorator_declares_a_parent_class() {
@@ -571,23 +571,23 @@ fn a_class_decorator_declares_a_parent_class() {
 
 #[test]
 fn a_type_decorator_types_a_field() {
-    let t = ok("class K {\n    @public @int capacity\n}\nlet c = K { capacity: 2 }.capacity\n");
+    let t = ok("class K {\n    pub @int capacity\n}\nconst c = K { capacity: 2 }.capacity\n");
     assert_eq!(global(&t, "c"), Ty::Int);
     refused(
-        "class K {\n    @public @int capacity\n}\nlet c = K { capacity: \"two\" }\n",
+        "class K {\n    pub @int capacity\n}\nconst c = K { capacity: \"two\" }\n",
         "do not mix",
     );
     refused(
-        "class K {\n    @public @cached capacity\n}\nlet c = K { capacity: 2 }\n",
-        "is not @public or a type",
+        "class K {\n    pub @cached capacity\n}\nconst c = K { capacity: 2 }\n",
+        "is not a field type",
     );
-    refused("class K {\n    @int fn size() { return 1 }\n}\n", "a method takes only @public");
+    refused("class K {\n    @int fn size() { return 1 }\n}\n", "a method takes only pub");
 }
 
 #[test]
 fn a_diamond_inherits_its_shared_ancestor_once() {
     let t = ok(
-        "class N {\n    @public name\n}\nclass P(N) {\n    @public owner\n}\nclass W(N) {\n    @public job\n}\n\
+        "class N {\n    pub name\n}\nclass P(N) {\n    pub owner\n}\nclass W(N) {\n    pub job\n}\n\
                 class S(P, W) { }\nlet d = S { name: \"rex\", owner: \"a\", job: \"g\" }\nlet n = d.name\n",
     );
     assert_eq!(global(&t, "n"), Ty::Str);
@@ -595,13 +595,13 @@ fn a_diamond_inherits_its_shared_ancestor_once() {
 
 #[test]
 fn two_parents_methods_need_the_class_to_settle_them() {
-    let parents = "class P {\n    @public fn kind() { return \"p\" }\n}\nclass W {\n    @public fn kind() { return \"w\" }\n}\n";
+    let parents = "class P {\n    pub fn kind() { return \"p\" }\n}\nclass W {\n    pub fn kind() { return \"w\" }\n}\n";
     refused(
         &format!("{parents}class S(P, W) {{ }}\nprint(S {{}}.kind())\n"),
         "define `kind` in the class itself",
     );
     ok(&format!(
-        "{parents}class S(P, W) {{\n    @public fn kind() {{ return P::kind() + W::kind() }}\n}}\nprint(S {{}}.kind())\n"
+        "{parents}class S(P, W) {{\n    pub fn kind() {{ return P::kind() + W::kind() }}\n}}\nprint(S {{}}.kind())\n"
     ));
 }
 
@@ -626,7 +626,7 @@ fn is_narrows_to_the_class_it_tests() {
 
 #[test]
 fn a_destructor_chain_is_recorded_for_each_class_and_never_called() {
-    let src = "class R {\n    @public name\n    fn drop() { print(self.name) }\n}\nclass L(R) {\n    fn drop() { print(\"l\") }\n}\n\
+    let src = "class R {\n    pub name\n    fn drop() { print(self.name) }\n}\nclass L(R) {\n    fn drop() { print(\"l\") }\n}\n\
                let a = R { name: \"a\" }\nlet b = L { name: \"b\" }\n";
     let t = ok(src);
     let chain: Vec<String> = t.drops["L"].iter().map(|k| format!("{:?}", k.func)).collect();
@@ -635,13 +635,10 @@ fn a_destructor_chain_is_recorded_for_each_class_and_never_called() {
         vec!["Method(\"L\", \"drop\")".to_string(), "Method(\"R\", \"drop\")".to_string()]
     );
     refused(
-        "class R {\n    @public name\n    fn drop() { print(1) }\n}\nR { name: \"a\" }.drop()\n",
+        "class R {\n    pub name\n    fn drop() { print(1) }\n}\nR { name: \"a\" }.drop()\n",
         "cannot be called",
     );
-    refused(
-        "class R {\n    @public name\n    fn drop(why) { print(why) }\n}\n",
-        "takes no arguments",
-    );
+    refused("class R {\n    pub name\n    fn drop(why) { print(why) }\n}\n", "takes no arguments");
 }
 
 #[test]
@@ -662,16 +659,13 @@ fn declaration_types() {
     ))
     .unwrap();
     rejects("fn take(x: int) { x }\nfn main() { take(false) }", "expects int");
-    rejects(
-        "class A { @public fn f(x: bool) -> bool { x } }\nfn main() { A {}.f(2) }",
-        "expects bool",
-    );
+    rejects("class A { pub fn f(x: bool) -> bool { x } }\nfn main() { A {}.f(2) }", "expects bool");
     rejects("async fn f() -> int { return true }", "expects int");
     rejects("fn unused(x: int) -> bool { return x }", "expects bool");
     rejects("fn unused() -> int {}", "expects int");
     ok("const n: int = 2\nfn add(x: int, y: int = 1) -> int { x + y }\nconst sum: int = add(n)");
     ok(
-        "class Box { @public value: int\n@public const extra: int = 1\n@public fn add(x: int) -> int { return self.value + x } }\nconst b: Box = Box { value: 4 }\nconst total: int = b.add(3)",
+        "class Box { pub value: int\npub let extra: int = 1\npub fn add(x: int) -> int { return self.value + x } }\nconst b: Box = Box { value: 4 }\nconst total: int = b.add(3)",
     );
     ok("fn identity(x) { x }\nconst a: int = identity(1)\nconst b: str = identity(\"a\")");
     rejects("const n: int = true", "type mismatch");
@@ -680,6 +674,6 @@ fn declaration_types() {
     rejects("fn f() -> str { 1 }\nconst n = f()", "expects str");
     rejects("fn f(x: bool = 1) { x }", "expects bool");
     rejects("fn f(x: Missing) { x }", "unknown type");
-    rejects("class C { const x: int = false }", "expects int");
-    rejects("class C { @public x: int }\nconst c = C { x: true }", "type mismatch");
+    rejects("class C { let x: int = false }", "expects int");
+    rejects("class C { pub x: int }\nconst c = C { x: true }", "type mismatch");
 }

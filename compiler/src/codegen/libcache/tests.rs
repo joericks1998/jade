@@ -142,7 +142,7 @@ fn two_type_instances_of_one_function_get_different_objects() {
 
 #[test]
 fn a_class_typed_instance_is_not_cached() {
-    let src = "use std::random\nuse std::time\nclass Card {\n    @public n\n}\nrandom.seed(7)\n\
+    let src = "use std::random\nuse std::time\nclass Card {\n    pub n\n}\nrandom.seed(7)\n\
                let c = random.choice([Card { n: 1 }, Card { n: 2 }])\nprint(c.n > 0)\n\
                print(random.choice([1, 2]) > 0)\nprint(time.parts(0).year)\n";
     let prog = mir_of(src);
@@ -428,7 +428,7 @@ fn a_changed_plan_gets_a_new_inference_object() {
 #[test]
 fn what_crosses_the_inference_module_works() {
     let src = "use dovata::kv\nuse dovata::grammarkit\n\
-               class Note {\n    @public text\n}\n\
+               class Note {\n    pub text\n}\n\
                let seen = [0]\nfn full(sig) {\n    seen.push(sig.held)\n    return kv.STOP\n}\n\
                kv.handle(kv.FULL, full)\n\
                async fn ask(q) {\n    prompt p = q\n    return toString(?p)\n}\n\
