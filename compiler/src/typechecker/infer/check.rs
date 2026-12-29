@@ -2539,7 +2539,7 @@ impl<'a> Checker<'a> {
         self.report(
             span,
             format!(
-                "{kind} '{member}' is private to {}; mark it @public in the class to {use_it} here",
+                "{kind} '{member}' is private to {}; mark it pub in the class to {use_it} here",
                 super::ty::display_name(&owner)
             ),
         );

@@ -1230,13 +1230,46 @@ mod parser {
 
     #[test]
     fn a_class_body_records_decorators_and_declarations() {
-        let p = parse_src("class A {\n    @public n\n    secret\n    @public fn area()\n}");
+        let p = parse_src("class A {\n    pub n\n    secret\n    pub fn area()\n}");
         let Stmt::StructDef { members, .. } = &p.stmts[0] else { panic!() };
         assert!(members.is_public("n"));
         assert!(!members.is_public("secret"));
         assert!(members.is_public("area"));
         assert_eq!(members.declared, vec!["area".to_string()]);
         assert_eq!(p.stmts.len(), 1, "a declared method has no body to emit");
+    }
+
+    #[test]
+    fn pub_is_a_class_modifier() {
+        let p = parse_src(
+            "class A { pub @int x, pub let count: int = 0, pub prompt task = \"go\", pub async fn run() {} }",
+        );
+        let Stmt::StructDef { members, .. } = &p.stmts[0] else { panic!() };
+        assert_eq!(members.public, ["x", "count", "task", "run"]);
+        assert_eq!(members.decorators, vec![("x".into(), vec!["int".into()])]);
+        for src in ["pub fn f() {}", "fn f() { pub let x = 1 }", "class A { pub pub x }"] {
+            parse_src_err(src);
+        }
+        for src in ["class A { @public x }", "class A { @public fn f() {} }"] {
+            assert!(parse_src_err(src).to_string().contains("replace `@public` with `pub`"));
+        }
+    }
+
+    #[test]
+    fn const_is_only_allowed_at_file_scope() {
+        parse_src("const x: int = 1\nfn f() { let y = x }");
+        for src in [
+            "fn f() { const x = 1 }",
+            "async fn f() { const x = 1 }",
+            "fn f() { if (true) { const x = 1 } }",
+            "fn f() { @int const x = 1 }",
+            "class C { const x = 1 }",
+            "class C { pub const x: int = 1 }",
+            "class C { fn f() { const x = 1 } }",
+            "fn C::f() { const x = 1 }",
+        ] {
+            assert!(matches!(parse_src_err(src), JadeError::LocalConst { .. }), "{src}");
+        }
     }
 
     #[test]
@@ -2028,7 +2061,7 @@ mod parser {
 
     /// No decorator works on a class: a function, a type, a class name or a
     /// namespaced one, on the same line or the line before, at the top level or
-    /// in a function. `@public` is refused with its own message.
+    /// in a function. `pub` is refused with its own message.
     #[test]
     fn no_decorator_works_on_a_class() {
         for src in [
@@ -2045,8 +2078,8 @@ mod parser {
             let e = parse_src_err(src);
             assert!(e.to_string().contains("a class takes no decorators"), "{src}: {e}");
         }
-        let e = parse_src_err("@public\nclass A {\n    x\n}");
-        assert!(e.to_string().contains("@public marks a class member"), "got: {e}");
+        let e = parse_src_err("pub\nclass A {\n    x\n}");
+        assert!(e.to_string().contains("`pub` marks a class member"), "got: {e}");
     }
 
     /// A decorator on a `let` still works; only the class target is refused.

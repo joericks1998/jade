@@ -79,6 +79,12 @@ pub enum JadeError {
     /// Executable code appeared at file scope, or a global used `let`.
     TopLevelCode { span: Span },
 
+    /// A class field or local binding used the file scope keyword.
+    LocalConst { span: Span },
+
+    /// A visibility modifier appeared outside a class.
+    MisplacedPub { span: Span },
+
     /// A stdlib package was asked for a function it does not have.
     UnknownPackageFn { package: String, name: String, available: Vec<String>, span: Span },
 
@@ -340,6 +346,14 @@ impl std::fmt::Display for JadeError {
                 "[{}:{}] syntax error: unexpected end of file — did you forget a closing `}}`?",
                 span.line, span.col
             ),
+            JadeError::LocalConst { span } => write!(
+                f,
+                "[{}:{}] syntax error: `const` is only allowed at file scope. Use `let` here",
+                span.line, span.col
+            ),
+            JadeError::MisplacedPub { span } => {
+                write!(f, "[{}:{}] syntax error: `pub` marks a class member", span.line, span.col)
+            }
             JadeError::TopLevelCode { span } => write!(
                 f,
                 "[{}:{}] syntax error: executable code must be inside a function; global declarations use `const`",
