@@ -16,20 +16,20 @@ mod lexer {
 
     #[test]
     fn test_integer_literal() {
-        assert_eq!(kinds("42"), vec![TokenKind::Integer(42), TokenKind::Semicolon, TokenKind::Eof]);
+        assert_eq!(kinds("42"), vec![TokenKind::Integer("42".into()), TokenKind::Semicolon, TokenKind::Eof]);
     }
 
     #[test]
     fn a_hex_literal_is_an_int() {
         assert_eq!(
             kinds("0x11"),
-            vec![TokenKind::Integer(17), TokenKind::Semicolon, TokenKind::Eof]
+            vec![TokenKind::Integer("0x11".into()), TokenKind::Semicolon, TokenKind::Eof]
         );
-        assert_eq!(kinds("0XfF")[0], TokenKind::Integer(255));
-        assert_eq!(kinds("0x7fffffffffffffff")[0], TokenKind::Integer(i64::MAX));
-        // 2^63 lexes as the marker the parser folds into i64::MIN when negated.
-        assert_eq!(kinds("0x8000000000000000")[0], TokenKind::Integer(NEGATED_INT_MIN));
-        assert!(matches!(tokenize("0x10000000000000000"), Err(JadeError::LiteralOverflow { .. })));
+        assert_eq!(kinds("0XfF")[0], TokenKind::Integer("0XfF".into()));
+        assert_eq!(kinds("0x7fffffffffffffff")[0], TokenKind::Integer("0x7fffffffffffffff".into()));
+        // The lexer preserves the literal text; the parser checks Jade's signed range.
+        assert_eq!(kinds("0x8000000000000000")[0], TokenKind::Integer("0x8000000000000000".into()));
+        assert_eq!(kinds("0x10000000000000000")[0], TokenKind::Integer("0x10000000000000000".into()));
     }
 
     #[test]
@@ -100,9 +100,9 @@ mod lexer {
         assert_eq!(
             kinds("1\n2"),
             vec![
-                TokenKind::Integer(1),
+                TokenKind::Integer("1".into()),
                 TokenKind::Semicolon,
-                TokenKind::Integer(2),
+                TokenKind::Integer("2".into()),
                 TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
@@ -130,9 +130,9 @@ mod lexer {
         assert_eq!(
             kinds("1 +\n2"),
             vec![
-                TokenKind::Integer(1),
+                TokenKind::Integer("1".into()),
                 TokenKind::Plus,
-                TokenKind::Integer(2),
+                TokenKind::Integer("2".into()),
                 TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
@@ -236,11 +236,11 @@ mod lexer {
         assert_eq!(
             kinds("1 < 2 > 0"),
             vec![
-                TokenKind::Integer(1),
+                TokenKind::Integer("1".into()),
                 TokenKind::Lt,
-                TokenKind::Integer(2),
+                TokenKind::Integer("2".into()),
                 TokenKind::Gt,
-                TokenKind::Integer(0),
+                TokenKind::Integer("0".into()),
                 TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
@@ -322,7 +322,7 @@ mod lexer {
     fn test_float_requires_digit_after_dot() {
         // `1.` tokenizes as Integer(1) followed by a standalone Dot — not a float literal.
         // Float literals require at least one digit after the decimal point: `1.0`.
-        assert_eq!(kinds("1."), vec![TokenKind::Integer(1), TokenKind::Dot, TokenKind::Eof]);
+        assert_eq!(kinds("1."), vec![TokenKind::Integer("1".into()), TokenKind::Dot, TokenKind::Eof]);
     }
 
     // ── struct / extend ───────────────────────────────────────────────────────
@@ -540,7 +540,7 @@ mod lexer {
             vec![
                 TokenKind::Identifier("s".into()),
                 TokenKind::LBracket,
-                TokenKind::Integer(0),
+                TokenKind::Integer("0".into()),
                 TokenKind::RBracket,
                 TokenKind::Semicolon,
                 TokenKind::Eof,
@@ -565,7 +565,7 @@ mod lexer {
                 TokenKind::LParen,
                 TokenKind::Identifier("i".into()),
                 TokenKind::Lt,
-                TokenKind::Integer(5),
+                TokenKind::Integer("5".into()),
                 TokenKind::RParen,
                 TokenKind::LBrace,
                 TokenKind::Eof,
@@ -2119,11 +2119,8 @@ mod parser {
         assert_eq!(n, 1);
     }
 
-    /// Jade's integer range is asymmetric — `INT_MIN` is -(2^62) and `INT_MAX`
-    /// is 2^62 - 1 — and a literal is lexed without its sign. Bounding the bare
-    /// magnitude at `INT_MAX` meant the smallest representable integer could
-    /// not be written at all: it was rejected as a literal that overflows its
-    /// type.
+    /// The lexer preserves literal text, while the parser applies the signed
+    /// range after it can see whether the magnitude is negated.
     #[test]
     fn the_smallest_integer_can_be_written() {
         let p = parse_src("let x = -9223372036854775808");
@@ -2140,8 +2137,11 @@ mod parser {
             parse_src_err("let x = 9223372036854775808"),
             JadeError::LiteralOverflow { .. }
         ));
-        // And anything past it is refused by the lexer.
-        assert!(lexer::tokenize("let x = 9223372036854775809").is_err());
+        // A larger u64 magnitude reaches the parser and is rejected there.
+        assert!(matches!(
+            parse_src_err("let x = 9223372036854775809"),
+            JadeError::LiteralOverflow { .. }
+        ));
     }
 }
 

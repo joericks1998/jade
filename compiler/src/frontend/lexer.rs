@@ -1,34 +1,108 @@
-/// The magnitude of the smallest Jade integer, `i64::MIN`: 2^63, one past
-/// `i64::MAX`. Jade integers are full 64-bit, as design decision 8 in
-/// `design/v2-static-values.md` settles. The magnitude does not fit an `i64`,
-/// so the lexer carries it as this marker, `i64::MIN` itself, and only
-/// `parser::parse_unary` accepts it, when it is negated.
-pub const NEGATED_INT_MIN: i64 = i64::MIN;
-
 use super::error::{JadeError, Result, Span};
 
-/// Purpose: This function bounds an integer literal's magnitude, decimal or hex.
-///
-/// The bound is one *past* `i64::MAX`, not `i64::MAX`. A literal is lexed
-/// without its sign, since `-` is a separate token the parser applies, and the
-/// range is asymmetric, so the magnitude of the smallest integer, `i64::MIN`, is
-/// 2^63, one more than `i64::MAX`. So 2^63 is lexed, as the `NEGATED_INT_MIN`
-/// marker, and `parse_unary` folds it into `i64::MIN` when it is negated.
-/// Anywhere else it is refused, by `parse_primary`.
-///
-/// Inputs:
-/// - `magnitude`: the digits read as a u64, or `None` when they do not fit one.
-/// - `span`: where the literal starts.
-///
-/// Outputs: the literal's value, or `LiteralOverflow`.
-fn int_literal(magnitude: Option<u64>, span: Span) -> Result<i64> {
-    match magnitude {
-        Some(v) if v <= i64::MAX as u64 => Ok(v as i64),
-        Some(v) if v == i64::MAX as u64 + 1 => Ok(NEGATED_INT_MIN),
-        _ => Err(JadeError::LiteralOverflow { span }),
-    }
+// ---------- String scanning ----------
+struct StrScan<'a> {
+    chars: &'a [char],
+    i: &'a mut usize,
+    col: &'a mut usize,
+    line: &'a mut usize,
+    /// Where the opening quote was, so an unterminated literal is reported
+    /// there rather than at the end of the file.
+    start_line: usize,
+    start_col: usize,
+    triple: bool,
+    quote: char,
 }
 
+/// Scan a plain string after the opening quote(s) have been consumed.
+/// Advances `i`, `col`, and `line` in-place.
+fn scan_str_content(sc: StrScan<'_>) -> Result<String> {
+    let StrScan { chars, i, col, line, start_line, start_col, triple, quote } = sc;
+    let mut content = String::new();
+    loop {
+        if *i >= chars.len() {
+            return Err(JadeError::UnterminatedString {
+                span: Span { line: start_line, col: start_col },
+            });
+        }
+        if triple {
+            if chars.get(*i) == Some(&quote)
+                && chars.get(*i + 1) == Some(&quote)
+                && chars.get(*i + 2) == Some(&quote)
+            {
+                *col += 3;
+                *i += 3;
+                break;
+            }
+        } else if chars[*i] == quote {
+            *col += 1;
+            *i += 1;
+            break;
+        }
+        match chars[*i] {
+            '\\' => {
+                *i += 1;
+                *col += 1;
+                if *i >= chars.len() {
+                    return Err(JadeError::UnterminatedString {
+                        span: Span { line: start_line, col: start_col },
+                    });
+                }
+                let esc = chars[*i];
+                if esc == quote {
+                    content.push(quote);
+                    *i += 1;
+                    *col += 1;
+                } else {
+                    match esc {
+                        '\\' => {
+                            content.push('\\');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        'n' => {
+                            content.push('\n');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        't' => {
+                            content.push('\t');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        'r' => {
+                            content.push('\r');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        other => {
+                            return Err(JadeError::UnexpectedChar {
+                                ch: other,
+                                span: Span { line: *line, col: *col },
+                            });
+                        }
+                    }
+                }
+            }
+            '\n' => {
+                content.push('\n');
+                *line += 1;
+                *col = 1;
+                *i += 1;
+            }
+            ch => {
+                content.push(ch);
+                *col += 1;
+                *i += 1;
+            }
+        }
+    }
+    Ok(content)
+}
+
+// ---------- End string scanning ----------
+
+// ---------- F-string lexing ----------
 /// A raw part of an f-string as produced by the lexer.
 /// The `Expr` variant holds the raw source text inside `{…}` — it is
 /// parsed into an `Expr` node later by the parser.
@@ -38,11 +112,163 @@ pub enum RawFStrPart {
     Expr(String),
 }
 
+/// Scan the content of an f-string after the opening quote(s) have been consumed.
+/// `quote` is either `'"'` or `'\''`.  Returns the raw parts (literal segments and
+/// expression source texts).  Advances `i`, `col`, and `line` in-place.
+fn scan_fstr_content(sc: StrScan<'_>) -> Result<Vec<RawFStrPart>> {
+    let StrScan { chars, i, col, line, start_line, start_col, triple, quote } = sc;
+    let mut parts: Vec<RawFStrPart> = Vec::new();
+    let mut literal = String::new();
+    loop {
+        if *i >= chars.len() {
+            return Err(JadeError::UnterminatedString {
+                span: Span { line: start_line, col: start_col },
+            });
+        }
+        if triple {
+            if chars.get(*i) == Some(&quote)
+                && chars.get(*i + 1) == Some(&quote)
+                && chars.get(*i + 2) == Some(&quote)
+            {
+                *col += 3;
+                *i += 3;
+                break;
+            }
+        } else if chars[*i] == quote {
+            *col += 1;
+            *i += 1;
+            break;
+        }
+        match chars[*i] {
+            '{' => {
+                if !literal.is_empty() {
+                    parts.push(RawFStrPart::Literal(std::mem::take(&mut literal)));
+                }
+                *col += 1;
+                *i += 1; // consume '{'
+                // Scan expression source until the matching '}'
+                let mut expr_src = String::new();
+                let mut depth = 1usize;
+                loop {
+                    if *i >= chars.len() {
+                        return Err(JadeError::UnterminatedString {
+                            span: Span { line: start_line, col: start_col },
+                        });
+                    }
+                    match chars[*i] {
+                        '{' => {
+                            depth += 1;
+                            expr_src.push('{');
+                            *col += 1;
+                            *i += 1;
+                        }
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                *col += 1;
+                                *i += 1;
+                                break;
+                            }
+                            expr_src.push('}');
+                            *col += 1;
+                            *i += 1;
+                        }
+                        '\n' => {
+                            expr_src.push('\n');
+                            *line += 1;
+                            *col = 1;
+                            *i += 1;
+                        }
+                        c => {
+                            expr_src.push(c);
+                            *col += 1;
+                            *i += 1;
+                        }
+                    }
+                }
+                parts.push(RawFStrPart::Expr(expr_src));
+            }
+            '\\' => {
+                *i += 1;
+                *col += 1;
+                if *i >= chars.len() {
+                    return Err(JadeError::UnterminatedString {
+                        span: Span { line: start_line, col: start_col },
+                    });
+                }
+                let esc = chars[*i];
+                if esc == quote {
+                    literal.push(quote);
+                    *i += 1;
+                    *col += 1;
+                } else {
+                    match esc {
+                        '\\' => {
+                            literal.push('\\');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        'n' => {
+                            literal.push('\n');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        't' => {
+                            literal.push('\t');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        'r' => {
+                            literal.push('\r');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        '{' => {
+                            literal.push('{');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        '}' => {
+                            literal.push('}');
+                            *i += 1;
+                            *col += 1;
+                        }
+                        other => {
+                            return Err(JadeError::UnexpectedChar {
+                                ch: other,
+                                span: Span { line: *line, col: *col },
+                            });
+                        }
+                    }
+                }
+            }
+            '\n' => {
+                literal.push('\n');
+                *line += 1;
+                *col = 1;
+                *i += 1;
+            }
+            ch => {
+                literal.push(ch);
+                *col += 1;
+                *i += 1;
+            }
+        }
+    }
+    if !literal.is_empty() {
+        parts.push(RawFStrPart::Literal(literal));
+    }
+    Ok(parts)
+}
+
+// ---------- End F-string lexing ----------
+
+// ---------- Tokenizer ----------
 /// Every kind of token the lexer can produce.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Literals
-    Integer(i64),
+    Integer(String),
     Float(f64),
     Str(String),
     /// An interpolated string: `f"…"` or `f"""…"""`.
@@ -66,7 +292,6 @@ pub enum TokenKind {
     Continue,
     Struct,
     Extend,
-    /// `class`, which replaced `struct` and `extend` in 2.0.1.
     Class,
     /// Reserved only so a removed `interface` block gets an error that names
     /// the removal. Nothing parses it; see `JadeError::InterfaceRemoved`.
@@ -258,262 +483,6 @@ fn is_line_terminator(kind: &TokenKind) -> bool {
     )
 }
 
-/// Scan the content of a plain string after the opening quote(s) have been consumed.
-/// `quote` is either `'"'` or `'\''`.  Advances `i`, `col`, and `line` in-place.
-/// Where the lexer is, and where the literal it is reading began.
-///
-/// The two string scanners took the same seven parameters — a cursor triple to
-/// advance, the position the quote opened at for the error message, and the
-/// quote's own shape. Passing them as one value is what they always were.
-struct StrScan<'a> {
-    chars: &'a [char],
-    i: &'a mut usize,
-    col: &'a mut usize,
-    line: &'a mut usize,
-    /// Where the opening quote was, so an unterminated literal is reported
-    /// there rather than at the end of the file.
-    start_line: usize,
-    start_col: usize,
-    triple: bool,
-    quote: char,
-}
-
-fn scan_str_content(sc: StrScan<'_>) -> Result<String> {
-    let StrScan { chars, i, col, line, start_line, start_col, triple, quote } = sc;
-    let mut content = String::new();
-    loop {
-        if *i >= chars.len() {
-            return Err(JadeError::UnterminatedString {
-                span: Span { line: start_line, col: start_col },
-            });
-        }
-        // Closing-quote detection
-        if triple {
-            if chars.get(*i) == Some(&quote)
-                && chars.get(*i + 1) == Some(&quote)
-                && chars.get(*i + 2) == Some(&quote)
-            {
-                *col += 3;
-                *i += 3;
-                break;
-            }
-        } else if chars[*i] == quote {
-            *col += 1;
-            *i += 1;
-            break;
-        }
-        match chars[*i] {
-            '\\' => {
-                *i += 1;
-                *col += 1;
-                if *i >= chars.len() {
-                    return Err(JadeError::UnterminatedString {
-                        span: Span { line: start_line, col: start_col },
-                    });
-                }
-                let esc = chars[*i];
-                if esc == quote {
-                    content.push(quote);
-                    *i += 1;
-                    *col += 1;
-                } else {
-                    match esc {
-                        '\\' => {
-                            content.push('\\');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        'n' => {
-                            content.push('\n');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        't' => {
-                            content.push('\t');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        'r' => {
-                            content.push('\r');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        other => {
-                            return Err(JadeError::UnexpectedChar {
-                                ch: other,
-                                span: Span { line: *line, col: *col },
-                            });
-                        }
-                    }
-                }
-            }
-            '\n' => {
-                content.push('\n');
-                *line += 1;
-                *col = 1;
-                *i += 1;
-            }
-            ch => {
-                content.push(ch);
-                *col += 1;
-                *i += 1;
-            }
-        }
-    }
-    Ok(content)
-}
-
-/// Scan the content of an f-string after the opening quote(s) have been consumed.
-/// `quote` is either `'"'` or `'\''`.  Returns the raw parts (literal segments and
-/// expression source texts).  Advances `i`, `col`, and `line` in-place.
-fn scan_fstr_content(sc: StrScan<'_>) -> Result<Vec<RawFStrPart>> {
-    let StrScan { chars, i, col, line, start_line, start_col, triple, quote } = sc;
-    let mut parts: Vec<RawFStrPart> = Vec::new();
-    let mut literal = String::new();
-    loop {
-        if *i >= chars.len() {
-            return Err(JadeError::UnterminatedString {
-                span: Span { line: start_line, col: start_col },
-            });
-        }
-        // Closing-quote detection
-        if triple {
-            if chars.get(*i) == Some(&quote)
-                && chars.get(*i + 1) == Some(&quote)
-                && chars.get(*i + 2) == Some(&quote)
-            {
-                *col += 3;
-                *i += 3;
-                break;
-            }
-        } else if chars[*i] == quote {
-            *col += 1;
-            *i += 1;
-            break;
-        }
-        match chars[*i] {
-            '{' => {
-                // Flush accumulated literal segment
-                if !literal.is_empty() {
-                    parts.push(RawFStrPart::Literal(std::mem::take(&mut literal)));
-                }
-                *col += 1;
-                *i += 1; // consume '{'
-                // Scan expression source until the matching '}'
-                let mut expr_src = String::new();
-                let mut depth = 1usize;
-                loop {
-                    if *i >= chars.len() {
-                        return Err(JadeError::UnterminatedString {
-                            span: Span { line: start_line, col: start_col },
-                        });
-                    }
-                    match chars[*i] {
-                        '{' => {
-                            depth += 1;
-                            expr_src.push('{');
-                            *col += 1;
-                            *i += 1;
-                        }
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                *col += 1;
-                                *i += 1;
-                                break;
-                            }
-                            expr_src.push('}');
-                            *col += 1;
-                            *i += 1;
-                        }
-                        '\n' => {
-                            expr_src.push('\n');
-                            *line += 1;
-                            *col = 1;
-                            *i += 1;
-                        }
-                        c => {
-                            expr_src.push(c);
-                            *col += 1;
-                            *i += 1;
-                        }
-                    }
-                }
-                parts.push(RawFStrPart::Expr(expr_src));
-            }
-            '\\' => {
-                *i += 1;
-                *col += 1;
-                if *i >= chars.len() {
-                    return Err(JadeError::UnterminatedString {
-                        span: Span { line: start_line, col: start_col },
-                    });
-                }
-                let esc = chars[*i];
-                if esc == quote {
-                    literal.push(quote);
-                    *i += 1;
-                    *col += 1;
-                } else {
-                    match esc {
-                        '\\' => {
-                            literal.push('\\');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        'n' => {
-                            literal.push('\n');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        't' => {
-                            literal.push('\t');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        'r' => {
-                            literal.push('\r');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        '{' => {
-                            literal.push('{');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        '}' => {
-                            literal.push('}');
-                            *i += 1;
-                            *col += 1;
-                        }
-                        other => {
-                            return Err(JadeError::UnexpectedChar {
-                                ch: other,
-                                span: Span { line: *line, col: *col },
-                            });
-                        }
-                    }
-                }
-            }
-            '\n' => {
-                literal.push('\n');
-                *line += 1;
-                *col = 1;
-                *i += 1;
-            }
-            ch => {
-                literal.push(ch);
-                *col += 1;
-                *i += 1;
-            }
-        }
-    }
-    if !literal.is_empty() {
-        parts.push(RawFStrPart::Literal(literal));
-    }
-    Ok(parts)
-}
-
 /// Tokenize Jade source into a flat Vec of tokens.
 /// Semicolons are auto-inserted — the parser never sees raw newlines.
 pub fn tokenize(source: &str) -> Result<Vec<Token>> {
@@ -543,7 +512,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
 
-            // Skip other whitespace
             ' ' | '\t' | '\r' => {
                 col += 1;
                 i += 1;
@@ -579,8 +547,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
             }
 
             // A hex integer: `0x` or `0X`, then hex digits, such as `0x1f`. Like
-            // a decimal literal it is an int, refused past `i64::MAX`.
+            // a decimal literal it is kept as source text for the parser.
             '0' if matches!(chars.get(i + 1), Some('x' | 'X')) => {
+                let start = i;
                 let start_col = col;
                 let span = Span { line, col: start_col };
                 i += 2;
@@ -606,7 +575,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                         span,
                     });
                 }
-                let value = int_literal(u64::from_str_radix(&digits, 16).ok(), span)?;
+                let value: String = chars[start..i].iter().collect();
                 tokens.push(Token { kind: TokenKind::Integer(value), span });
             }
 
@@ -637,10 +606,8 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                         span: Span { line, col: start_col },
                     });
                 } else {
-                    let span = Span { line, col: start_col };
-                    let value = int_literal(num_str.parse::<u64>().ok(), span)?;
                     tokens.push(Token {
-                        kind: TokenKind::Integer(value),
+                        kind: TokenKind::Integer(num_str),
                         span: Span { line, col: start_col },
                     });
                 }
@@ -689,6 +656,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                     "and" => TokenKind::AmpAmp,
                     "or" => TokenKind::PipePipe,
                     "not" => TokenKind::Bang,
+                    // ---------- F-string lexing ----------
                     // f-string: `f"…"` / `f"""…"""` or `f'…'` / `f'''…'''`
                     "f" if matches!(chars.get(i), Some(&'"') | Some(&'\'')) => {
                         let quote = chars[i];
@@ -714,6 +682,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                         })?;
                         TokenKind::FStr(parts)
                     }
+                    // ---------- End F-string lexing ----------
                     _ => TokenKind::Identifier(name),
                 };
                 tokens.push(Token { kind, span: Span { line, col: start_col } });
@@ -738,7 +707,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
             // `/` or `//` (line comment)
             '/' => {
                 if i + 1 < chars.len() && chars[i + 1] == '/' {
-                    // Skip everything until the end of the line
                     while i < chars.len() && chars[i] != '\n' {
                         i += 1;
                     }
@@ -939,7 +907,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
 
-            // Anything else is an error
             _ => {
                 return Err(JadeError::UnexpectedChar { ch, span: Span { line, col } });
             }
@@ -958,3 +925,4 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
 
     Ok(tokens)
 }
+// ---------- End tokenizer ----------

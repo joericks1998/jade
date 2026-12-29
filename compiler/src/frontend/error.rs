@@ -97,7 +97,7 @@ pub enum JadeError {
     /// Evaluator applied an operator to an incompatible type.
     TypeError { message: String, span: Span },
 
-    /// Lexer encountered a numeric literal that overflows its target type.
+    /// A numeric literal is outside the supported range for its target type.
     LiteralOverflow { span: Span },
 
     /// Lexer encountered a hex literal with no digits, or a letter that is not a

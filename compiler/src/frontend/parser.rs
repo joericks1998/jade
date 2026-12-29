@@ -14,6 +14,15 @@ use super::{
 /// single name `"a.b"`; the dot is what every consumer splits on.
 type Decorators = Vec<(String, Vec<(Option<String>, Expr)>)>;
 
+fn integer_magnitude(literal: &str) -> Option<u64> {
+    let hex = literal.strip_prefix("0x").or_else(|| literal.strip_prefix("0X"));
+    if let Some(hex) = hex {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        literal.parse().ok()
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -1714,16 +1723,15 @@ impl Parser {
             }
             TokenKind::Minus => {
                 let span = self.peek().span;
-                // `-4611686018427387904` is `INT_MIN`, and its magnitude is one
-                // past `INT_MAX`, so it only exists as a value once the
-                // negation is applied. The lexer hands the magnitude through
-                // (see `lexer::NEGATED_INT_MIN`) and the fold happens here.
+                // The magnitude of `i64::MIN` is one past `i64::MAX`. The
+                // lexer keeps the literal text, and the parser can form the
+                // signed value only when it sees this unary negation.
                 //
                 // Narrow on purpose: only that one magnitude, and only when
                 // nothing postfix follows it, so `-2.abs()` still parses as
                 // `-(2.abs())` rather than becoming a literal with a dangling
                 // method call after it.
-                if matches!(self.peek_ahead(1).kind, TokenKind::Integer(v) if v == super::lexer::NEGATED_INT_MIN)
+                if matches!(self.peek_ahead(1).kind, TokenKind::Integer(ref v) if integer_magnitude(v) == Some(i64::MAX as u64 + 1))
                     && !matches!(
                         self.peek_ahead(2).kind,
                         TokenKind::Dot | TokenKind::LParen | TokenKind::LBracket
@@ -1952,12 +1960,9 @@ impl Parser {
         match token.kind {
             TokenKind::Integer(value) => {
                 self.advance();
-                // The lexer lets `i64::MIN`'s magnitude through, as a marker, so
-                // the negated form can be written; reaching here means it was
-                // not negated, and on its own it is out of range.
-                if value == super::lexer::NEGATED_INT_MIN {
-                    return Err(JadeError::LiteralOverflow { span: token.span });
-                }
+                let value = integer_magnitude(&value)
+                    .and_then(|magnitude| i64::try_from(magnitude).ok())
+                    .ok_or(JadeError::LiteralOverflow { span: token.span })?;
                 Ok(Expr::new(ExprKind::Integer(value), token.span))
             }
             TokenKind::Float(value) => {
