@@ -8,8 +8,9 @@ src is the source of the `jade` package: `lib.rs` is the `jade` library, which h
 
 - `lib.rs`: declares the library's modules, mounts `lib/` as `stdlib`, and refuses to compile on a non-Unix target.
 - `main.rs`: the `jade` command line; it installs `stdio`'s broken pipe hook, then runs the subcommand.
-- [`frontend/`](frontend/README.md): the lexer and parser, from source text to a `Program`.
-- [`type_inferer/`](type_inferer/README.md): the per-file pass and the type checker over the merged program.
+- [`frontend/`](frontend/README.md): the lexer and parser, from source text to `Ir<Untyped>`.
+- [`ir.rs`](ir.rs) defines the shared statements and expressions of `Ir<Untyped>` and `Ir<Typed>`.
+- [`type_inferer/`](type_inferer/README.md): the per-file pass and type inference over the merged program.
 - [`mir/`](mir/README.md): merges imports and lowers the checked program to MIR, the typed middle layer.
 - [`codegen/`](codegen/README.md): MIR to LLVM IR and object files.
 - [`link/`](link/README.md): joins the object files into a binary with LLD, run as its own program.

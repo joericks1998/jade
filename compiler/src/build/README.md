@@ -2,12 +2,12 @@
 
 ## Purpose
 
-build is the driver every command that compiles goes through, `jade build`, `jade run`, `jade test` and `jade check`: it takes one file's tree after `cli/build.rs` has parsed it and run the per-file pass, and runs each later step in order, in-process. `merge` resolves imports, runs the class rules, fills struct defaults and rewrites each `?p` into a call into the inference prelude; `lower` runs the checker, lowers to MIR and runs the task check; `compile` reads each model's plan when the program runs one and then emits a binary, LLVM IR, MIR, assembly or GPU kernels. Each step lives in its own folder, and this one owns only the order, so nothing in a later step calls back into an earlier one.
+build is the driver every command that compiles goes through, `jade build`, `jade run`, `jade test` and `jade check`: it takes one file's tree after `cli/build.rs` has parsed it and run the per-file pass, and runs each later step in order, in-process. `merge` resolves imports, runs the class rules, fills struct defaults and rewrites each `?p` into a call into the inference prelude; `lower` infers types, checks moves, lowers typed IR to MIR and runs the task check; `compile` reads each model's plan when the program runs one and then emits a binary, LLVM IR, MIR, assembly or GPU kernels. Each step lives in its own folder, and this one owns only the order, so nothing in a later step calls back into an earlier one.
 
 ## Dependencies
 
 - [`mir/`](../mir/README.md): `mir::imports` merges every imported file into one tree, `mir::lower` lowers to MIR, and `mir::taskcheck` refuses tasks that race.
-- [`type_inferer/`](../type_inferer/README.md): `check_members`, `fill_struct_literal_defaults` and `check_program_with`, the checker.
+- [`type_inferer/`](../type_inferer/README.md): `check_members`, `fill_struct_literal_defaults` and `infer_routed`.
 - [`infer/`](../infer/README.md): `rewrite::inject_routed` for the `?p` rewrite, and `plan::from_dovata` or `scripted::plan` for a model's plan.
 - [`project/`](../project/README.md): finds the model, and its `evict` setting, that the nearest `jade.toml` names.
 - [`codegen/`](../codegen/README.md): object files, IR, assembly and kernels, and the std library cache under `~/.jade/lib`.

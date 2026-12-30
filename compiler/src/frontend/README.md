@@ -2,7 +2,7 @@
 
 ## Purpose
 
-frontend turns `.jde` source text into tokens and then a `Program`, the one syntax tree every later stage reads; the per-file pass in `type_inferer/resolve.rs` rewrites a few of its shapes in place, and declarations keep optional type names while the checker stores resolved types in its own table. It is the first stage of the compiler's one-way chain, so nothing here knows about MIR or LLVM, and it also defines `JadeError` and `Span`, which every stage reports errors with. Structural rules that depend only on where a statement sits, such as `return` and `yield` needing a function and `break` and `continue` needing a loop, are settled here by the parser's `fn_depth` and `loop_depth` counters.
+frontend turns `.jde` source text into tokens and then `Ir<Untyped>`. The parser preserves declared types and source locations. The per-file pass in `type_inferer/resolve.rs` rewrites the IR before imports are merged. It is the first stage of the compiler's one-way chain, so nothing here knows about MIR or LLVM, and it also defines `JadeError` and `Span`, which every stage reports errors with. Structural rules that depend only on where a statement sits, such as `return` and `yield` needing a function and `break` and `continue` needing a loop, are settled here by the parser's `fn_depth` and `loop_depth` counters.
 
 ## Dependencies
 
@@ -12,7 +12,7 @@ frontend turns `.jde` source text into tokens and then a `Program`, the one synt
 
 - `lexer.rs`: `tokenize`, source text to a `Vec<Token>`, with plain, single-quoted, triple-quoted and f-strings, decimal and `0x` hex integer text, `let` and `const`, and the prompt sigils; it drops comments. The parser checks integer magnitudes against Jade's signed integer range.
 - `parser.rs`: `parse`, tokens to a `Program`; operator precedence is its call chain from `parse_or` down to `parse_primary`, only file-scope bindings use `const`, local bindings use `let`, `pub` exposes a class member or makes a file level function importable, executable statements must be inside a function, a `class` is split into a `StructDef`, a `ClassMembers` record, an `ExtendBlock` and a `Name::new` constructor, a decorator on a local binding or a `prompt` becomes a call, a top-level `grammar Name = …` becomes a `GrammarDecl` (anywhere else it is refused), and a pipe is built as `ExprKind::RawPipe` for the per-file pass to flatten.
-- [`../ir.rs`](../ir.rs): the structured IR, `Program`, `Stmt` and `Expr`, an `ExprKind` with a `Span`, the small types later stages share, and AST helpers for applying decorators, rewriting type-decorated defaults and finding nested prompt dereferences.
+- [`../ir.rs`](../ir.rs): the structured IR, `Program`, `Stmt` and `Expr`, an `ExprKind` with a `Span`, the small types later stages share, and helpers for applying decorators, rewriting type-decorated defaults and finding nested prompt dereferences.
 - `error.rs`: `JadeError`, every variant with a `Span`, the crate's `Result` alias, `undefined_variable_hint` and `COMPILER_STACK_SIZE`, the stack the compiler runs on, 3 GiB in a debug build and 256 MiB in a release build.
 - `mod.rs`: the module declarations.
 - `tests.rs`: the lexer and parser tests, with the helpers `parse_src`, which returns a `Program`, and `parse_src_err`, which returns the `JadeError` a bad program gets.

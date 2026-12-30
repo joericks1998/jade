@@ -2,7 +2,7 @@
 
 ## Purpose
 
-compiler is the `jade` crate: the lexer, parser, type checker, MIR, LLVM code generator, linker, package manager and CLI, written in Rust. Source flows one way through it, from `src/frontend/` to `src/type_inferer/`, `src/mir/`, `src/codegen/` and `src/link/`, and `src/build/` runs those steps in order inside one process, with no build daemon and no system linker. A program `jade build` emits links only the C library, through LLD's `ld.lld` or `ld64.lld`, which a release installs in `<prefix>/lib/jade/`, so a released `jade` needs nothing else installed.
+compiler is the `jade` crate: the lexer, parser, type inferer, MIR, LLVM code generator, linker, package manager and CLI, written in Rust. Source flows one way through it, from `src/frontend/` to `src/type_inferer/`, `src/mir/`, `src/codegen/` and `src/link/`, and `src/build/` runs those steps in order inside one process, with no build daemon and no system linker. A program `jade build` emits links only the C library, through LLD's `ld.lld` or `ld64.lld`, which a release installs in `<prefix>/lib/jade/`, so a released `jade` needs nothing else installed.
 
 ## Dependencies
 
