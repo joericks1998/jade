@@ -1,4 +1,4 @@
-//! The type checker: the parser's tree → the same tree, rewritten → static types.
+//! Type inference from `Ir<Untyped>` to `Ir<Typed>`.
 //!
 //! `resolve` rewrites each file's tree on its own: it flattens pipes, folds a
 //! converter around a dereference into it, fills class literal defaults, and

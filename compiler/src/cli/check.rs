@@ -38,7 +38,7 @@ fn check_imports(program: &crate::ir::Program, path: &str) -> Result<(), String>
     use crate::ir::Stmt;
 
     let mut paths = Vec::new();
-    for s in &program.stmts {
+    for s in program.stmts() {
         if let Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } = s {
             paths.push((path.clone(), *span));
         }

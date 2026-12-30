@@ -667,7 +667,7 @@ mod parser {
     #[test]
     fn test_parse_let_integer() {
         let p = parse_src("let x = 5");
-        let Stmt::Let { name, value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { name, value, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "x");
         assert!(matches!(value, Expr { kind: ExprKind::Integer(5), .. }));
     }
@@ -675,84 +675,84 @@ mod parser {
     #[test]
     fn test_parse_let_float() {
         let p = parse_src("let x = 1.5");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::Float(_), .. }));
     }
 
     #[test]
     fn test_parse_addition() {
         let p = parse_src("let x = 1 + 2");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Add, .. }, .. }));
     }
 
     #[test]
     fn test_parse_subtraction() {
         let p = parse_src("let x = 5 - 3");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Sub, .. }, .. }));
     }
 
     #[test]
     fn test_parse_multiplication() {
         let p = parse_src("let x = 2 * 4");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Mul, .. }, .. }));
     }
 
     #[test]
     fn test_parse_division() {
         let p = parse_src("let x = 8 / 2");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Div, .. }, .. }));
     }
 
     #[test]
     fn test_parse_modulo() {
         let p = parse_src("let x = 7 % 3");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Mod, .. }, .. }));
     }
 
     #[test]
     fn test_parse_bitwise_and() {
         let p = parse_src("let x = 6 & 3");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::BitAnd, .. }, .. }));
     }
 
     #[test]
     fn test_parse_bitwise_or() {
         let p = parse_src("let x = 6 | 3");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::BitOr, .. }, .. }));
     }
 
     #[test]
     fn test_parse_bitwise_xor() {
         let p = parse_src("let x = 6 ^ 3");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::BitXor, .. }, .. }));
     }
 
     #[test]
     fn test_parse_shl() {
         let p = parse_src("let x = 1 << 3");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Shl, .. }, .. }));
     }
 
     #[test]
     fn test_parse_shr() {
         let p = parse_src("let x = 16 >> 2");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Shr, .. }, .. }));
     }
 
     #[test]
     fn test_parse_bitnot() {
         let p = parse_src("let x = ~5");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(
             value,
             Expr { kind: ExprKind::UnaryOp { op: UnaryOpKind::BitNot, .. }, .. }
@@ -762,22 +762,22 @@ mod parser {
     #[test]
     fn test_parse_neg() {
         let p = parse_src("let x = -5");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::UnaryOp { op: UnaryOpKind::Neg, .. }, .. }));
     }
 
     #[test]
     fn test_parse_identifier_ref() {
         let p = parse_src("let a = 1\nlet b = a");
-        assert_eq!(p.stmts.len(), 2);
-        let Stmt::Let { value, .. } = &p.stmts[1] else { panic!() };
+        assert_eq!(p.stmts().len(), 2);
+        let Stmt::Let { value, .. } = &p.stmts()[1] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::Identifier(_), .. }));
     }
 
     #[test]
     fn test_parse_precedence_mul_before_add() {
         let p = parse_src("let x = 2 + 3 * 4");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::BinOp { op: BinOpKind::Add, right, .. }, .. } = value else {
             panic!("expected Add")
         };
@@ -790,7 +790,7 @@ mod parser {
     #[test]
     fn test_parse_precedence_grouped_overrides() {
         let p = parse_src("let x = (2 + 3) * 4");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::BinOp { op: BinOpKind::Mul, left, .. }, .. } = value else {
             panic!("expected Mul")
         };
@@ -817,84 +817,84 @@ mod parser {
     #[test]
     fn test_parse_bool_literal_true() {
         let p = parse_src("let x = true");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::Bool(true), .. }));
     }
 
     #[test]
     fn test_parse_bool_literal_false() {
         let p = parse_src("let x = false");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::Bool(false), .. }));
     }
 
     #[test]
     fn test_parse_logical_and() {
         let p = parse_src("let x = true && false");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::And, .. }, .. }));
     }
 
     #[test]
     fn test_parse_logical_or() {
         let p = parse_src("let x = true || false");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Or, .. }, .. }));
     }
 
     #[test]
     fn test_parse_logical_not() {
         let p = parse_src("let x = !true");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::UnaryOp { op: UnaryOpKind::Not, .. }, .. }));
     }
 
     #[test]
     fn test_parse_eq() {
         let p = parse_src("let x = 1 == 1");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Eq, .. }, .. }));
     }
 
     #[test]
     fn test_parse_ne() {
         let p = parse_src("let x = 1 != 2");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Ne, .. }, .. }));
     }
 
     #[test]
     fn test_parse_lt() {
         let p = parse_src("let x = 1 < 2");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Lt, .. }, .. }));
     }
 
     #[test]
     fn test_parse_gt() {
         let p = parse_src("let x = 2 > 1");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Gt, .. }, .. }));
     }
 
     #[test]
     fn test_parse_le() {
         let p = parse_src("let x = 1 <= 2");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Le, .. }, .. }));
     }
 
     #[test]
     fn test_parse_ge() {
         let p = parse_src("let x = 2 >= 1");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Ge, .. }, .. }));
     }
 
     #[test]
     fn test_parse_precedence_compare_before_and() {
         let p = parse_src("let x = 1 < 2 && 3 > 0");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::BinOp { op: BinOpKind::And, left, right, .. }, .. } = value
         else {
             panic!("expected And")
@@ -914,7 +914,7 @@ mod parser {
     #[test]
     fn test_parse_fn_def_no_params() {
         let p = parse_src("fn greet() {\n    return 1\n}");
-        let Stmt::FnDef { name, params, body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { name, params, body, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "greet");
         assert!(params.is_empty());
         assert_eq!(body.len(), 1);
@@ -924,7 +924,7 @@ mod parser {
     #[test]
     fn test_parse_fn_def_with_params() {
         let p = parse_src("fn add(a, b) {\n    return a\n}");
-        let Stmt::FnDef { name, params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { name, params, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "add");
         let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, &["a", "b"]);
@@ -933,7 +933,7 @@ mod parser {
     #[test]
     fn test_parse_return_with_value() {
         let p = parse_src("fn f(x) {\n    return x\n}");
-        let Stmt::FnDef { body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         let Stmt::Return { value, .. } = &body[0] else { panic!() };
         assert!(matches!(value, Some(Expr { kind: ExprKind::Identifier(_), .. })));
     }
@@ -941,7 +941,7 @@ mod parser {
     #[test]
     fn test_parse_if_no_else() {
         let p = parse_src("fn f(x) {\n    if (x) {\n        return 1\n    }\n    return 0\n}");
-        let Stmt::FnDef { body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         let Stmt::If { else_body, .. } = &body[0] else { panic!() };
         assert!(else_body.is_none());
     }
@@ -951,7 +951,7 @@ mod parser {
         let p = parse_src(
             "fn f(x) {\n    if (x) {\n        return 1\n    } else {\n        return 0\n    }\n}",
         );
-        let Stmt::FnDef { body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         let Stmt::If { then_body, else_body, .. } = &body[0] else { panic!() };
         assert_eq!(then_body.len(), 1);
         assert!(else_body.is_some());
@@ -960,7 +960,7 @@ mod parser {
     #[test]
     fn test_parse_call_no_args() {
         let p = parse_src("let x = f()");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Call { args, .. }, .. } = value else { panic!() };
         assert!(args.is_empty());
     }
@@ -968,7 +968,7 @@ mod parser {
     #[test]
     fn test_parse_call_with_args() {
         let p = parse_src("let x = add(1, 2)");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Call { args, .. }, .. } = value else { panic!() };
         assert_eq!(args.len(), 2);
     }
@@ -976,7 +976,7 @@ mod parser {
     #[test]
     fn test_parse_nested_call_as_arg() {
         let p = parse_src("let x = f(g(1))");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Call { args, .. }, .. } = value else { panic!() };
         assert!(matches!(args[0], Expr { kind: ExprKind::Call { .. }, .. }));
     }
@@ -984,8 +984,8 @@ mod parser {
     #[test]
     fn test_parse_fn_as_value_in_let() {
         let p = parse_src("fn double(x) {\n    return x\n}\nlet f = double");
-        assert_eq!(p.stmts.len(), 2);
-        let Stmt::Let { value, .. } = &p.stmts[1] else { panic!() };
+        assert_eq!(p.stmts().len(), 2);
+        let Stmt::Let { value, .. } = &p.stmts()[1] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::Identifier(_), .. }));
     }
 
@@ -1019,7 +1019,7 @@ mod parser {
     #[test]
     fn async_fns_may_sit_beside_each_other_at_the_top_level() {
         let p = parse_src("async fn a() {\n    return 1\n}\nasync fn b() {\n    return 2\n}");
-        assert_eq!(p.stmts.len(), 2);
+        assert_eq!(p.stmts().len(), 2);
     }
 
     #[test]
@@ -1033,8 +1033,8 @@ mod parser {
     #[test]
     fn test_parse_while_basic() {
         let p = parse_src("let i = 0\nwhile (i < 5) {\n    let i = i + 1\n}");
-        assert_eq!(p.stmts.len(), 2);
-        let Stmt::While { condition, body, .. } = &p.stmts[1] else { panic!() };
+        assert_eq!(p.stmts().len(), 2);
+        let Stmt::While { condition, body, .. } = &p.stmts()[1] else { panic!() };
         assert!(matches!(condition, Expr { kind: ExprKind::BinOp { op: BinOpKind::Lt, .. }, .. }));
         assert_eq!(body.len(), 1);
     }
@@ -1042,8 +1042,8 @@ mod parser {
     #[test]
     fn test_parse_while_empty_body() {
         let p = parse_src("while (false) {\n}");
-        assert_eq!(p.stmts.len(), 1);
-        let Stmt::While { body, .. } = &p.stmts[0] else { panic!() };
+        assert_eq!(p.stmts().len(), 1);
+        let Stmt::While { body, .. } = &p.stmts()[0] else { panic!() };
         assert!(body.is_empty());
     }
 
@@ -1052,7 +1052,7 @@ mod parser {
         let p = parse_src(
             "fn f(n) {\n    while (n > 0) {\n        let n = n - 1\n    }\n    return n\n}",
         );
-        let Stmt::FnDef { body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(body[0], Stmt::While { .. }));
     }
 
@@ -1127,11 +1127,11 @@ mod parser {
     #[test]
     fn a_class_literal_is_allowed_inside_the_parentheses() {
         let p = parse_src("if (p == Point { x: 1 }) {\n    print(1)\n}");
-        let Stmt::If { condition, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::If { condition, .. } = &p.stmts()[0] else { panic!() };
         let ExprKind::BinOp { right, .. } = &condition.kind else { panic!("{condition:?}") };
         assert!(matches!(right.kind, ExprKind::StructLiteral { .. }), "{right:?}");
         let p = parse_src("while (norm(Point { x: 3 }) > 1) {\n}");
-        assert!(matches!(p.stmts[0], Stmt::While { .. }));
+        assert!(matches!(p.stmts()[0], Stmt::While { .. }));
     }
 
     /// `for` has no condition, so it takes no parentheses, and its iterable
@@ -1139,7 +1139,7 @@ mod parser {
     #[test]
     fn a_for_loop_is_unchanged() {
         let p = parse_src("for x in items {\n    print(x)\n}");
-        let Stmt::For { iterable, body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::For { iterable, body, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(iterable.kind, ExprKind::Identifier(ref n) if n == "items"));
         assert_eq!(body.len(), 1);
     }
@@ -1149,7 +1149,7 @@ mod parser {
     #[test]
     fn test_parse_struct_def() {
         let p = parse_src("class Point {\n    x,\n    y\n}");
-        let Stmt::StructDef { name, fields, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { name, fields, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "Point");
         assert_eq!(fields.len(), 2);
         assert!(matches!(&fields[0], StructFieldDef::Required(n) if n == "x"));
@@ -1159,7 +1159,7 @@ mod parser {
     #[test]
     fn test_parse_struct_def_empty() {
         let p = parse_src("class Empty {\n}");
-        let Stmt::StructDef { name, fields, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { name, fields, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "Empty");
         assert!(fields.is_empty());
     }
@@ -1167,7 +1167,7 @@ mod parser {
     #[test]
     fn test_parse_struct_def_let_default() {
         let p = parse_src("class Agent {\n    let name = \"Assistant\"\n}");
-        let Stmt::StructDef { name, fields, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { name, fields, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "Agent");
         assert_eq!(fields.len(), 1);
         assert!(matches!(&fields[0], StructFieldDef::Let { name, .. } if name == "name"));
@@ -1176,7 +1176,7 @@ mod parser {
     #[test]
     fn test_parse_struct_def_prompt_field() {
         let p = parse_src("class Agent {\n    prompt system = \"You are helpful\"\n}");
-        let Stmt::StructDef { name, fields, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { name, fields, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "Agent");
         assert_eq!(fields.len(), 1);
         assert!(matches!(&fields[0], StructFieldDef::Prompt { name, .. } if name == "system"));
@@ -1187,7 +1187,7 @@ mod parser {
         let p = parse_src(
             "class Mixed {\n    x,\n    let label = \"origin\",\n    prompt sys = \"helpful\"\n}",
         );
-        let Stmt::StructDef { fields, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { fields, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(fields.len(), 3);
         assert!(matches!(&fields[0], StructFieldDef::Required(n) if n == "x"));
         assert!(matches!(&fields[1], StructFieldDef::Let { name, .. } if name == "label"));
@@ -1199,7 +1199,7 @@ mod parser {
         // A struct-literal expression as a default value parses without ambiguity.
         // The inner `}` belongs to the nested struct literal; the outer `}` closes the struct def.
         let p = parse_src("class Wrapper {\n    let inner = Point { x: 0, y: 0 }\n}");
-        let Stmt::StructDef { fields, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { fields, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(fields.len(), 1);
         assert!(
             matches!(&fields[0], StructFieldDef::Let { name, default: Expr { kind: ExprKind::StructLiteral { .. }, .. }, .. } if name == "inner")
@@ -1209,7 +1209,7 @@ mod parser {
     #[test]
     fn a_method_in_a_class_body_gets_an_implicit_self() {
         let p = parse_src("class Foo {\n    fn get() {\n        return 1\n    }\n}");
-        let Stmt::ExtendBlock { type_name, methods, outside, .. } = &p.stmts[1] else { panic!() };
+        let Stmt::ExtendBlock { type_name, methods, outside, .. } = &p.stmts()[1] else { panic!() };
         assert_eq!(type_name, "Foo");
         assert!(!outside);
         let Stmt::FnDef { name, params, .. } = &methods[0] else { panic!() };
@@ -1221,7 +1221,7 @@ mod parser {
     #[test]
     fn a_constructor_is_a_top_level_function_with_no_self() {
         let p = parse_src("class A {\n    n\n    fn new(n) { return A { n: n } }\n}");
-        let Stmt::FnDef { name, params, .. } = &p.stmts[1] else { panic!("{:?}", p.stmts) };
+        let Stmt::FnDef { name, params, .. } = &p.stmts()[1] else { panic!("{:?}", p.stmts()) };
         assert_eq!(name, "A::new");
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].0, "n");
@@ -1230,12 +1230,12 @@ mod parser {
     #[test]
     fn a_class_body_records_decorators_and_declarations() {
         let p = parse_src("class A {\n    pub n\n    secret\n    pub fn area()\n}");
-        let Stmt::StructDef { members, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { members, .. } = &p.stmts()[0] else { panic!() };
         assert!(members.is_public("n"));
         assert!(!members.is_public("secret"));
         assert!(members.is_public("area"));
         assert_eq!(members.declared, vec!["area".to_string()]);
-        assert_eq!(p.stmts.len(), 1, "a declared method has no body to emit");
+        assert_eq!(p.stmts().len(), 1, "a declared method has no body to emit");
     }
 
     #[test]
@@ -1249,7 +1249,7 @@ mod parser {
             "@trace\npub fn f() {}",
         ] {
             let program = parse_src(src);
-            match &program.stmts[0] {
+            match &program.stmts()[0] {
                 Stmt::FnDef { signature, .. } | Stmt::AsyncFnDef { signature, .. } => {
                     assert!(signature.public)
                 }
@@ -1266,7 +1266,7 @@ mod parser {
         let p = parse_src(
             "class A { pub @int x, pub let count: int = 0, pub prompt task = \"go\", pub async fn run() {} }",
         );
-        let Stmt::StructDef { members, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::StructDef { members, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(members.public, ["x", "count", "task", "run"]);
         assert_eq!(members.decorators, vec![("x".into(), vec!["int".into()])]);
         for src in ["pub const x = 1", "fn f() { pub let x = 1 }", "class A { pub pub x }"] {
@@ -1311,7 +1311,7 @@ mod parser {
     #[test]
     fn test_parse_struct_literal() {
         let p = parse_src("let p = Point { x: 1, y: 2 }");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::StructLiteral { type_name, fields, .. }, .. } = value else {
             panic!()
         };
@@ -1325,7 +1325,7 @@ mod parser {
     #[test]
     fn a_struct_literal_parses_a_copy_with_base() {
         let p = parse_src("let q = Point { ...p, x: 99 }");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::StructLiteral { type_name, base, fields, .. }, .. } = value
         else {
             panic!()
@@ -1342,7 +1342,7 @@ mod parser {
     #[test]
     fn a_plain_struct_literal_has_no_base() {
         let p = parse_src("let p = Point { x: 1, y: 2 }");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::StructLiteral { base, fields, .. }, .. } = value else {
             panic!()
         };
@@ -1371,7 +1371,7 @@ mod parser {
     #[test]
     fn three_dots_lex_as_one_token_and_one_dot_still_works() {
         let p = parse_src("let v = p.x");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(
             matches!(value, Expr { kind: ExprKind::FieldAccess { field, .. }, .. } if field == "x")
         );
@@ -1380,7 +1380,7 @@ mod parser {
     #[test]
     fn test_parse_field_access() {
         let p = parse_src("let v = p.x");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::FieldAccess { field, .. }, .. } = value else { panic!() };
         assert_eq!(field, "x");
     }
@@ -1388,7 +1388,7 @@ mod parser {
     #[test]
     fn test_parse_field_assign() {
         let p = parse_src("let p = 0\np.x = 5");
-        let Stmt::FieldAssign { object, field, .. } = &p.stmts[1] else { panic!() };
+        let Stmt::FieldAssign { object, field, .. } = &p.stmts()[1] else { panic!() };
         assert_eq!(object, "p");
         assert_eq!(field, "x");
     }
@@ -1403,7 +1403,7 @@ mod parser {
     fn test_parse_pipe_invalid_rhs_parses_and_defers_to_inference() {
         let tokens = lexer::tokenize("5 |> (1 + 2)").unwrap();
         let p = parse(tokens).expect("parses; inference rejects it");
-        let Stmt::Expr(expr) = &p.stmts[0] else { panic!("expected an expression stmt") };
+        let Stmt::Expr(expr) = &p.stmts()[0] else { panic!("expected an expression stmt") };
         assert!(matches!(expr, Expr { kind: ExprKind::RawPipe { .. }, .. }));
     }
 
@@ -1412,7 +1412,7 @@ mod parser {
     #[test]
     fn test_parse_array_literal_empty() {
         let p = parse_src("let a = []");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(
             matches!(value, Expr { kind: ExprKind::Array { elements, .. }, .. } if elements.is_empty())
         );
@@ -1421,7 +1421,7 @@ mod parser {
     #[test]
     fn test_parse_array_literal_ints() {
         let p = parse_src("let a = [1, 2, 3]");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Array { elements, .. }, .. } = value else { panic!() };
         assert_eq!(elements.len(), 3);
         assert!(matches!(elements[0], Expr { kind: ExprKind::Integer(1), .. }));
@@ -1430,7 +1430,7 @@ mod parser {
     #[test]
     fn test_parse_array_trailing_comma() {
         let p = parse_src("let a = [1, 2,]");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Array { elements, .. }, .. } = value else { panic!() };
         assert_eq!(elements.len(), 2);
     }
@@ -1438,14 +1438,14 @@ mod parser {
     #[test]
     fn test_parse_array_index() {
         let p = parse_src("let x = a[0]");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(value, Expr { kind: ExprKind::Index { .. }, .. }));
     }
 
     #[test]
     fn test_parse_array_index_assign() {
         let p = parse_src("let a = []\na[1] = 99");
-        let Stmt::IndexAssign { name, .. } = &p.stmts[1] else { panic!() };
+        let Stmt::IndexAssign { name, .. } = &p.stmts()[1] else { panic!() };
         assert_eq!(name, "a");
     }
 
@@ -1466,14 +1466,14 @@ mod parser {
     #[test]
     fn a_method_defined_outside_its_class_is_marked_outside() {
         let p = parse_src("fn Foo::go(n) {\n    return n\n}");
-        let Stmt::ExtendBlock { type_name, methods, outside, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::ExtendBlock { type_name, methods, outside, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(type_name, "Foo");
         assert!(outside);
         let Stmt::FnDef { params, .. } = &methods[0] else { panic!() };
         assert_eq!(params[0].0, "self");
         assert_eq!(params[1].0, "n");
         let p = parse_src("fn shapes.Point::area() { return 1 }");
-        let Stmt::ExtendBlock { type_name, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::ExtendBlock { type_name, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(type_name, "shapes.Point");
     }
 
@@ -1492,7 +1492,7 @@ mod parser {
     #[test]
     fn test_parse_prompt_decl() {
         let p = parse_src("prompt p = \"hello\"");
-        let Stmt::PromptDecl { name, .. } = &p.stmts[0] else { panic!("expected PromptDecl") };
+        let Stmt::PromptDecl { name, .. } = &p.stmts()[0] else { panic!("expected PromptDecl") };
         assert_eq!(name, "p");
     }
 
@@ -1500,7 +1500,7 @@ mod parser {
     fn test_parse_prompt_deref_untyped() {
         let p = parse_src("let x = ?p");
         let Stmt::Let { value: Expr { kind: ExprKind::PromptDeref { expr, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with PromptDeref")
         };
@@ -1515,7 +1515,7 @@ mod parser {
     fn test_parse_prompt_deref_piped() {
         let p = parse_src("let x = ?p |> clean");
         let Stmt::Let { value: Expr { kind: ExprKind::RawPipe { value, stage, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with Pipe")
         };
@@ -1566,7 +1566,7 @@ mod parser {
     fn test_several_sources_head_a_pipe_at_a_statement() {
         for src in ["?a, ?b |> f |> g", "let r = ?a, ?b, ?c |> f", "r = ?a, ?b |> f(n = 2)"] {
             let p = parse_src(src);
-            let value = match &p.stmts[0] {
+            let value = match &p.stmts()[0] {
                 Stmt::Expr(e) | Stmt::Let { value: e, .. } | Stmt::Assign { value: e, .. } => e,
                 other => panic!("{src}: {other:?}"),
             };
@@ -1582,7 +1582,7 @@ mod parser {
         }
         // In a call's arguments a comma separates, as it always has.
         let p = parse_src("print(f(?a, ?b))");
-        let Stmt::Expr(Expr { kind: ExprKind::Call { args, .. }, .. }) = &p.stmts[0] else {
+        let Stmt::Expr(Expr { kind: ExprKind::Call { args, .. }, .. }) = &p.stmts()[0] else {
             panic!("a call")
         };
         let ExprKind::Call { args: inner, .. } = &args[0].kind else { panic!("f(...)") };
@@ -1606,7 +1606,7 @@ mod parser {
         let p = parse_src("let x = ?p");
         let Stmt::Let {
             value: Expr { kind: ExprKind::PromptDeref { expr, style, .. }, .. }, ..
-        } = &p.stmts[0]
+        } = &p.stmts()[0]
         else {
             panic!("expected Let with PromptDeref")
         };
@@ -1621,7 +1621,7 @@ mod parser {
         for src in ["let x = obj.(?system)", "let x = obj~>system"] {
             let p = parse_src(src);
             let Stmt::Let { value: Expr { kind: ExprKind::PromptDeref { expr, .. }, .. }, .. } =
-                &p.stmts[0]
+                &p.stmts()[0]
             else {
                 panic!("expected Let with PromptDeref for {src}")
             };
@@ -1642,7 +1642,7 @@ mod parser {
         // only `.(?` diverts into a deref.
         let p = parse_src("let x = obj.system");
         let Stmt::Let { value: Expr { kind: ExprKind::FieldAccess { field, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected plain FieldAccess")
         };
@@ -1658,7 +1658,7 @@ mod parser {
         ] {
             let p = parse_src(src);
             let Stmt::Let { value: Expr { kind: ExprKind::PromptDeref { style, .. }, .. }, .. } =
-                &p.stmts[0]
+                &p.stmts()[0]
             else {
                 panic!("expected Let with PromptDeref for {src}")
             };
@@ -1674,7 +1674,7 @@ mod parser {
         for src in ["let x = obj.(?p)", "let x = obj~>p"] {
             let p = parse_src(src);
             let Stmt::Let { value: Expr { kind: ExprKind::PromptDeref { expr, .. }, .. }, .. } =
-                &p.stmts[0]
+                &p.stmts()[0]
             else {
                 panic!("expected PromptDeref for {src}")
             };
@@ -1698,7 +1698,7 @@ mod parser {
             let p = parse_src(src);
             let Stmt::Let {
                 value: Expr { kind: ExprKind::RawPipe { value, stage, .. }, .. }, ..
-            } = &p.stmts[0]
+            } = &p.stmts()[0]
             else {
                 panic!("expected Let with Pipe for {src}")
             };
@@ -1720,7 +1720,7 @@ mod parser {
         for src in ["let x = make(1).inner.(?p)", "let x = make(1).inner~>p"] {
             let p = parse_src(src);
             let Stmt::Let { value: Expr { kind: ExprKind::PromptDeref { expr, .. }, .. }, .. } =
-                &p.stmts[0]
+                &p.stmts()[0]
             else {
                 panic!("expected Let with PromptDeref for {src}")
             };
@@ -1738,7 +1738,7 @@ mod parser {
     #[test]
     fn test_arrow_does_not_break_bitwise_not() {
         let p = parse_src("let x = ~a > b");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!("expected Let") };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!("expected Let") };
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Gt, .. }, .. }));
     }
 
@@ -1761,7 +1761,7 @@ mod parser {
     #[test]
     fn a_deref_stage_parses_as_a_pipe() {
         let p = parse_src("let x = ?p |> int");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!("expected Let") };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!("expected Let") };
         let Expr { kind: ExprKind::RawPipe { value: piped, .. }, .. } = value else {
             panic!("expected Pipe, got {value:?}")
         };
@@ -1771,7 +1771,7 @@ mod parser {
     #[test]
     fn a_deref_chains_left_to_right() {
         let p = parse_src("let x = ?p |> int |> double");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!("expected Let") };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!("expected Let") };
         // Outer stage is `double`; its value is the `?p |> int` pipe.
         let Expr { kind: ExprKind::RawPipe { value: inner, stage, .. }, .. } = value else {
             panic!("expected Pipe")
@@ -1791,7 +1791,7 @@ mod parser {
     fn test_parse_dict_empty() {
         let p = parse_src("let d = {}");
         let Stmt::Let { value: Expr { kind: ExprKind::Dict { entries, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with Dict")
         };
@@ -1802,7 +1802,7 @@ mod parser {
     fn test_parse_dict_single_entry() {
         let p = parse_src(r#"let d = {"key": 1}"#);
         let Stmt::Let { value: Expr { kind: ExprKind::Dict { entries, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with Dict")
         };
@@ -1815,7 +1815,7 @@ mod parser {
     fn test_parse_dict_multiple_entries() {
         let p = parse_src(r#"let d = {"a": 1, "b": 2}"#);
         let Stmt::Let { value: Expr { kind: ExprKind::Dict { entries, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with Dict")
         };
@@ -1826,7 +1826,7 @@ mod parser {
     fn test_parse_dict_trailing_comma() {
         let p = parse_src(r#"let d = {"a": 1,}"#);
         let Stmt::Let { value: Expr { kind: ExprKind::Dict { entries, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with Dict")
         };
@@ -1838,7 +1838,7 @@ mod parser {
         // Variable key: the key expression is an identifier
         let p = parse_src("let d = {k: 1}");
         let Stmt::Let { value: Expr { kind: ExprKind::Dict { entries, .. }, .. }, .. } =
-            &p.stmts[0]
+            &p.stmts()[0]
         else {
             panic!("expected Let with Dict")
         };
@@ -1853,7 +1853,7 @@ mod parser {
     #[test]
     fn test_parse_fn_default_param_int() {
         let p = parse_src("fn f(a, b = 42) {}");
-        let Stmt::FnDef { params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { params, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(params.len(), 2);
         assert!(params[0].1.is_none());
         assert!(matches!(params[1].1, Some(Expr { kind: ExprKind::Integer(42), .. })));
@@ -1862,7 +1862,7 @@ mod parser {
     #[test]
     fn test_parse_fn_default_param_str() {
         let p = parse_src("fn f(x, label = \"hello\") {}");
-        let Stmt::FnDef { params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { params, .. } = &p.stmts()[0] else { panic!() };
         assert!(
             matches!(&params[1].1, Some(Expr { kind: ExprKind::Str(value), .. }) if value == "hello")
         );
@@ -1871,7 +1871,7 @@ mod parser {
     #[test]
     fn test_parse_fn_default_param_nil() {
         let p = parse_src("fn f(x, on = nil) {}");
-        let Stmt::FnDef { params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { params, .. } = &p.stmts()[0] else { panic!() };
         assert!(
             matches!(&params[1].1, Some(Expr { kind: ExprKind::Identifier(name), .. }) if name == "nil")
         );
@@ -1880,14 +1880,14 @@ mod parser {
     #[test]
     fn test_parse_fn_default_param_bool() {
         let p = parse_src("fn f(a, flag = false) {}");
-        let Stmt::FnDef { params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { params, .. } = &p.stmts()[0] else { panic!() };
         assert!(matches!(params[1].1, Some(Expr { kind: ExprKind::Bool(false), .. })));
     }
 
     #[test]
     fn test_parse_fn_all_defaults() {
         let p = parse_src("fn f(a = 1, b = 2, c = 3) {}");
-        let Stmt::FnDef { params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { params, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(params.len(), 3);
         assert!(params.iter().all(|(_, d)| d.is_some()));
     }
@@ -1895,7 +1895,7 @@ mod parser {
     #[test]
     fn test_parse_async_fn_default_param() {
         let p = parse_src("async fn f(x, y = 0) {}");
-        let Stmt::AsyncFnDef { params, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::AsyncFnDef { params, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(params.len(), 2);
         assert!(params[0].1.is_none());
         assert!(matches!(params[1].1, Some(Expr { kind: ExprKind::Integer(0), .. })));
@@ -1906,7 +1906,7 @@ mod parser {
     #[test]
     fn test_parse_decorator_no_args() {
         let p = parse_src("@tag\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(decorators.len(), 1);
         assert_eq!(decorators[0].0, "tag");
         assert!(decorators[0].1.is_empty());
@@ -1915,7 +1915,7 @@ mod parser {
     #[test]
     fn test_parse_decorator_positional_str_arg() {
         let p = parse_src("@tag(\"hello\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         let (kw, expr) = &decorators[0].1[0];
         assert!(kw.is_none());
         assert!(matches!(expr, Expr { kind: ExprKind::Str(value), .. } if value == "hello"));
@@ -1924,7 +1924,7 @@ mod parser {
     #[test]
     fn test_parse_decorator_positional_int_arg() {
         let p = parse_src("@retry(3)\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         let (kw, expr) = &decorators[0].1[0];
         assert!(kw.is_none());
         assert!(matches!(expr, Expr { kind: ExprKind::Integer(3), .. }));
@@ -1933,7 +1933,7 @@ mod parser {
     #[test]
     fn test_parse_decorator_kwarg() {
         let p = parse_src("@route(on = \"action\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         let (kw, expr) = &decorators[0].1[0];
         assert_eq!(kw.as_deref(), Some("on"));
         assert!(matches!(expr, Expr { kind: ExprKind::Str(value), .. } if value == "action"));
@@ -1942,7 +1942,7 @@ mod parser {
     #[test]
     fn test_parse_decorator_multiple_args_mixed() {
         let p = parse_src("@dec(\"pos\", key = \"val\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         let args = &decorators[0].1;
         assert_eq!(args.len(), 2);
         assert!(args[0].0.is_none());
@@ -1952,7 +1952,7 @@ mod parser {
     #[test]
     fn test_parse_decorator_multiple_decorators() {
         let p = parse_src("@a\n@b(\"x\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(decorators.len(), 2);
         assert_eq!(decorators[0].0, "a");
         assert_eq!(decorators[1].0, "b");
@@ -1969,7 +1969,7 @@ mod parser {
     #[test]
     fn a_decorated_let_desugars_to_a_call() {
         let p = parse_src("@shout\nlet x = \"hi\"");
-        let Stmt::Let { name, value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { name, value, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "x");
         let Expr { kind: ExprKind::Call { callee, args, kwargs, .. }, .. } = value else {
             panic!("not a call")
@@ -1987,7 +1987,7 @@ mod parser {
     #[test]
     fn a_decorated_prompt_wraps_its_text() {
         let p = parse_src("@tagged\nprompt p = \"ask\"");
-        let Stmt::PromptDecl { name, body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::PromptDecl { name, body, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(name, "p");
         let Expr { kind: ExprKind::Call { callee, args, .. }, .. } = body else {
             panic!("not a call")
@@ -2001,7 +2001,7 @@ mod parser {
     #[test]
     fn decorator_arguments_are_keywords_after_the_decorated_value() {
         let p = parse_src("@fence(tag = \"p\", cls = \"lead\")\nlet x = \"hi\"");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Call { args, kwargs, .. }, .. } = value else { panic!() };
         // The decorated value is the one positional argument; the decorator's
         // own arguments are keywords.
@@ -2024,7 +2024,7 @@ mod parser {
         // Python's rule, and the two forms have to agree with each other before
         // they agree with anything else.
         let p = parse_src("@a\n@b\nlet x = 1");
-        let Stmt::Let { value, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Call { callee, args, .. }, .. } = value else { panic!() };
         assert!(matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "b"));
         let Expr { kind: ExprKind::Call { callee: inner, .. }, .. } = &args[0] else {
@@ -2036,7 +2036,7 @@ mod parser {
     #[test]
     fn a_namespaced_decorator_becomes_a_field_access() {
         let p = parse_src("@style::tagged\nprompt p = \"ask\"");
-        let Stmt::PromptDecl { body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::PromptDecl { body, .. } = &p.stmts()[0] else { panic!() };
         let Expr { kind: ExprKind::Call { callee, .. }, .. } = body else { panic!() };
         let Expr { kind: ExprKind::FieldAccess { object, field, .. }, .. } = &**callee else {
             panic!("not a field access")
@@ -2064,7 +2064,7 @@ mod parser {
         // definition is silently dropped at emit time, and that trap should not
         // quietly extend to declarations.
         let p = parse_src("fn f() {\n    @shout\n    let x = \"hi\"\n    return x\n}");
-        let Stmt::FnDef { body, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         let Stmt::Let { value, .. } = &body[0] else { panic!("not a let") };
         assert!(matches!(value, Expr { kind: ExprKind::Call { .. }, .. }));
     }
@@ -2111,14 +2111,14 @@ mod parser {
     #[test]
     fn a_decorator_on_a_let_still_parses() {
         let p = parse_src("@shout\nlet greeting = \"hi\"");
-        assert!(!p.stmts.is_empty());
+        assert!(!p.stmts().is_empty());
     }
 
     #[test]
     fn test_parse_implicit_self_field_access() {
         // `.name` should desugar to `self.name`
         let p = parse_src("class T {\n    name\n    fn greet() { return .name }\n}");
-        let Stmt::ExtendBlock { methods, .. } = &p.stmts[1] else { panic!() };
+        let Stmt::ExtendBlock { methods, .. } = &p.stmts()[1] else { panic!() };
         let Stmt::FnDef { body, .. } = &methods[0] else { panic!() };
         let Stmt::Return { value: Some(ret), .. } = &body[0] else { panic!() };
         assert!(matches!(ret,
@@ -2131,7 +2131,7 @@ mod parser {
     fn test_parse_implicit_self_assignment() {
         // `.count = .count + 1` desugars to FieldAssign { object: "self", field: "count", ... }
         let p = parse_src("class T {\n    count\n    fn inc() { .count = .count + 1 }\n}");
-        let Stmt::ExtendBlock { methods, .. } = &p.stmts[1] else { panic!() };
+        let Stmt::ExtendBlock { methods, .. } = &p.stmts()[1] else { panic!() };
         let Stmt::FnDef { body, .. } = &methods[0] else { panic!() };
         let Stmt::FieldAssign { object, field, .. } = &body[0] else { panic!() };
         assert_eq!(object, "self");
@@ -2144,7 +2144,7 @@ mod parser {
     fn test_parse_use_path_sep_colon_colon() {
         // `use std::math` parses and normalizes the path to slash-separated form.
         let p = parse_src("use std::math");
-        let Stmt::Use { path, path_is_string, as_name, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::Use { path, path_is_string, as_name, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(path, "std/math");
         assert!(!path_is_string);
         assert!(as_name.is_none());
@@ -2153,7 +2153,7 @@ mod parser {
     #[test]
     fn test_parse_from_use_path_sep_colon_colon() {
         let p = parse_src("from std::math use floor, ceil");
-        let Stmt::FromUse { path, names, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FromUse { path, names, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(path, "std/math");
         assert_eq!(names, &vec!["floor".to_string(), "ceil".to_string()]);
     }
@@ -2168,7 +2168,7 @@ mod parser {
     fn test_parse_decorator_namespaced_colon_colon() {
         // `@tools::register` normalizes to the dot-joined internal name `tools.register`.
         let p = parse_src("@tools::register\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts[0] else { panic!() };
+        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
         assert_eq!(decorators[0].0, "tools.register");
     }
 
@@ -2178,7 +2178,7 @@ mod parser {
         let ok = format!("let x = {}1{}", "(".repeat(100), ")".repeat(100));
         let n = std::thread::Builder::new()
             .stack_size(crate::frontend::error::COMPILER_STACK_SIZE)
-            .spawn(move || parse_src(&ok).stmts.len())
+            .spawn(move || parse_src(&ok).stmts().len())
             .expect("spawn")
             .join()
             .expect("parser must not abort");
@@ -2190,9 +2190,9 @@ mod parser {
     #[test]
     fn the_smallest_integer_can_be_written() {
         let p = parse_src("let x = -9223372036854775808");
-        assert_eq!(p.stmts.len(), 1);
+        assert_eq!(p.stmts().len(), 1);
         assert!(matches!(
-            &p.stmts[0],
+            &p.stmts()[0],
             Stmt::Let { value: Expr { kind: ExprKind::Integer(i64::MIN), .. }, .. }
         ));
         // The largest is written as it is.
@@ -2250,7 +2250,7 @@ mod ast {
     #[test]
     fn test_span_carried_on_expr() {
         let e = Expr::new(ExprKind::Integer(7), Span { line: 12, col: 4 });
-        let Expr { kind: ExprKind::Integer(_), span } = e else { panic!() };
+        let Expr { kind: ExprKind::Integer(_), span, .. } = e else { panic!() };
         assert_eq!(span.line, 12);
         assert_eq!(span.col, 4);
     }
@@ -2315,13 +2315,11 @@ mod ast {
 
     #[test]
     fn test_program_holds_stmts() {
-        let p = Program {
-            stmts: vec![
-                Stmt::Expr(Expr::new(ExprKind::Integer(1), span())),
-                Stmt::Expr(Expr::new(ExprKind::Integer(2), span())),
-            ],
-        };
-        assert_eq!(p.stmts.len(), 2);
+        let p = Program::new(vec![
+            Stmt::Expr(Expr::new(ExprKind::Integer(1), span())),
+            Stmt::Expr(Expr::new(ExprKind::Integer(2), span())),
+        ]);
+        assert_eq!(p.stmts().len(), 2);
     }
 
     #[test]
@@ -2375,24 +2373,22 @@ mod ast {
 
     #[test]
     fn test_program_serde_roundtrip() {
-        let p = Program {
-            stmts: vec![Stmt::Let {
-                annotation: None,
-                name: "x".into(),
-                value: Expr::new(
-                    ExprKind::BinOp {
-                        op: BinOpKind::Add,
-                        left: Box::new(Expr::new(ExprKind::Integer(1), span())),
-                        right: Box::new(Expr::new(ExprKind::Integer(2), span())),
-                    },
-                    span(),
-                ),
-                span: span(),
-            }],
-        };
+        let p = Program::new(vec![Stmt::Let {
+            annotation: None,
+            name: "x".into(),
+            value: Expr::new(
+                ExprKind::BinOp {
+                    op: BinOpKind::Add,
+                    left: Box::new(Expr::new(ExprKind::Integer(1), span())),
+                    right: Box::new(Expr::new(ExprKind::Integer(2), span())),
+                },
+                span(),
+            ),
+            span: span(),
+        }]);
         let json = serde_json::to_string(&p).unwrap();
         let back: Program = serde_json::from_str(&json).unwrap();
-        let Stmt::Let { name, value, .. } = &back.stmts[0] else { panic!() };
+        let Stmt::Let { name, value, .. } = &back.stmts()[0] else { panic!() };
         assert_eq!(name, "x");
         assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Add, .. }, .. }));
     }

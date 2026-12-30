@@ -13,11 +13,13 @@ fn compile(src: &str) -> Result<(), String> {
     let program = parser::parse(tokens).map_err(|e| e.to_string())?;
     let mut tp = resolve::resolve(program).map_err(|e| e.to_string())?;
     // A std package written in Jade is loaded the way a build loads it.
-    tp.stmts = crate::mir::imports::namespace_program(tp.stmts).map_err(|e| e.to_string())?;
+    tp = crate::ir::Program::new(
+        crate::mir::imports::namespace_program(tp.into_stmts()).map_err(|e| e.to_string())?,
+    );
     crate::type_inferer::infer::check_members(&tp).map_err(|e| e.to_string())?;
     resolve::fill_struct_literal_defaults(&mut tp).map_err(|e| e.to_string())?;
-    let typed = crate::type_inferer::infer::check_program(&tp).map_err(|e| e.to_string())?;
-    let mir = crate::mir::lower_program(&tp, &typed).map_err(|e| e.to_string())?;
+    let typed = crate::type_inferer::infer::infer_program(tp).map_err(|e| e.to_string())?;
+    let mir = crate::mir::lower_program(&typed).map_err(|e| e.to_string())?;
     super::check(&mir).map_err(|e| e.to_string())
 }
 

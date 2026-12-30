@@ -1,5 +1,10 @@
+//! Structured IR shared by parsing, name resolution and type inference.
+//! Only typed IR can be lowered to the backend's basic blocks.
+
 use crate::frontend::error::{JadeError, Result, Span};
+use crate::type_inferer::infer::{InstKey, StructType, Target, Ty};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// A decorator and its arguments, as `@name(arg, key = arg)` parses.
 ///
@@ -244,14 +249,89 @@ pub struct CatchArm {
     pub body: Vec<Stmt>,
 }
 
-/// A complete Jade program: a list of statements.
+/// One expression can have different types in different function instances.
+#[derive(Debug, Clone, Default)]
+pub struct Typed {
+    /// Every instance reached from `main`, with its parameter and return types.
+    pub instances: Vec<(InstKey, Vec<Ty>, Ty)>,
+    /// The resolved type of every expression, by instance and node ID.
+    pub types: HashMap<(InstKey, usize), Ty>,
+    /// What every call resolved to, by instance and call node ID.
+    pub targets: HashMap<(InstKey, usize), Target>,
+    /// Each global's resolved type.
+    pub globals: HashMap<String, Ty>,
+    /// Each struct field's resolved type, by struct and field.
+    pub fields: HashMap<(String, String), Ty>,
+    /// Every slot an instance made, resolved, by instance and the ID of
+    /// the node that made it. A variable's type is its slot's, which can be
+    /// wider than the expression that first set it: `let x = nil` later
+    /// assigned `5` is `int?`.
+    pub slots: HashMap<(InstKey, usize), Ty>,
+    /// Every struct type, built-in ones included, by name.
+    pub structs: HashMap<String, StructType>,
+    /// Each class that has a destructor chain, with the `drop` instances to run
+    /// when a value of it is freed: its own first, then its ancestors', nearest
+    /// first, a shared ancestor's once and last.
+    pub drops: HashMap<String, Vec<InstKey>>,
+    /// Every model `promptkit.model` names.
+    pub models: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Program {
-    pub stmts: Vec<Stmt>,
+pub struct Untyped;
+
+/// Statements stay in place through inference. Only untyped IR permits edits,
+/// so the types and call targets in typed IR cannot go stale.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ir<State> {
+    stmts: Vec<Stmt>,
+    state: State,
+}
+
+pub type Program = Ir<Untyped>;
+
+impl<State> Ir<State> {
+    pub fn stmts(&self) -> &[Stmt] {
+        &self.stmts
+    }
+}
+
+impl Ir<Untyped> {
+    pub fn new(stmts: Vec<Stmt>) -> Self {
+        Self { stmts, state: Untyped }
+    }
+
+    pub fn stmts_mut(&mut self) -> &mut Vec<Stmt> {
+        &mut self.stmts
+    }
+
+    pub fn into_stmts(self) -> Vec<Stmt> {
+        self.stmts
+    }
+
+    pub(crate) fn with_types(self, state: Typed) -> Ir<Typed> {
+        Ir { stmts: self.stmts, state }
+    }
+}
+
+impl Ir<Typed> {
+    pub fn type_of(&self, instance: &InstKey, expr: &Expr) -> Option<&Ty> {
+        self.state.types.get(&(instance.clone(), expr.id))
+    }
+
+    pub fn target(&self, instance: &InstKey, expr: &Expr) -> Option<&Target> {
+        self.state.targets.get(&(instance.clone(), expr.id))
+    }
+
+    pub fn facts(&self) -> &Typed {
+        &self.state
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Signature {
+    #[serde(skip)]
+    pub(crate) id: usize,
     pub public: bool,
     pub params: Vec<(usize, String)>,
     pub result: Option<String>,
@@ -498,10 +578,11 @@ pub enum Stmt {
 /// `type_inferer/resolve.rs` rewrites a few shapes in place (a pipe chain into
 /// one `Pipe`, a converter around a dereference into a typed `PromptDeref`, a
 /// class literal's defaults filled in), and the import pass, the whole-program
-/// checker and MIR read the result. The checker keeps each value's type in its
-/// own table, keyed by the node's address, so no node carries a type.
+/// inferer and MIR share the same expression IDs across all instances.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Expr {
+    #[serde(skip)]
+    pub(crate) id: usize,
     pub kind: ExprKind,
     pub span: Span,
 }
@@ -515,7 +596,7 @@ impl Expr {
     ///
     /// Outputs: the node.
     pub fn new(kind: ExprKind, span: Span) -> Self {
-        Expr { kind, span }
+        Expr { kind, span, id: 0 }
     }
 }
 
@@ -724,4 +805,189 @@ pub enum UnaryOpKind {
     BitNot,
     Not,
     Neg,
+}
+
+// Calls reserve offsets 1 through 5 for implicit operations. The upper half
+// separates a binding and its loop slots from its initializer's own slots.
+const NODE_STRIDE: usize = 16;
+
+impl Program {
+    pub(crate) fn index_nodes(&mut self) {
+        let mut next = NODE_STRIDE;
+        for stmt in &mut self.stmts {
+            if let Stmt::FnDef { signature, .. } | Stmt::AsyncFnDef { signature, .. } = stmt {
+                signature.id = next;
+                next += NODE_STRIDE;
+            }
+        }
+        each_expr_mut(&mut self.stmts, &mut |e| {
+            e.id = next;
+            next += NODE_STRIDE;
+        });
+    }
+}
+
+impl Stmt {
+    pub(crate) fn binding_id(&self) -> usize {
+        let value = match self {
+            Self::Let { value, .. } | Self::Assign { value, .. } => value,
+            Self::PromptDecl { body, .. } => body,
+            Self::For { iterable, .. } => iterable,
+            _ => unreachable!("only bindings introduce local slots"),
+        };
+        value.id + NODE_STRIDE / 2
+    }
+}
+
+/// Purpose: This function calls `f` on every expression in a block, each
+/// before the expressions inside it.
+pub(crate) fn each_expr_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
+    for s in stmts {
+        each_in_stmt(s, f);
+    }
+}
+
+/// Purpose: This function calls `f` on every expression in one statement.
+fn each_in_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+    if let Stmt::FnDef { decorators, .. }
+    | Stmt::AsyncFnDef { decorators, .. }
+    | Stmt::ExtendBlock { decorators, .. } = s
+    {
+        for (_, args) in decorators {
+            for (_, expr) in args {
+                each_in_expr(expr, f);
+            }
+        }
+    }
+    match s {
+        Stmt::Let { value, .. }
+        | Stmt::Assign { value, .. }
+        | Stmt::Yield { value, .. }
+        | Stmt::FieldAssign { value, .. }
+        | Stmt::Raise { value, .. }
+        | Stmt::Expr(value)
+        | Stmt::GrammarDecl { body: value, .. }
+        | Stmt::PromptDecl { body: value, .. } => each_in_expr(value, f),
+        Stmt::Return { value: Some(v), .. } => each_in_expr(v, f),
+        Stmt::IndexAssign { index, value, .. } => {
+            each_in_expr(index, f);
+            each_in_expr(value, f);
+        }
+        Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } => {
+            for (_, d) in params.iter_mut() {
+                if let Some(d) = d {
+                    each_in_expr(d, f);
+                }
+            }
+            each_expr_mut(body, f);
+        }
+        Stmt::If { condition, then_body, else_body, .. } => {
+            each_in_expr(condition, f);
+            each_expr_mut(then_body, f);
+            if let Some(b) = else_body {
+                each_expr_mut(b, f);
+            }
+        }
+        Stmt::While { condition: x, body, .. } | Stmt::For { iterable: x, body, .. } => {
+            each_in_expr(x, f);
+            each_expr_mut(body, f);
+        }
+        Stmt::ExtendBlock { methods, .. } => each_expr_mut(methods, f),
+        Stmt::TryCatch { body, arms, .. } => {
+            each_expr_mut(body, f);
+            for CatchArm { body, .. } in arms {
+                each_expr_mut(body, f);
+            }
+        }
+        Stmt::StructDef { fields, .. } => {
+            for fd in fields {
+                if let StructFieldDef::Let { default, .. }
+                | StructFieldDef::Prompt { default, .. } = fd
+                {
+                    each_in_expr(default, f);
+                }
+            }
+        }
+        Stmt::Return { value: None, .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Use { .. }
+        | Stmt::FromUse { .. } => {}
+    }
+}
+
+/// Purpose: This function calls `f` on an expression, then on every one
+/// inside it.
+pub(crate) fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    f(e);
+    match &mut e.kind {
+        ExprKind::Is { value: x, .. }
+        | ExprKind::UnaryOp { operand: x, .. }
+        | ExprKind::FieldAccess { object: x, .. }
+        | ExprKind::Await { expr: x }
+        | ExprKind::PromptLiteral { body: x } => each_in_expr(x, f),
+        ExprKind::Call { callee, args, kwargs } => {
+            each_in_expr(callee, f);
+            for a in args {
+                each_in_expr(a, f);
+            }
+            for (_, v) in kwargs {
+                each_in_expr(v, f);
+            }
+        }
+        ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
+            each_in_expr(left, f);
+            each_in_expr(right, f);
+        }
+        ExprKind::RawPipe { value, stage } => {
+            each_in_expr(value, f);
+            each_in_expr(stage, f);
+        }
+        ExprKind::Sources { items } => {
+            for x in items {
+                each_in_expr(x, f);
+            }
+        }
+        ExprKind::StructLiteral { base, fields, .. } => {
+            if let Some(b) = base {
+                each_in_expr(b, f);
+            }
+            for (_, v, _) in fields {
+                each_in_expr(v, f);
+            }
+        }
+        ExprKind::Array { elements } => {
+            for x in elements {
+                each_in_expr(x, f);
+            }
+        }
+        ExprKind::FStr { parts } => {
+            for p in parts {
+                if let FStrPart::Expr(x) = p {
+                    each_in_expr(x, f);
+                }
+            }
+        }
+        ExprKind::Dict { entries } => {
+            for (k, v) in entries {
+                each_in_expr(k, f);
+                each_in_expr(v, f);
+            }
+        }
+        ExprKind::PromptDeref { expr, .. } => each_in_expr(expr, f),
+        ExprKind::Pipe { source, stages } => {
+            each_in_expr(source, f);
+            for st in stages {
+                each_in_expr(&mut st.callee, f);
+                for (_, v) in &mut st.kwargs {
+                    each_in_expr(v, f);
+                }
+            }
+        }
+        ExprKind::Integer(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Identifier(_) => {}
+    }
 }

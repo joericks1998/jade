@@ -756,7 +756,7 @@ pub fn prepare_project_entry(
     }
 
     let mut main = None;
-    for stmt in &program.stmts {
+    for stmt in program.stmts() {
         match stmt {
             Stmt::FnDef { name, span, .. } if name == "main" => {
                 if main.replace((*span, false)).is_some() {
@@ -782,7 +782,7 @@ pub fn prepare_project_entry(
     );
     let entry =
         if is_async { Expr::new(ExprKind::Await { expr: Box::new(call) }, span) } else { call };
-    program.stmts.push(Stmt::Expr(entry));
+    program.stmts_mut().push(Stmt::Expr(entry));
     Ok(true)
 }
 

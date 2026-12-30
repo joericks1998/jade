@@ -1,8 +1,8 @@
 //! Lowering the checked program into MIR.
 //!
-//! The checker's answer (`type_inferer::infer::Typed`) says, for every instance it
+//! The inferer's answer (`ir::Typed`) says, for every instance it
 //! reached, the type of every expression and slot and the target of every call,
-//! keyed by the address of the syntax node. This walks each instance's body
+//! keyed by the ID of the IR node. This walks each instance's body
 //! once with those answers in hand and writes MIR: locals for variables and
 //! temporaries, blocks for control flow, and an explicit conversion wherever a
 //! value meets a slot of a wider type, such as an `int` stored in an `int?`.
@@ -19,9 +19,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::frontend::error::{JadeError, Span};
-use crate::ir::{self, Expr, ExprKind, FStrPart};
+use crate::ir::{self, Expr, ExprKind, FStrPart, Typed};
 use crate::ir::{BinOpKind, UnaryOpKind};
-use crate::type_inferer::infer::{FnKey, InstKey, StaticTest, Target, Typed};
+use crate::type_inferer::infer::{FnKey, InstKey, StaticTest, Target};
 
 type Result<T> = std::result::Result<T, JadeError>;
 
@@ -60,8 +60,8 @@ pub(super) struct Lowerer<'a> {
     extra: std::cell::RefCell<Vec<Extra>>,
     /// How many instances there are, so a made function's id follows them.
     n_instances: usize,
-    /// Every expression the checker typed as a stream, by instance and
-    /// address. MIR's types read a stream as an array, and a pipe needs to
+    /// Every expression the inferer typed as a stream, by instance and
+    /// ID. MIR's types read a stream as an array, and a pipe needs to
     /// know which it has.
     pub(super) streams: HashSet<(InstKey, usize)>,
     /// How `?` opens each promptkit prompt, by instance and node: 1 with
@@ -84,37 +84,21 @@ struct Extra {
     func: Func,
 }
 
-/// Purpose: This function lowers a whole checked program into MIR.
-///
-/// Inputs:
-/// - `program`: the merged program the checker checked.
-/// - `typed`: the checker's answer for it.
-///
-/// Outputs: the MIR program, or the first feature the static backend cannot
-/// compile yet.
-pub fn lower_program(program: &ir::Program, typed: &Typed) -> Result<Program> {
-    lower_program_with(program, typed, None, &HashMap::new())
+/// Lower a typed program without native dependencies.
+pub fn lower_program(program: &ir::Ir<Typed>) -> Result<Program> {
+    lower_program_with(program, None, &HashMap::new())
 }
 
-/// Purpose: This function lowers a program that calls Rust packages.
-///
-/// Inputs:
-/// - `program`, `typed`: as for [`lower_program`].
-/// - `rust`: the staticlib to link and its system libraries, when the program
-///   calls a Rust package.
-/// - `sigs`: what each Rust function takes and returns, by
-///   `__native$<pkg>$<fn>`.
-///
-/// Outputs: the MIR program.
+/// Lower each inferred instance to basic blocks with explicit ownership operations.
 pub fn lower_program_with(
-    program: &ir::Program,
-    typed: &Typed,
+    program: &ir::Ir<Typed>,
     rust: Option<crate::rustpkg::Link>,
     sigs: &HashMap<String, crate::type_inferer::infer::native::NativeSig>,
 ) -> Result<Program> {
-    let mut l = Lowerer::new(&program.stmts, typed);
+    let typed = program.facts();
+    let mut l = Lowerer::new(program);
     l.native_sigs = sigs.clone();
-    l.collect(&program.stmts);
+    l.collect(program.stmts());
 
     let mut keys: Vec<&(InstKey, Vec<Ty>, Ty)> = typed.instances.iter().collect();
     keys.sort_by_key(|(k, _, _)| (k.func != FnKey::Main, inst_label(k)));
@@ -175,7 +159,7 @@ pub(super) fn inst_label(k: &InstKey) -> String {
     format!("{base}({})", args.join(", "))
 }
 
-/// Purpose: This function replaces any slot the checker left empty with `nil`.
+/// Purpose: This function replaces any slot the inferer left empty with `nil`.
 ///
 /// Inputs:
 /// - `t`: a resolved type.
@@ -197,16 +181,6 @@ pub fn norm(t: &Ty) -> Ty {
         Ty::Prompt(_) | Ty::Model(_) => Ty::Str,
         other => other.clone(),
     }
-}
-
-/// Purpose: This function gives a syntax node its identity, as the checker does.
-///
-/// Inputs:
-/// - `x`: any node.
-///
-/// Outputs: its address.
-pub(super) fn addr<T>(x: &T) -> usize {
-    x as *const T as usize
 }
 
 /// Purpose: This function makes the error for a feature not compiled yet.
@@ -285,15 +259,9 @@ fn cmp_op(o: &BinOpKind) -> Option<CmpOp> {
 }
 
 impl<'a> Lowerer<'a> {
-    /// Purpose: This function makes the shared state, regrouping the checker's
-    /// answers by instance.
-    ///
-    /// Inputs:
-    /// - `top`: the program's statements.
-    /// - `typed`: the checker's answer.
-    ///
-    /// Outputs: the lowerer.
-    fn new(top: &'a [ir::Stmt], typed: &'a Typed) -> Self {
+    fn new(program: &'a ir::Ir<Typed>) -> Self {
+        let top = program.stmts();
+        let typed = program.facts();
         let mut exprs: HashMap<InstKey, HashMap<usize, Ty>> = HashMap::new();
         for ((k, a), t) in &typed.types {
             exprs.entry(k.clone()).or_default().insert(*a, norm(t));
@@ -431,7 +399,7 @@ impl<'a> Lowerer<'a> {
     /// stand behind a pointer of a joined function type, making it the first
     /// time.
     ///
-    /// The checker checked the function at the joined type's parameter types,
+    /// The inferer checked the function at the joined type's parameter types,
     /// with its remaining parameters' defaults after them. The adapter takes
     /// exactly the joined type's parameters, fills the defaults, calls that
     /// instance, and converts its result to the joined type's.
@@ -1079,10 +1047,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its type.
     pub(super) fn ty(&self, e: &Expr) -> Result<Ty> {
-        self.types
-            .get(&addr(e))
-            .cloned()
-            .ok_or_else(|| internal("an expression with no type", e.span))
+        self.types.get(&e.id).cloned().ok_or_else(|| internal("an expression with no type", e.span))
     }
 
     /// Purpose: This function answers a condition made of built-in type
@@ -1097,7 +1062,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         if !crate::type_inferer::infer::is_library_fn(&self.key.func) {
             return StaticTest::NotOne;
         }
-        // The type the checker recorded for each tested variable where it is
+        // The type the inferer recorded for each tested variable where it is
         // tested, which is its narrowed type inside a branch that narrowed it.
         crate::type_inferer::infer::static_test(condition, &mut |e| self.ty(e).ok())
     }
@@ -1121,7 +1086,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Inputs:
     /// - `name`: the variable.
-    /// - `node`: the address of the statement that made its slot.
+    /// - `node`: the ID of the statement that made its slot.
     /// - `span`: where, for errors.
     ///
     /// Outputs: its place and type.
@@ -1157,7 +1122,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         if from == to {
             return Ok(op);
         }
-        // A number literal takes the sized type it meets; the checker made
+        // A number literal takes the sized type it meets; the inferer made
         // sure it fits.
         if let Ty::Sized(s) = to {
             match (&op, s.is_float()) {
@@ -1301,7 +1266,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             let streams = matches!(self.ty(value), Ok(Ty::Array(_)));
             let pipe = match &value.kind {
                 ExprKind::Pipe { .. } => true,
-                ExprKind::Call { .. } => match self.targets.get(&addr(value)) {
+                ExprKind::Call { .. } => match self.targets.get(&value.id) {
                     Some(Target::Instance(k)) => self
                         .l
                         .def_of(&k.func)
@@ -1426,7 +1391,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                         .ok_or_else(|| internal("an unknown global", *span))?;
                     (Place::Global(g), t)
                 } else {
-                    self.declare(name, addr(s), *span)?
+                    self.declare(name, s.binding_id(), *span)?
                 };
                 self.store(place, &pt, v, &vt, *span)
             }
@@ -1434,11 +1399,11 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let (v, vt) = self.expr(value)?;
                 let (place, pt) = match self.lookup(name) {
                     Some(p) => p,
-                    None => self.declare(name, addr(s), *span)?,
+                    None => self.declare(name, s.binding_id(), *span)?,
                 };
                 // A prompt variable keeps its KV cache sequence through every
                 // assignment: `p = p + reply` extends its conversation in place.
-                if self.l.prompts.contains(&(self.key.clone(), addr(value))) {
+                if self.l.prompts.contains(&(self.key.clone(), value.id)) {
                     let new = match &v {
                         Operand::Move(l) => Operand::Copy(Place::Local(*l)),
                         o => o.clone(),
@@ -1485,7 +1450,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 Ok(())
             }
             ir::Stmt::If { condition, then_body, else_body, .. } => {
-                // Library code's `if (x is int)`, which the checker answered for
+                // Library code's `if (x is int)`, which the inferer answered for
                 // this instance: only the branch it checked is lowered.
                 if let StaticTest::Known(taken) = self.static_answer(condition) {
                     return match (taken, else_body) {
@@ -1749,7 +1714,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// dict's keys.
     ///
     /// Inputs:
-    /// - `s`: the statement, whose address names the loop variable's slot.
+    /// - `s`: the statement, whose ID names the loop variable's slot.
     /// - `var`, `iterable`, `body`: its parts.
     /// - `span`: where.
     ///
@@ -1822,7 +1787,7 @@ impl<'a, 'l> Fx<'a, 'l> {
 
         self.switch_to(bb);
         self.scopes.push(HashMap::new());
-        let (vp, vty) = self.declare(var, addr(s) + 1, span)?;
+        let (vp, vty) = self.declare(var, s.binding_id() + 1, span)?;
         let mark = self.temps.len();
         let el = self.assign_temp(
             elem.clone(),
@@ -1897,7 +1862,7 @@ impl<'a, 'l> Fx<'a, 'l> {
 
         self.switch_to(bb);
         self.scopes.push(HashMap::new());
-        let (vp, vty) = self.declare(var, addr(s) + 1, span)?;
+        let (vp, vty) = self.declare(var, s.binding_id() + 1, span)?;
         let mark = self.temps.len();
         let el = self.assign_temp(elem.clone(), Rvalue::Op(Op::ChanTake(elem.clone()), vec![ch()]));
         self.store(vp, &vty, el, &elem, span)?;
@@ -2256,7 +2221,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                             self.coerce(v, &bft, fty, span)?
                         }
                         // The base's class lacks the field, so it takes its
-                        // declared default, which the checker checked here.
+                        // declared default, which the inferer checked here.
                         None => {
                             let default = self
                                 .l
@@ -2493,7 +2458,7 @@ impl<'a, 'l> Fx<'a, 'l> {
 
     // ── calls ────────────────────────────────────────────────────────────
 
-    /// Purpose: This function lowers a call, by what the checker resolved it to.
+    /// Purpose: This function lowers a call, by what the inferer resolved it to.
     ///
     /// Inputs:
     /// - `e`: the call node.
@@ -2510,7 +2475,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         kwargs: &'a [(String, Expr)],
     ) -> Result<(Operand, Ty)> {
         let span = e.span;
-        let target = self.targets.get(&addr(e)).cloned();
+        let target = self.targets.get(&e.id).cloned();
         match target {
             Some(Target::Instance(k)) => {
                 let def = self
@@ -2723,7 +2688,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its value and type.
     fn default_arg(&mut self, d: &'a Expr) -> Result<(Operand, Ty)> {
-        if self.types.contains_key(&addr(d)) {
+        if self.types.contains_key(&d.id) {
             return self.expr(d);
         }
         Ok(match &d.kind {

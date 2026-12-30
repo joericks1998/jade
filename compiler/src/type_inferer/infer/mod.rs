@@ -1,6 +1,6 @@
 //! Whole-program type inference for Jade 2.0's static values.
 //!
-//! The checker works out one concrete type for every value in a program, so the
+//! The inferer works out one concrete type for every value in a program, so the
 //! backend can compile ints to registers and structs to fixed layouts with no
 //! type tags. It needs no annotations. A function's parameter types come from
 //! each call: `add(1, 2)` checks `add`'s body with both parameters `int`, and
@@ -11,14 +11,14 @@
 //! ## How it settles
 //!
 //! Types flow in every direction: `let xs = []` learns its element type from a
-//! `push` three functions away. So the checker does not try to get everything
+//! `push` three functions away. So the inferer does not try to get everything
 //! right in one walk. Every value lives in a slot in [`ty::Store`], slots only
-//! ever widen, and the checker repeats a pass over `main` and every instance it
+//! ever widen, and the inferer repeats a pass over `main` and every instance it
 //! reaches until a whole pass changes no slot. Errors are collected only on the
 //! last pass, once every type has settled; a type that is merely not known yet
 //! on an early pass is not an error.
 //!
-//! Slots are cached per instance by the address of the syntax node that made
+//! Slots are cached per instance by the ID of the IR node that made
 //! them, so a second pass reuses the first pass's slots instead of making new
 //! ones. That is what makes "nothing changed" mean the types have settled.
 //!
@@ -40,7 +40,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use crate::frontend::error::{JadeError, Span};
-use crate::ir::{Expr, ExprKind, FnKind, Program, Stmt, StructFieldDef};
+use crate::ir::{Expr, ExprKind, FnKind, Ir, Program, Stmt, StructFieldDef, Typed};
 
 pub(crate) use builtins::canonical;
 pub use members::check_members;
@@ -52,7 +52,7 @@ pub use ty::{FnTy, FuncRef, SizedNum, Ty, display_name as display_type_name, wit
 /// instances forever; this is where that is refused.
 const MAX_INSTANCES_PER_FN: usize = 64;
 
-/// The most passes the checker makes before it calls the types unsettled.
+/// The most passes the inferer makes before it calls the types unsettled.
 const MAX_PASSES: usize = 200;
 
 /// Purpose: This enum names the code an instance checks.
@@ -74,7 +74,7 @@ pub struct InstKey {
     pub args: Vec<Ty>,
 }
 
-/// Purpose: This struct holds one function's definition, as the checker reads it.
+/// Purpose: This struct holds one function's definition, as the inferer reads it.
 #[derive(Debug, Clone)]
 struct FnInfo<'a> {
     /// The name as the program wrote it, possibly mangled by the import pass.
@@ -87,7 +87,7 @@ struct FnInfo<'a> {
     kind: FnKind,
 }
 
-/// Purpose: This struct holds what the checker knows about one struct type.
+/// Purpose: This struct holds what the inferer knows about one struct type.
 #[derive(Debug, Clone, Default)]
 struct StructInfo {
     /// Every field, inherited ones included, in layout order.
@@ -118,7 +118,7 @@ struct Instance {
     ret: Ty,
     /// For a generator, the slot every `yield` joins into.
     elem: Option<Ty>,
-    /// Slots made while checking this instance, by syntax node address.
+    /// Slots made while checking this instance, by syntax node ID.
     slots: HashMap<usize, Ty>,
     /// The pass this instance was last checked in.
     checked_in: usize,
@@ -134,34 +134,6 @@ pub enum Target {
     Dispatch(Vec<(String, InstKey)>),
     /// A builtin or std package function, by its name.
     Builtin(String),
-}
-
-/// Purpose: This struct holds the checker's answer for a whole program.
-#[derive(Debug, Default)]
-pub struct Typed {
-    /// Every instance reached from `main`, with its parameter and return types.
-    pub instances: Vec<(InstKey, Vec<Ty>, Ty)>,
-    /// The resolved type of every expression, by instance and node address.
-    pub types: HashMap<(InstKey, usize), Ty>,
-    /// What every call resolved to, by instance and call node address.
-    pub targets: HashMap<(InstKey, usize), Target>,
-    /// Each global's resolved type.
-    pub globals: HashMap<String, Ty>,
-    /// Each struct field's resolved type, by struct and field.
-    pub fields: HashMap<(String, String), Ty>,
-    /// Every slot an instance made, resolved, by instance and the address of
-    /// the node that made it. A variable's type is its slot's, which can be
-    /// wider than the expression that first set it: `let x = nil` later
-    /// assigned `5` is `int?`.
-    pub slots: HashMap<(InstKey, usize), Ty>,
-    /// Every struct type, built-in ones included, by name.
-    pub structs: HashMap<String, StructType>,
-    /// Each class that has a destructor chain, with the `drop` instances to run
-    /// when a value of it is freed: its own first, then its ancestors', nearest
-    /// first, a shared ancestor's once and last.
-    pub drops: HashMap<String, Vec<InstKey>>,
-    /// Every model `promptkit.model` names.
-    pub models: Vec<String>,
 }
 
 /// Purpose: This struct holds one struct type's layout as the backend needs it.
@@ -248,31 +220,47 @@ pub struct TypeInferer<'a> {
     lib_site: Option<(Span, String)>,
 }
 
-/// Purpose: This function checks a whole merged program.
-///
-/// Inputs:
-/// - `program`: the program after imports are merged and struct defaults filled.
-///
-/// Outputs: the types of everything in it, or the first type error.
-pub fn check_program(program: &Program) -> Result<Typed, JadeError> {
-    check_program_with(program, &HashMap::new())
+/// Infer a merged program without native dependencies.
+pub fn infer_program(program: Program) -> Result<Ir<Typed>, JadeError> {
+    infer_program_with(program, &HashMap::new())
 }
 
-/// Purpose: This function checks a program that calls Rust packages, with what
-/// their libraries describe.
-///
-/// Inputs:
-/// - `program`: the merged program.
-/// - `natives`: each Rust package function, by its `__native$<pkg>$<fn>` name.
-///
-/// Outputs: the checker's answer, as `check_program` gives it.
-pub fn check_program_with(
-    program: &Program,
+pub fn infer_program_with(
+    mut program: Program,
+    natives: &HashMap<String, native::NativeSig>,
+) -> Result<Ir<Typed>, JadeError> {
+    let facts = infer_facts(&mut program, natives)?;
+    Ok(program.with_types(facts))
+}
+
+/// Model routing can insert copies of the prelude. Reindex and infer the
+/// rewritten program before exposing any of its types to later passes.
+pub(crate) fn infer_routed(
+    mut program: Program,
+    natives: &HashMap<String, native::NativeSig>,
+    pinned: &HashMap<String, String>,
+) -> Result<Ir<Typed>, String> {
+    let mut facts = infer_facts(&mut program, natives).map_err(|e| e.to_string())?;
+    if !facts.models.is_empty() {
+        let mut by_node: HashMap<usize, Vec<Ty>> = HashMap::new();
+        for ((_, id), ty) in &facts.types {
+            by_node.entry(*id).or_default().push(ty.clone());
+        }
+        if crate::infer::rewrite::route(program.stmts_mut(), &by_node, pinned)? {
+            facts = infer_facts(&mut program, natives).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(program.with_types(facts))
+}
+
+fn infer_facts(
+    program: &mut Program,
     natives: &HashMap<String, native::NativeSig>,
 ) -> Result<Typed, JadeError> {
-    let mut c = TypeInferer::new(&program.stmts);
+    program.index_nodes();
+    let mut c = TypeInferer::new(program.stmts());
     c.natives = natives.clone();
-    c.register(&program.stmts)?;
+    c.register(program.stmts())?;
     c.run()
 }
 
@@ -282,7 +270,7 @@ impl<'a> TypeInferer<'a> {
     /// Inputs:
     /// - `top`: the program's top-level statements.
     ///
-    /// Outputs: the checker.
+    /// Outputs: the inferer.
     fn new(top: &'a [Stmt]) -> Self {
         TypeInferer {
             annotations: Vec::new(),
@@ -324,7 +312,7 @@ impl<'a> TypeInferer<'a> {
     /// Inputs:
     /// - `stmts`: the program's top-level statements.
     ///
-    /// Outputs: `Ok(())`, or an error for a definition the checker cannot accept.
+    /// Outputs: `Ok(())`, or an error for a definition the inferer cannot accept.
     fn register(&mut self, stmts: &'a [Stmt]) -> Result<(), JadeError> {
         builtins::register_builtin_structs(self);
         // The import pass drops a std `use` once it has checked it, so every
@@ -1290,17 +1278,6 @@ fn body_yields(body: &[Stmt]) -> bool {
         }
         _ => false,
     })
-}
-
-/// Purpose: This function gives a syntax node an identity that stays the same
-/// across passes.
-///
-/// Inputs:
-/// - `x`: any node of the program, which outlives the checker.
-///
-/// Outputs: the node's address.
-fn addr<T>(x: &T) -> usize {
-    x as *const T as usize
 }
 
 /// Purpose: This function says whether an expression is the literal `nil`.

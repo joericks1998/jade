@@ -1,7 +1,7 @@
 //! Turning each prompt dereference into a call into the inference prelude.
 //!
-//! `?p` is syntax the checker types, as `str`, or as `T` for `toT(?p)`, and
-//! nothing after the checker knows. Before the merged program is checked, this
+//! `?p` is syntax the inferer types, as `str`, or as `T` for `toT(?p)`, and
+//! nothing after the inferer knows. Before the merged program is checked, this
 //! pass adds `prelude.jde` to it, in a namespace of its own as any imported
 //! module is, and replaces each dereference with a call into it:
 //!
@@ -18,7 +18,7 @@
 //! ```text
 //! ```
 //!
-//! The checker then checks the prelude's functions at the types they are called
+//! The inferer then checks the prelude's functions at the types they are called
 //! with, MIR lowers them like any others, and only the handful of operations
 //! the prelude asks of `__infer` reach the backend as something new.
 //!
@@ -31,7 +31,10 @@
 use std::collections::HashSet;
 
 use crate::frontend::error::Span;
-use crate::ir::{CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef};
+use crate::ir::{
+    CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef, each_expr_mut,
+    each_in_expr,
+};
 
 /// The namespace id the prelude's names are mangled with, as `reply$<id>`.
 /// Far above any id the import pass hands out, so the two never meet.
@@ -1149,14 +1152,14 @@ fn infer_call(f: &str, arg: Expr, span: Span) -> Expr {
 /// Purpose: This function builds `__infer.kit(p)`: how `?` opens the
 /// prompt, which MIR writes from its type.
 ///
-/// MIR never evaluates `p` here, it only reads the type the checker gave it,
+/// MIR never evaluates `p` here, it only reads the type the inferer gave it,
 /// so `p` is a second copy of the prompt that only has to type the same as
 /// the first. Each dereference inside it, already rewritten, is hollowed out
 /// to `reply("", 0)`: a call of the same prelude function with arguments of
 /// the same types, so the same type. A whole copy would hold a whole copy of
 /// each dereference inside it in turn, doubling with every `?` nested in a
 /// prompt: `????????????????????p` built a tree of a million nodes and ran
-/// the checker out of memory.
+/// the inferer out of memory.
 ///
 /// Inputs:
 /// - `prompt`: the dereferenced expression, already rewritten.
@@ -1292,144 +1295,6 @@ fn note_stage_names(e: &mut Expr, staged: &mut std::collections::HashSet<String>
     }
 }
 
-/// Purpose: This function calls `f` on every expression in a block, each
-/// before the expressions inside it.
-fn each_expr_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
-    for s in stmts {
-        each_in_stmt(s, f);
-    }
-}
-
-/// Purpose: This function calls `f` on every expression in one statement.
-fn each_in_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
-    match s {
-        Stmt::Let { value, .. }
-        | Stmt::Assign { value, .. }
-        | Stmt::Yield { value, .. }
-        | Stmt::FieldAssign { value, .. }
-        | Stmt::Raise { value, .. }
-        | Stmt::Expr(value)
-        | Stmt::PromptDecl { body: value, .. } => each_in_expr(value, f),
-        Stmt::Return { value: Some(v), .. } => each_in_expr(v, f),
-        Stmt::IndexAssign { index, value, .. } => {
-            each_in_expr(index, f);
-            each_in_expr(value, f);
-        }
-        Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } => {
-            for (_, d) in params.iter_mut() {
-                if let Some(d) = d {
-                    each_in_expr(d, f);
-                }
-            }
-            each_expr_mut(body, f);
-        }
-        Stmt::If { condition, then_body, else_body, .. } => {
-            each_in_expr(condition, f);
-            each_expr_mut(then_body, f);
-            if let Some(b) = else_body {
-                each_expr_mut(b, f);
-            }
-        }
-        Stmt::While { condition: x, body, .. } | Stmt::For { iterable: x, body, .. } => {
-            each_in_expr(x, f);
-            each_expr_mut(body, f);
-        }
-        Stmt::ExtendBlock { methods, .. } => each_expr_mut(methods, f),
-        Stmt::TryCatch { body, arms, .. } => {
-            each_expr_mut(body, f);
-            for CatchArm { body, .. } in arms {
-                each_expr_mut(body, f);
-            }
-        }
-        Stmt::StructDef { fields, .. } => {
-            for fd in fields {
-                if let StructFieldDef::Let { default, .. }
-                | StructFieldDef::Prompt { default, .. } = fd
-                {
-                    each_in_expr(default, f);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Purpose: This function calls `f` on an expression, then on every one
-/// inside it.
-fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
-    f(e);
-    match &mut e.kind {
-        ExprKind::Is { value: x, .. }
-        | ExprKind::UnaryOp { operand: x, .. }
-        | ExprKind::FieldAccess { object: x, .. }
-        | ExprKind::Await { expr: x }
-        | ExprKind::PromptLiteral { body: x } => each_in_expr(x, f),
-        ExprKind::Call { callee, args, kwargs } => {
-            each_in_expr(callee, f);
-            for a in args {
-                each_in_expr(a, f);
-            }
-            for (_, v) in kwargs {
-                each_in_expr(v, f);
-            }
-        }
-        ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
-            each_in_expr(left, f);
-            each_in_expr(right, f);
-        }
-        ExprKind::RawPipe { value, stage } => {
-            each_in_expr(value, f);
-            each_in_expr(stage, f);
-        }
-        ExprKind::Sources { items } => {
-            for x in items {
-                each_in_expr(x, f);
-            }
-        }
-        ExprKind::StructLiteral { base, fields, .. } => {
-            if let Some(b) = base {
-                each_in_expr(b, f);
-            }
-            for (_, v, _) in fields {
-                each_in_expr(v, f);
-            }
-        }
-        ExprKind::Array { elements } => {
-            for x in elements {
-                each_in_expr(x, f);
-            }
-        }
-        ExprKind::FStr { parts } => {
-            for p in parts {
-                if let FStrPart::Expr(x) = p {
-                    each_in_expr(x, f);
-                }
-            }
-        }
-        ExprKind::Dict { entries } => {
-            for (k, v) in entries {
-                each_in_expr(k, f);
-                each_in_expr(v, f);
-            }
-        }
-        ExprKind::PromptDeref { expr, .. } => each_in_expr(expr, f),
-        ExprKind::Pipe { source, stages } => {
-            each_in_expr(source, f);
-            for st in stages {
-                each_in_expr(&mut st.callee, f);
-                for (_, v) in &mut st.kwargs {
-                    each_in_expr(v, f);
-                }
-            }
-        }
-        ExprKind::Integer(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Identifier(_) => {}
-    }
-}
-
 /// The prelude's entry points, which a dereference becomes.
 const ENTRIES: &[&str] = &[
     "reply",
@@ -1443,13 +1308,13 @@ const ENTRIES: &[&str] = &[
 ];
 
 /// Purpose: This function sends each dereference of a promptkit prompt to
-/// the prelude's copy for the prompt's model, which the checker's types say,
+/// the prelude's copy for the prompt's model, which the inferer's types say,
 /// and adds those copies, each calling `__infer@<model>` so the backend runs
 /// it on that model. The program's own copy goes when nothing calls it.
 ///
 /// Inputs:
 /// - `stmts`: the checked program, which this changes.
-/// - `types`: the checker's types, by node address, of every instance.
+/// - `types`: the inferer's types, by node ID, of every instance.
 /// - `pinned`: the start each model's prompts share, from [`inject_routed`].
 ///
 /// Outputs: whether anything changed, so the program is checked again, or a
@@ -1482,7 +1347,7 @@ pub fn route(
         let Some(p) = prompt else { return };
         let mut seen: Vec<Option<String>> = Vec::new();
         {
-            for t in types.get(&(p as *const Expr as usize)).into_iter().flatten() {
+            for t in types.get(&p.id).into_iter().flatten() {
                 let m = match t {
                     Ty::Prompt(Some(k)) => Some(k.model.clone()),
                     _ => None,
@@ -1634,9 +1499,9 @@ mod pinned_tests {
         // The per-file pass would refuse `pk_` names it cannot see, and no
         // test program here has a pipe for it to flatten.
         let mut stmts = if src.contains("pk_") {
-            program.stmts
+            program.into_stmts()
         } else {
-            crate::type_inferer::resolve::resolve(program).unwrap().stmts
+            crate::type_inferer::resolve::resolve(program).unwrap().into_stmts()
         };
         rename_promptkit(&mut stmts);
         note_model_vars(&stmts);
@@ -1740,7 +1605,7 @@ mod pinned_tests {
         let src = format!("let s = \"{}\"\n", literal(text));
         let tokens = crate::frontend::lexer::tokenize(&src).unwrap();
         let program = crate::frontend::parser::parse(tokens).unwrap();
-        let Stmt::Let { value, .. } = &program.stmts[0] else { panic!("a let") };
+        let Stmt::Let { value, .. } = &program.stmts()[0] else { panic!("a let") };
         assert_eq!(fixed_start(value), (text.to_string(), true));
         assert_eq!(
             literal("bell\u{7}"),

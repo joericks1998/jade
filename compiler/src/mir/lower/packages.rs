@@ -12,7 +12,7 @@
 //! functions are ordinary functions of the program. What it asks of `__sys`
 //! does, as `Op::Sys`.
 
-use super::{Fx, addr, internal, not_yet};
+use super::{Fx, internal, not_yet};
 use crate::frontend::error::{JadeError, Span};
 use crate::ir::Expr;
 use crate::mir::*;
@@ -72,7 +72,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             ("__infer", "kit") => {
                 let p = args.first().ok_or_else(|| internal("__infer.kit with no prompt", span))?;
-                let kit = self.l.kits.get(&(self.key.clone(), addr(p))).copied().unwrap_or(0);
+                let kit = self.l.kits.get(&(self.key.clone(), p.id)).copied().unwrap_or(0);
                 Ok((Operand::Const(Const::Int(kit)), Ty::Int))
             }
             ("__infer", _) => {
@@ -109,7 +109,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 };
                 if arity != usize::MAX && args.len() == arity + 1 {
                     let last = &args[arity];
-                    if let Some(name) = self.l.model_args.get(&(self.key.clone(), addr(last))) {
+                    if let Some(name) = self.l.model_args.get(&(self.key.clone(), last.id)) {
                         model = Some(name.clone());
                     }
                     // The slides a handler asks for are the program's, kept

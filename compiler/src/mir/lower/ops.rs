@@ -1,6 +1,6 @@
 //! Lowering calls to builtins and primitive methods into MIR operations.
 //!
-//! The checker resolves `len(x)`, `s.upper()` and `array.sort(a)` to a
+//! The inferer resolves `len(x)`, `s.upper()` and `array.sort(a)` to a
 //! `Target::Builtin` naming what was called: a bare builtin by its name, a
 //! method on a string, array or dict as `method:<name>`, and a std package
 //! function as `<pkg>.<name>`. This file turns each into the `Op` that does the
@@ -14,7 +14,7 @@ use crate::mir::*;
 type Result<T> = std::result::Result<T, JadeError>;
 
 impl<'a, 'l> Fx<'a, 'l> {
-    /// Purpose: This function lowers a call the checker resolved to a builtin.
+    /// Purpose: This function lowers a call the inferer resolved to a builtin.
     ///
     /// Inputs:
     /// - `e`: the call node.
@@ -52,7 +52,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let (v, t) = self.expr(a)?;
                 argv.push((v, t));
             }
-            return self.method(m, r, &rt, argv, et, span, addr_of(e));
+            return self.method(m, r, &rt, argv, et, span, e.id);
         }
         // A model's name may hold a dot, `__infer@qwen3-0.6b.data`; a
         // function's never does.
@@ -223,7 +223,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let (v, t) = one(argv, span)?;
                 Ok((self.text_of(v, &t), Ty::Str))
             }
-            // The reader is generated per dict type, so the checker's choice of
+            // The reader is generated per dict type, so the inferer's choice of
             // value type travels on the operation.
             "toDict" => {
                 let (v, _) = one(argv, span)?;
@@ -348,7 +348,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     }
 
     /// Purpose: This function says whether an expression names a std package
-    /// rather than a value, the way the checker decides it.
+    /// rather than a value, the way the inferer decides it.
     ///
     /// Inputs:
     /// - `e`: the expression.
@@ -536,8 +536,8 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `argv`: the function value, then the extra arguments.
     /// - `et`: the result's type.
     /// - `span`: where.
-    /// - `node`: the call's address; the checker recorded the function's call
-    ///   at the next address.
+    /// - `node`: the call's ID; the inferer recorded the function's call
+    ///   at the next ID.
     ///
     /// Outputs: the new array.
     #[allow(clippy::too_many_arguments)]
@@ -612,7 +612,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Inputs:
     /// - `fv`, `ft`: the function value and its type.
     /// - `args`: the arguments with their types.
-    /// - `call_node`: the address the checker recorded the call's target under.
+    /// - `call_node`: the ID the inferer recorded the call's target under.
     /// - `span`: where.
     ///
     /// Outputs: the result and its type.
@@ -681,11 +681,6 @@ fn builtin_result(name: &str) -> Ty {
         "char" | "toChar" => Ty::Char,
         _ => Ty::Nil,
     }
-}
-
-/// Purpose: This function gives a syntax node its identity, as the checker does.
-fn addr_of<T>(x: &T) -> usize {
-    x as *const T as usize
 }
 
 /// Purpose: This function takes a builtin's single argument.

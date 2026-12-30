@@ -404,10 +404,10 @@ pub fn resolve_library(program: Program) -> Result<Program> {
 
 /// Purpose: This function runs the per-file pass with a name table to start from.
 fn resolve_with(program: Program, mut ctx: Names) -> Result<Program> {
-    pre_pass(&program.stmts, &mut ctx);
+    pre_pass(program.stmts(), &mut ctx);
     resolve_inheritance(&mut ctx)?;
-    let stmts = resolve_stmts(program.stmts, &mut ctx)?;
-    Ok(Program { stmts })
+    let stmts = resolve_stmts(program.into_stmts(), &mut ctx)?;
+    Ok(Program::new(stmts))
 }
 
 // ── Cross-file struct-literal default fill ────────────────────────────────────
@@ -428,7 +428,7 @@ fn resolve_with(program: Program, mut ctx: Names) -> Result<Program> {
 pub fn fill_struct_literal_defaults(program: &mut Program) -> Result<()> {
     // Collect every StructDef (from this file and from inlined imports).
     let mut defs: HashMap<String, Vec<StructFieldDef>> = HashMap::new();
-    collect_struct_defs_into(&program.stmts, &mut defs);
+    collect_struct_defs_into(program.stmts(), &mut defs);
 
     // Then finish any inheritance that crossed a file boundary.
     //
@@ -439,12 +439,12 @@ pub fn fill_struct_literal_defaults(program: &mut Program) -> Result<()> {
     // into `defs`, because a literal's missing defaults are filled from `defs`
     // just below while the checker and MIR read the nodes.
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
-    collect_struct_parents_into(&program.stmts, &mut parents);
+    collect_struct_parents_into(program.stmts(), &mut parents);
     fold_inherited_fields(&mut defs, &parents);
-    write_back_struct_fields(&mut program.stmts, &defs);
+    write_back_struct_fields(program.stmts_mut(), &defs);
 
     let mut filling = Vec::new();
-    fill_in_stmts(&mut program.stmts, &defs, &mut filling)
+    fill_in_stmts(program.stmts_mut(), &defs, &mut filling)
 }
 
 fn collect_struct_parents_into(stmts: &[Stmt], out: &mut HashMap<String, Vec<String>>) {

@@ -3,8 +3,8 @@ use super::{
     lexer::{RawFStrPart, Token, TokenKind, token_kind_desc},
 };
 use crate::ir::{
-    BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Program,
-    Signature, Stmt, StructFieldDef, UnaryOpKind,
+    BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Ir, Signature,
+    Stmt, StructFieldDef, UnaryOpKind, Untyped,
 };
 
 /// The `@dec(a, k = v)` lines attached to one declaration, in source order.
@@ -40,8 +40,8 @@ struct Parser {
     struct_literal_allowed: bool,
 }
 
-/// Public entry point. Builds a Parser and drives it to produce a Program.
-pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+/// Parse directly into untyped IR.
+pub fn parse(tokens: Vec<Token>) -> Result<Ir<Untyped>> {
     if tokens.is_empty() {
         return Err(JadeError::UnexpectedEof { span: Span { line: 1, col: 1 } });
     }
@@ -150,7 +150,7 @@ impl Parser {
     /// inside a function, and file-scope bindings use `const`.
     /// Semicolons between top-level statements are skipped; they can appear
     /// after any closing `}` now that `RBrace` is a line-terminator.
-    fn parse_program(&mut self) -> Result<Program> {
+    fn parse_program(&mut self) -> Result<Ir<Untyped>> {
         let mut stmts = Vec::new();
         while self.peek().kind != TokenKind::Eof {
             while self.peek().kind == TokenKind::Semicolon {
@@ -187,7 +187,7 @@ impl Parser {
             }
             stmts.push(stmt);
         }
-        Ok(Program { stmts })
+        Ok(Ir::new(stmts))
     }
 
     /// Parse zero or more `@ident` decorator lines preceding a fn/struct definition.
@@ -2138,7 +2138,7 @@ impl Parser {
                 // Field access is deliberately excluded: `?obj.field` reads as if
                 // the `?` applied to `obj`, when it actually applies to `field`.
                 // The postfix forms `obj.(?field)` / `obj~>field` say it properly.
-                if let Expr { kind: ExprKind::FieldAccess { field, .. }, span: fspan } = &expr {
+                if let Expr { kind: ExprKind::FieldAccess { field, .. }, span: fspan, .. } = &expr {
                     return Err(JadeError::PrefixDerefOnField {
                         field: field.clone(),
                         span: *fspan,

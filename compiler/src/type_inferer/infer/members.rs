@@ -72,7 +72,7 @@ struct Pass<'a> {
 /// Outputs: `Ok(())`, or the first rule a program breaks.
 pub fn check_members(program: &Program) -> Result<(), JadeError> {
     let mut pass = Pass { classes: HashMap::new(), ancestors: HashMap::new(), fns: HashSet::new() };
-    for s in &program.stmts {
+    for s in program.stmts() {
         match s {
             Stmt::StructDef { name, fields, parents, members, span } => {
                 let fields = fields
@@ -100,8 +100,8 @@ pub fn check_members(program: &Program) -> Result<(), JadeError> {
         let line = pass.ancestry(n);
         pass.ancestors.insert(n.clone(), line);
     }
-    pass.check_definitions(&program.stmts)?;
-    for s in &program.stmts {
+    pass.check_definitions(program.stmts())?;
+    for s in program.stmts() {
         pass.stmt(s, None)?;
     }
     Ok(())

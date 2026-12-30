@@ -155,9 +155,9 @@ pub fn namespace_source(source: &str, label: &str, id: u32) -> Result<Vec<Stmt>,
     let tokens = crate::frontend::lexer::tokenize(source).map_err(|e| format!("{label}: {e}"))?;
     let ast = crate::frontend::parser::parse(tokens).map_err(|e| format!("{label}: {e}"))?;
     let tp = crate::type_inferer::resolve::resolve(ast).map_err(|e| format!("{label}: {e}"))?;
-    let (values, types) = collect_globals(&tp.stmts);
+    let (values, types) = collect_globals(tp.stmts());
     let mut reg = Registry::new();
-    let body = process_file(&mut reg, tp.stmts, Path::new("."), Some(id), values, types)
+    let body = process_file(&mut reg, tp.into_stmts(), Path::new("."), Some(id), values, types)
         .map_err(|e| format!("{label}: {e}"))?;
     let mut out = reg.out;
     out.extend(body);
@@ -364,7 +364,7 @@ fn parse_and_infer(canon: &Path) -> Result<Vec<Stmt>, ResolveError> {
     let tokens = crate::frontend::lexer::tokenize(&src).map_err(|e| e.to_string())?;
     let ast = crate::frontend::parser::parse(tokens).map_err(|e| e.to_string())?;
     let tp = crate::type_inferer::resolve::resolve(ast).map_err(|e| e.to_string())?;
-    Ok(tp.stmts)
+    Ok(tp.into_stmts())
 }
 
 /// Collect a file's top-level global names, split into the value namespace

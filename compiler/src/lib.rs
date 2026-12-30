@@ -1,6 +1,6 @@
 //! The `jade` library crate.
 //!
-//! Exposes the whole toolchain: the frontend (lex → parse), the type checker,
+//! Exposes the whole toolchain: the frontend (lex → parse), the type inferer,
 //! MIR, codegen, the linker, prompts, and the package manager. The `jade` binary
 //! (`src/main.rs`) is a thin CLI on top of this.
 
@@ -51,7 +51,7 @@ pub mod stdio;
 /// `src/lib/`, which a module named `lib` beside `lib.rs` cannot use.
 #[path = "lib/mod.rs"]
 pub mod stdlib;
-/// The type checker: `resolve` rewrites each file's tree on its own, and
+/// The type inferer: `resolve` rewrites each file's tree on its own, and
 /// `infer` gives every value of the merged program one static type.
 pub mod type_inferer;
 

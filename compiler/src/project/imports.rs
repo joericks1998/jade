@@ -128,7 +128,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// nested one cannot exist to be missed.
 pub fn program_import_paths(program: &Program) -> Vec<(String, Span)> {
     let mut paths = Vec::new();
-    for s in &program.stmts {
+    for s in program.stmts() {
         if let Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } = s {
             paths.push((path.clone(), *span));
         }

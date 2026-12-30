@@ -31,7 +31,7 @@ mod resolve {
 
     /// The value of the `let` at index `i`.
     fn let_value(p: &Program, i: usize) -> &Expr {
-        let Stmt::Let { value, .. } = &p.stmts[i] else { panic!("expected Let at {i}") };
+        let Stmt::Let { value, .. } = &p.stmts()[i] else { panic!("expected Let at {i}") };
         value
     }
 
@@ -101,7 +101,7 @@ mod resolve {
     #[test]
     fn a_child_class_carries_its_parents_fields() {
         let p = resolve_ok("class A {\n pub a\n}\nclass B(A) {\n pub b\n}");
-        let Stmt::StructDef { fields, .. } = &p.stmts[1] else { panic!("expected StructDef") };
+        let Stmt::StructDef { fields, .. } = &p.stmts()[1] else { panic!("expected StructDef") };
         let names: Vec<&str> = fields.iter().map(|f| f.name()).collect();
         assert_eq!(names, vec!["a", "b"]);
     }
@@ -178,7 +178,7 @@ mod resolve {
     #[test]
     fn a_prompt_declaration_is_kept() {
         let p = resolve_ok(r#"prompt p = "hello""#);
-        assert!(matches!(&p.stmts[0], Stmt::PromptDecl { .. }));
+        assert!(matches!(&p.stmts()[0], Stmt::PromptDecl { .. }));
     }
 
     #[test]
@@ -539,7 +539,7 @@ mod resolve {
              let xs = [1 |> double, f(3 |> double)]\n\
              print((4 |> double) + 1)",
         );
-        walk_stmts(&p.stmts);
+        walk_stmts(p.stmts());
     }
 
     // ── yield / streams ───────────────────────────────────────────────────────
@@ -558,25 +558,23 @@ mod resolve {
 
 mod types {
     use crate::frontend::error::JadeError;
-    use crate::type_inferer::infer::{Ty, Typed, check_members, check_program};
+    use crate::ir::Typed;
+    use crate::type_inferer::infer::{Ty, check_members, infer_program};
 
     /// Purpose: This function runs a program through the frontend, the
     /// per-file pass and the whole-program checker, the way a build does,
     /// prompt dereferences rewritten into the inference prelude included.
-    fn check(src: &str) -> Result<Typed, JadeError> {
+    fn check(src: &str) -> Result<crate::ir::Ir<Typed>, JadeError> {
         let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");
         let mut p = crate::type_inferer::resolve::resolve(program)?;
         check_members(&p)?;
         crate::type_inferer::resolve::fill_struct_literal_defaults(&mut p)?;
-        p.stmts = crate::infer::rewrite::inject(p.stmts).expect("the prelude compiles");
-        // The checker's answer is keyed by node address, so the program must
-        // outlive it; a leak keeps the test short.
-        let p: &'static _ = Box::leak(Box::new(p));
-        check_program(p)
+        let stmts = crate::infer::rewrite::inject(p.into_stmts()).expect("the prelude compiles");
+        infer_program(crate::ir::Program::new(stmts))
     }
 
-    fn ok(src: &str) -> Typed {
+    fn ok(src: &str) -> crate::ir::Ir<Typed> {
         match check(src) {
             Ok(t) => t,
             Err(e) => panic!("expected the program to check, got: {e}\n{src}"),
@@ -593,8 +591,8 @@ mod types {
         }
     }
 
-    fn global(t: &Typed, name: &str) -> Ty {
-        t.globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
+    fn global(t: &crate::ir::Ir<Typed>, name: &str) -> Ty {
+        t.facts().globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
     }
 
     fn stream(t: Ty) -> Ty {
@@ -1024,7 +1022,7 @@ mod types {
         let tokens = crate::frontend::lexer::tokenize("fn d(x) { return x }\nlet n = 5 |> d")
             .expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");
-        let err = check_program(&program).expect_err("the checker refuses a raw pipe");
+        let err = infer_program(program).expect_err("the checker refuses a raw pipe");
         assert!(err.to_string().contains("internal compiler error"), "got {err}");
         assert!(err.to_string().starts_with("[2:"), "carries the span: {err}");
     }
@@ -1041,13 +1039,16 @@ mod tree {
     #[test]
     fn a_program_round_trips_through_serde() {
         let expr = Expr::new(ExprKind::Integer(42), sp());
-        let prog = Program {
-            stmts: vec![Stmt::Let { annotation: None, name: "x".into(), value: expr, span: sp() }],
-        };
+        let prog = Program::new(vec![Stmt::Let {
+            annotation: None,
+            name: "x".into(),
+            value: expr,
+            span: sp(),
+        }]);
         let json = serde_json::to_string(&prog).expect("serialize program");
         let back: Program = serde_json::from_str(&json).expect("deserialize program");
-        assert_eq!(back.stmts.len(), 1);
-        match &back.stmts[0] {
+        assert_eq!(back.stmts().len(), 1);
+        match &back.stmts()[0] {
             Stmt::Let { name, value, .. } => {
                 assert_eq!(name, "x");
                 match value.kind {

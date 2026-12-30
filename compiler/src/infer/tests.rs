@@ -136,7 +136,8 @@ fn grammars_of(src: &str) -> Result<Vec<crate::gbnf::Dfa>, String> {
     let tokens = crate::frontend::lexer::tokenize(src).map_err(|e| e.to_string())?;
     let ast = crate::frontend::parser::parse(tokens).map_err(|e| e.to_string())?;
     let tree = crate::type_inferer::resolve::resolve(ast).map_err(|e| e.to_string())?;
-    let stmts = crate::mir::imports::namespace_program(tree.stmts).map_err(|e| format!("{e:?}"))?;
+    let stmts =
+        crate::mir::imports::namespace_program(tree.into_stmts()).map_err(|e| format!("{e:?}"))?;
     Ok(super::rewrite::inject_routed(stmts)?.grammars)
 }
 

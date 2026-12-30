@@ -43,7 +43,7 @@ fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
 /// Purpose: This function registers the built-in structs before the program's own.
 ///
 /// Inputs:
-/// - `c`: the checker.
+/// - `c`: the inferer.
 ///
 /// Outputs: none.
 pub(super) fn register_builtin_structs(c: &mut TypeInferer) {
@@ -70,7 +70,7 @@ pub(super) fn register_builtin_structs(c: &mut TypeInferer) {
 /// each result, for one result type.
 ///
 /// Inputs:
-/// - `c`: the checker.
+/// - `c`: the inferer.
 /// - `inner`: the futures' result type, a slot.
 ///
 /// Outputs: the struct's name, made the first time.
@@ -363,7 +363,7 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
 /// type, outside any body.
 ///
 /// Inputs:
-/// - `c`: the checker.
+/// - `c`: the inferer.
 /// - `name`: the builtin.
 /// - `tys`: the argument types.
 /// - `span`: where.
@@ -389,11 +389,11 @@ pub(super) fn builtin_value_result(
 /// without calling it, which v2 does not allow.
 ///
 /// Inputs:
-/// - `c`: the checker.
+/// - `c`: the inferer.
 /// - `pkg`, `field`: the package and function.
 /// - `span`: where.
 /// - `f`: the frame.
-/// - `node`: an address for a slot.
+/// - `node`: an ID for a slot.
 ///
 /// Outputs: a placeholder type, after reporting.
 pub(super) fn package_fn_value(
@@ -443,7 +443,7 @@ impl<'a> TypeInferer<'a> {
     /// - `args`: the argument expressions, possibly empty for a call through a value.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the call's type.
     #[allow(clippy::too_many_arguments)]
@@ -492,7 +492,7 @@ impl<'a> TypeInferer<'a> {
     /// - `args`, `kwargs`: the call's arguments.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the call's type.
     #[allow(clippy::too_many_arguments)]
@@ -687,14 +687,14 @@ impl<'a> TypeInferer<'a> {
 /// Purpose: This function types a call to a primitive method.
 ///
 /// Inputs:
-/// - `c`: the checker.
+/// - `c`: the inferer.
 /// - `recv`: the receiver's type, already followed one level.
 /// - `name`: the method.
 /// - `tys`: the argument types.
 /// - `args`: the argument expressions, possibly empty.
 /// - `span`: where.
 /// - `f`: the frame.
-/// - `node`: the call's address.
+/// - `node`: the call's ID.
 ///
 /// Outputs: the call's type.
 #[allow(clippy::too_many_arguments)]
@@ -890,7 +890,7 @@ impl<'a> TypeInferer<'a> {
     /// - `tys`: the argument types.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: a dict whose value type is the call's own slot.
     fn todict_call(&mut self, tys: &[Ty], span: Span, f: &mut Frame, node: usize) -> Ty {
@@ -933,7 +933,7 @@ impl<'a> TypeInferer<'a> {
     ///
     /// Inputs:
     /// - `f`: the frame.
-    /// - `node`: the address the slot is cached under.
+    /// - `node`: the ID the slot is cached under.
     ///
     /// Outputs: the slot.
     fn todict_slot(&mut self, f: &mut Frame, node: usize) -> Ty {
@@ -970,7 +970,7 @@ impl<'a> TypeInferer<'a> {
     /// - `as_dict`: a dict when true, an array when false.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the address the inner slot is cached under.
+    /// - `node`: the ID the inner slot is cached under.
     ///
     /// Outputs: the inner slot: the dict's value type or the array's element
     /// type, which follows the same rule.
