@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::frontend::ast::{ExprKind, Program, Stmt};
+use crate::ir::{ExprKind, Program, Stmt};
 
 /// Monotonic counter making each test's temp directory name unique.  A
 /// timestamp is not sufficient: two tests starting in the same nanosecond tick
@@ -156,7 +156,7 @@ fn ast_cache_round_trips_a_resolved_tree() {
         "pub pipe fn double(src) -> int { for x in src { yield x * 2 } }\nconst n = 5 |> double";
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let program = crate::frontend::parser::parse(tokens).expect("parses");
-    let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
+    let resolved = crate::type_inferer::resolve::resolve(program).expect("resolves");
     let hash = [9u8; 32];
     assert!(read_ast_cache(&hash).is_none());
     write_ast_cache(&hash, "test.jde", &resolved);

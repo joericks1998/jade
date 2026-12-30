@@ -13,11 +13,12 @@ fn check(src: &str) -> Result<Typed, JadeError> {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let program = crate::frontend::parser::parse(tokens).expect("parses");
     let mut program =
-        crate::typechecker::resolve::resolve(program).expect("the per-file pass accepts it");
+        crate::type_inferer::resolve::resolve(program).expect("the per-file pass accepts it");
     // A std package written in Jade is loaded the way a build loads it.
     program.stmts = crate::mir::imports::namespace_program(program.stmts).expect("imports");
     check_members(&program)?;
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut program).expect("defaults fill");
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut program)
+        .expect("defaults fill");
     check_program(&program)
 }
 
@@ -541,9 +542,9 @@ fn refused(src: &str, want: &str) {
             return;
         }
     };
-    let result = crate::typechecker::resolve::resolve(program).and_then(|mut program| {
+    let result = crate::type_inferer::resolve::resolve(program).and_then(|mut program| {
         check_members(&program)?;
-        crate::typechecker::resolve::fill_struct_literal_defaults(&mut program)?;
+        crate::type_inferer::resolve::fill_struct_literal_defaults(&mut program)?;
         check_program(&program).map(|_| ())
     });
     match result {

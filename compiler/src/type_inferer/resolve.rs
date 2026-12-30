@@ -17,7 +17,7 @@
 //! What it keeps is a table of what each name is, [`NameKind`]: a function, a
 //! class, a grammar, a prompt, a package, or some other value. The pipe and
 //! dereference rewrites need that and nothing more. Every type is worked out
-//! once, by the whole-program checker in `typechecker/infer/`, after imports
+//! once, by the whole-program checker in `type_inferer/infer/`, after imports
 //! are merged, and the type errors are its to report.
 //!
 //! [`fill_struct_literal_defaults`] is the half that has to wait for the
@@ -26,15 +26,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::ir::{
+    CatchArm, DecoratorList, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt,
+    StructFieldDef,
+};
 use crate::{
     builtins,
-    frontend::{
-        ast::{
-            CatchArm, DecoratorList, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt,
-            StructFieldDef,
-        },
-        error::{FieldOwner, JadeError, Result, Span},
-    },
+    frontend::error::{FieldOwner, JadeError, Result, Span},
 };
 
 // ── The name table ───────────────────────────────────────────────────────────
@@ -87,7 +85,7 @@ pub struct Names {
     /// Every class a class inherits, nearest first, flattened transitively.
     struct_ancestors: HashMap<String, Vec<String>>,
     /// Each class's member decorators and declarations, as its body wrote them.
-    struct_members: HashMap<String, crate::frontend::ast::ClassMembers>,
+    struct_members: HashMap<String, crate::ir::ClassMembers>,
     /// Where each class was declared, so an inheritance error points at the
     /// child rather than at wherever the clash was noticed.
     struct_spans: HashMap<String, Span>,
@@ -730,7 +728,7 @@ fn fill_in_expr(
 /// Outputs: `Ok(())` with `class` pushed, which the caller pops, or the error.
 fn enter_fill(filling: &mut Vec<String>, class: &str, field: &str, span: Span) -> Result<()> {
     if filling.iter().any(|c| c == class) {
-        let c = crate::typechecker::infer::display_type_name(class).to_string();
+        let c = crate::type_inferer::infer::display_type_name(class).to_string();
         return Err(JadeError::TypeError {
             message: format!(
                 "the default of {c}'s field '{field}' builds another {c}, whose default builds \
@@ -1646,7 +1644,7 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
         ExprKind::Is { value, class } => {
             // Library code may test a built-in type: `x is int`.
             let builtin = ctx.library
-                && crate::typechecker::infer::builtin_test_type(&class).is_some()
+                && crate::type_inferer::infer::builtin_test_type(&class).is_some()
                 && !ctx.struct_defs.contains_key(&class);
             if !builtin
                 && !class.contains('.')
@@ -1850,7 +1848,7 @@ fn resolve_call(
     if let ExprKind::Identifier(name) = &callee.kind
         && ctx.struct_defs.contains_key(name)
     {
-        if args.len() == 1 && crate::frontend::ast::split_marker(&kwargs).0.is_empty() {
+        if args.len() == 1 && crate::ir::split_marker(&kwargs).0.is_empty() {
             let arg = args.into_iter().map(|a| resolve_expr(a, ctx)).collect::<Result<_>>()?;
             return Ok(Expr::new(
                 ExprKind::Call { callee: Box::new(callee), args: arg, kwargs: Vec::new() },
@@ -1977,7 +1975,7 @@ fn resolve_struct_literal(
     // Required fields. With a base, a field the literal leaves out is read
     // from it, and whether the base's class has it is the whole-program
     // checker's question. A private field is left to
-    // `typechecker::infer::members`, which knows whether the literal is inside
+    // `type_inferer::infer::members`, which knows whether the literal is inside
     // the class and can name a constructor in its message.
     for def_field in &def_fields {
         if let StructFieldDef::Required(req) = def_field
@@ -2390,4 +2388,4 @@ fn extract_type_name(expr: &Expr) -> Option<String> {
     }
 }
 
-// Tests for this module live in `src/typechecker/tests.rs` (`mod resolve`).
+// Tests for this module live in `src/type_inferer/tests.rs` (`mod resolve`).

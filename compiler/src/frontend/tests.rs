@@ -635,10 +635,9 @@ mod lexer {
 
 mod parser {
     use crate::frontend::parser::*;
-    use crate::frontend::{
-        ast::{BinOpKind, DerefStyle, Expr, ExprKind, Program, Stmt, StructFieldDef, UnaryOpKind},
-        error::JadeError,
-        lexer,
+    use crate::frontend::{error::JadeError, lexer};
+    use crate::ir::{
+        BinOpKind, DerefStyle, Expr, ExprKind, Program, Stmt, StructFieldDef, UnaryOpKind,
     };
 
     fn parse_src(src: &str) -> Program {
@@ -1399,7 +1398,7 @@ mod parser {
     /// talked about tokens ("expected function or call"). The stage now survives
     /// into the tree and the per-file pass or the checker rejects it, which
     /// lets the error name what the stage actually turned out to be. See the
-    /// pipe stage tests in `typechecker/tests.rs` for the rejection itself.
+    /// pipe stage tests in `type_inferer/tests.rs` for the rejection itself.
     #[test]
     fn test_parse_pipe_invalid_rhs_parses_and_defers_to_inference() {
         let tokens = lexer::tokenize("5 |> (1 + 2)").unwrap();
@@ -1981,7 +1980,7 @@ mod parser {
         assert_eq!(args.len(), 1);
         assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
         // Only the marker that says it was written after `@`.
-        let (rest, marked) = crate::frontend::ast::split_marker(kwargs);
+        let (rest, marked) = crate::ir::split_marker(kwargs);
         assert!(rest.is_empty() && marked);
     }
 
@@ -2008,7 +2007,7 @@ mod parser {
         // own arguments are keywords.
         assert_eq!(args.len(), 1);
         assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        let (rest, marked) = crate::frontend::ast::split_marker(kwargs);
+        let (rest, marked) = crate::ir::split_marker(kwargs);
         assert!(marked);
         assert_eq!(rest.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["tag", "cls"]);
     }
@@ -2213,8 +2212,8 @@ mod parser {
 }
 
 mod ast {
-    use crate::frontend::ast::*;
     use crate::frontend::error::Span;
+    use crate::ir::*;
 
     fn span() -> Span {
         Span { line: 1, col: 1 }

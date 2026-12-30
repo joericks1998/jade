@@ -7,7 +7,7 @@ taskcheck holds the tests for `mir/taskcheck.rs`, the pass that refuses tasks th
 ## Dependencies
 
 - [`frontend/`](../../frontend/README.md): the lexer and parser.
-- [`typechecker/`](../../typechecker/README.md): the per-file pass, `check_members`, `fill_struct_literal_defaults` and the checker.
+- [`type_inferer/`](../../type_inferer/README.md): the per-file pass, `check_members`, `fill_struct_literal_defaults` and the checker.
 - [`mir/`](../README.md): `imports::namespace_program` to load std packages written in Jade, `lower_program`, and the task check itself.
 
 ## Files

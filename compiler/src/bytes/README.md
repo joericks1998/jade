@@ -24,6 +24,6 @@ cargo test codegen::
 ## Who uses it
 
 - [`src/builtins/`](../builtins/README.md): lists `BYTES_PKG` in `PACKAGES` and `BYTES_METHODS` in `primitive_method_tables`.
-- `src/typechecker/infer/builtins.rs`: reads `BYTES_METHODS` to know which methods a `bytes` value has, and types each call.
+- `src/type_inferer/infer/builtins.rs`: reads `BYTES_METHODS` to know which methods a `bytes` value has, and types each call.
 - `src/mir/lower/packages.rs` and `src/mir/lower/ops.rs`: lower each call to an `Op::Bytes*` operation.
 - [`src/codegen/support/bytes.rs`](../codegen/support/README.md): emits the code, including `jade.bytes.set` for `b[i] = v`, and holds every failure's message.

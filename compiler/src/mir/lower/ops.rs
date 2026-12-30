@@ -7,8 +7,8 @@
 //! work, using the argument types to pick the right one.
 
 use super::{Fx, internal, not_yet};
-use crate::frontend::ast::{self, Expr, ExprKind};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{self, Expr, ExprKind};
 use crate::mir::*;
 
 type Result<T> = std::result::Result<T, JadeError>;
@@ -165,7 +165,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         span: Span,
     ) -> Result<(Operand, Ty)> {
         let nil = || (Operand::Const(Const::Nil(Ty::Nil)), Ty::Nil);
-        let name = crate::typechecker::infer::canonical(name);
+        let name = crate::type_inferer::infer::canonical(name);
         // A sized type function returns its argument, and a literal takes its
         // type; a sized converter converts, raising when the value does not fit.
         if let Some(s) = SizedNum::from_name(name) {
@@ -359,7 +359,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             ExprKind::Identifier(n) => {
                 self.lookup(n).is_none()
                     && (self.l.packages.contains(n)
-                        || crate::typechecker::infer::check::is_model_infer(n))
+                        || crate::type_inferer::infer::check::is_model_infer(n))
             }
             _ => false,
         }
@@ -633,12 +633,12 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let rt = super::norm(&f.ret);
                 Ok((self.assign_temp(rt.clone(), Rvalue::CallIndirect(fv, argv)), rt))
             }
-            Ty::Func(crate::typechecker::infer::FuncRef::Builtin(name)) => {
+            Ty::Func(crate::type_inferer::infer::FuncRef::Builtin(name)) => {
                 let rt = builtin_result(name);
                 self.builtin_apply(name, args, &rt, span)
             }
             Ty::Func(_) => match self.targets.get(&call_node).cloned() {
-                Some(crate::typechecker::infer::Target::Instance(k)) => {
+                Some(crate::type_inferer::infer::Target::Instance(k)) => {
                     let def = self
                         .l
                         .def_of(&k.func)
@@ -706,15 +706,15 @@ pub(super) fn one(argv: Vec<(Operand, Ty)>, span: Span) -> Result<(Operand, Ty)>
 /// - `body`: the statements.
 ///
 /// Outputs: true when the function is a generator.
-pub(super) fn body_yields(body: &[ast::Stmt]) -> bool {
+pub(super) fn body_yields(body: &[ir::Stmt]) -> bool {
     for s in body {
         let yields = match s {
-            ast::Stmt::Yield { .. } => true,
-            ast::Stmt::If { then_body, else_body, .. } => {
+            ir::Stmt::Yield { .. } => true,
+            ir::Stmt::If { then_body, else_body, .. } => {
                 body_yields(then_body) || else_body.as_deref().is_some_and(body_yields)
             }
-            ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } => body_yields(body),
-            ast::Stmt::TryCatch { body, arms, .. } => {
+            ir::Stmt::While { body, .. } | ir::Stmt::For { body, .. } => body_yields(body),
+            ir::Stmt::TryCatch { body, arms, .. } => {
                 body_yields(body) || arms.iter().any(|a| body_yields(&a.body))
             }
             _ => false,

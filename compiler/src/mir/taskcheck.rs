@@ -141,12 +141,12 @@ fn fn_name(f: &Func) -> String {
     let base = f.name.split('(').next().unwrap_or(&f.name);
     // A library function by the name a program calls it, `random.shuffle`.
     crate::stdlib::display(base)
-        .unwrap_or_else(|| crate::typechecker::infer::display_type_name(base).to_string())
+        .unwrap_or_else(|| crate::type_inferer::infer::display_type_name(base).to_string())
 }
 
 /// Purpose: This function gives a global's name as its source writes it.
 fn global_name(p: &Program, g: super::GlobalId) -> String {
-    crate::typechecker::infer::display_type_name(&p.globals[g.0 as usize].name).to_string()
+    crate::type_inferer::infer::display_type_name(&p.globals[g.0 as usize].name).to_string()
 }
 
 /// Purpose: This function names a field of a struct, for messages.

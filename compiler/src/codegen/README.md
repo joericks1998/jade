@@ -10,7 +10,7 @@ codegen turns a checked program's MIR into LLVM IR, and LLVM optimizes the IR an
 - `sha2`: the library cache's keys and the `jade.lib.` symbol names of cached instances.
 - [`src/mir/`](../mir/README.md): the input, one MIR program.
 - [`src/infer/`](../infer/README.md): `infer::plan`, the model's plan a program that dereferences a prompt carries.
-- [`src/typechecker/`](../typechecker/README.md): type names for error messages and printing.
+- [`src/type_inferer/`](../type_inferer/README.md): type names for error messages and printing.
 - [`src/rustpkg/`](../rustpkg/README.md): `jade_home`, the root of the library cache.
 - The C library, libc on Linux and libSystem on macOS: every function a compiled program calls outside its own code.
 

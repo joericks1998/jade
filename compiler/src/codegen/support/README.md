@@ -11,7 +11,7 @@ support is the code codegen writes into each program for what values do, from jo
 - [`../memory/`](../memory/README.md): object offsets, retain and release.
 - [`../libcache/`](../libcache/README.md): `Cx::state`, through which any mutable state must be made.
 - [`src/mir/`](../../mir/README.md): `Ty`, and the operations each method answers.
-- [`src/typechecker/`](../../typechecker/README.md): type names in messages and in the text of a function value.
+- [`src/type_inferer/`](../../type_inferer/README.md): type names in messages and in the text of a function value.
 - Rust's `char::to_uppercase` and `to_lowercase`: the source of the case tables, built when the compiler compiles a program that changes case.
 
 ## Files

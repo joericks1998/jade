@@ -1,8 +1,8 @@
-# `compiler/src/typechecker/`
+# `compiler/src/type_inferer/`
 
 ## Purpose
 
-typechecker takes the `Program` the frontend produced, rewrites each file's tree on its own in `resolve.rs`, and, once [`mir/imports.rs`](../mir/README.md) has merged the imports, gives every value of the whole program one static type in [`infer/`](infer/README.md). There is one tree: the per-file pass rewrites a few shapes in place and reports the errors one file shows, such as an unknown name, while the checker keeps each value's type in its own table keyed by node address, reports every type error, and hands MIR that answer. After the checker, `movecheck.rs` refuses a prompt used after it moved; this folder ends there, and [`mir/`](../mir/README.md) and [`codegen/`](../codegen/README.md) compile its answer.
+type_inferer takes the `Program` the frontend produced, rewrites each file's tree on its own in `resolve.rs`, and, once [`mir/imports.rs`](../mir/README.md) has merged the imports, gives every value of the whole program one static type in [`infer/`](infer/README.md). There is one tree: the per-file pass rewrites a few shapes in place and reports the errors one file shows, such as an unknown name, while the checker keeps each value's type in its own table keyed by node address, reports every type error, and hands MIR that answer. After the checker, `movecheck.rs` refuses a prompt used after it moved; this folder ends there, and [`mir/`](../mir/README.md) and [`codegen/`](../codegen/README.md) compile its answer.
 
 ## Dependencies
 
@@ -21,7 +21,7 @@ typechecker takes the `Program` the frontend produced, rewrites each file's tree
 ## Build and test
 
 ```sh
-cargo test typechecker::
+cargo test type_inferer::
 ```
 
 ## Who uses it

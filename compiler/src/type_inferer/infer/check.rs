@@ -10,11 +10,11 @@
 use std::collections::HashMap;
 
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
-use super::{Checker, FnKey, InstKey, StaticTest, Target, addr, is_nil_literal};
-use crate::frontend::ast::{
+use super::{FnKey, InstKey, StaticTest, Target, TypeInferer, addr, is_nil_literal};
+use crate::frontend::error::Span;
+use crate::ir::{
     BinOpKind, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, UnaryOpKind, split_marker,
 };
-use crate::frontend::error::Span;
 
 /// Purpose: This struct holds the state of checking one instance's body.
 pub(super) struct Frame {
@@ -30,7 +30,7 @@ pub(super) struct Frame {
     pub is_main: bool,
 }
 
-impl<'a> Checker<'a> {
+impl<'a> TypeInferer<'a> {
     /// Purpose: This function checks one instance's body.
     ///
     /// Inputs:
@@ -1821,7 +1821,7 @@ impl<'a> Checker<'a> {
     ///
     /// A literal meeting a slot nothing has filled yet waits: the slot may turn
     /// out to be a `byte`, as in `if (c) { return 0 } return b`. If the passes
-    /// settle with the slot still empty, `Checker::run` gives it the literal's
+    /// settle with the slot still empty, `TypeInferer::run` gives it the literal's
     /// own type.
     ///
     /// Inputs:

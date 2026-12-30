@@ -30,8 +30,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::infer::{FnKey, InstKey, Target, Ty, Typed};
-use crate::frontend::ast::{Expr, ExprKind, FStrPart, Program, Stmt};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{Expr, ExprKind, FStrPart, Program, Stmt};
 
 /// Purpose: This enum says what a prompt name holds at one point.
 #[derive(Clone, Debug, PartialEq)]

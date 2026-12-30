@@ -7,7 +7,7 @@ lib is the std library written in Jade: each `.jde` file is a std package, embed
 ## Dependencies
 
 - [`src/frontend/`](../frontend/README.md): the lexer and parser, to read each module.
-- [`src/typechecker/`](../typechecker/README.md): `resolve::resolve_library`, the per-file pass in library mode.
+- [`src/type_inferer/`](../type_inferer/README.md): `resolve::resolve_library`, the per-file pass in library mode.
 - `src/mir/`: `SysFn`, which gives each `__sys` hook its type.
 - [`src/codegen/sys/`](../codegen/sys/README.md): the code each `__sys` hook compiles to.
 - curl, on `PATH` when a program runs: `http.jde` and `uhttp.jde` start it for every request.
@@ -40,8 +40,8 @@ cargo test stdlib::
 ## Who uses it
 
 - `src/mir/imports.rs`: `find`, `by_id` and `folds`, to load each module a program uses and namespace it.
-- `src/builtins/mod.rs`: `find` and `by_name`, behind `is_std_package`, `std_global_name` and `std_functions`, which `typechecker/resolve.rs` and `project/imports.rs` use.
-- `src/typechecker/`: `by_name`, `owner`, `display` and `is_library_name`, to recognize library code and name its functions in messages; `SYS` for the `__sys` package.
+- `src/builtins/mod.rs`: `find` and `by_name`, behind `is_std_package`, `std_global_name` and `std_functions`, which `type_inferer/resolve.rs` and `project/imports.rs` use.
+- `src/type_inferer/`: `by_name`, `owner`, `display` and `is_library_name`, to recognize library code and name its functions in messages; `SYS` for the `__sys` package.
 - `src/mir/`: `display` in the task check, `SYS`, and `Func::library` for library functions.
 - `src/infer/rewrite.rs` and `src/build/mod.rs`: `dedupe` and `owner`, when the prelude and the library modules are merged into the program.
 - `src/codegen/libcache/`: compiles each library instance once per machine and caches it.

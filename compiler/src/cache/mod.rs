@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::frontend::ast::Program;
+use crate::ir::Program;
 
 /// Jade version baked in at compile time — used to invalidate cached artifacts
 /// when the tree's format changes between releases.
@@ -46,7 +46,7 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v19: the typed tree's `Handle` type was removed (2.0.5), with the C foreign
 ///     function interface, renumbering every variant after it.
 /// v20: the typed tree was removed (2.0.6). The cache holds one tree per file,
-///     what the per-file pass in `typechecker/resolve.rs` gives back, in
+///     what the per-file pass in `type_inferer/resolve.rs` gives back, in
 ///     `ast.bin`; `Expr` became a node of `kind` and `span`, with the typed
 ///     tree's expression shapes and a parser-only `RawPipe`. `tir.bin` is no
 ///     longer read or written.

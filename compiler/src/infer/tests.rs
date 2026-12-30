@@ -62,7 +62,7 @@ fn run(tag: &str, src: &str) -> String {
     std::fs::write(&file, src).unwrap();
     let tokens = crate::frontend::lexer::tokenize(src).unwrap();
     let ast = crate::frontend::parser::parse(tokens).unwrap();
-    let program = crate::typechecker::resolve::resolve(ast).unwrap();
+    let program = crate::type_inferer::resolve::resolve(ast).unwrap();
     let bin = dir.join("main");
     let cache = dir.join("lib");
     crate::build::compile(program, Some(&file), &bin, crate::build::Emit::Binary, Some(&cache))
@@ -135,7 +135,7 @@ fn a_reply_matches_llama_cpps_greedy_one() {
 fn grammars_of(src: &str) -> Result<Vec<crate::gbnf::Dfa>, String> {
     let tokens = crate::frontend::lexer::tokenize(src).map_err(|e| e.to_string())?;
     let ast = crate::frontend::parser::parse(tokens).map_err(|e| e.to_string())?;
-    let tree = crate::typechecker::resolve::resolve(ast).map_err(|e| e.to_string())?;
+    let tree = crate::type_inferer::resolve::resolve(ast).map_err(|e| e.to_string())?;
     let stmts = crate::mir::imports::namespace_program(tree.stmts).map_err(|e| format!("{e:?}"))?;
     Ok(super::rewrite::inject_routed(stmts)?.grammars)
 }

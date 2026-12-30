@@ -39,8 +39,8 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::ast::{Expr, ExprKind, FnKind, Program, Stmt, StructFieldDef};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{Expr, ExprKind, FnKind, Program, Stmt, StructFieldDef};
 
 pub(crate) use builtins::canonical;
 pub use members::check_members;
@@ -177,7 +177,7 @@ pub struct StructType {
 }
 
 /// Purpose: This struct holds the whole checker's state.
-pub struct Checker<'a> {
+pub struct TypeInferer<'a> {
     annotations: Vec<(String, Ty, Ty, Span)>,
     signatures: HashMap<FnKey, DeclaredSignature>,
     typed_definitions: Vec<InstKey>,
@@ -207,7 +207,7 @@ pub struct Checker<'a> {
     /// where its class is: `(class, member, decorators, is_field, span)`.
     member_decorators: Vec<(String, String, Vec<String>, bool, Span)>,
     /// Globals bound to the result of a decorator applied to a function.
-    decorated: HashMap<String, crate::frontend::ast::DecoratorList>,
+    decorated: HashMap<String, crate::ir::DecoratorList>,
     /// Std package names, which a variable or function of the same name shadows.
     packages: HashSet<String>,
     instances: HashMap<InstKey, Instance>,
@@ -220,7 +220,7 @@ pub struct Checker<'a> {
     /// type the literal has when nothing else decides: `int`, or `float` for a
     /// literal with a decimal point. A literal takes the type of a sized slot,
     /// so it waits for the rest of the program to fill the slot first. Rebuilt
-    /// each pass; see `Checker::accept`.
+    /// each pass; see `TypeInferer::accept`.
     pending_literals: Vec<(Ty, Ty)>,
     /// Every model `promptkit.model` names, which the build checks against
     /// the model dovata holds.
@@ -270,13 +270,13 @@ pub fn check_program_with(
     program: &Program,
     natives: &HashMap<String, native::NativeSig>,
 ) -> Result<Typed, JadeError> {
-    let mut c = Checker::new(&program.stmts);
+    let mut c = TypeInferer::new(&program.stmts);
     c.natives = natives.clone();
     c.register(&program.stmts)?;
     c.run()
 }
 
-impl<'a> Checker<'a> {
+impl<'a> TypeInferer<'a> {
     /// Purpose: This function makes an empty checker for a program's statements.
     ///
     /// Inputs:
@@ -284,7 +284,7 @@ impl<'a> Checker<'a> {
     ///
     /// Outputs: the checker.
     fn new(top: &'a [Stmt]) -> Self {
-        Checker {
+        TypeInferer {
             annotations: Vec::new(),
             signatures: HashMap::new(),
             typed_definitions: Vec::new(),
@@ -1207,7 +1207,7 @@ pub fn type_test(t: &Ty, want: &Ty) -> StaticTest {
 ///
 /// Outputs: the answer, as [`StaticTest`] says.
 pub fn static_test(e: &Expr, type_of: &mut dyn FnMut(&Expr) -> Option<Ty>) -> StaticTest {
-    use crate::frontend::ast::{BinOpKind, UnaryOpKind};
+    use crate::ir::{BinOpKind, UnaryOpKind};
     match &e.kind {
         ExprKind::Is { value, class } => {
             let (Some(want), ExprKind::Identifier(_)) = (builtin_test_type(class), &value.kind)

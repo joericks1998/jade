@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::frontend::ast::Program;
+use crate::ir::Program;
 use crate::mir::imports;
-use crate::typechecker::infer::native::NativeSig;
+use crate::type_inferer::infer::native::NativeSig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Emit {
@@ -71,10 +71,10 @@ pub(crate) fn merge(
         None => (program, None, HashMap::new()),
     };
     // Class member rules read what literals wrote, so they run before the
-    // defaults are filled in. See `typechecker::infer::members`.
-    crate::typechecker::infer::check_members(&program)
+    // defaults are filled in. See `type_inferer::infer::members`.
+    crate::type_inferer::infer::check_members(&program)
         .map_err(|e| imports::ResolveError::Program(e.to_string()))?;
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut program)
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut program)
         .map_err(|e| imports::ResolveError::Program(e.to_string()))?;
     // Each `?p` becomes a call into the inference prelude, added here.
     let injected = crate::infer::rewrite::inject_routed(program.stmts)
@@ -96,23 +96,23 @@ pub(crate) fn merge(
 /// Outputs: the MIR, or the first error.
 pub(crate) fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
     let mut program = m.program.clone();
-    let mut typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
+    let mut typed = crate::type_inferer::infer::check_program_with(&program, &m.sigs)
         .map_err(|e| e.to_string())?;
     // A program whose prompts name models sends each dereference to the
     // prelude's copy for its prompt's model, which the types say, by node, and
     // is checked again with the copies.
     if !typed.models.is_empty() {
-        let mut by_node: HashMap<usize, Vec<crate::typechecker::infer::Ty>> = HashMap::new();
+        let mut by_node: HashMap<usize, Vec<crate::type_inferer::infer::Ty>> = HashMap::new();
         for ((_, a), t) in &typed.types {
             by_node.entry(*a).or_default().push(t.clone());
         }
         if crate::infer::rewrite::route(&mut program.stmts, &by_node, &m.pinned)? {
-            typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
+            typed = crate::type_inferer::infer::check_program_with(&program, &m.sigs)
                 .map_err(|e| e.to_string())?;
         }
     }
     let program = &program;
-    crate::typechecker::movecheck::check(program, &typed).map_err(|e| e.to_string())?;
+    crate::type_inferer::movecheck::check(program, &typed).map_err(|e| e.to_string())?;
     let mir = crate::mir::lower_program_with(program, &typed, m.rust.clone(), &m.sigs)
         .map_err(|e| e.to_string())?;
     crate::mir::taskcheck::check(&mir).map_err(|e| e.to_string())?;

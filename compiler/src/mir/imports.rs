@@ -45,12 +45,12 @@
 //! *module-global* and is **not shadowed** by a function param, `let`, loop var,
 //! pipe piece, or catch binding. Get this wrong and you clobber locals.
 
-use crate::typechecker::infer::native::NativeSig;
+use crate::type_inferer::infer::native::NativeSig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::frontend::ast::{Expr, ExprKind, FStrPart, Stmt, StructFieldDef};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{Expr, ExprKind, FStrPart, Stmt, StructFieldDef};
 
 /// Mangle a module-global `name` into module `id`'s namespace.
 fn mangle(name: &str, id: u32) -> String {
@@ -154,7 +154,7 @@ pub fn uses_library(stmts: &[Stmt]) -> bool {
 pub fn namespace_source(source: &str, label: &str, id: u32) -> Result<Vec<Stmt>, String> {
     let tokens = crate::frontend::lexer::tokenize(source).map_err(|e| format!("{label}: {e}"))?;
     let ast = crate::frontend::parser::parse(tokens).map_err(|e| format!("{label}: {e}"))?;
-    let tp = crate::typechecker::resolve::resolve(ast).map_err(|e| format!("{label}: {e}"))?;
+    let tp = crate::type_inferer::resolve::resolve(ast).map_err(|e| format!("{label}: {e}"))?;
     let (values, types) = collect_globals(&tp.stmts);
     let mut reg = Registry::new();
     let body = process_file(&mut reg, tp.stmts, Path::new("."), Some(id), values, types)
@@ -335,7 +335,7 @@ impl Registry {
         self.rust_ids.insert(name.to_string(), id);
         let classes = rust_classes(built);
         for f in pkg.functions.values() {
-            let sig = crate::typechecker::infer::native::rust_sig(
+            let sig = crate::type_inferer::infer::native::rust_sig(
                 &format!("{name}.{}", f.name),
                 f,
                 &classes,
@@ -363,7 +363,7 @@ fn parse_and_infer(canon: &Path) -> Result<Vec<Stmt>, ResolveError> {
         std::fs::read_to_string(canon).map_err(|e| format!("import '{}': {e}", canon.display()))?;
     let tokens = crate::frontend::lexer::tokenize(&src).map_err(|e| e.to_string())?;
     let ast = crate::frontend::parser::parse(tokens).map_err(|e| e.to_string())?;
-    let tp = crate::typechecker::resolve::resolve(ast).map_err(|e| e.to_string())?;
+    let tp = crate::type_inferer::resolve::resolve(ast).map_err(|e| e.to_string())?;
     Ok(tp.stmts)
 }
 
@@ -858,7 +858,7 @@ fn class_type_text(t: &str, classes: &HashMap<String, String>) -> String {
 /// Outputs: a class whose fields are the struct's, in order, every one public,
 /// typed, and required, since Rust gives no field a default.
 fn rust_class(s: &crate::rustpkg::Struct, classes: &HashMap<String, String>) -> Stmt {
-    use crate::frontend::ast::ClassMembers;
+    use crate::ir::ClassMembers;
     let span = Span { line: 0, col: 0 };
     Stmt::StructDef {
         name: crate::rustpkg::class_name(&s.krate, &s.name),
@@ -1143,7 +1143,7 @@ impl Renamer {
 
     // ── Statements ────────────────────────────────────────────────────────────
 
-    fn rename_signature(&self, signature: &mut crate::frontend::ast::Signature) {
+    fn rename_signature(&self, signature: &mut crate::ir::Signature) {
         for ty in signature.params.iter_mut().map(|(_, ty)| ty).chain(&mut signature.result) {
             if let Some(m) = self.ref_type(ty) {
                 *ty = m;

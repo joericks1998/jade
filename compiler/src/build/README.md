@@ -7,7 +7,7 @@ build is the driver every command that compiles goes through, `jade build`, `jad
 ## Dependencies
 
 - [`mir/`](../mir/README.md): `mir::imports` merges every imported file into one tree, `mir::lower` lowers to MIR, and `mir::taskcheck` refuses tasks that race.
-- [`typechecker/`](../typechecker/README.md): `check_members`, `fill_struct_literal_defaults` and `check_program_with`, the checker.
+- [`type_inferer/`](../type_inferer/README.md): `check_members`, `fill_struct_literal_defaults` and `check_program_with`, the checker.
 - [`infer/`](../infer/README.md): `rewrite::inject_routed` for the `?p` rewrite, and `plan::from_dovata` or `scripted::plan` for a model's plan.
 - [`project/`](../project/README.md): finds the model, and its `evict` setting, that the nearest `jade.toml` names.
 - [`codegen/`](../codegen/README.md): object files, IR, assembly and kernels, and the std library cache under `~/.jade/lib`.

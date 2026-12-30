@@ -10,10 +10,10 @@
 #![allow(clippy::all)]
 
 mod resolve {
-    use crate::frontend::ast::{Expr, ExprKind, Program, Stmt};
     use crate::frontend::error::{JadeError, Result};
     use crate::frontend::{lexer, parser};
-    use crate::typechecker::resolve::resolve;
+    use crate::ir::{Expr, ExprKind, Program, Stmt};
+    use crate::type_inferer::resolve::resolve;
 
     fn resolve_src(src: &str) -> Result<Program> {
         let tokens = lexer::tokenize(src).expect("lex");
@@ -265,7 +265,7 @@ mod resolve {
     // whole reply instead, `toInt(?p)`. See `design/v2-pipes.md`.
 
     /// The pipe a `let` holds, with its parts.
-    fn pipe_of(value: &Expr) -> (&Expr, &Vec<crate::frontend::ast::PipeStage>) {
+    fn pipe_of(value: &Expr) -> (&Expr, &Vec<crate::ir::PipeStage>) {
         let ExprKind::Pipe { source, stages } = &value.kind else {
             panic!("expected Pipe, got {:?}", value.kind)
         };
@@ -522,7 +522,7 @@ mod resolve {
                     Stmt::FnDef { body, .. } => walk_stmts(body),
                     Stmt::StructDef { fields, .. } => {
                         for f in fields {
-                            if let crate::frontend::ast::StructFieldDef::Let { default, .. } = f {
+                            if let crate::ir::StructFieldDef::Let { default, .. } = f {
                                 walk(default);
                             }
                         }
@@ -558,7 +558,7 @@ mod resolve {
 
 mod types {
     use crate::frontend::error::JadeError;
-    use crate::typechecker::infer::{Ty, Typed, check_members, check_program};
+    use crate::type_inferer::infer::{Ty, Typed, check_members, check_program};
 
     /// Purpose: This function runs a program through the frontend, the
     /// per-file pass and the whole-program checker, the way a build does,
@@ -566,9 +566,9 @@ mod types {
     fn check(src: &str) -> Result<Typed, JadeError> {
         let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");
-        let mut p = crate::typechecker::resolve::resolve(program)?;
+        let mut p = crate::type_inferer::resolve::resolve(program)?;
         check_members(&p)?;
-        crate::typechecker::resolve::fill_struct_literal_defaults(&mut p)?;
+        crate::type_inferer::resolve::fill_struct_literal_defaults(&mut p)?;
         p.stmts = crate::infer::rewrite::inject(p.stmts).expect("the prelude compiles");
         // The checker's answer is keyed by node address, so the program must
         // outlive it; a leak keeps the test short.
@@ -1031,8 +1031,8 @@ mod types {
 }
 
 mod tree {
-    use crate::frontend::ast::{Expr, ExprKind, Program, Stmt};
     use crate::frontend::error::Span;
+    use crate::ir::{Expr, ExprKind, Program, Stmt};
 
     fn sp() -> Span {
         Span { line: 1, col: 1 }
@@ -1075,7 +1075,7 @@ mod tree {
                    let n = toInt(?p) |> double |> double\nlet s = f\"{n}!\"";
         let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");
-        let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
+        let resolved = crate::type_inferer::resolve::resolve(program).expect("resolves");
         let bytes = bincode::serialize(&resolved).expect("serialize");
         let back: Program = bincode::deserialize(&bytes).expect("deserialize");
         assert_eq!(format!("{back:?}"), format!("{resolved:?}"));

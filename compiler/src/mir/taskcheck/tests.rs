@@ -2,7 +2,7 @@
 //! parsed, checked and lowered to MIR as `jade build` does.
 
 use crate::frontend::{lexer, parser};
-use crate::typechecker::resolve;
+use crate::type_inferer::resolve;
 
 /// Purpose: This function compiles `src` to MIR and runs the task check.
 ///
@@ -14,9 +14,9 @@ fn compile(src: &str) -> Result<(), String> {
     let mut tp = resolve::resolve(program).map_err(|e| e.to_string())?;
     // A std package written in Jade is loaded the way a build loads it.
     tp.stmts = crate::mir::imports::namespace_program(tp.stmts).map_err(|e| e.to_string())?;
-    crate::typechecker::infer::check_members(&tp).map_err(|e| e.to_string())?;
+    crate::type_inferer::infer::check_members(&tp).map_err(|e| e.to_string())?;
     resolve::fill_struct_literal_defaults(&mut tp).map_err(|e| e.to_string())?;
-    let typed = crate::typechecker::infer::check_program(&tp).map_err(|e| e.to_string())?;
+    let typed = crate::type_inferer::infer::check_program(&tp).map_err(|e| e.to_string())?;
     let mir = crate::mir::lower_program(&tp, &typed).map_err(|e| e.to_string())?;
     super::check(&mir).map_err(|e| e.to_string())
 }

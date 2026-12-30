@@ -30,10 +30,8 @@
 
 use std::collections::HashSet;
 
-use crate::frontend::ast::{
-    CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef,
-};
 use crate::frontend::error::Span;
+use crate::ir::{CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef};
 
 /// The namespace id the prelude's names are mangled with, as `reply$<id>`.
 /// Far above any id the import pass hands out, so the two never meet.
@@ -583,7 +581,7 @@ fn start_in(
         }
         ExprKind::PromptLiteral { body } => start(body, decls),
         ExprKind::Identifier(n) => decls.get(n).cloned().unwrap_or_default(),
-        ExprKind::BinOp { left, op: crate::frontend::ast::BinOpKind::Add, right } => {
+        ExprKind::BinOp { left, op: crate::ir::BinOpKind::Add, right } => {
             let l = start(left, decls);
             if !l.whole {
                 return l;
@@ -662,7 +660,7 @@ fn fixed_start(e: &Expr) -> (String, bool) {
     match &e.kind {
         ExprKind::Str(s) => (s.clone(), true),
         ExprKind::PromptLiteral { body } => fixed_start(body),
-        ExprKind::BinOp { left, op: crate::frontend::ast::BinOpKind::Add, right } => {
+        ExprKind::BinOp { left, op: crate::ir::BinOpKind::Add, right } => {
             let (l, whole) = fixed_start(left);
             if !whole {
                 return (l, false);
@@ -1459,10 +1457,10 @@ const ENTRIES: &[&str] = &[
 /// parameter.
 pub fn route(
     stmts: &mut Vec<Stmt>,
-    types: &std::collections::HashMap<usize, Vec<crate::typechecker::infer::Ty>>,
+    types: &std::collections::HashMap<usize, Vec<crate::type_inferer::infer::Ty>>,
     pinned: &std::collections::HashMap<String, String>,
 ) -> Result<bool, String> {
-    use crate::typechecker::infer::Ty;
+    use crate::type_inferer::infer::Ty;
     let suffix = format!("${PRELUDE_ID}");
     let mut models: Vec<String> = Vec::new();
     let mut plain = false;
@@ -1638,7 +1636,7 @@ mod pinned_tests {
         let mut stmts = if src.contains("pk_") {
             program.stmts
         } else {
-            crate::typechecker::resolve::resolve(program).unwrap().stmts
+            crate::type_inferer::resolve::resolve(program).unwrap().stmts
         };
         rename_promptkit(&mut stmts);
         note_model_vars(&stmts);

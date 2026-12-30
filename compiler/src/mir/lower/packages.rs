@@ -13,8 +13,8 @@
 //! does, as `Op::Sys`.
 
 use super::{Fx, addr, internal, not_yet};
-use crate::frontend::ast::Expr;
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::Expr;
 use crate::mir::*;
 
 type Result<T> = std::result::Result<T, JadeError>;
@@ -114,7 +114,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                     }
                     // The slides a handler asks for are the program's, kept
                     // apart from any model: `"*"` runs on whichever it has.
-                    if matches!(&last.kind, crate::frontend::ast::ExprKind::Str(s) if s == "*") {
+                    if matches!(&last.kind, crate::ir::ExprKind::Str(s) if s == "*") {
                         model = Some("*".to_string());
                     }
                     args = &args[..arity];

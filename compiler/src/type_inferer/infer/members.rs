@@ -20,8 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::ast::{ClassMembers, Expr, ExprKind, FStrPart, Program, Stmt, StructFieldDef};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{ClassMembers, Expr, ExprKind, FStrPart, Program, Stmt, StructFieldDef};
 
 use super::ty::display_name;
 

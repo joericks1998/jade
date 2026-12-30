@@ -264,7 +264,7 @@ pub(crate) fn try_compile_file(
     let abs_source = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     crate::project::prepare_project_entry(&mut program, &abs_source)
         .map_err(|error| format!("{path}: {error}"))?;
-    let program = match crate::typechecker::resolve::resolve(program) {
+    let program = match crate::type_inferer::resolve::resolve(program) {
         Ok(p) => p,
         Err(e) => return Err(format!("{path}: type error: {e}")),
     };

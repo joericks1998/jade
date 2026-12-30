@@ -2,12 +2,12 @@
 
 ## Purpose
 
-mir defines MIR, the typed middle layer between the checker in [`typechecker/infer/`](../typechecker/infer/README.md) and [`codegen/`](../codegen/README.md): one function per checked instance, every local with its type, control flow as basic blocks, each conversion written out, each call naming one function, and reference counting as explicit statements, so codegen never asks a question about types. It also holds the two passes around the checker in a build: `imports.rs`, which merges every imported file, std library module and Rust package into one namespaced tree before the checker runs, and `taskcheck.rs`, which refuses tasks that race once the program is lowered. `jade build --emit mir` prints a program's MIR as text.
+mir defines MIR, the typed middle layer between the checker in [`type_inferer/infer/`](../type_inferer/infer/README.md) and [`codegen/`](../codegen/README.md): one function per checked instance, every local with its type, control flow as basic blocks, each conversion written out, each call naming one function, and reference counting as explicit statements, so codegen never asks a question about types. It also holds the two passes around the checker in a build: `imports.rs`, which merges every imported file, std library module and Rust package into one namespaced tree before the checker runs, and `taskcheck.rs`, which refuses tasks that race once the program is lowered. `jade build --emit mir` prints a program's MIR as text.
 
 ## Dependencies
 
-- [`typechecker/`](../typechecker/README.md): `infer` for `Typed` and `Ty`, and `resolve` for the per-file pass on each imported file.
-- [`frontend/`](../frontend/README.md): parses each imported file, and `frontend::ast` is the tree the passes walk.
+- [`type_inferer/`](../type_inferer/README.md): `infer` for `Typed` and `Ty`, and `resolve` for the per-file pass on each imported file.
+- [`frontend/`](../frontend/README.md): parses each imported file, and `ir` is the tree the passes walk.
 - [`project/`](../project/README.md) and [`pkg/`](../pkg/README.md): resolve a `use` to a file, a source package or a Rust package, and apply a package's `[package] exports`.
 - [`rustpkg/`](../rustpkg/README.md): builds the project's Rust packages the first time one is used and gives each export's signature.
 - `stdlib`: the source of each std package written in Jade, from [`lib/`](../lib/README.md).
@@ -38,4 +38,4 @@ cargo test mir::imports    # the import pass
 - [`codegen/`](../codegen/README.md): turns MIR into LLVM IR.
 - `infer/rewrite.rs`: `imports::namespace_source` loads the inference prelude.
 - `cli/check.rs`: reaches the import pass, lowering and the task check through `build::would_build`.
-- `lib/tests.rs`, `infer/plan/tests.rs` and `typechecker/infer/tests.rs`: load and lower programs the way a build does.
+- `lib/tests.rs`, `infer/plan/tests.rs` and `type_inferer/infer/tests.rs`: load and lower programs the way a build does.

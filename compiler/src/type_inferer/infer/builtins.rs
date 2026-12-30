@@ -13,9 +13,9 @@
 
 use super::check::Frame;
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
-use super::{Checker, StructInfo, Target};
-use crate::frontend::ast::Expr;
+use super::{StructInfo, Target, TypeInferer};
 use crate::frontend::error::Span;
+use crate::ir::Expr;
 
 /// The structs every program has without declaring them, with their field types.
 fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
@@ -46,7 +46,7 @@ fn builtin_structs() -> Vec<(&'static str, Vec<(&'static str, Ty)>)> {
 /// - `c`: the checker.
 ///
 /// Outputs: none.
-pub(super) fn register_builtin_structs(c: &mut Checker) {
+pub(super) fn register_builtin_structs(c: &mut TypeInferer) {
     for (name, fields) in builtin_structs() {
         c.structs.insert(
             name.to_string(),
@@ -74,7 +74,7 @@ pub(super) fn register_builtin_structs(c: &mut Checker) {
 /// - `inner`: the futures' result type, a slot.
 ///
 /// Outputs: the struct's name, made the first time.
-pub(super) fn settled_struct(c: &mut Checker, inner: &Ty) -> String {
+pub(super) fn settled_struct(c: &mut TypeInferer, inner: &Ty) -> String {
     let id = match inner {
         Ty::Var(id) => *id,
         _ => 0,
@@ -277,7 +277,7 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
             Err(format!("{name}() needs {article}, got {}; convert one with {conv}()", tys[0]))
         }
         // A sized type function checks the same way; a literal that fits is
-        // let through in `Checker::builtin_call`, before this.
+        // let through in `TypeInferer::builtin_call`, before this.
         n if SizedNum::from_name(n).is_some() => {
             arity(1)?;
             let s = SizedNum::from_name(n).unwrap_or(SizedNum::Byte);
@@ -337,7 +337,7 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
             }
         }
         // `toDict` called by name gets a value type from how the program
-        // uses the dict, in `Checker::todict_call`; passed as a value, as in
+        // uses the dict, in `TypeInferer::todict_call`; passed as a value, as in
         // `texts.map(toDict)`, it reads a dict of strings.
         "toDict" => {
             arity(1)?;
@@ -370,7 +370,7 @@ fn builtin_result(name: &str, tys: &[Ty]) -> Result<Ty, String> {
 ///
 /// Outputs: the result type, or `None`.
 pub(super) fn builtin_value_result(
-    c: &mut Checker,
+    c: &mut TypeInferer,
     name: &str,
     tys: &[Ty],
     span: Span,
@@ -397,7 +397,7 @@ pub(super) fn builtin_value_result(
 ///
 /// Outputs: a placeholder type, after reporting.
 pub(super) fn package_fn_value(
-    c: &mut Checker,
+    c: &mut TypeInferer,
     pkg: &str,
     field: &str,
     span: Span,
@@ -434,7 +434,7 @@ pub(super) fn primitive_has_method(t: &Ty, name: &str) -> bool {
     table.contains(&name) || (matches!(t, Ty::Map(_)) && name == "merge")
 }
 
-impl<'a> Checker<'a> {
+impl<'a> TypeInferer<'a> {
     /// Purpose: This function types a call to a bare builtin.
     ///
     /// Inputs:
@@ -542,7 +542,7 @@ impl<'a> Checker<'a> {
 
         let r: Vec<Ty> = tys.iter().map(|t| self.store.resolve(t)).collect();
         let count = |n: std::ops::RangeInclusive<usize>| n.contains(&r.len());
-        let bad_count = |c: &mut Checker, want: &str| {
+        let bad_count = |c: &mut TypeInferer, want: &str| {
             c.report(span, format!("{pkg}.{name} takes {want}, got {} arguments", r.len()));
             Ty::Nil
         };
@@ -699,7 +699,7 @@ impl<'a> Checker<'a> {
 /// Outputs: the call's type.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn primitive_method(
-    c: &mut Checker,
+    c: &mut TypeInferer,
     recv: &Ty,
     name: &str,
     tys: Vec<Ty>,
@@ -735,7 +735,7 @@ pub(super) fn primitive_method(
         return Ty::Nil;
     }
     let arg = |i: usize| tys[i].clone();
-    let want = |c: &mut Checker, i: usize, t: Ty, what: &str| {
+    let want = |c: &mut TypeInferer, i: usize, t: Ty, what: &str| {
         let a = tys[i].clone();
         c.unify(&a, &t, span, &format!("{name}'s {what}"));
     };
@@ -879,11 +879,11 @@ pub(super) fn primitive_method(
 // `toDict(text)` returns a dict whose value type is a slot the program's use
 // fills, per part 2 of `design/v2-simplify.md`: `d["a"] + 1` makes it an int,
 // `d["a"]["x"]` a dict whose own value type follows the same rule, `d["a"][0]`
-// an array. Every such slot is kept in `Checker::todict_slots`, and once the
-// passes settle, `Checker::run` makes each one nothing filled a str. A call
+// an array. Every such slot is kept in `TypeInferer::todict_slots`, and once the
+// passes settle, `TypeInferer::run` makes each one nothing filled a str. A call
 // that converts, such as `toInt(d["k"])`, accepts a str and fills nothing.
 
-impl<'a> Checker<'a> {
+impl<'a> TypeInferer<'a> {
     /// Purpose: This function types a call to `toDict` by name.
     ///
     /// Inputs:

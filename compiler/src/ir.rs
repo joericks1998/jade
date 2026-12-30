@@ -1,4 +1,4 @@
-use super::error::{JadeError, Result, Span};
+use crate::frontend::error::{JadeError, Result, Span};
 use serde::{Deserialize, Serialize};
 
 /// A decorator and its arguments, as `@name(arg, key = arg)` parses.
@@ -495,7 +495,7 @@ pub enum Stmt {
 /// An expression: what it is, and where the source wrote it.
 ///
 /// One tree serves every stage. The parser builds it, the per-file pass in
-/// `typechecker/resolve.rs` rewrites a few shapes in place (a pipe chain into
+/// `type_inferer/resolve.rs` rewrites a few shapes in place (a pipe chain into
 /// one `Pipe`, a converter around a dereference into a typed `PromptDeref`, a
 /// class literal's defaults filled in), and the import pass, the whole-program
 /// checker and MIR read the result. The checker keeps each value's type in its
