@@ -1,4 +1,4 @@
-pub mod error;
+pub use crate::errors as error;
 pub mod lexer;
 pub mod parser;
 

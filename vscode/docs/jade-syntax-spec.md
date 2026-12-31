@@ -1,6 +1,6 @@
 # Jade syntax, and how the grammar colors it
 
-This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage.json` gives it. The source of truth is the compiler: `compiler/src/frontend/lexer.rs` for words and symbols, `compiler/src/frontend/parser.rs` for constructs, and `compiler/src/frontend/error.rs` for syntax that was removed. When the language changes, update this list, the grammar and `test/cases.js` together.
+This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage.json` gives it. The source of truth is the compiler: `compiler/src/frontend/lexer.rs` for words and symbols, `compiler/src/frontend/parser.rs` for constructs, and `compiler/src/errors/errors.rs` for syntax that was removed. When the language changes, update this list, the grammar and `test/cases.js` together.
 
 `test/` checks each row: `cases.js` holds one case per construct, and `node grammar.js test` also tokenizes every `.jde` file in the repo. The colors for each scope are in `package.json`, under `configurationDefaults`.
 

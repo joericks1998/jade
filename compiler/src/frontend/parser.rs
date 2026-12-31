@@ -1,7 +1,5 @@
-use super::{
-    error::{JadeError, Result, Span},
-    lexer::{RawFStrPart, Token, TokenKind, token_kind_desc},
-};
+use super::lexer::{RawFStrPart, Token, TokenKind, token_kind_desc};
+use crate::errors::{JadeError, Result, Span};
 use crate::ir::{
     BinOpKind, CatchArm, ClassMembers, DecoratorList as Decorators, DerefStyle, Expr, ExprKind,
     FStrPart, FnKind, Ir, Signature, Stmt, StructFieldDef, Ty, UnaryOpKind,
