@@ -696,7 +696,7 @@ impl<'a> TypeInferer<'a> {
         let t = self.check_expr_inner(e, f);
         if self.final_pass {
             let r = self.store.resolve(&t);
-            self.out.types.insert((f.key.clone(), e.id), r);
+            self.expression_types.entry(e.id).or_default().insert(f.key.clone(), r);
         }
         t
     }

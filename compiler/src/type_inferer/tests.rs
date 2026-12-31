@@ -558,13 +558,12 @@ mod resolve {
 
 mod types {
     use crate::frontend::error::JadeError;
-    use crate::ir::Typed;
     use crate::type_inferer::infer::{Ty, check_members, infer_program};
 
     /// Purpose: This function runs a program through the frontend, the
     /// per-file pass and the whole-program checker, the way a build does,
     /// prompt dereferences rewritten into the inference prelude included.
-    fn check(src: &str) -> Result<crate::ir::Ir<Typed>, JadeError> {
+    fn check(src: &str) -> Result<crate::ir::Ir, JadeError> {
         let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
         let program = crate::frontend::parser::parse(tokens).expect("parses");
         let mut p = crate::type_inferer::resolve::resolve(program)?;
@@ -574,7 +573,7 @@ mod types {
         infer_program(crate::ir::Program::new(stmts))
     }
 
-    fn ok(src: &str) -> crate::ir::Ir<Typed> {
+    fn ok(src: &str) -> crate::ir::Ir {
         match check(src) {
             Ok(t) => t,
             Err(e) => panic!("expected the program to check, got: {e}\n{src}"),
@@ -591,8 +590,8 @@ mod types {
         }
     }
 
-    fn global(t: &crate::ir::Ir<Typed>, name: &str) -> Ty {
-        t.facts().globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
+    fn global(t: &crate::ir::Ir, name: &str) -> Ty {
+        t.globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
     }
 
     fn stream(t: Ty) -> Ty {
@@ -1039,12 +1038,8 @@ mod tree {
     #[test]
     fn a_program_round_trips_through_serde() {
         let expr = Expr::new(ExprKind::Integer(42), sp());
-        let prog = Program::new(vec![Stmt::Let {
-            annotation: None,
-            name: "x".into(),
-            value: expr,
-            span: sp(),
-        }]);
+        let prog =
+            Program::new(vec![Stmt::Let { ty: None, name: "x".into(), value: expr, span: sp() }]);
         let json = serde_json::to_string(&prog).expect("serialize program");
         let back: Program = serde_json::from_str(&json).expect("deserialize program");
         assert_eq!(back.stmts().len(), 1);

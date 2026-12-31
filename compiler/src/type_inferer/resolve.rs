@@ -1115,10 +1115,10 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Variable bindings ─────────────────────────────────────────────────
-        Stmt::Let { name, value, annotation, span } => {
+        Stmt::Let { name, value, ty, span } => {
             let value = resolve_expr(value, ctx)?;
             ctx.define(name.clone(), ctx.kind_of(&value));
-            Stmt::Let { name, value, annotation, span }
+            Stmt::Let { name, value, ty, span }
         }
 
         Stmt::Assign { name, value, span } => {

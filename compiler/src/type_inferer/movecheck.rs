@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::infer::{FnKey, InstKey, Target, Ty};
 use crate::frontend::error::{JadeError, Span};
-use crate::ir::{Expr, ExprKind, FStrPart, Ir, Stmt, Typed};
+use crate::ir::{Expr, ExprKind, FStrPart, Ir, Stmt};
 
 /// Purpose: This enum says what a prompt name holds at one point.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,9 +87,9 @@ fn join_all(states: impl IntoIterator<Item = Names>) -> Option<Names> {
 /// Purpose: This function checks a program's prompts for use after a move.
 ///
 /// Outputs: the first use of a moved prompt, in instance order, as an error.
-pub fn check(program: &Ir<Typed>) -> Result<(), JadeError> {
+pub fn check(program: &Ir) -> Result<(), JadeError> {
     let globals_read = names_read_by_functions(program.stmts());
-    for (key, params, _) in &program.facts().instances {
+    for (key, params, _) in &program.instances {
         let Some((names, body)) = body_of(program.stmts(), &key.func) else {
             continue;
         };
@@ -337,7 +337,7 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 
 /// Purpose: This struct holds one instance's walk.
 struct Checker<'a> {
-    program: &'a Ir<Typed>,
+    program: &'a Ir,
     key: &'a InstKey,
     /// Whether this is the program's top level, whose names are globals.
     top: bool,
@@ -350,7 +350,7 @@ struct Checker<'a> {
 impl Checker<'_> {
     /// Purpose: This function says whether an expression is a prompt here.
     fn is_prompt(&self, e: &Expr) -> bool {
-        matches!(self.program.type_of(self.key, e), Some(Ty::Prompt(_)))
+        matches!(e.type_in(self.key), Some(Ty::Prompt(_)))
     }
 
     /// Purpose: This function walks a block from a state.

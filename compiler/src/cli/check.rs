@@ -157,7 +157,7 @@ pub fn run_check(path: &str) {
     // would skip that check forever. The later checks run against the cached
     // tree rather than returning early — they are cheap next to the stages the
     // cache saves.
-    let program = match hash.as_ref().and_then(crate::cache::read_ast_cache) {
+    let program = match hash.as_ref().and_then(crate::cache::read_ir_cache) {
         Some(p) => p,
         None => {
             let tokens = match lexer::tokenize(&source) {
@@ -182,7 +182,7 @@ pub fn run_check(path: &str) {
                 }
             };
             if let Some(ref h) = hash {
-                crate::cache::write_ast_cache(h, path, &program);
+                crate::cache::write_ir_cache(h, path, &program);
             }
             program
         }

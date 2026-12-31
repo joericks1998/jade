@@ -1,6 +1,6 @@
 //! Unit tests for the `frontend` module.
 //!
-//! One inline submodule per source file (`lexer`, `parser`, `ast`, `error`).
+//! One inline submodule per source file (`lexer`, `parser`, `ir`, `error`).
 //! Because `tests.rs` is a sibling of those source submodules, each block reaches
 //! its target through the public crate path (`crate::frontend::<sub>::*`).
 
@@ -2211,7 +2211,7 @@ mod parser {
     }
 }
 
-mod ast {
+mod ir {
     use crate::frontend::error::Span;
     use crate::ir::*;
 
@@ -2258,7 +2258,7 @@ mod ast {
     #[test]
     fn test_span_carried_on_stmt() {
         let s = Stmt::Let {
-            annotation: None,
+            ty: None,
             name: "a".into(),
             value: Expr::new(ExprKind::Bool(true), span()),
             span: Span { line: 9, col: 2 },
@@ -2369,12 +2369,12 @@ mod ast {
         assert_eq!(format!("{:?}", UnaryOpKind::BitNot), "BitNot");
     }
 
-    // ── serde round-trip (all AST nodes derive Serialize/Deserialize) ────────
+    // ── serde round-trip (all IR nodes derive Serialize/Deserialize) ────────
 
     #[test]
     fn test_program_serde_roundtrip() {
         let p = Program::new(vec![Stmt::Let {
-            annotation: None,
+            ty: None,
             name: "x".into(),
             value: Expr::new(
                 ExprKind::BinOp {

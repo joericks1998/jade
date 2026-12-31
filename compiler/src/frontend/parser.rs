@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ir::{
     BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Ir, Signature,
-    Stmt, StructFieldDef, UnaryOpKind, Untyped,
+    Stmt, StructFieldDef, Ty, UnaryOpKind,
 };
 
 /// The `@dec(a, k = v)` lines attached to one declaration, in source order.
@@ -41,7 +41,7 @@ struct Parser {
 }
 
 /// Parse directly into untyped IR.
-pub fn parse(tokens: Vec<Token>) -> Result<Ir<Untyped>> {
+pub fn parse(tokens: Vec<Token>) -> Result<Ir> {
     if tokens.is_empty() {
         return Err(JadeError::UnexpectedEof { span: Span { line: 1, col: 1 } });
     }
@@ -150,8 +150,9 @@ impl Parser {
     /// inside a function, and file-scope bindings use `const`.
     /// Semicolons between top-level statements are skipped; they can appear
     /// after any closing `}` now that `RBrace` is a line-terminator.
-    fn parse_program(&mut self) -> Result<Ir<Untyped>> {
-        let mut stmts = Vec::new();
+    fn parse_program(&mut self) -> Result<Ir> {
+        let mut ir = Ir::default();
+        let stmts = ir.stmts_mut();
         while self.peek().kind != TokenKind::Eof {
             while self.peek().kind == TokenKind::Semicolon {
                 self.advance();
@@ -187,7 +188,7 @@ impl Parser {
             }
             stmts.push(stmt);
         }
-        Ok(Ir::new(stmts))
+        Ok(ir)
     }
 
     /// Parse zero or more `@ident` decorator lines preceding a fn/struct definition.
@@ -420,16 +421,16 @@ impl Parser {
                 });
             }
         };
-        let annotation = if global { self.annotation()? } else { None };
+        let ty = if global { self.annotation()? } else { None };
         self.expect(&TokenKind::Equals)?;
         let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
         let value = crate::ir::apply_decorators(value, decorators, span)?;
-        Ok(Stmt::Let { name, value, annotation, span })
+        Ok(Stmt::Let { name, value, ty, span })
     }
 
-    fn annotation(&mut self) -> Result<Option<String>> {
+    fn annotation(&mut self) -> Result<Option<Ty>> {
         if self.peek().kind != TokenKind::Colon {
             return Ok(None);
         }
@@ -437,14 +438,14 @@ impl Parser {
         self.type_name().map(Some)
     }
 
-    fn type_name(&mut self) -> Result<String> {
+    fn type_name(&mut self) -> Result<Ty> {
         let mut name = self.expect_ident("type name")?;
-        if self.peek().kind == TokenKind::Dot {
+        if matches!(self.peek().kind, TokenKind::Dot | TokenKind::ColonColon) {
             self.advance();
             name.push('.');
             name.push_str(&self.expect_ident("class name")?);
         }
-        Ok(name)
+        Ok(Ty::from_annotation(name))
     }
 
     /// Parse a parenthesised parameter list `( name, name = expr, ... )`.
@@ -472,9 +473,7 @@ impl Parser {
                         });
                     }
                 };
-                if let Some(ty) = self.annotation()? {
-                    signature.params.push((params.len(), ty));
-                }
+                signature.params.push(self.annotation()?);
                 let default = if self.peek().kind == TokenKind::Equals {
                     self.advance(); // consume `=`
                     Some(self.parse_pipe()?)
@@ -1209,7 +1208,7 @@ impl Parser {
             return Err(JadeError::SelfIsImplicit { span });
         }
         if self.peek().kind != TokenKind::LBrace {
-            if !signature.params.is_empty() || signature.result.is_some() {
+            if signature.params.iter().any(Option::is_some) || signature.result.is_some() {
                 return Err(JadeError::TypeError {
                     message: "put the method types on its definition".into(),
                     span,
@@ -1258,9 +1257,7 @@ impl Parser {
         let (name, params) = if mname == "new" {
             (format!("{class}::new"), params)
         } else {
-            for (index, _) in &mut signature.params {
-                *index += 1;
-            }
+            signature.params.insert(0, None);
             let mut all = vec![("self".to_string(), None)];
             all.extend(params);
             (mname.to_string(), all)

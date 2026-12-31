@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lowering takes a single `Ir<Typed>` and emits one MIR function per inferred instance. For example, `add(1, 2)` and `add(1.5, 2.0)` become `add(int, int)` and `add(float, float)`. The instance and node ID select the correct type and call target. Lowering makes conversions, argument order, control flow and ownership explicit before LLVM code generation.
+Lowering takes the inferred `Ir` and emits one MIR function per inferred instance. For example, `add(1, 2)` and `add(1.5, 2.0)` become `add(int, int)` and `add(float, float)`. Expressions supply their own types through `Expr::type_in`. The instance and node ID select the call target. Lowering makes conversions, argument order, control flow and ownership explicit before LLVM code generation.
 
 ## Dependencies
 

@@ -129,8 +129,8 @@ impl Library {
             format!("internal compiler error in {}::{}: {e}", self.root, self.name)
         };
         let tokens = crate::frontend::lexer::tokenize(self.source).map_err(fail)?;
-        let ast = crate::frontend::parser::parse(tokens).map_err(fail)?;
-        let tree = crate::type_inferer::resolve::resolve_library(ast).map_err(fail)?;
+        let ir = crate::frontend::parser::parse(tokens).map_err(fail)?;
+        let tree = crate::type_inferer::resolve::resolve_library(ir).map_err(fail)?;
         Ok(tree.into_stmts())
     }
 }
@@ -151,8 +151,8 @@ fn read_public_names(lib: &Library) -> Vec<String> {
 /// `dovata::kv`'s `FULL` and `dovata::grammarkit`'s `int`.
 fn read_public(lib: &Library, values: bool) -> Vec<String> {
     let Ok(tokens) = crate::frontend::lexer::tokenize(lib.source) else { return Vec::new() };
-    let Ok(ast) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
-    ast.into_stmts()
+    let Ok(ir) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
+    ir.into_stmts()
         .iter()
         .filter_map(|s| match s {
             Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. }

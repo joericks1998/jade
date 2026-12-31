@@ -2,9 +2,9 @@
 
 ## Purpose
 
-The per-file pass resolves names in `Ir<Untyped>`. After imports and defaults are merged, the type inferer consumes the program and returns `Ir<Typed>`. The statements stay in the same allocation. The typed state holds inferred types, local slots and call targets for each function instance. A call to `identity(1)` and a call to `identity("a")` share a body and have distinct types for the same expression.
+The parser and type inferer share one `Ir`. The per-file pass resolves names. After imports and defaults are merged, inference checks explicit annotations and fills missing types on declarations and expressions. Model routing can add new declarations, so it runs before the final write to declaration types.
 
-The inferer assigns deterministic node IDs after the last rewrite. A model routing rewrite requires fresh IDs and a new inference pass. Typed IR only exposes shared references, so move checking and MIR lowering read the same statements and types.
+A function body can serve several argument types. Each expression stores its common type in `Expr::ty`. When calls disagree, `Expr::type_in` selects the type for the current function instance. For example, the parameter in `identity(1)` has type `int` and the same parameter in `identity("a")` has type `str`. Unused generic bodies can stay unresolved. A local slot can be wider than its initializer, so inference records the two types separately.
 
 ## Dependencies
 

@@ -2,7 +2,8 @@
 //! Only typed IR can be lowered to the backend's basic blocks.
 
 use crate::frontend::error::{JadeError, Result, Span};
-use crate::type_inferer::infer::{InstKey, StructType, Target, Ty};
+pub use crate::type_inferer::infer::Ty;
+use crate::type_inferer::infer::{InstKey, StructType, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -249,82 +250,73 @@ pub struct CatchArm {
     pub body: Vec<Stmt>,
 }
 
-/// One expression can have different types in different function instances.
-#[derive(Debug, Clone, Default)]
-pub struct Typed {
+/// One ordered sequence preserves initialization order across imports.
+/// The cache stores the declarations before whole program inference.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Ir {
+    pub(crate) stmts: Vec<Stmt>,
     /// Every instance reached from `main`, with its parameter and return types.
+    #[serde(skip)]
     pub instances: Vec<(InstKey, Vec<Ty>, Ty)>,
-    /// The resolved type of every expression, by instance and node ID.
-    pub types: HashMap<(InstKey, usize), Ty>,
     /// What every call resolved to, by instance and call node ID.
+    #[serde(skip)]
     pub targets: HashMap<(InstKey, usize), Target>,
     /// Each global's resolved type.
+    #[serde(skip)]
     pub globals: HashMap<String, Ty>,
     /// Each struct field's resolved type, by struct and field.
+    #[serde(skip)]
     pub fields: HashMap<(String, String), Ty>,
     /// Every slot an instance made, resolved, by instance and the ID of
     /// the node that made it. A variable's type is its slot's, which can be
     /// wider than the expression that first set it: `let x = nil` later
     /// assigned `5` is `int?`.
+    #[serde(skip)]
     pub slots: HashMap<(InstKey, usize), Ty>,
     /// Every struct type, built-in ones included, by name.
+    #[serde(skip)]
     pub structs: HashMap<String, StructType>,
     /// Each class that has a destructor chain, with the `drop` instances to run
     /// when a value of it is freed: its own first, then its ancestors', nearest
     /// first, a shared ancestor's once and last.
+    #[serde(skip)]
     pub drops: HashMap<String, Vec<InstKey>>,
     /// Every model `promptkit.model` names.
+    #[serde(skip)]
     pub models: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Untyped;
+pub type Program = Ir;
 
-/// Statements stay in place through inference. Only untyped IR permits edits,
-/// so the types and call targets in typed IR cannot go stale.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Ir<State> {
-    stmts: Vec<Stmt>,
-    state: State,
-}
+impl Ir {
+    pub fn new(stmts: Vec<Stmt>) -> Self {
+        Self { stmts, ..Self::default() }
+    }
 
-pub type Program = Ir<Untyped>;
-
-impl<State> Ir<State> {
     pub fn stmts(&self) -> &[Stmt] {
         &self.stmts
     }
-}
-
-impl Ir<Untyped> {
-    pub fn new(stmts: Vec<Stmt>) -> Self {
-        Self { stmts, state: Untyped }
-    }
-
     pub fn stmts_mut(&mut self) -> &mut Vec<Stmt> {
         &mut self.stmts
     }
-
     pub fn into_stmts(self) -> Vec<Stmt> {
         self.stmts
     }
 
-    pub(crate) fn with_types(self, state: Typed) -> Ir<Typed> {
-        Ir { stmts: self.stmts, state }
+    pub fn functions(&self) -> impl Iterator<Item = &Stmt> {
+        self.stmts.iter().filter(|s| matches!(s, Stmt::FnDef { .. } | Stmt::AsyncFnDef { .. }))
     }
-}
-
-impl Ir<Typed> {
-    pub fn type_of(&self, instance: &InstKey, expr: &Expr) -> Option<&Ty> {
-        self.state.types.get(&(instance.clone(), expr.id))
+    pub fn constants(&self) -> impl Iterator<Item = &Stmt> {
+        self.stmts.iter().filter(|s| matches!(s, Stmt::Let { .. }))
     }
-
+    pub fn classes(&self) -> impl Iterator<Item = &Stmt> {
+        self.stmts.iter().filter(|s| matches!(s, Stmt::StructDef { .. }))
+    }
+    pub fn imports(&self) -> impl Iterator<Item = &Stmt> {
+        self.stmts.iter().filter(|s| matches!(s, Stmt::Use { .. } | Stmt::FromUse { .. }))
+    }
     pub fn target(&self, instance: &InstKey, expr: &Expr) -> Option<&Target> {
-        self.state.targets.get(&(instance.clone(), expr.id))
-    }
-
-    pub fn facts(&self) -> &Typed {
-        &self.state
+        self.targets.get(&(instance.clone(), expr.id))
     }
 }
 
@@ -333,8 +325,8 @@ pub struct Signature {
     #[serde(skip)]
     pub(crate) id: usize,
     pub public: bool,
-    pub params: Vec<(usize, String)>,
-    pub result: Option<String>,
+    pub params: Vec<Option<Ty>>,
+    pub result: Option<Ty>,
 }
 
 /// Purpose: This struct holds what a class body says about its members
@@ -342,7 +334,7 @@ pub struct Signature {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassMembers {
     pub public: Vec<String>,
-    pub field_types: Vec<(String, String)>,
+    pub field_types: Vec<(String, Ty)>,
     /// Each decorated member, by name, with the names of its decorators in
     /// written order. A type name gives a field its type.
     pub decorators: Vec<(String, Vec<String>)>,
@@ -367,7 +359,7 @@ impl ClassMembers {
 pub enum Stmt {
     /// `let name = expr`
     Let {
-        annotation: Option<String>,
+        ty: Option<Ty>,
         name: String,
         value: Expr,
         span: Span,
@@ -582,6 +574,11 @@ pub enum Stmt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Expr {
     #[serde(skip)]
+    pub ty: Option<Ty>,
+    /// Only expressions whose types vary across calls need this map.
+    #[serde(skip)]
+    pub(crate) specializations: Option<Box<HashMap<InstKey, Ty>>>,
+    #[serde(skip)]
     pub(crate) id: usize,
     pub kind: ExprKind,
     pub span: Span,
@@ -596,7 +593,26 @@ impl Expr {
     ///
     /// Outputs: the node.
     pub fn new(kind: ExprKind, span: Span) -> Self {
-        Expr { kind, span, id: 0 }
+        Expr { kind, span, id: 0, ty: None, specializations: None }
+    }
+
+    pub(crate) fn set_types(&mut self, entries: Option<HashMap<InstKey, Ty>>) {
+        self.ty = None;
+        self.specializations = None;
+        let Some(entries) = entries else { return };
+        let Some(first) = entries.values().next() else { return };
+        if entries.values().all(|ty| ty == first) {
+            self.ty = Some(first.clone());
+        } else {
+            self.specializations = Some(Box::new(entries));
+        }
+    }
+
+    pub fn type_in(&self, key: &InstKey) -> Option<&Ty> {
+        match &self.specializations {
+            Some(types) => types.get(key),
+            None => self.ty.as_ref(),
+        }
     }
 }
 
@@ -788,7 +804,7 @@ pub enum BinOpKind {
 
 /// Which surface form a `PromptDeref` was written in.  All three spellings parse
 /// to the same node; this records only which one the source used, so anything
-/// rendering the AST back to source can reproduce it.
+/// rendering the IR back to source can reproduce it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DerefStyle {
     /// Prefix: `?p` — bare prompts only; never a field access.
@@ -811,7 +827,7 @@ pub enum UnaryOpKind {
 // separates a binding and its loop slots from its initializer's own slots.
 const NODE_STRIDE: usize = 16;
 
-impl Program {
+impl Ir {
     pub(crate) fn index_nodes(&mut self) {
         let mut next = NODE_STRIDE;
         for stmt in &mut self.stmts {
@@ -842,13 +858,21 @@ impl Stmt {
 /// Purpose: This function calls `f` on every expression in a block, each
 /// before the expressions inside it.
 pub(crate) fn each_expr_mut(stmts: &mut [Stmt], f: &mut dyn FnMut(&mut Expr)) {
+    visit_nodes(stmts, &mut |_| {}, f);
+}
+
+pub(crate) fn visit_nodes(
+    stmts: &mut [Stmt],
+    visit_stmt: &mut dyn FnMut(&mut Stmt),
+    f: &mut dyn FnMut(&mut Expr),
+) {
     for s in stmts {
-        each_in_stmt(s, f);
+        visit_stmt(s);
+        each_in_stmt(s, visit_stmt, f);
     }
 }
 
-/// Purpose: This function calls `f` on every expression in one statement.
-fn each_in_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
+fn each_in_stmt(s: &mut Stmt, visit_stmt: &mut dyn FnMut(&mut Stmt), f: &mut dyn FnMut(&mut Expr)) {
     if let Stmt::FnDef { decorators, .. }
     | Stmt::AsyncFnDef { decorators, .. }
     | Stmt::ExtendBlock { decorators, .. } = s
@@ -879,24 +903,24 @@ fn each_in_stmt(s: &mut Stmt, f: &mut dyn FnMut(&mut Expr)) {
                     each_in_expr(d, f);
                 }
             }
-            each_expr_mut(body, f);
+            visit_nodes(body, visit_stmt, f);
         }
         Stmt::If { condition, then_body, else_body, .. } => {
             each_in_expr(condition, f);
-            each_expr_mut(then_body, f);
+            visit_nodes(then_body, visit_stmt, f);
             if let Some(b) = else_body {
-                each_expr_mut(b, f);
+                visit_nodes(b, visit_stmt, f);
             }
         }
         Stmt::While { condition: x, body, .. } | Stmt::For { iterable: x, body, .. } => {
             each_in_expr(x, f);
-            each_expr_mut(body, f);
+            visit_nodes(body, visit_stmt, f);
         }
-        Stmt::ExtendBlock { methods, .. } => each_expr_mut(methods, f),
+        Stmt::ExtendBlock { methods, .. } => visit_nodes(methods, visit_stmt, f),
         Stmt::TryCatch { body, arms, .. } => {
-            each_expr_mut(body, f);
+            visit_nodes(body, visit_stmt, f);
             for CatchArm { body, .. } in arms {
-                each_expr_mut(body, f);
+                visit_nodes(body, visit_stmt, f);
             }
         }
         Stmt::StructDef { fields, .. } => {
