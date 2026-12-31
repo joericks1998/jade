@@ -9,9 +9,12 @@
 
 async fn outer(n) {
     async fn inner() {
-        return n + 1
+        return n + 1;
     }
-    return await inner()
+    return await inner();
 }
 
-print(await outer(5))
+fn main() {
+
+    print(await outer(5));
+}

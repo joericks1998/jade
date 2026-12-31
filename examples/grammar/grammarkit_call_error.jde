@@ -2,7 +2,10 @@
 // never a call around the reply.
 //
 // This file is a fixture: `jade check` must REJECT it.
-use dovata::grammarkit
+use dovata::grammarkit;
 
-prompt p = "How many legs does a spider have?"
-print(grammarkit.int(?p))
+fn main() {
+
+    prompt p = "How many legs does a spider have?";
+    print(grammarkit.int(?p));
+}

@@ -7,55 +7,58 @@
 // "already consumed" error to learn.
 
 pipe fn doubles(n = 0) {
-    let i = 0
+    let i = 0;
     while (i < n) {
-        yield i * 2
-        i = i + 1
+        yield i * 2;
+        i = i + 1;
     }
 }
-
-let s = doubles(4)
-
-// A stream answers len and indexes, because a buffer does.
-print(len(s))
-print(s[0])
-print(s[3])
-
-// Iterating twice gives the same values twice.
-for x in s {
-    print(x)
-}
-for x in s {
-    print(x)
-}
-
-// Printing one shows its contents.
-print(s)
 
 // A bare `return` stops a pipe fn early. It carries no value — a function
 // that yields produces a stream, so returning a value as well would ask it to
 // be two things at once, and that is a compile error.
 pipe fn upto(limit = 0) {
-    let i = 0
+    let i = 0;
     while (true) {
         if (i >= limit) {
-            return
+            return;
         }
-        yield i
-        i = i + 1
+        yield i;
+        i = i + 1;
     }
 }
-
-print(upto(3))
 
 // A stream holds one kind of value, the way an array does, so yields of
 // different kinds are a compile error; yield_mixed_error.jde pins that.
 
 // A generator calling a generator keeps their yields apart.
 pipe fn outer() {
-    yield 0
-    let inner = doubles(2)
-    yield len(inner)
+    yield 0;
+    let inner = doubles(2);
+    yield len(inner);
 }
 
-print(outer())
+fn main() {
+
+    const s = doubles(4);
+
+    // A stream answers len and indexes, because a buffer does.
+    print(len(s));
+    print(s[0]);
+    print(s[3]);
+
+    // Iterating twice gives the same values twice.
+    for x in s {
+        print(x);
+    }
+    for x in s {
+        print(x);
+    }
+
+    // Printing one shows its contents.
+    print(s);
+
+    print(upto(3));
+
+    print(outer());
+}

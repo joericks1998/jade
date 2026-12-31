@@ -2,9 +2,12 @@
 // is reached only through the [lib.shared] entry in the jade.toml above.
 
 class Distance {
-    @public let meters = 0
+    @public let meters = 0;
 }
 
 fn feet(d) {
-    return d.meters * 3
+    return d.meters * 3;
+}
+
+fn main() {
 }

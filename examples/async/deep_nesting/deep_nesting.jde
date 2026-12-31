@@ -9,12 +9,10 @@
 
 async fn countdown(n) {
     if (n <= 0) {
-        return 0
+        return 0;
     }
-    return 1 + await countdown(n - 1)
+    return 1 + await countdown(n - 1);
 }
-
-print(await countdown(2000))
 // → 2000
 
 
@@ -23,19 +21,17 @@ print(await countdown(2000))
 
 async fn depth_probe(n) {
     if (n <= 0) {
-        return countable(0)
+        return countable(0);
     }
-    return await depth_probe(n - 1)
+    return await depth_probe(n - 1);
 }
 
 fn countable(n) {
     if (n >= 200) {
-        return n
+        return n;
     }
-    return countable(n + 1)
+    return countable(n + 1);
 }
-
-print(await depth_probe(500))
 // → 200
 
 
@@ -44,11 +40,8 @@ print(await depth_probe(500))
 // for the pool.
 
 async fn identity(n) {
-    return n
+    return n;
 }
-
-let fanned = join(identity(1), identity(2), identity(3), identity(4))
-print(fanned)
 // → [1, 2, 3, 4]
 
 
@@ -57,29 +50,39 @@ print(fanned)
 // caller's own `yield`s still land where they should.
 
 class Halt {
-    @public message
+    @public message;
 }
 
 pipe fn partial() {
-    yield 10
-    raise Halt { message: "stopped early" }
+    yield 10;
+    raise Halt { message: "stopped early" };
 }
 
 async fn swallow() {
     try {
-        partial()
+        partial();
     } catch Halt e {
-        return e.message
+        return e.message;
     }
-    return "no raise"
+    return "no raise";
 }
 
 pipe fn bracket() {
-    yield 1
-    print(await swallow())
-    yield 2
+    yield 1;
+    print(await swallow());
+    yield 2;
 }
 
-print(bracket())
-// → stopped early
-// → [1, 2]
+fn main() {
+
+    print(await countdown(2000));
+
+    print(await depth_probe(500));
+
+    const fanned = join(identity(1), identity(2), identity(3), identity(4));
+    print(fanned);
+
+    print(bracket());
+    // → stopped early
+    // → [1, 2]
+}

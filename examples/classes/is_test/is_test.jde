@@ -7,39 +7,42 @@
 // shows a test that could never be true refused.
 
 class Animal {
-    @public name
+    @public name;
 }
 
 class Dog(Animal) {
-    @public breed
+    @public breed;
 }
 
 class Puppy(Dog) {
-    @public weeks
+    @public weeks;
 }
 
 class Cat(Animal) {
-    @public indoor
+    @public indoor;
 }
 
-let animals = [
-    Animal { name: "a" },
-    Dog { name: "rex", breed: "corgi" },
-    Puppy { name: "bit", breed: "pug", weeks: 6 },
-    Cat { name: "tom", indoor: true },
-]
+fn main() {
 
-for x in animals {
-    if (x is Dog) {
-        print(f"{x.name} is a dog, a {x.breed}")
-    } else {
-        print(f"{x.name} is not a dog")
+    const animals = [
+        Animal { name: "a" },
+        Dog { name: "rex", breed: "corgi" },
+        Puppy { name: "bit", breed: "pug", weeks: 6 },
+        Cat { name: "tom", indoor: true },
+    ];
+
+    for x in animals {
+        if (x is Dog) {
+            print(f"{x.name} is a dog, a {x.breed}");
+        } else {
+            print(f"{x.name} is not a dog");
+        }
     }
-}
 
-// It combines with `&&`, which narrows its right side by its left.
-for x in animals {
-    if (x is Cat && x.indoor) {
-        print(f"{x.name} stays in")
+    // It combines with `&&`, which narrows its right side by its left.
+    for x in animals {
+        if (x is Cat && x.indoor) {
+            print(f"{x.name} stays in");
+        }
     }
 }

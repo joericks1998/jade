@@ -14,6 +14,15 @@ use super::{
 /// single name `"a.b"`; the dot is what every consumer splits on.
 type Decorators = Vec<(String, Vec<(Option<String>, Expr)>)>;
 
+fn integer_magnitude(literal: &str) -> Option<u64> {
+    let hex = literal.strip_prefix("0x").or_else(|| literal.strip_prefix("0X"));
+    if let Some(hex) = hex {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        literal.parse().ok()
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -27,17 +36,12 @@ struct Parser {
     /// merely saved — across a function boundary: a loop outside a `fn` is not
     /// a loop the body can break out of.
     loop_depth: usize,
-    /// Depth of nested `async fn` definitions. Allows `await` to know it is inside an async context.
-    async_fn_depth: usize,
     /// When false, a bare identifier followed by `{` is NOT parsed as a struct
     /// literal. Set to false while parsing a `for` loop's iterable so that
     /// `for x in items { … }` does not try to read `items {…}` as a struct.
     /// An `if` or `while` condition sits in parentheses since 2.0.10, so it
     /// needs no such rule and turns it back on inside them.
     struct_literal_allowed: bool,
-    /// How many nested expressions/blocks are currently open. Bounded by
-    /// [`MAX_NESTING_DEPTH`] — see `enter`.
-    depth: usize,
 }
 
 /// Public entry point. Builds a Parser and drives it to produce a Program.
@@ -51,141 +55,12 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program> {
         fn_depth: 0,
         fn_kind: FnKind::Plain,
         loop_depth: 0,
-        async_fn_depth: 0,
         struct_literal_allowed: true,
-        depth: 0,
     };
     parser.parse_program()
 }
 
-/// Purpose: This function finds the first dereference in a list of expressions.
-fn first_in<'a>(xs: impl Iterator<Item = &'a Expr>) -> Option<Span> {
-    xs.map(first_deref).find(Option::is_some).flatten()
-}
-
-/// Purpose: This function finds a dereference anywhere in an expression, for
-/// refusing one inside another's operand.
-///
-/// Outputs: the first dereference's span, or `None` when there is none.
-fn first_deref(e: &Expr) -> Option<Span> {
-    match &e.kind {
-        ExprKind::PromptDeref { .. } => Some(e.span),
-        ExprKind::Is { value: x, .. }
-        | ExprKind::UnaryOp { operand: x, .. }
-        | ExprKind::FieldAccess { object: x, .. }
-        | ExprKind::Await { expr: x }
-        | ExprKind::PromptLiteral { body: x } => first_deref(x),
-        ExprKind::Call { callee, args, kwargs } => first_in(
-            std::iter::once(callee.as_ref())
-                .chain(args.iter())
-                .chain(kwargs.iter().map(|(_, v)| v)),
-        ),
-        ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
-            first_deref(left).or_else(|| first_deref(right))
-        }
-        ExprKind::RawPipe { value, stage } => first_deref(value).or_else(|| first_deref(stage)),
-        ExprKind::Sources { items } => first_in(items.iter()),
-        ExprKind::StructLiteral { base, fields, .. } => {
-            first_in(base.as_deref().into_iter().chain(fields.iter().map(|(_, v, _)| v)))
-        }
-        ExprKind::Array { elements } => first_in(elements.iter()),
-        ExprKind::FStr { parts } => first_in(parts.iter().filter_map(|p| match p {
-            FStrPart::Expr(x) => Some(x),
-            _ => None,
-        })),
-        ExprKind::Dict { entries } => first_in(entries.iter().flat_map(|(k, v)| [k, v])),
-        ExprKind::Pipe { source, stages } => {
-            if let Some(found) = first_deref(source) {
-                return Some(found);
-            }
-            for st in stages {
-                let found =
-                    first_in(std::iter::once(&st.callee).chain(st.kwargs.iter().map(|(_, v)| v)));
-                if found.is_some() {
-                    return found;
-                }
-            }
-            None
-        }
-        ExprKind::Integer(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Identifier(_) => None,
-    }
-}
-
-/// Purpose: This function passes a class field's default through the field's
-/// built-in type decorators, so `@float let rate = 1` in a class body holds
-/// `float(1)`, the same call the line means outside a class.
-///
-/// Inputs:
-/// - `decorators`: the field's decorators.
-/// - `default`: the default as written.
-///
-/// Outputs: the default, inside one call per built-in type decorator, such as
-/// `@int` or `@byte`.
-fn type_checked_default(decorators: &Decorators, mut default: Expr) -> Expr {
-    let span = default.span;
-    for (n, _) in decorators.iter() {
-        let is_type = matches!(
-            n.as_str(),
-            "int"
-                | "float"
-                | "str"
-                | "bool"
-                | "char"
-                | "byte"
-                | "short"
-                | "ushort"
-                | "int32"
-                | "uint32"
-                | "long"
-                | "ulong"
-                | "float32"
-                | "double"
-        );
-        if is_type {
-            default = Expr::new(
-                ExprKind::Call {
-                    callee: Box::new(Expr::new(ExprKind::Identifier(n.clone()), span)),
-                    args: vec![default],
-                    kwargs: vec![],
-                },
-                span,
-            );
-        }
-    }
-    default
-}
-
 impl Parser {
-    /// Open one nesting level, or refuse if the source is deeper than
-    /// [`MAX_NESTING_DEPTH`].
-    ///
-    /// Recursive descent spends native stack per level of nesting, and the
-    /// stack running out is an abort, not an error a program can report or a
-    /// caller can catch: `jade check` on 200,000 nested parentheses used to die
-    /// with "has overflowed its stack" and no span. Every failure in this
-    /// subtree is supposed to carry a location, so the depth is bounded here
-    /// and refused like any other parse error. The guarded points are the three
-    /// places the parser re-enters itself — the expression chain
-    /// (`parse_pipe`), unary prefixes (`parse_unary`), and statement blocks
-    /// (`parse_block`) — which between them cover parenthesised expressions,
-    /// array/dict elements, call arguments, and f-string slots.
-    fn enter(&mut self) -> Result<()> {
-        if self.depth >= crate::frontend::error::MAX_NESTING_DEPTH {
-            return Err(JadeError::NestingTooDeep { span: self.peek().span });
-        }
-        self.depth += 1;
-        Ok(())
-    }
-
-    /// Close a level opened by [`Parser::enter`].
-    fn leave(&mut self) {
-        self.depth -= 1;
-    }
-
     /// Returns a reference to the token `offset` positions ahead without advancing.
     fn peek_at(&self, offset: usize) -> Option<&Token> {
         self.tokens.get(self.pos + offset)
@@ -275,7 +150,8 @@ impl Parser {
         }
     }
 
-    /// Parse zero or more statements until Eof.
+    /// Parse file-scope declarations until Eof; executable statements belong
+    /// inside a function, and file-scope bindings use `const`.
     /// Semicolons between top-level statements are skipped; they can appear
     /// after any closing `}` now that `RBrace` is a line-terminator.
     fn parse_program(&mut self) -> Result<Program> {
@@ -297,7 +173,23 @@ impl Parser {
                 stmts.push(self.parse_grammar_decl()?);
                 continue;
             }
-            stmts.push(self.parse_stmt()?);
+            let span = self.peek().span;
+            let is_const = self.peek().kind == TokenKind::Const;
+            let stmt = self.parse_stmt()?;
+            let is_declaration = match &stmt {
+                Stmt::Let { .. } => is_const,
+                Stmt::FnDef { .. }
+                | Stmt::AsyncFnDef { .. }
+                | Stmt::StructDef { .. }
+                | Stmt::ExtendBlock { .. }
+                | Stmt::Use { .. }
+                | Stmt::FromUse { .. } => true,
+                _ => false,
+            };
+            if !is_declaration {
+                return Err(JadeError::TopLevelCode { span });
+            }
+            stmts.push(stmt);
         }
         Ok(Program { stmts })
     }
@@ -357,65 +249,6 @@ impl Parser {
         Ok(decorators)
     }
 
-    /// Wrap a declaration's value in its decorators: `@a @b let x = v` parses as
-    /// `let x = b(a(v))`.
-    ///
-    /// This happens in the parser, so nothing downstream learns that a
-    /// declaration can carry a decorator — the per-file pass, the static checker,
-    /// MIR and the backend all see an ordinary call. A `fn` decorator cannot
-    /// work this way, because the value it wraps is a function the compiler has
-    /// yet to build; the checker types it in `typechecker/infer/`, MIR lowering
-    /// does not compile it yet, and that is the reason the two look different
-    /// despite meaning the same thing.
-    ///
-    /// Source order is innermost-first, matching `fn`: the decorator written
-    /// first is applied first. That is the reverse of Python's rule, and
-    /// matching `fn` matters more than matching Python — two decorators on a
-    /// `let` and two on a `fn` in the same file have to nest the same way.
-    fn apply_decorators(value: Expr, decorators: Decorators, span: Span) -> Result<Expr> {
-        let mut acc = value;
-        for (name, dec_args) in decorators {
-            // `@tools::register` arrived here normalized to "tools.register".
-            // Rebuild it as a field access so it resolves exactly as a
-            // hand-written `tools.register(v)` would.
-            let mut parts = name.split('.');
-            let mut callee =
-                Expr::new(ExprKind::Identifier(parts.next().unwrap_or_default().to_string()), span);
-            for part in parts {
-                callee = Expr::new(
-                    ExprKind::FieldAccess { object: Box::new(callee), field: part.to_string() },
-                    span,
-                );
-            }
-            // The decorated value is the first argument; the decorator's own
-            // arguments follow, keeping positional and keyword forms apart.
-            let args = vec![acc];
-            let mut kwargs = Vec::new();
-            for (kw, arg) in dec_args {
-                match kw {
-                    Some(k) => kwargs.push((k, arg)),
-                    None => {
-                        return Err(JadeError::FnKindRule {
-                            reason: format!(
-                                "a decorator's own arguments are keyword arguments, since the \
-                                 value it decorates is its one positional argument: write \
-                                 `@{}(name = ...)`",
-                                name.replace('.', "::")
-                            ),
-                            span: arg.span,
-                        });
-                    }
-                }
-            }
-            kwargs.push((
-                super::ast::DECORATOR_MARK.to_string(),
-                Expr::new(ExprKind::Bool(true), span),
-            ));
-            acc = Expr::new(ExprKind::Call { callee: Box::new(callee), args, kwargs }, span);
-        }
-        Ok(acc)
-    }
-
     /// Purpose: This function reads a `decorator` or `pipe` in front of `fn`,
     /// which are keywords only there, so a variable may still be called
     /// `pipe`. It leaves the kind for the definition to take.
@@ -445,7 +278,7 @@ impl Parser {
             });
         }
         if !decorators.is_empty() {
-            // Decorators are valid on fn, async fn, let, and prompt.
+            // Decorators are valid on fn, async fn, bindings, and prompt.
             return match self.peek().kind {
                 TokenKind::Fn => self.parse_fn_with_decorators(decorators),
                 TokenKind::Async => self.parse_async_fn_with_decorators(decorators),
@@ -455,12 +288,14 @@ impl Parser {
                     reason: "a class takes no decorators; decorate its members instead, such as `@public name`".to_string(),
                     span: self.peek().span,
                 }),
-                TokenKind::Let => self.parse_let_with_decorators(decorators),
+                TokenKind::Let | TokenKind::Const => {
+                    self.parse_let_with_decorators(decorators)
+                }
                 TokenKind::Prompt => self.parse_prompt_decl_with_decorators(decorators),
                 _ => {
                     let t = self.peek().clone();
                     Err(JadeError::UnexpectedToken {
-                        expected: "`fn`, `async fn`, `let`, or `prompt` after decorator".to_string(),
+                        expected: "`fn`, `async fn`, `const`, `let`, or `prompt` after decorator".to_string(),
                         got: token_kind_desc(&t.kind),
                         span: t.span,
                     })
@@ -468,7 +303,7 @@ impl Parser {
             };
         }
         match self.peek().kind {
-            TokenKind::Let => self.parse_let_with_decorators(vec![]),
+            TokenKind::Let | TokenKind::Const => self.parse_let_with_decorators(vec![]),
             TokenKind::Fn => self.parse_fn_with_decorators(vec![]),
             TokenKind::Async => self.parse_async_fn_with_decorators(vec![]),
             TokenKind::Return => self.parse_return(),
@@ -558,10 +393,10 @@ impl Parser {
         Ok(Stmt::Assign { name, value, span })
     }
 
-    /// Parse `let <ident> = <expr> ;`
+    /// Parse `let` or `const`, followed by `<ident> = <expr> ;`.
     fn parse_let_with_decorators(&mut self, decorators: Decorators) -> Result<Stmt> {
         let span = self.peek().span;
-        self.advance(); // consume `let`
+        self.advance(); // consume `let` or `const`
 
         let name_token = self.peek().clone();
         let name = match &name_token.kind {
@@ -583,7 +418,7 @@ impl Parser {
         let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
-        let value = Self::apply_decorators(value, decorators, span)?;
+        let value = super::ast::apply_decorators(value, decorators, span)?;
         Ok(Stmt::Let { name, value, span })
     }
 
@@ -663,7 +498,7 @@ impl Parser {
         let params = self.parse_param_list()?;
 
         // Body block
-        let body = self.parse_fn_body(false)?;
+        let body = self.parse_fn_body()?;
 
         let kind = std::mem::take(&mut self.fn_kind);
         Ok(Stmt::FnDef { name, params, body, decorators, kind, span })
@@ -708,7 +543,7 @@ impl Parser {
                 span,
             });
         }
-        let body = self.parse_fn_body(false)?;
+        let body = self.parse_fn_body()?;
         let def = Self::method_stmt(&class, &mname, params, body, false, span);
         if mname == "new" {
             return Ok(def);
@@ -779,11 +614,9 @@ impl Parser {
         let params = self.parse_param_list()?;
 
         self.fn_depth += 1;
-        self.async_fn_depth += 1;
         let outer_loops = std::mem::take(&mut self.loop_depth);
         let body = self.parse_block()?;
         self.loop_depth = outer_loops;
-        self.async_fn_depth -= 1;
         self.fn_depth -= 1;
 
         let kind = std::mem::take(&mut self.fn_kind);
@@ -1001,13 +834,6 @@ impl Parser {
     /// Leading semicolons between statements are skipped; they can appear after
     /// any closing `}` now that `RBrace` is a line-terminator.
     fn parse_block(&mut self) -> Result<Vec<Stmt>> {
-        self.enter()?;
-        let out = self.parse_block_inner();
-        self.leave();
-        out
-    }
-
-    fn parse_block_inner(&mut self) -> Result<Vec<Stmt>> {
         self.expect(&TokenKind::LBrace)?;
         let mut stmts = Vec::new();
         loop {
@@ -1125,7 +951,7 @@ impl Parser {
         self.expect(&TokenKind::Equals)?;
         let body = self.parse_pipe()?;
         self.consume_semicolon()?;
-        let body = Self::apply_decorators(body, decorators, span)?;
+        let body = super::ast::apply_decorators(body, decorators, span)?;
         Ok(Stmt::PromptDecl { name, body, span })
     }
 
@@ -1247,7 +1073,8 @@ impl Parser {
                     self.advance(); // consume `let`
                     let field_name = self.expect_ident("field name after `let`")?;
                     self.expect(&TokenKind::Equals)?;
-                    let default = type_checked_default(&decorators, self.parse_pipe()?);
+                    let default =
+                        super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
                     fields.push(StructFieldDef::Let { name: field_name.clone(), default });
                     field_name
                 }
@@ -1255,7 +1082,8 @@ impl Parser {
                     self.advance(); // consume `prompt`
                     let field_name = self.expect_ident("field name after `prompt`")?;
                     self.expect(&TokenKind::Equals)?;
-                    let default = type_checked_default(&decorators, self.parse_pipe()?);
+                    let default =
+                        super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
                     fields.push(StructFieldDef::Prompt { name: field_name.clone(), default });
                     field_name
                 }
@@ -1324,22 +1152,16 @@ impl Parser {
         if self.peek().kind != TokenKind::LBrace {
             return Ok((mname, None));
         }
-        let body = self.parse_fn_body(is_async)?;
+        let body = self.parse_fn_body()?;
         Ok((mname.clone(), Some(Self::method_stmt(class, &mname, params, body, is_async, span))))
     }
 
     /// Parse a function body, tracking the depths a body resets.
-    fn parse_fn_body(&mut self, is_async: bool) -> Result<Vec<Stmt>> {
+    fn parse_fn_body(&mut self) -> Result<Vec<Stmt>> {
         self.fn_depth += 1;
-        if is_async {
-            self.async_fn_depth += 1;
-        }
         let outer_loops = std::mem::take(&mut self.loop_depth);
         let body = self.parse_block()?;
         self.loop_depth = outer_loops;
-        if is_async {
-            self.async_fn_depth -= 1;
-        }
         self.fn_depth -= 1;
         Ok(body)
     }
@@ -1510,7 +1332,7 @@ impl Parser {
 
     /// Re-lex and re-parse the raw expression source from inside an f-string slot.
     /// Called once per `{…}` interpolation during `parse_primary` for `FStr` tokens.
-    fn parse_fstr_expr(src: &str, span: Span, fn_depth: usize, depth: usize) -> Result<Expr> {
+    fn parse_fstr_expr(src: &str, span: Span, fn_depth: usize) -> Result<Expr> {
         let Ok(sub_tokens) = super::lexer::tokenize(src) else {
             return Err(JadeError::UnexpectedToken {
                 expected: "expression".to_string(),
@@ -1524,12 +1346,7 @@ impl Parser {
             fn_depth,
             fn_kind: FnKind::Plain,
             loop_depth: 0,
-            async_fn_depth: 0,
             struct_literal_allowed: true,
-            // Inherited, not reset: a slot re-enters this parser, so nesting
-            // f-strings inside f-strings would otherwise get a fresh budget at
-            // every level and descend without bound.
-            depth,
         };
         sub.parse_pipe()
     }
@@ -1544,10 +1361,8 @@ impl Parser {
     /// arrives in pieces is the type checker's. A prompt dereference chains like any other value, since
     /// `parse_primary`'s `Question` arm leaves a trailing `|>` here.
     fn parse_pipe(&mut self) -> Result<Expr> {
-        self.enter()?;
-        let out = self.parse_pipe_inner();
-        self.leave();
-        out
+        let left = self.parse_or()?;
+        self.pipe_stages(left)
     }
 
     /// A pipe that may have several sources, `?a, ?b |> f`, where a statement,
@@ -1555,13 +1370,6 @@ impl Parser {
     /// separates, so `f(?a, ?b)` keeps its meaning. Each source is a `?`,
     /// and several must head a pipe.
     fn parse_sourced_pipe(&mut self) -> Result<Expr> {
-        self.enter()?;
-        let out = self.parse_sourced_pipe_inner();
-        self.leave();
-        out
-    }
-
-    fn parse_sourced_pipe_inner(&mut self) -> Result<Expr> {
         let first = self.parse_or()?;
         if self.peek().kind != TokenKind::Comma
             || !matches!(first.kind, ExprKind::PromptDeref { .. })
@@ -1590,11 +1398,6 @@ impl Parser {
             });
         }
         self.pipe_stages(Expr::new(ExprKind::Sources { items }, span))
-    }
-
-    fn parse_pipe_inner(&mut self) -> Result<Expr> {
-        let left = self.parse_or()?;
-        self.pipe_stages(left)
     }
 
     /// Purpose: This function reads the `|> stage`s after a pipe's source.
@@ -1899,13 +1702,6 @@ impl Parser {
 
     /// Unary `~` (bitwise NOT), `!` (logical NOT), `-` (negation), `await`.
     fn parse_unary(&mut self) -> Result<Expr> {
-        self.enter()?;
-        let out = self.parse_unary_inner();
-        self.leave();
-        out
-    }
-
-    fn parse_unary_inner(&mut self) -> Result<Expr> {
         match self.peek().kind {
             TokenKind::Tilde => {
                 let span = self.peek().span;
@@ -1927,16 +1723,15 @@ impl Parser {
             }
             TokenKind::Minus => {
                 let span = self.peek().span;
-                // `-4611686018427387904` is `INT_MIN`, and its magnitude is one
-                // past `INT_MAX`, so it only exists as a value once the
-                // negation is applied. The lexer hands the magnitude through
-                // (see `lexer::NEGATED_INT_MIN`) and the fold happens here.
+                // The magnitude of `i64::MIN` is one past `i64::MAX`. The
+                // lexer keeps the literal text, and the parser can form the
+                // signed value only when it sees this unary negation.
                 //
                 // Narrow on purpose: only that one magnitude, and only when
                 // nothing postfix follows it, so `-2.abs()` still parses as
                 // `-(2.abs())` rather than becoming a literal with a dangling
                 // method call after it.
-                if matches!(self.peek_ahead(1).kind, TokenKind::Integer(v) if v == super::lexer::NEGATED_INT_MIN)
+                if matches!(self.peek_ahead(1).kind, TokenKind::Integer(ref v) if integer_magnitude(v) == Some(i64::MAX as u64 + 1))
                     && !matches!(
                         self.peek_ahead(2).kind,
                         TokenKind::Dot | TokenKind::LParen | TokenKind::LBracket
@@ -2165,12 +1960,9 @@ impl Parser {
         match token.kind {
             TokenKind::Integer(value) => {
                 self.advance();
-                // The lexer lets `i64::MIN`'s magnitude through, as a marker, so
-                // the negated form can be written; reaching here means it was
-                // not negated, and on its own it is out of range.
-                if value == super::lexer::NEGATED_INT_MIN {
-                    return Err(JadeError::LiteralOverflow { span: token.span });
-                }
+                let value = integer_magnitude(&value)
+                    .and_then(|magnitude| i64::try_from(magnitude).ok())
+                    .ok_or(JadeError::LiteralOverflow { span: token.span })?;
                 Ok(Expr::new(ExprKind::Integer(value), token.span))
             }
             TokenKind::Float(value) => {
@@ -2198,8 +1990,7 @@ impl Parser {
                     match part {
                         RawFStrPart::Literal(s) => parts.push(FStrPart::Literal(s)),
                         RawFStrPart::Expr(src) => {
-                            let expr =
-                                Self::parse_fstr_expr(&src, span, self.fn_depth, self.depth)?;
+                            let expr = Self::parse_fstr_expr(&src, span, self.fn_depth)?;
                             parts.push(FStrPart::Expr(expr));
                         }
                     }
@@ -2278,7 +2069,7 @@ impl Parser {
                 // them back as a new prompt, which is no pipe. Combining
                 // replies is a pipe fn's job; a reply named first, `let r = ?p`,
                 // is text and may go into a prompt.
-                if let Some(inner) = first_deref(&expr) {
+                if let Some(inner) = super::ast::first_prompt_deref(&expr) {
                     return Err(JadeError::DoubleDeref { span: inner });
                 }
                 // A trailing `|> …` is left for `parse_pipe`, so `?p |> f`

@@ -10,49 +10,11 @@
 // waiting, because `time.after(secs)` is a future like any other. That is the
 // whole reason it exists.
 
-use std::time
+use std::time;
 
 async fn slow(secs, label) {
-    time.sleep(secs)
-    return label
-}
-
-// The first one to finish wins, whatever order they were started in. The long
-// sleep is the point of the example rather than an accident of it: `wait`
-// answers the *lowest* settled index, so this only shows the fast one winning
-// while the slow one is still running. If both have settled by the time `wait`
-// looks, 0 is the right answer and the example is no longer demonstrating
-// anything. The gap is therefore how long this thread has to reach the `wait`,
-// not how much later one task finishes than the other, and a machine under
-// load can lose a few hundred milliseconds between two statements.
-let a = slow(5.0, "slow")
-let b = slow(0.05, "fast")
-print(wait([a, b]))
-print(await b)
-// → 1
-// → fast
-
-
-// Nothing is consumed, so the answer is still there to take. Asking again about
-// something already settled returns at once.
-print(wait([a, b]))
-// → 1
-
-
-// A timeout is just another future.
-let hangs = slow(5.0, "never")
-print(wait([hangs, time.after(0.05)]))
-// → 1
-
-
-// Which is also how you stop waiting for it. Cancelling does not stop the work:
-// a task is a real thread running straight-line code, and nothing outside it
-// can interrupt that. It stops the *waiting*, and `await` says so.
-hangs.cancel()
-try {
-    await hangs
-} catch e {
-    print(e.message.contains("awaiting a cancelled task"))
+    time.sleep(secs);
+    return label;
 }
 // → true
 
@@ -60,25 +22,66 @@ try {
 // A task that wants to give up early has to agree to look. That is the only
 // thing that actually stops work, and it is the task's choice.
 async fn polite() {
-    let i = 0
+    let i = 0;
     while (i < 100) {
         if (cancelled()) {
-            return "stopped"
+            return "stopped";
         }
-        time.sleep(0.01)
-        i = i + 1
+        time.sleep(0.01);
+        i = i + 1;
     }
-    return "ran out"
+    return "ran out";
 }
 
-let p = polite()
-time.sleep(0.05)
-p.cancel()
-print("cancelled a task that was checking")
-// → cancelled a task that was checking
+fn main() {
+
+    // The first one to finish wins, whatever order they were started in. The long
+    // sleep is the point of the example rather than an accident of it: `wait`
+    // answers the *lowest* settled index, so this only shows the fast one winning
+    // while the slow one is still running. If both have settled by the time `wait`
+    // looks, 0 is the right answer and the example is no longer demonstrating
+    // anything. The gap is therefore how long this thread has to reach the `wait`,
+    // not how much later one task finishes than the other, and a machine under
+    // load can lose a few hundred milliseconds between two statements.
+    const a = slow(5.0, "slow");
+    const b = slow(0.05, "fast");
+    print(wait([a, b]));
+    print(await b);
+    // → 1
+    // → fast
 
 
-// `cancelled()` outside a task is false. The top level is not something anyone
-// cancels.
-print(cancelled())
-// → false
+    // Nothing is consumed, so the answer is still there to take. Asking again about
+    // something already settled returns at once.
+    print(wait([a, b]));
+    // → 1
+
+
+    // A timeout is just another future.
+    const hangs = slow(5.0, "never");
+    print(wait([hangs, time.after(0.05)]));
+    // → 1
+
+
+    // Which is also how you stop waiting for it. Cancelling does not stop the work:
+    // a task is a real thread running straight-line code, and nothing outside it
+    // can interrupt that. It stops the *waiting*, and `await` says so.
+    hangs.cancel();
+    try {
+        await hangs;
+    } catch e {
+        print(e.message.contains("awaiting a cancelled task"));
+    }
+
+    const p = polite();
+    time.sleep(0.05);
+    p.cancel();
+    print("cancelled a task that was checking");
+    // → cancelled a task that was checking
+
+
+    // `cancelled()` outside a task is false. The top level is not something anyone
+    // cancels.
+    print(cancelled());
+    // → false
+}

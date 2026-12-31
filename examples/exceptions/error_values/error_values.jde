@@ -19,67 +19,70 @@
 // equality. Everything here has to hold identically on both engines.
 
 fn divzero() {
-    let a = 1
-    let b = 0
-    return a / b
+    let a = 1;
+    let b = 0;
+    return a / b;
 }
 
 fn overflow() {
-    let big = 4611686018427387903
-    return big + big + big
+    let big = 4611686018427387903;
+    return big + big + big;
 }
 
 // A typed catch has to match, which is what proves the raised value carries the
 // type name and not just the fields.
 fn kind_of(f) {
     try {
-        f()
-        return "no raise"
+        f();
+        return "no raise";
     } catch RuntimeError e {
-        return "RuntimeError"
+        return "RuntimeError";
     } catch e {
-        return "untyped"
+        return "untyped";
     }
 }
-
-print(kind_of(divzero))      // RuntimeError
-print(kind_of(overflow))     // RuntimeError
 
 // The message field is readable, and carries the same wording on both engines.
 fn message_of(f) {
     try {
-        f()
-        return ""
+        f();
+        return "";
     } catch e {
-        return e.message
+        return e.message;
     }
 }
-
-print(message_of(divzero).contains("division by zero"))            // true
-print(message_of(overflow).contains("integer overflow"))           // true
 
 // A raised string becomes a RuntimeError carrying it as the message, so it
 // prints as the string it was. A raised class keeps its own type.
 class MyError {
-    @public message
+    @public message;
 }
 
-try {
-    raise "just a string"
-} catch e {
-    print(e)                   // just a string
+fn main() {
+
+    print(kind_of(divzero));      // RuntimeError
+    print(kind_of(overflow));     // RuntimeError
+
+    print(message_of(divzero).contains("division by zero"));            // true
+    print(message_of(overflow).contains("integer overflow"));           // true
+
+    try {
+        raise "just a string";
+    } catch e {
+        print(e);                   // just a string
+    }
+
+    try {
+        raise MyError { message: "mine" };
+    } catch MyError e {
+        print(f"MyError: {e.message}");   // MyError: mine
+    } catch e {
+        print("wrong arm");
+    }
+
+    // `RuntimeError` is the runtime's own type, not a declarable one — user code
+    // catches it but does not construct it, so there is no `raise RuntimeError`
+    // case here to test.
+
+    print("done");
 }
-
-try {
-    raise MyError { message: "mine" }
-} catch MyError e {
-    print(f"MyError: {e.message}")   // MyError: mine
-} catch e {
-    print("wrong arm")
-}
-
-// `RuntimeError` is the runtime's own type, not a declarable one — user code
-// catches it but does not construct it, so there is no `raise RuntimeError`
-// case here to test.
-
-print("done")

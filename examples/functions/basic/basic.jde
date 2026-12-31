@@ -3,29 +3,32 @@
 // not leak into the caller's environment.
 
 fn add(a, b) {
-    return a + b
+    return a + b;
 }
 
 fn square(x) {
-    return x * x
+    return x * x;
 }
 
 fn multiply(a, b, c) {
-    return a * b * c
+    return a * b * c;
 }
 
-let sum = add(3, 4)
-// sum == 7
-// a, b are local to add — not visible here
+fn main() {
 
-let sq = square(5)
-// sq == 25
-// x is local to square — not visible here
+    const sum = add(3, 4);
+    // sum == 7
+    // a, b are local to add — not visible here
 
-let triple = multiply(2, 3, 4)
-// triple == 24
-// a, b, c are local to multiply — not visible here
+    const sq = square(5);
+    // sq == 25
+    // x is local to square — not visible here
 
-let chained = add(square(2), square(3))
-// square(2) → 4, square(3) → 9, add(4, 9) → 13
-// chained == 13
+    const triple = multiply(2, 3, 4);
+    // triple == 24
+    // a, b, c are local to multiply — not visible here
+
+    const chained = add(square(2), square(3));
+    // square(2) → 4, square(3) → 9, add(4, 9) → 13
+    // chained == 13
+}

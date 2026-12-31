@@ -101,7 +101,8 @@ fn check_imports(program: &crate::frontend::ast::Program, path: &str) -> Result<
 /// Errors are the message `jade check` would print after the file's name.
 pub fn check_source(source: &str, path: &Path) -> Result<(), String> {
     let tokens = lexer::tokenize(source).map_err(|e| format!("lexer error: {e}"))?;
-    let program = parser::parse(tokens).map_err(|e| format!("parse error: {e}"))?;
+    let mut program = parser::parse(tokens).map_err(|e| format!("parse error: {e}"))?;
+    crate::project::prepare_project_entry(&mut program, path)?;
     let program = resolve::resolve(program).map_err(|e| format!("{e}"))?;
     post_checks(&program, &path.to_string_lossy())
 }

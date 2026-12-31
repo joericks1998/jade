@@ -7,12 +7,15 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Rect {
-    @public width
-    @public height
+    @public width;
+    @public height;
 }
 
 fn Rect::area() {
-    return self.width * self.height
+    return self.width * self.height;
 }
 
-print(Rect { width: 2, height: 3 }.area())
+fn main() {
+
+    print(Rect { width: 2, height: 3 }.area());
+}

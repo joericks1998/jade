@@ -2,10 +2,13 @@
 // without defining them; the importing file defines both.
 
 class Rect {
-    @public width
-    @public height
+    @public width;
+    @public height;
 
-    @public fn area()
-    @public fn scale(by)
-    @public fn describe() { return f"{self.width} by {self.height}" }
+    @public fn area();
+    @public fn scale(by);
+    @public fn describe() { return f"{self.width} by {self.height}" ;}
+}
+
+fn main() {
 }

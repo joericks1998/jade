@@ -1,4 +1,4 @@
-use super::error::Span;
+use super::error::{JadeError, Result, Span};
 use serde::{Deserialize, Serialize};
 
 /// A decorator and its arguments, as `@name(arg, key = arg)` parses.
@@ -24,6 +24,155 @@ pub fn split_marker(kwargs: &[(String, Expr)]) -> (&[(String, Expr)], bool) {
         Some((k, _)) if k == DECORATOR_MARK => (&kwargs[..kwargs.len() - 1], true),
         _ => (kwargs, false),
     }
+}
+
+/// Purpose: This function finds the first dereference in a list of expressions.
+fn first_prompt_deref_in<'a>(xs: impl Iterator<Item = &'a Expr>) -> Option<Span> {
+    xs.map(first_prompt_deref).find(Option::is_some).flatten()
+}
+
+/// Purpose: This function finds a dereference anywhere in an expression, for
+/// refusing one inside another's operand.
+///
+/// Outputs: the first dereference's span, or `None` when there is none.
+pub(crate) fn first_prompt_deref(e: &Expr) -> Option<Span> {
+    match &e.kind {
+        ExprKind::PromptDeref { .. } => Some(e.span),
+        ExprKind::Is { value: x, .. }
+        | ExprKind::UnaryOp { operand: x, .. }
+        | ExprKind::FieldAccess { object: x, .. }
+        | ExprKind::Await { expr: x }
+        | ExprKind::PromptLiteral { body: x } => first_prompt_deref(x),
+        ExprKind::Call { callee, args, kwargs } => first_prompt_deref_in(
+            std::iter::once(callee.as_ref())
+                .chain(args.iter())
+                .chain(kwargs.iter().map(|(_, v)| v)),
+        ),
+        ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
+            first_prompt_deref(left).or_else(|| first_prompt_deref(right))
+        }
+        ExprKind::RawPipe { value, stage } => {
+            first_prompt_deref(value).or_else(|| first_prompt_deref(stage))
+        }
+        ExprKind::Sources { items } => first_prompt_deref_in(items.iter()),
+        ExprKind::StructLiteral { base, fields, .. } => first_prompt_deref_in(
+            base.as_deref().into_iter().chain(fields.iter().map(|(_, v, _)| v)),
+        ),
+        ExprKind::Array { elements } => first_prompt_deref_in(elements.iter()),
+        ExprKind::FStr { parts } => first_prompt_deref_in(parts.iter().filter_map(|p| match p {
+            FStrPart::Expr(x) => Some(x),
+            _ => None,
+        })),
+        ExprKind::Dict { entries } => {
+            first_prompt_deref_in(entries.iter().flat_map(|(k, v)| [k, v]))
+        }
+        ExprKind::Pipe { source, stages } => {
+            if let Some(found) = first_prompt_deref(source) {
+                return Some(found);
+            }
+            for st in stages {
+                let found = first_prompt_deref_in(
+                    std::iter::once(&st.callee).chain(st.kwargs.iter().map(|(_, v)| v)),
+                );
+                if found.is_some() {
+                    return found;
+                }
+            }
+            None
+        }
+        ExprKind::Integer(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Identifier(_) => None,
+    }
+}
+
+/// Apply decorators to a value declaration, producing the call expressions that
+/// later compiler stages already understand.
+pub(crate) fn apply_decorators(value: Expr, decorators: DecoratorList, span: Span) -> Result<Expr> {
+    let mut acc = value;
+    for (name, dec_args) in decorators {
+        // `@tools::register` arrived here normalized to "tools.register".
+        // Rebuild it as a field access so it resolves exactly as a
+        // hand-written `tools.register(v)` would.
+        let mut parts = name.split('.');
+        let mut callee =
+            Expr::new(ExprKind::Identifier(parts.next().unwrap_or_default().to_string()), span);
+        for part in parts {
+            callee = Expr::new(
+                ExprKind::FieldAccess { object: Box::new(callee), field: part.to_string() },
+                span,
+            );
+        }
+        // The decorated value is the first argument; the decorator's own
+        // arguments follow, keeping positional and keyword forms apart.
+        let args = vec![acc];
+        let mut kwargs = Vec::new();
+        for (kw, arg) in dec_args {
+            match kw {
+                Some(k) => kwargs.push((k, arg)),
+                None => {
+                    return Err(JadeError::FnKindRule {
+                        reason: format!(
+                            "a decorator's own arguments are keyword arguments, since the \
+                             value it decorates is its one positional argument: write \
+                             `@{}(name = ...)`",
+                            name.replace('.', "::")
+                        ),
+                        span: arg.span,
+                    });
+                }
+            }
+        }
+        kwargs.push((DECORATOR_MARK.to_string(), Expr::new(ExprKind::Bool(true), span)));
+        acc = Expr::new(ExprKind::Call { callee: Box::new(callee), args, kwargs }, span);
+    }
+    Ok(acc)
+}
+
+/// Purpose: This function passes a class field's default through the field's
+/// built-in type decorators, so `@float let rate = 1` in a class body holds
+/// `float(1)`, the same call the line means outside a class.
+///
+/// Inputs:
+/// - `decorators`: the field's decorators.
+/// - `default`: the default as written.
+///
+/// Outputs: the default, inside one call per built-in type decorator, such as
+/// `@int` or `@byte`.
+pub(crate) fn apply_type_decorators(decorators: &DecoratorList, mut default: Expr) -> Expr {
+    let span = default.span;
+    for (n, _) in decorators.iter() {
+        let is_type = matches!(
+            n.as_str(),
+            "int"
+                | "float"
+                | "str"
+                | "bool"
+                | "char"
+                | "byte"
+                | "short"
+                | "ushort"
+                | "int32"
+                | "uint32"
+                | "long"
+                | "ulong"
+                | "float32"
+                | "double"
+        );
+        if is_type {
+            default = Expr::new(
+                ExprKind::Call {
+                    callee: Box::new(Expr::new(ExprKind::Identifier(n.clone()), span)),
+                    args: vec![default],
+                    kwargs: vec![],
+                },
+                span,
+            );
+        }
+    }
+    default
 }
 
 /// Purpose: This enum holds which kind of function a definition declares, by

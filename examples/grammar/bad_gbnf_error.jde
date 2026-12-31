@@ -2,6 +2,9 @@
 // literal: here, a rule that is never defined.
 //
 // This file is a fixture: `jade check` must REJECT it.
-use std::gbnf
+use std::gbnf;
 
-grammar Answer = gbnf.compile("root ::= yes | no")
+grammar Answer = gbnf.compile("root ::= yes | no");
+
+fn main() {
+}

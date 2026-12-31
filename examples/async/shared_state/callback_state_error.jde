@@ -8,15 +8,18 @@
 //
 // This file is a fixture: `jade check` must REJECT it.
 
-let readings = [1, 2]
+const readings = [1, 2];
 
 async fn run(f) {
-    f()
-    return 0
+    f();
+    return 0;
 }
 
 fn record() {
-    readings.push(3)
+    readings.push(3);
 }
 
-print(await run(record))
+fn main() {
+
+    print(await run(record));
+}

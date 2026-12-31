@@ -1,42 +1,13 @@
-// ── f-string interpolation (f"..." and f"""...""") ───────────────────────────
-
-let name = "Jade"
-let n    = 42
-let flag = true
-
-// Basic variable interpolation
-let greeting = f"hello, {name}!"           // "hello, Jade!"
-let msg      = f"answer: {n}"             // "answer: 42"
-let bool_msg = f"flag: {flag}"            // "flag: true"
 
 // Multiple interpolation slots in one string
-let x = 10
-let y = 20
-let point = f"({x}, {y})"                 // "(10, 20)"
+const x = 10;
+const y = 20;
 
 // Field access inside a slot
 class Coord {
-    @public x
-    @public y
+    @public x;
+    @public y;
 }
-let c = Coord { x: 3, y: 4 }
-let desc = f"coord: ({c.x}, {c.y})"      // "coord: (3, 4)"
-
-// f-string concatenated with another f-string
-let full = f"name={name}" + f", n={n}"    // "name=Jade, n=42"
-
-// Multiline triple-quoted f-string
-let summary = f"""
-name: {name}
-n: {n}
-"""
-
-print(greeting)
-print(msg)
-print(bool_msg)
-print(point)
-print(desc)
-print(full)
 
 // A template whose only part is an interpolation, built many times over.
 //
@@ -47,16 +18,48 @@ print(full)
 // glibc caught it as `malloc(): unaligned tcache chunk detected`; macOS aborted
 // too, silently. Kept in a loop because one round trip cannot tell a shared
 // pointer from an owned one.
-fn echo(v) { return f"{v}" }
-let rounds = 0
-let last = ""
-while (rounds < 50) {
-    let made = "round-" + toString(rounds)
-    last = echo(echo(made))
-    // Mixed parts alongside it: rendering a non-string allocates, and treating
-    // that as borrowed leaked one string per interpolation.
-    let mixed = f"{made}-{rounds}-{true}"
-    rounds = rounds + 1
+fn echo(v) { return f"{v}" ;}
+
+fn main() {
+    // ── f-string interpolation (f"..." and f"""...""") ───────────────────────────
+
+    const name = "Jade";
+    const n    = 42;
+    const flag = true;
+
+    // Basic variable interpolation
+    const greeting = f"hello, {name}!";           // "hello, Jade!"
+    const msg      = f"answer: {n}";             // "answer: 42"
+    const bool_msg = f"flag: {flag}";            // "flag: true"
+    const point = f"({x}, {y})";                 // "(10, 20)"
+    const c = Coord { x: 3, y: 4 };
+    const desc = f"coord: ({c.x}, {c.y})";      // "coord: (3, 4)"
+
+    // f-string concatenated with another f-string
+    const full = f"name={name}" + f", n={n}";    // "name=Jade, n=42"
+
+    // Multiline triple-quoted f-string
+    const summary = f"""
+    name: {name}
+    n: {n}
+    """;
+
+    print(greeting);
+    print(msg);
+    print(bool_msg);
+    print(point);
+    print(desc);
+    print(full);
+    const rounds = [ 0];
+    const last = [ ""];
+    while (rounds[0] < 50) {
+        let made = "round-" + toString(rounds[0]);
+        last[0] = echo(echo(made));
+        // Mixed parts alongside it: rendering a non-string allocates, and treating
+        // that as borrowed leaked one string per interpolation.
+        let mixed = f"{made}-{rounds[0]}-{true}";
+        rounds[0] = rounds[0] + 1;
+    }
+    print(last[0]);
+    print(f"{name}");
 }
-print(last)
-print(f"{name}")

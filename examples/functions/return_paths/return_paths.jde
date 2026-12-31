@@ -20,49 +20,52 @@
 // optional int.
 fn maybe(c) {
     if (c) {
-        return 1
+        return 1;
     }
 }
-
-print(maybe(true))
-print(maybe(false))
 // → 1
 // → nil
 
 // A trailing expression is the return value.
 fn double(x) {
-    x * 2
+    x * 2;
 }
-
-print(double(5))
-print(double(5) + 1)
 // → 10
 // → 11
 
 // Every path agreeing still gives a usable type.
 fn always_int(c) {
     if (c) {
-        return 1
+        return 1;
     }
-    return 2
+    return 2;
 }
-
-print(always_int(true) + always_int(false))
 // → 3
 
 // A return through a catch arm counts as a path.
 fn caught(c) {
     try {
         if (c) {
-            raise "x"
+            raise "x";
         }
-        return "1"
+        return "1";
     } catch e {
-        return "recovered"
+        return "recovered";
     }
 }
 
-print(caught(false))
-print(caught(true))
-// → 1
-// → recovered
+fn main() {
+
+    print(maybe(true));
+    print(maybe(false));
+
+    print(double(5));
+    print(double(5) + 1);
+
+    print(always_int(true) + always_int(false));
+
+    print(caught(false));
+    print(caught(true));
+    // → 1
+    // → recovered
+}

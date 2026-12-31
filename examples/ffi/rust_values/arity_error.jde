@@ -1,6 +1,9 @@
 // A Rust function takes exactly the arguments its signature lists:
 //   values.add takes 2 arguments, got 1
 
-use values
+use values;
 
-print(values.add(1))
+fn main() {
+
+    print(values.add(1));
+}

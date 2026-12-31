@@ -1,268 +1,6 @@
-/// The magnitude of the smallest Jade integer, `i64::MIN`: 2^63, one past
-/// `i64::MAX`. Jade integers are full 64-bit, as design decision 8 in
-/// `design/v2-static-values.md` settles. The magnitude does not fit an `i64`,
-/// so the lexer carries it as this marker, `i64::MIN` itself, and only
-/// `parser::parse_unary` accepts it, when it is negated.
-pub const NEGATED_INT_MIN: i64 = i64::MIN;
-
 use super::error::{JadeError, Result, Span};
 
-/// Purpose: This function bounds an integer literal's magnitude, decimal or hex.
-///
-/// The bound is one *past* `i64::MAX`, not `i64::MAX`. A literal is lexed
-/// without its sign, since `-` is a separate token the parser applies, and the
-/// range is asymmetric, so the magnitude of the smallest integer, `i64::MIN`, is
-/// 2^63, one more than `i64::MAX`. So 2^63 is lexed, as the `NEGATED_INT_MIN`
-/// marker, and `parse_unary` folds it into `i64::MIN` when it is negated.
-/// Anywhere else it is refused, by `parse_primary`.
-///
-/// Inputs:
-/// - `magnitude`: the digits read as a u64, or `None` when they do not fit one.
-/// - `span`: where the literal starts.
-///
-/// Outputs: the literal's value, or `LiteralOverflow`.
-fn int_literal(magnitude: Option<u64>, span: Span) -> Result<i64> {
-    match magnitude {
-        Some(v) if v <= i64::MAX as u64 => Ok(v as i64),
-        Some(v) if v == i64::MAX as u64 + 1 => Ok(NEGATED_INT_MIN),
-        _ => Err(JadeError::LiteralOverflow { span }),
-    }
-}
-
-/// A raw part of an f-string as produced by the lexer.
-/// The `Expr` variant holds the raw source text inside `{…}` — it is
-/// parsed into an `Expr` node later by the parser.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RawFStrPart {
-    Literal(String),
-    Expr(String),
-}
-
-/// Every kind of token the lexer can produce.
-#[derive(Debug, Clone, PartialEq)]
-pub enum TokenKind {
-    // Literals
-    Integer(i64),
-    Float(f64),
-    Str(String),
-    /// An interpolated string: `f"…"` or `f"""…"""`.
-    FStr(Vec<RawFStrPart>),
-
-    // Identifiers and keywords
-    Identifier(String),
-    Let,
-    Fn,
-    Return,
-    If,
-    Elif,
-    Else,
-    While,
-    For,
-    In,
-    /// `is`, which tests a value's class: `a is Dog`.
-    Is,
-    Break,
-    Continue,
-    Struct,
-    Extend,
-    /// `class`, which replaced `struct` and `extend` in 2.0.1.
-    Class,
-    /// Reserved only so a removed `interface` block gets an error that names
-    /// the removal. Nothing parses it; see `JadeError::InterfaceRemoved`.
-    Interface,
-    Prompt,
-    /// `grammar`, which declares a grammar: `grammar Name = gbnf.compile("...")`.
-    Grammar,
-    Use,
-    True,
-    False,
-    Raise,
-    Try,
-    Catch,
-    Async,
-    Await,
-    Yield,
-    From,
-    As,
-
-    // Prompt dereference operator
-    Question,
-    // Postfix prompt dereference: `obj~>field` ≡ `obj.(?field)`
-    TildeGt,
-
-    // Decorator prefix
-    At,
-
-    // Arithmetic operators
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-
-    // Bitwise operators
-    Ampersand,
-    Pipe,
-    Caret,
-    Tilde,
-    LtLt,
-    GtGt,
-
-    // Logical operators
-    AmpAmp,
-    PipePipe,
-
-    // Pipe operator
-    PipeGt,
-    Bang,
-
-    // Comparison operators
-    EqEq,
-    BangEq,
-    Lt,
-    Gt,
-    LtEq,
-    GtEq,
-
-    // Assignment
-    Equals,
-
-    // Punctuation
-    Comma,
-    Semicolon,
-    Dot,
-    /// `...`, the base of a copy-with struct literal: `Config { ...c, port: 9090 }`.
-    DotDotDot,
-    Colon,
-    ColonColon,
-
-    // Grouping
-    LParen,
-    RParen,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-
-    // End of file sentinel
-    Eof,
-}
-
-/// Returns a concise, human-readable description of a token kind.
-/// Used in parser error messages so users see `` `{` `` instead of `LBrace`.
-pub fn token_kind_desc(kind: &TokenKind) -> String {
-    match kind {
-        TokenKind::Integer(n) => format!("`{}`", n),
-        TokenKind::Float(f) => format!("`{}`", f),
-        TokenKind::Str(_) => "string literal".to_string(),
-        TokenKind::FStr(_) => "f-string".to_string(),
-        TokenKind::Identifier(s) => format!("`{}`", s),
-        TokenKind::Let => "`let`".to_string(),
-        TokenKind::Fn => "`fn`".to_string(),
-        TokenKind::Return => "`return`".to_string(),
-        TokenKind::If => "`if`".to_string(),
-        TokenKind::Elif => "`elif`".to_string(),
-        TokenKind::Else => "`else`".to_string(),
-        TokenKind::While => "`while`".to_string(),
-        TokenKind::For => "`for`".to_string(),
-        TokenKind::In => "`in`".to_string(),
-        TokenKind::Break => "`break`".to_string(),
-        TokenKind::Continue => "`continue`".to_string(),
-        TokenKind::Struct => "`struct`".to_string(),
-        TokenKind::Extend => "`extend`".to_string(),
-        TokenKind::Class => "`class`".to_string(),
-        TokenKind::Is => "`is`".to_string(),
-        TokenKind::Interface => "`interface`".to_string(),
-        TokenKind::Prompt => "`prompt`".to_string(),
-        TokenKind::Grammar => "`grammar`".to_string(),
-        TokenKind::Use => "`use`".to_string(),
-        TokenKind::True => "`true`".to_string(),
-        TokenKind::False => "`false`".to_string(),
-        TokenKind::Raise => "`raise`".to_string(),
-        TokenKind::Try => "`try`".to_string(),
-        TokenKind::Catch => "`catch`".to_string(),
-        TokenKind::Async => "`async`".to_string(),
-        TokenKind::Await => "`await`".to_string(),
-        TokenKind::Yield => "`yield`".to_string(),
-        TokenKind::From => "`from`".to_string(),
-        TokenKind::As => "`as`".to_string(),
-        TokenKind::Question => "`?`".to_string(),
-        TokenKind::TildeGt => "`~>`".to_string(),
-        TokenKind::At => "`@`".to_string(),
-        TokenKind::Plus => "`+`".to_string(),
-        TokenKind::Minus => "`-`".to_string(),
-        TokenKind::Star => "`*`".to_string(),
-        TokenKind::Slash => "`/`".to_string(),
-        TokenKind::Percent => "`%`".to_string(),
-        TokenKind::Ampersand => "`&`".to_string(),
-        TokenKind::Pipe => "`|`".to_string(),
-        TokenKind::Caret => "`^`".to_string(),
-        TokenKind::Tilde => "`~`".to_string(),
-        TokenKind::LtLt => "`<<`".to_string(),
-        TokenKind::GtGt => "`>>`".to_string(),
-        TokenKind::AmpAmp => "`&&`".to_string(),
-        TokenKind::PipePipe => "`||`".to_string(),
-        TokenKind::PipeGt => "`|>`".to_string(),
-        TokenKind::Bang => "`!`".to_string(),
-        TokenKind::EqEq => "`==`".to_string(),
-        TokenKind::BangEq => "`!=`".to_string(),
-        TokenKind::Lt => "`<`".to_string(),
-        TokenKind::Gt => "`>`".to_string(),
-        TokenKind::LtEq => "`<=`".to_string(),
-        TokenKind::GtEq => "`>=`".to_string(),
-        TokenKind::Equals => "`=`".to_string(),
-        TokenKind::Comma => "`,`".to_string(),
-        TokenKind::Semicolon => "`;`".to_string(),
-        TokenKind::Dot => "`.`".to_string(),
-        TokenKind::DotDotDot => "`...`".to_string(),
-        TokenKind::Colon => "`:`".to_string(),
-        TokenKind::ColonColon => "`::`".to_string(),
-        TokenKind::LParen => "`(`".to_string(),
-        TokenKind::RParen => "`)`".to_string(),
-        TokenKind::LBrace => "`{`".to_string(),
-        TokenKind::RBrace => "`}`".to_string(),
-        TokenKind::LBracket => "`[`".to_string(),
-        TokenKind::RBracket => "`]`".to_string(),
-        TokenKind::Eof => "end of file".to_string(),
-    }
-}
-
-/// A token: a kind plus the source position where it starts.
-#[derive(Debug, Clone)]
-pub struct Token {
-    pub kind: TokenKind,
-    pub span: Span,
-}
-
-/// Returns true if this token kind triggers auto-semicolon insertion
-/// when it appears at the end of a line.
-fn is_line_terminator(kind: &TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::Integer(_)
-            | TokenKind::Float(_)
-            | TokenKind::Str(_)
-            | TokenKind::FStr(_)
-            | TokenKind::Identifier(_)
-            | TokenKind::True
-            | TokenKind::False
-            | TokenKind::RParen
-            // RBrace triggers semicolons so struct literals (`let p = Point { … }`)
-            // on their own line terminate the statement correctly. The parser handles
-            // `} else {` by consuming the inserted semicolon before checking for `else`.
-            | TokenKind::RBrace
-            // RBracket triggers semicolons after index expressions: `s[0]` at end of line.
-            | TokenKind::RBracket
-    )
-}
-
-/// Scan the content of a plain string after the opening quote(s) have been consumed.
-/// `quote` is either `'"'` or `'\''`.  Advances `i`, `col`, and `line` in-place.
-/// Where the lexer is, and where the literal it is reading began.
-///
-/// The two string scanners took the same seven parameters — a cursor triple to
-/// advance, the position the quote opened at for the error message, and the
-/// quote's own shape. Passing them as one value is what they always were.
+// ---------- String scanning ----------
 struct StrScan<'a> {
     chars: &'a [char],
     i: &'a mut usize,
@@ -276,6 +14,8 @@ struct StrScan<'a> {
     quote: char,
 }
 
+/// Scan a plain string after the opening quote(s) have been consumed.
+/// Advances `i`, `col`, and `line` in-place.
 fn scan_str_content(sc: StrScan<'_>) -> Result<String> {
     let StrScan { chars, i, col, line, start_line, start_col, triple, quote } = sc;
     let mut content = String::new();
@@ -285,7 +25,6 @@ fn scan_str_content(sc: StrScan<'_>) -> Result<String> {
                 span: Span { line: start_line, col: start_col },
             });
         }
-        // Closing-quote detection
         if triple {
             if chars.get(*i) == Some(&quote)
                 && chars.get(*i + 1) == Some(&quote)
@@ -361,6 +100,18 @@ fn scan_str_content(sc: StrScan<'_>) -> Result<String> {
     Ok(content)
 }
 
+// ---------- End string scanning ----------
+
+// ---------- F-string lexing ----------
+/// A raw part of an f-string as produced by the lexer.
+/// The `Expr` variant holds the raw source text inside `{…}` — it is
+/// parsed into an `Expr` node later by the parser.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawFStrPart {
+    Literal(String),
+    Expr(String),
+}
+
 /// Scan the content of an f-string after the opening quote(s) have been consumed.
 /// `quote` is either `'"'` or `'\''`.  Returns the raw parts (literal segments and
 /// expression source texts).  Advances `i`, `col`, and `line` in-place.
@@ -374,7 +125,6 @@ fn scan_fstr_content(sc: StrScan<'_>) -> Result<Vec<RawFStrPart>> {
                 span: Span { line: start_line, col: start_col },
             });
         }
-        // Closing-quote detection
         if triple {
             if chars.get(*i) == Some(&quote)
                 && chars.get(*i + 1) == Some(&quote)
@@ -391,7 +141,6 @@ fn scan_fstr_content(sc: StrScan<'_>) -> Result<Vec<RawFStrPart>> {
         }
         match chars[*i] {
             '{' => {
-                // Flush accumulated literal segment
                 if !literal.is_empty() {
                     parts.push(RawFStrPart::Literal(std::mem::take(&mut literal)));
                 }
@@ -512,6 +261,228 @@ fn scan_fstr_content(sc: StrScan<'_>) -> Result<Vec<RawFStrPart>> {
     Ok(parts)
 }
 
+// ---------- End F-string lexing ----------
+
+// ---------- Tokenizer ----------
+/// Every kind of token the lexer can produce.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    // Literals
+    Integer(String),
+    Float(f64),
+    Str(String),
+    /// An interpolated string: `f"…"` or `f"""…"""`.
+    FStr(Vec<RawFStrPart>),
+
+    // Identifiers and keywords
+    Identifier(String),
+    Let,
+    Const,
+    Fn,
+    Return,
+    If,
+    Elif,
+    Else,
+    While,
+    For,
+    In,
+    /// `is`, which tests a value's class: `a is Dog`.
+    Is,
+    Break,
+    Continue,
+    Struct,
+    Extend,
+    Class,
+    /// Reserved only so a removed `interface` block gets an error that names
+    /// the removal. Nothing parses it; see `JadeError::InterfaceRemoved`.
+    Interface,
+    Prompt,
+    /// `grammar`, which declares a grammar: `grammar Name = gbnf.compile("...")`.
+    Grammar,
+    Use,
+    True,
+    False,
+    Raise,
+    Try,
+    Catch,
+    Async,
+    Await,
+    Yield,
+    From,
+    As,
+
+    // Prompt dereference operator
+    Question,
+    // Postfix prompt dereference: `obj~>field` ≡ `obj.(?field)`
+    TildeGt,
+
+    // Decorator prefix
+    At,
+
+    // Arithmetic operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+
+    // Bitwise operators
+    Ampersand,
+    Pipe,
+    Caret,
+    Tilde,
+    LtLt,
+    GtGt,
+
+    // Logical operators
+    AmpAmp,
+    PipePipe,
+
+    // Pipe operator
+    PipeGt,
+    Bang,
+
+    // Comparison operators
+    EqEq,
+    BangEq,
+    Lt,
+    Gt,
+    LtEq,
+    GtEq,
+
+    // Assignment
+    Equals,
+
+    // Punctuation
+    Comma,
+    Semicolon,
+    Dot,
+    /// `...`, the base of a copy-with struct literal: `Config { ...c, port: 9090 }`.
+    DotDotDot,
+    Colon,
+    ColonColon,
+
+    // Grouping
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+
+    // End of file sentinel
+    Eof,
+}
+
+/// Returns a concise, human-readable description of a token kind.
+/// Used in parser error messages so users see `` `{` `` instead of `LBrace`.
+pub fn token_kind_desc(kind: &TokenKind) -> String {
+    match kind {
+        TokenKind::Integer(n) => format!("`{}`", n),
+        TokenKind::Float(f) => format!("`{}`", f),
+        TokenKind::Str(_) => "string literal".to_string(),
+        TokenKind::FStr(_) => "f-string".to_string(),
+        TokenKind::Identifier(s) => format!("`{}`", s),
+        TokenKind::Let => "`let`".to_string(),
+        TokenKind::Const => "`const`".to_string(),
+        TokenKind::Fn => "`fn`".to_string(),
+        TokenKind::Return => "`return`".to_string(),
+        TokenKind::If => "`if`".to_string(),
+        TokenKind::Elif => "`elif`".to_string(),
+        TokenKind::Else => "`else`".to_string(),
+        TokenKind::While => "`while`".to_string(),
+        TokenKind::For => "`for`".to_string(),
+        TokenKind::In => "`in`".to_string(),
+        TokenKind::Break => "`break`".to_string(),
+        TokenKind::Continue => "`continue`".to_string(),
+        TokenKind::Struct => "`struct`".to_string(),
+        TokenKind::Extend => "`extend`".to_string(),
+        TokenKind::Class => "`class`".to_string(),
+        TokenKind::Is => "`is`".to_string(),
+        TokenKind::Interface => "`interface`".to_string(),
+        TokenKind::Prompt => "`prompt`".to_string(),
+        TokenKind::Grammar => "`grammar`".to_string(),
+        TokenKind::Use => "`use`".to_string(),
+        TokenKind::True => "`true`".to_string(),
+        TokenKind::False => "`false`".to_string(),
+        TokenKind::Raise => "`raise`".to_string(),
+        TokenKind::Try => "`try`".to_string(),
+        TokenKind::Catch => "`catch`".to_string(),
+        TokenKind::Async => "`async`".to_string(),
+        TokenKind::Await => "`await`".to_string(),
+        TokenKind::Yield => "`yield`".to_string(),
+        TokenKind::From => "`from`".to_string(),
+        TokenKind::As => "`as`".to_string(),
+        TokenKind::Question => "`?`".to_string(),
+        TokenKind::TildeGt => "`~>`".to_string(),
+        TokenKind::At => "`@`".to_string(),
+        TokenKind::Plus => "`+`".to_string(),
+        TokenKind::Minus => "`-`".to_string(),
+        TokenKind::Star => "`*`".to_string(),
+        TokenKind::Slash => "`/`".to_string(),
+        TokenKind::Percent => "`%`".to_string(),
+        TokenKind::Ampersand => "`&`".to_string(),
+        TokenKind::Pipe => "`|`".to_string(),
+        TokenKind::Caret => "`^`".to_string(),
+        TokenKind::Tilde => "`~`".to_string(),
+        TokenKind::LtLt => "`<<`".to_string(),
+        TokenKind::GtGt => "`>>`".to_string(),
+        TokenKind::AmpAmp => "`&&`".to_string(),
+        TokenKind::PipePipe => "`||`".to_string(),
+        TokenKind::PipeGt => "`|>`".to_string(),
+        TokenKind::Bang => "`!`".to_string(),
+        TokenKind::EqEq => "`==`".to_string(),
+        TokenKind::BangEq => "`!=`".to_string(),
+        TokenKind::Lt => "`<`".to_string(),
+        TokenKind::Gt => "`>`".to_string(),
+        TokenKind::LtEq => "`<=`".to_string(),
+        TokenKind::GtEq => "`>=`".to_string(),
+        TokenKind::Equals => "`=`".to_string(),
+        TokenKind::Comma => "`,`".to_string(),
+        TokenKind::Semicolon => "`;`".to_string(),
+        TokenKind::Dot => "`.`".to_string(),
+        TokenKind::DotDotDot => "`...`".to_string(),
+        TokenKind::Colon => "`:`".to_string(),
+        TokenKind::ColonColon => "`::`".to_string(),
+        TokenKind::LParen => "`(`".to_string(),
+        TokenKind::RParen => "`)`".to_string(),
+        TokenKind::LBrace => "`{`".to_string(),
+        TokenKind::RBrace => "`}`".to_string(),
+        TokenKind::LBracket => "`[`".to_string(),
+        TokenKind::RBracket => "`]`".to_string(),
+        TokenKind::Eof => "end of file".to_string(),
+    }
+}
+
+/// A token: a kind plus the source position where it starts.
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// Returns true if this token kind triggers auto-semicolon insertion
+/// when it appears at the end of a line.
+fn is_line_terminator(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Integer(_)
+            | TokenKind::Float(_)
+            | TokenKind::Str(_)
+            | TokenKind::FStr(_)
+            | TokenKind::Identifier(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::RParen
+            // RBrace triggers semicolons so struct literals (`let p = Point { … }`)
+            // on their own line terminate the statement correctly. The parser handles
+            // `} else {` by consuming the inserted semicolon before checking for `else`.
+            | TokenKind::RBrace
+            // RBracket triggers semicolons after index expressions: `s[0]` at end of line.
+            | TokenKind::RBracket
+    )
+}
+
 /// Tokenize Jade source into a flat Vec of tokens.
 /// Semicolons are auto-inserted — the parser never sees raw newlines.
 pub fn tokenize(source: &str) -> Result<Vec<Token>> {
@@ -541,7 +512,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
 
-            // Skip other whitespace
             ' ' | '\t' | '\r' => {
                 col += 1;
                 i += 1;
@@ -577,8 +547,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
             }
 
             // A hex integer: `0x` or `0X`, then hex digits, such as `0x1f`. Like
-            // a decimal literal it is an int, refused past `i64::MAX`.
+            // a decimal literal it is kept as source text for the parser.
             '0' if matches!(chars.get(i + 1), Some('x' | 'X')) => {
+                let start = i;
                 let start_col = col;
                 let span = Span { line, col: start_col };
                 i += 2;
@@ -604,7 +575,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                         span,
                     });
                 }
-                let value = int_literal(u64::from_str_radix(&digits, 16).ok(), span)?;
+                let value: String = chars[start..i].iter().collect();
                 tokens.push(Token { kind: TokenKind::Integer(value), span });
             }
 
@@ -635,10 +606,8 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                         span: Span { line, col: start_col },
                     });
                 } else {
-                    let span = Span { line, col: start_col };
-                    let value = int_literal(num_str.parse::<u64>().ok(), span)?;
                     tokens.push(Token {
-                        kind: TokenKind::Integer(value),
+                        kind: TokenKind::Integer(num_str),
                         span: Span { line, col: start_col },
                     });
                 }
@@ -655,6 +624,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 }
                 let kind = match name.as_str() {
                     "let" => TokenKind::Let,
+                    "const" => TokenKind::Const,
                     "fn" => TokenKind::Fn,
                     "return" => TokenKind::Return,
                     "if" => TokenKind::If,
@@ -686,6 +656,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                     "and" => TokenKind::AmpAmp,
                     "or" => TokenKind::PipePipe,
                     "not" => TokenKind::Bang,
+                    // ---------- F-string lexing ----------
                     // f-string: `f"…"` / `f"""…"""` or `f'…'` / `f'''…'''`
                     "f" if matches!(chars.get(i), Some(&'"') | Some(&'\'')) => {
                         let quote = chars[i];
@@ -711,6 +682,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                         })?;
                         TokenKind::FStr(parts)
                     }
+                    // ---------- End F-string lexing ----------
                     _ => TokenKind::Identifier(name),
                 };
                 tokens.push(Token { kind, span: Span { line, col: start_col } });
@@ -735,7 +707,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
             // `/` or `//` (line comment)
             '/' => {
                 if i + 1 < chars.len() && chars[i + 1] == '/' {
-                    // Skip everything until the end of the line
                     while i < chars.len() && chars[i] != '\n' {
                         i += 1;
                     }
@@ -936,7 +907,6 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 i += 1;
             }
 
-            // Anything else is an error
             _ => {
                 return Err(JadeError::UnexpectedChar { ch, span: Span { line, col } });
             }
@@ -955,3 +925,4 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
 
     Ok(tokens)
 }
+// ---------- End tokenizer ----------

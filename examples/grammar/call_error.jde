@@ -2,8 +2,11 @@
 // `?p |> YesNo`, never a call around the reply.
 //
 // This file is a fixture: `jade check` must REJECT it.
-use std::gbnf
+use std::gbnf;
 
-grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
-prompt p = "Is the sky blue?"
-print(YesNo(?p))
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
+
+fn main() {
+    prompt p = "Is the sky blue?";
+    print(YesNo(?p));
+}

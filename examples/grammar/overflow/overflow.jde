@@ -1,19 +1,22 @@
 // A model that ends its reply while it is still thinking never reaches its
 // grammar. That raises PromptOverflow, with the reply so far, rather than handing
 // back text the grammar does not match.
-use std::gbnf
-use dovata::promptkit
+use std::gbnf;
+use dovata::promptkit;
 
-grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
 
-let m = promptkit.model("scripted")
+fn main() {
 
-@promptkit.user(model = m, think = true)
-prompt q = "Is the sky green?"
+    const m = promptkit.model("scripted");
 
-try {
-    ?q |> YesNo |> print
-} catch PromptOverflow e {
-    print("")
-    print(f"never answered: {e.partial}")
+    @promptkit.user(model = m, think = true)
+    prompt q = "Is the sky green?";
+
+    try {
+        ?q |> YesNo |> print;
+    } catch PromptOverflow e {
+        print("");
+        print(f"never answered: {e.partial}");
+    }
 }

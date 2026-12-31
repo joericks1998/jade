@@ -4,4 +4,7 @@
 // the value to be part of. `jade check` fails this file, which is what the
 // `_error` suffix asserts.
 
-yield 1
+yield 1;
+
+fn main() {
+}

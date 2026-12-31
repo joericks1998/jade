@@ -7,10 +7,13 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 fn log(v) {
-    return v
+    return v;
 }
 
 @log
 class Account {
-    @public balance
+    @public balance;
+}
+
+fn main() {
 }

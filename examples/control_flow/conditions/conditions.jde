@@ -7,60 +7,63 @@
 // part of a condition.
 
 class Point {
-    @public x
-    @public y
+    @public x;
+    @public y;
 }
 
 fn sign(n) {
     if (n > 0) {
-        return "positive"
+        return "positive";
     } elif (n == 0) {
-        return "zero"
+        return "zero";
     } else {
-        return "negative"
+        return "negative";
     }
 }
-
-print(sign(5))
-print(sign(0))
-print(sign(-2))
-
-// A condition can hold parentheses of its own.
-let a = 3
-let b = 4
-if ((a < b) and (b < 10)) {
-    print("both")
-}
-if (not (a > b)) {
-    print("not greater")
-}
-
-// A loop condition.
-let count = 0
-while (count < 3) {
-    count = count + 1
-}
-print(count)
-
-let steps = 0
-while (true) {
-    steps = steps + 1
-    if (steps == 2) {
-        break
-    }
-}
-print(steps)
 
 // Inside the parentheses a class literal is fine: its `{` cannot be read as
 // the start of the block, because the block's `{` comes after the `)`.
 fn norm(p) {
-    return p.x * p.x + p.y * p.y
-}
-if (norm(Point { x: 3, y: 4 }) == 25) {
-    print("five")
+    return p.x * p.x + p.y * p.y;
 }
 
-// `for` has no condition, so it takes no parentheses.
-for n in [1, 2] {
-    print(n)
+fn main() {
+
+    print(sign(5));
+    print(sign(0));
+    print(sign(-2));
+
+    // A condition can hold parentheses of its own.
+    const a = 3;
+    const b = 4;
+    if ((a < b) and (b < 10)) {
+        print("both");
+    }
+    if (not (a > b)) {
+        print("not greater");
+    }
+
+    // A loop condition.
+    const count = [ 0];
+    while (count[0] < 3) {
+        count[0] = count[0] + 1;
+    }
+    print(count[0]);
+
+    const steps = [ 0];
+    while (true) {
+        steps[0] = steps[0] + 1;
+        if (steps[0] == 2) {
+            break;
+        }
+    }
+    print(steps[0]);
+    if (norm(Point { x: 3, y: 4 ;}) == 25) {
+        print("five");
+    }
+
+    // `for` has no condition, so it takes no parentheses.
+    for n in [1, 2] {
+        print(n);
+    }
 }

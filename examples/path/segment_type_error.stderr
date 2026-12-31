@@ -1,1 +1,1 @@
-examples/path/segment_type_error.jde: [10:7] type error: in path.join(int, str): str() needs a str, got int; convert one with toString()
+examples/path/segment_type_error.jde: [12:11] type error: in path.join(int, str): str() needs a str, got int; convert one with toString()

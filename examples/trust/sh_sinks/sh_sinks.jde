@@ -8,31 +8,34 @@
 // The output of a shell command came from outside the program, so it is
 // untrusted; feeding it back in is what each of these attempts.
 
-use std::sh
+use std::sh;
 
-let untrusted = sh.exec("echo id")
+fn main() {
 
-try {
-    sh.exec(untrusted)
-    print("exec: NOT REFUSED")
-} catch e {
-    print("exec: refused")
+    const untrusted = sh.exec("echo id");
+
+    try {
+        sh.exec(untrusted);
+        print("exec: NOT REFUSED");
+    } catch e {
+        print("exec: refused");
+    }
+
+    try {
+        sh.run(untrusted);
+        print("run: NOT REFUSED");
+    } catch e {
+        print("run: refused");
+    }
+
+    try {
+        sh.output(untrusted);
+        print("output: NOT REFUSED");
+    } catch e {
+        print("output: refused");
+    }
+
+    // A command built purely from source text is trusted, and all three still work.
+    print(sh.exec("echo trusted").trim());
+    print(sh.output("echo trusted").code);
 }
-
-try {
-    sh.run(untrusted)
-    print("run: NOT REFUSED")
-} catch e {
-    print("run: refused")
-}
-
-try {
-    sh.output(untrusted)
-    print("output: NOT REFUSED")
-} catch e {
-    print("output: refused")
-}
-
-// A command built purely from source text is trusted, and all three still work.
-print(sh.exec("echo trusted").trim())
-print(sh.output("echo trusted").code)

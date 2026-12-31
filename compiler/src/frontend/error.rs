@@ -1,19 +1,9 @@
-/// How deeply the parser will descend before refusing the source.
-///
-/// Recursive descent costs native stack per nesting level, so this bound is
-/// what turns a process abort into a reportable error. It sits far above
-/// anything hand-written — a thousand open parentheses is not a program — and
-/// far below what the smallest stack this runs on can take.
-pub const MAX_NESTING_DEPTH: usize = 1000;
-
 /// The stack every compiler stage runs on.
 ///
 /// The parser, the per-file pass, the checker and code generation all recurse
-/// over the source, and a debug build spends roughly 15 KB of stack per nesting
-/// level, so the 8 MiB of a main thread runs out well before
-/// [`MAX_NESTING_DEPTH`]. `main` runs the whole CLI on a thread of this size
-/// instead. Reserving address space costs nothing until it is touched: a
-/// 64-bit process does not commit stack pages it never writes.
+/// over the source, so `main` runs the whole CLI on a thread larger than the
+/// default main-thread stack. Reserving address space costs nothing until it is
+/// touched: a 64-bit process does not commit stack pages it never writes.
 #[cfg(debug_assertions)]
 pub const COMPILER_STACK_SIZE: usize = 3 * 1024 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
@@ -86,6 +76,9 @@ pub enum JadeError {
     /// Parser hit the end of the token stream unexpectedly.
     UnexpectedEof { span: Span },
 
+    /// Executable code appeared at file scope, or a global used `let`.
+    TopLevelCode { span: Span },
+
     /// A stdlib package was asked for a function it does not have.
     UnknownPackageFn { package: String, name: String, available: Vec<String>, span: Span },
 
@@ -104,18 +97,12 @@ pub enum JadeError {
     /// Evaluator applied an operator to an incompatible type.
     TypeError { message: String, span: Span },
 
-    /// Lexer encountered a numeric literal that overflows its target type.
+    /// A numeric literal is outside the supported range for its target type.
     LiteralOverflow { span: Span },
 
     /// Lexer encountered a hex literal with no digits, or a letter that is not a
     /// hex digit, such as `0x` or `0x1g`. `reason` says which and names the fix.
     BadHexLiteral { reason: String, span: Span },
-
-    /// Source nests expressions, blocks or f-string slots deeper than the
-    /// parser will descend. Recursive descent costs native stack per level, and
-    /// running out of it aborts the process rather than raising — so the depth
-    /// is bounded and reported here, with a span, like any other parse failure.
-    NestingTooDeep { span: Span },
 
     /// Called a function with the wrong number of arguments.
     ArityMismatch { expected: usize, got: usize, span: Span },
@@ -353,6 +340,11 @@ impl std::fmt::Display for JadeError {
                 "[{}:{}] syntax error: unexpected end of file — did you forget a closing `}}`?",
                 span.line, span.col
             ),
+            JadeError::TopLevelCode { span } => write!(
+                f,
+                "[{}:{}] syntax error: executable code must be inside a function; global declarations use `const`",
+                span.line, span.col
+            ),
             JadeError::UnknownPackageFn { package, name, available, span } => {
                 // Listing what the package *does* have is the whole value here:
                 // there is no registry to go and read, the set is small, and the
@@ -395,11 +387,6 @@ impl std::fmt::Display for JadeError {
             JadeError::LiteralOverflow { span } => {
                 write!(f, "[{}:{}] numeric literal overflows its type", span.line, span.col)
             }
-            JadeError::NestingTooDeep { span } => write!(
-                f,
-                "[{}:{}] expression or block nested too deeply (limit {})",
-                span.line, span.col, MAX_NESTING_DEPTH
-            ),
             JadeError::ArityMismatch { expected, got, span } => write!(
                 f,
                 "[{}:{}] wrong number of arguments: expected {}, got {}",

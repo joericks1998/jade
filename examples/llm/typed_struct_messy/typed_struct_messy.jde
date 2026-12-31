@@ -10,12 +10,15 @@
 // is now written once and shared.
 
 class City {
-    @public name,
-    @public let population = 7
+    @public name;
+    @public let population = 7;
 }
 
-prompt p = "Describe a city as JSON."
-let c = City(?p)
+fn main() {
 
-print(c.name)
-print(c.population)
+    prompt p = "Describe a city as JSON.";
+    const c = City(?p);
+
+    print(c.name);
+    print(c.population);
+}

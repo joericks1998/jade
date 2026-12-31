@@ -6,9 +6,12 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Account {
-    @public owner
-    let balance = 0
+    @public owner;
+    let balance = 0;
 }
 
-let a = Account { owner: "ann" }
-print(a.balance)
+fn main() {
+
+    const a = Account { owner: "ann" };
+    print(a.balance);
+}

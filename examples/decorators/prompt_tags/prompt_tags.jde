@@ -10,20 +10,23 @@
 // framing travels with the value if the prompt is handed to another file.
 
 decorator fn instructions(body) {
-    let framed = f"<instructions>\n{body}\n</instructions>"
+    let framed = f"<instructions>\n{body}\n</instructions>";
     // Echoed only so the fixture can show what the model was actually sent;
     // a prompt renders as `<prompt>` and does not reveal its text.
-    print(framed)
-    return framed
+    print(framed);
+    return framed;
 }
 
-@instructions
-prompt summarize = "Summarize the document in one sentence."
+fn main() {
 
-@instructions
-prompt extract = "List every date you find."
+    @instructions
+    prompt summarize = "Summarize the document in one sentence.";
 
-let a = ?summarize
-let b = ?extract
-print(a)
-print(b)
+    @instructions
+    prompt extract = "List every date you find.";
+
+    const a = ?summarize;
+    const b = ?extract;
+    print(a);
+    print(b);
+}

@@ -1,8 +1,11 @@
 fn outer(x) {
     fn inner(y) {
-        return y * 2
+        return y * 2;
     }
-    return inner(x)
+    return inner(x);
 }
 
-let result = outer(5)
+fn main() {
+
+    const result = outer(5);
+}

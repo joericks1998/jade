@@ -1,2 +1,5 @@
-// `set_max_tokens` was removed in 2.0.32. The error says how to stop a reply early.
-set_max_tokens(100)
+
+fn main() {
+    // `set_max_tokens` was removed in 2.0.32. The error says how to stop a reply early.
+    set_max_tokens(100);
+}

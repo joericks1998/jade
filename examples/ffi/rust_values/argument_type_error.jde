@@ -2,6 +2,9 @@
 // argument of another type is refused when the program is checked: `add` takes
 // two ints, and "one" is a str.
 
-use values
+use values;
 
-print(values.add("one", 2))
+fn main() {
+
+    print(values.add("one", 2));
+}

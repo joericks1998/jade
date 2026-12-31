@@ -16,69 +16,72 @@
 // drop_call_error.jde and drop_args_error.jde show the two refusals.
 
 class Resource {
-    @public name
-    @public fn new(name)
-    fn drop()
+    @public name;
+    @public fn new(name);
+    fn drop();
 }
 
 fn Resource::new(name) {
-    print(f"open {name}")
-    return Resource { name: name }
+    print(f"open {name}");
+    return Resource { name: name };
 }
 
 fn Resource::drop() {
-    print(f"close {self.name}")
+    print(f"close {self.name}");
 }
 
 class Logged(Resource) {
-    fn drop() { print(f"log: {self.name} closed") }
+    fn drop() { print(f"log: {self.name} closed") ;}
 }
 
 // A local's destructor runs when its function returns.
 fn work() {
-    let r = Resource::new("scratch")
-    print(f"working with {r.name}")
+    let r = Resource::new("scratch");
+    print(f"working with {r.name}");
 }
-
-work()
-print("after work")
-
-// A loop's variable is freed at the end of each pass, and when `break` leaves.
-let i = 0
-while (i < 3) {
-    let t = Resource::new(f"pass {i}")
-    i = i + 1
-    if (i == 2) {
-        break
-    }
-}
-print("after the loop")
-
-// Giving a variable a new value frees the old one.
-let slot = Resource::new("first")
-slot = Resource::new("second")
-
-// A child runs its own destructor, then its parent's.
-let child = Logged { name: "audit" }
 
 // A destructor that keeps `self` keeps the value alive.
-let kept = []
+const kept = [];
 
 class Stubborn {
-    @public name
-    fn drop()
+    @public name;
+    fn drop();
 }
 
 fn Stubborn::drop() {
-    print(f"{self.name} refuses to go")
-    kept.push(self)
+    print(f"{self.name} refuses to go");
+    kept[0].push(self);
 }
 
 fn make() {
-    let s = Stubborn { name: "mule" }
+    let s = Stubborn { name: "mule" };
 }
 
-make()
-print(f"{len(kept)} kept, still named {kept[0].name}")
+fn main() {
 
-print("end of program")
+    work();
+    print("after work");
+
+    // A loop's variable is freed at the end of each pass, and when `break` leaves.
+    const i = [ 0];
+    while (i[0] < 3) {
+        let t = Resource::new(f"pass {i[0]}");
+        i[0] = i[0] + 1;
+        if (i[0] == 2) {
+            break;
+        }
+    }
+    print("after the loop");
+
+    // Giving a variable a new value frees the old one.
+    const slot = [ Resource::new("first")];
+    slot[0] = Resource::new("second");
+
+    // A child runs its own destructor, then its parent's.
+    const child = Logged { name: "audit" };
+
+    make();
+    print(f"{len(kept[0])} kept, still named {kept[0][0].name}");
+
+    print("end of program");
+}

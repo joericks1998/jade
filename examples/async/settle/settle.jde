@@ -10,49 +10,52 @@
 // nil, so a program checks the one it reads, the way it checks any optional.
 
 class Failed {
-    @public message
+    @public message;
 }
 
 async fn fetch(n) {
-    return n * 10
+    return n * 10;
 }
 
 async fn broken(n) {
-    raise Failed { message: "no route to host " + toString(n) }
+    raise Failed { message: "no route to host " + toString(n) };
 }
 
-let results = join(fetch(1), broken(2), fetch(3), broken(4), settle = true)
+fn main() {
 
-for r in results {
-    if (r["ok"]) {
-        print("got " + toString(r["value"]))
-    } else {
-        let err = r["error"]
-        if (err != nil) {
-            print("lost " + err.message)
+    const results = join(fetch(1), broken(2), fetch(3), broken(4), settle = true);
+
+    for r in results {
+        if (r["ok"]) {
+            print("got " + toString(r["value"]));
+        } else {
+            let err = r["error"];
+            if (err != nil) {
+                print("lost " + err.message);
+            }
         }
     }
+    // → got 10
+    // → lost no route to host 2
+    // → got 30
+    // → lost no route to host 4
+
+
+    // Plain `join` still raises, and the successes go with it.
+    try {
+        join(fetch(1), broken(2), fetch(3));
+    } catch Failed e {
+        print("raised " + e.message);
+    }
+    // → raised no route to host 2
+
+
+    // `settle = false` is exactly plain `join`.
+    print(join(fetch(5), fetch(6), settle = false));
+    // → [50, 60]
+
+
+    // It is a mode, not data: `settle` covers what the tasks did, and does not turn
+    // calling `join` wrongly into an outcome. Passing it something that is not a
+    // future is a compile error; join_non_future_error.jde pins that.
 }
-// → got 10
-// → lost no route to host 2
-// → got 30
-// → lost no route to host 4
-
-
-// Plain `join` still raises, and the successes go with it.
-try {
-    join(fetch(1), broken(2), fetch(3))
-} catch Failed e {
-    print("raised " + e.message)
-}
-// → raised no route to host 2
-
-
-// `settle = false` is exactly plain `join`.
-print(join(fetch(5), fetch(6), settle = false))
-// → [50, 60]
-
-
-// It is a mode, not data: `settle` covers what the tasks did, and does not turn
-// calling `join` wrongly into an outcome. Passing it something that is not a
-// future is a compile error; join_non_future_error.jde pins that.

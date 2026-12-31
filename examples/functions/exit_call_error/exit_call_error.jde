@@ -14,11 +14,10 @@
 //
 // What to write instead is in the error message: an uncaught top-level `raise`
 // exits 1, and that is the whole exit-code mechanism the language has.
-use std::env
+use std::env;
 
 fn main() {
-    print(f"running as {env.args()[0]}")
-    return 0
+    print(f"running as {env.args()[0]}");
+    exit(0);
+    return 0;
 }
-
-exit(main())

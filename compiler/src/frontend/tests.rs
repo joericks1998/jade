@@ -16,20 +16,20 @@ mod lexer {
 
     #[test]
     fn test_integer_literal() {
-        assert_eq!(kinds("42"), vec![TokenKind::Integer(42), TokenKind::Semicolon, TokenKind::Eof]);
+        assert_eq!(kinds("42"), vec![TokenKind::Integer("42".into()), TokenKind::Semicolon, TokenKind::Eof]);
     }
 
     #[test]
     fn a_hex_literal_is_an_int() {
         assert_eq!(
             kinds("0x11"),
-            vec![TokenKind::Integer(17), TokenKind::Semicolon, TokenKind::Eof]
+            vec![TokenKind::Integer("0x11".into()), TokenKind::Semicolon, TokenKind::Eof]
         );
-        assert_eq!(kinds("0XfF")[0], TokenKind::Integer(255));
-        assert_eq!(kinds("0x7fffffffffffffff")[0], TokenKind::Integer(i64::MAX));
-        // 2^63 lexes as the marker the parser folds into i64::MIN when negated.
-        assert_eq!(kinds("0x8000000000000000")[0], TokenKind::Integer(NEGATED_INT_MIN));
-        assert!(matches!(tokenize("0x10000000000000000"), Err(JadeError::LiteralOverflow { .. })));
+        assert_eq!(kinds("0XfF")[0], TokenKind::Integer("0XfF".into()));
+        assert_eq!(kinds("0x7fffffffffffffff")[0], TokenKind::Integer("0x7fffffffffffffff".into()));
+        // The lexer preserves the literal text; the parser checks Jade's signed range.
+        assert_eq!(kinds("0x8000000000000000")[0], TokenKind::Integer("0x8000000000000000".into()));
+        assert_eq!(kinds("0x10000000000000000")[0], TokenKind::Integer("0x10000000000000000".into()));
     }
 
     #[test]
@@ -100,9 +100,9 @@ mod lexer {
         assert_eq!(
             kinds("1\n2"),
             vec![
-                TokenKind::Integer(1),
+                TokenKind::Integer("1".into()),
                 TokenKind::Semicolon,
-                TokenKind::Integer(2),
+                TokenKind::Integer("2".into()),
                 TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
@@ -130,9 +130,9 @@ mod lexer {
         assert_eq!(
             kinds("1 +\n2"),
             vec![
-                TokenKind::Integer(1),
+                TokenKind::Integer("1".into()),
                 TokenKind::Plus,
-                TokenKind::Integer(2),
+                TokenKind::Integer("2".into()),
                 TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
@@ -236,11 +236,11 @@ mod lexer {
         assert_eq!(
             kinds("1 < 2 > 0"),
             vec![
-                TokenKind::Integer(1),
+                TokenKind::Integer("1".into()),
                 TokenKind::Lt,
-                TokenKind::Integer(2),
+                TokenKind::Integer("2".into()),
                 TokenKind::Gt,
-                TokenKind::Integer(0),
+                TokenKind::Integer("0".into()),
                 TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
@@ -322,7 +322,7 @@ mod lexer {
     fn test_float_requires_digit_after_dot() {
         // `1.` tokenizes as Integer(1) followed by a standalone Dot — not a float literal.
         // Float literals require at least one digit after the decimal point: `1.0`.
-        assert_eq!(kinds("1."), vec![TokenKind::Integer(1), TokenKind::Dot, TokenKind::Eof]);
+        assert_eq!(kinds("1."), vec![TokenKind::Integer("1".into()), TokenKind::Dot, TokenKind::Eof]);
     }
 
     // ── struct / extend ───────────────────────────────────────────────────────
@@ -540,7 +540,7 @@ mod lexer {
             vec![
                 TokenKind::Identifier("s".into()),
                 TokenKind::LBracket,
-                TokenKind::Integer(0),
+                TokenKind::Integer("0".into()),
                 TokenKind::RBracket,
                 TokenKind::Semicolon,
                 TokenKind::Eof,
@@ -565,7 +565,7 @@ mod lexer {
                 TokenKind::LParen,
                 TokenKind::Identifier("i".into()),
                 TokenKind::Lt,
-                TokenKind::Integer(5),
+                TokenKind::Integer("5".into()),
                 TokenKind::RParen,
                 TokenKind::LBrace,
                 TokenKind::Eof,
@@ -2106,50 +2106,7 @@ mod parser {
         assert_eq!(decorators[0].0, "tools.register");
     }
 
-    /// Parse `src` on a thread with a stack the size the real binary gives the
-    /// parser.
-    ///
-    /// `main.rs` runs every stage on a thread of `COMPILER_STACK_SIZE` (3 GiB in
-    /// a debug build, 256 MiB released) precisely because recursive descent is
-    /// stack-hungry — a debug frame chain costs roughly 15 KB per nesting
-    /// level. A default 2 MiB test thread overflows a few hundred levels in,
-    /// well before the parser's own limit, and a stack overflow aborts the
-    /// process rather than failing the test. So these run where the parser
-    /// actually runs.
-    fn parse_err_on_a_real_stack(src: String) -> JadeError {
-        std::thread::Builder::new()
-            .stack_size(crate::frontend::error::COMPILER_STACK_SIZE)
-            .spawn(move || parse_src_err(&src))
-            .expect("spawn")
-            .join()
-            .expect("parser must not abort")
-    }
-
-    /// Recursive descent spends native stack per nesting level, and running out
-    /// of it aborts the process — `jade check` on a file of 200,000 nested
-    /// parentheses died with "has overflowed its stack" and no span at all.
-    /// Every failure in this subtree is supposed to carry a location, so the
-    /// depth is bounded and refused like any other parse error.
-    #[test]
-    fn nesting_past_the_limit_is_an_error_and_not_a_stack_overflow() {
-        let n = crate::frontend::error::MAX_NESTING_DEPTH + 100;
-        let deep = format!("let x = {}1{}", "(".repeat(n), ")".repeat(n));
-        assert!(matches!(parse_err_on_a_real_stack(deep), JadeError::NestingTooDeep { .. }));
-
-        // Unary prefixes recurse too, and are the cheapest way in: one frame
-        // per character.
-        let unary = format!("let x = {}true", "!".repeat(n));
-        assert!(matches!(parse_err_on_a_real_stack(unary), JadeError::NestingTooDeep { .. }));
-
-        // Blocks are the third re-entry point.
-        let blocks = format!("fn f() {{ {} {} }}", "if (true) {".repeat(n), "}".repeat(n));
-        assert!(matches!(parse_err_on_a_real_stack(blocks), JadeError::NestingTooDeep { .. }));
-    }
-
-    /// Nesting a program can plausibly contain still parses. Runs on a real
-    /// stack for the reason `parse_err_on_a_real_stack` gives — a debug frame
-    /// chain is large enough that even a hundred levels overflows the 2 MiB a
-    /// test thread gets by default.
+    /// A hundred nested expressions parse on a compiler-sized stack.
     #[test]
     fn ordinary_nesting_is_still_accepted() {
         let ok = format!("let x = {}1{}", "(".repeat(100), ")".repeat(100));
@@ -2162,11 +2119,8 @@ mod parser {
         assert_eq!(n, 1);
     }
 
-    /// Jade's integer range is asymmetric — `INT_MIN` is -(2^62) and `INT_MAX`
-    /// is 2^62 - 1 — and a literal is lexed without its sign. Bounding the bare
-    /// magnitude at `INT_MAX` meant the smallest representable integer could
-    /// not be written at all: it was rejected as a literal that overflows its
-    /// type.
+    /// The lexer preserves literal text, while the parser applies the signed
+    /// range after it can see whether the magnitude is negated.
     #[test]
     fn the_smallest_integer_can_be_written() {
         let p = parse_src("let x = -9223372036854775808");
@@ -2183,8 +2137,11 @@ mod parser {
             parse_src_err("let x = 9223372036854775808"),
             JadeError::LiteralOverflow { .. }
         ));
-        // And anything past it is refused by the lexer.
-        assert!(lexer::tokenize("let x = 9223372036854775809").is_err());
+        // A larger u64 magnitude reaches the parser and is rejected there.
+        assert!(matches!(
+            parse_src_err("let x = 9223372036854775809"),
+            JadeError::LiteralOverflow { .. }
+        ));
     }
 }
 

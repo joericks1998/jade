@@ -14,66 +14,69 @@
 // compiled binary has no span at run time, so printing one would fail the
 // parity gate on plumbing rather than on behavior.
 
-use std::bytes
+use std::bytes;
 
-// A zeroed buffer of a known size.
-let buf = bytes.zeros(4)
-print(len(buf))
-print(buf[0])
-print(buf)
+fn main() {
 
-// Zero length is allowed and gives an empty blob.
-print(len(bytes.zeros(0)))
+    // A zeroed buffer of a known size.
+    const buf = bytes.zeros(4);
+    print(len(buf));
+    print(buf[0]);
+    print(buf);
 
-// A blob from explicit octet values.
-let px = bytes.from_ints([255, 0, 128, 64])
-print(len(px))
-print(px[0])
-print(px[1])
-print(px[2])
-print(px)
+    // Zero length is allowed and gives an empty blob.
+    print(len(bytes.zeros(0)));
 
-// An empty array gives an empty blob.
-print(len(bytes.from_ints([])))
+    // A blob from explicit octet values.
+    const px = bytes.from_ints([255, 0, 128, 64]);
+    print(len(px));
+    print(px[0]);
+    print(px[1]);
+    print(px[2]);
+    print(px);
 
-// Joining two blobs gives a third, and neither input changes.
-let head = bytes.from_ints([137, 80])
-let body = bytes.from_ints([1, 2, 3])
-let whole = bytes.concat(head, body)
-print(len(whole))
-print(whole)
-print(len(head))
+    // An empty array gives an empty blob.
+    print(len(bytes.from_ints([])));
 
-// Concatenating an empty blob is the identity, and a blob may be joined to
-// itself.
-print(len(bytes.concat(whole, bytes.zeros(0))))
-print(bytes.concat(head, head))
+    // Joining two blobs gives a third, and neither input changes.
+    const head = bytes.from_ints([137, 80]);
+    const body = bytes.from_ints([1, 2, 3]);
+    const whole = bytes.concat(head, body);
+    print(len(whole));
+    print(whole);
+    print(len(head));
 
-// A blob built this way decodes when the octets happen to be text.
-print(bytes.from_ints([106, 97, 100, 101]).decode())
+    // Concatenating an empty blob is the identity, and a blob may be joined to
+    // itself.
+    print(len(bytes.concat(whole, bytes.zeros(0))));
+    print(bytes.concat(head, head));
 
-// Every failure is catchable.
-try {
-    bytes.zeros(-1)
-    print("NOT RAISED: a negative length")
-} catch e {
-    print("refused a negative length")
+    // A blob built this way decodes when the octets happen to be text.
+    print(bytes.from_ints([106, 97, 100, 101]).decode());
+
+    // Every failure is catchable.
+    try {
+        bytes.zeros(-1);
+        print("NOT RAISED: a negative length");
+    } catch e {
+        print("refused a negative length");
+    }
+
+    try {
+        bytes.from_ints([1, 300, 3]);
+        print("NOT RAISED: an element above 255");
+    } catch e {
+        print("refused an element above 255");
+    }
+
+    try {
+        bytes.from_ints([1, -5, 3]);
+        print("NOT RAISED: a negative element");
+    } catch e {
+        print("refused a negative element");
+    }
+
+    // An element that is not an int, an argument that is not an array, and joining
+    // something that is not a blob are compile errors now rather than raises;
+    // construct_types_error.jde pins the first.
 }
-
-try {
-    bytes.from_ints([1, 300, 3])
-    print("NOT RAISED: an element above 255")
-} catch e {
-    print("refused an element above 255")
-}
-
-try {
-    bytes.from_ints([1, -5, 3])
-    print("NOT RAISED: a negative element")
-} catch e {
-    print("refused a negative element")
-}
-
-// An element that is not an int, an argument that is not an array, and joining
-// something that is not a blob are compile errors now rather than raises;
-// construct_types_error.jde pins the first.

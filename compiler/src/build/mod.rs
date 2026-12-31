@@ -1,31 +1,3 @@
-//! The driver: one file's tree in, a binary out.
-//!
-//! `cli/build.rs` lexes and parses the entry file and runs the per-file pass,
-//! `typechecker/resolve.rs`. `compile` takes it from there, one step per
-//! directory:
-//!
-//! 1. `mir::imports` merges every file the program imports into one tree,
-//!    then the class rules run, struct defaults are filled, and each `?p` is
-//!    rewritten into a call into the inference prelude.
-//! 2. `typechecker::infer` gives every value one static type.
-//! 3. `mir::lower` lowers the tree and the checker's answer into MIR, and
-//!    `mir::taskcheck` refuses tasks that would race.
-//! 4. `codegen` turns MIR into LLVM IR, and LLVM turns that into object
-//!    files, taking the std library's compiled instances from the cache under
-//!    `~/.jade/lib` when the caller names one.
-//! 5. `link` joins the object files and the C library into the binary.
-//!
-//! `would_build` runs steps 1 to 3, for `jade check`. `--emit ir`, `--emit
-//! mir` and `--emit asm` stop before linking and print the text instead.
-//!
-//! All of it runs in-process. This used to be a client for a build daemon on
-//! `$HOME/.jade/build.sock`, when code generation lived in another
-//! repository; a daemon built from an older commit resolved imports
-//! differently from the CLI calling it, and stayed silent until the two
-//! disagreed. Now there is one resolver, one code path and one version. The
-//! cost is that building `jade` needs LLVM 18; running a released binary
-//! does not, since LLVM is linked in.
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -33,7 +5,6 @@ use crate::frontend::ast::Program;
 use crate::mir::imports;
 use crate::typechecker::infer::native::NativeSig;
 
-/// What a build produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Emit {
     /// A native executable linked against the C library alone.
@@ -167,20 +138,6 @@ pub fn would_build(program: &Program, source_path: Option<&Path>) -> Result<(), 
     lower(&merged).map(|_| ())
 }
 
-/// Purpose: This function compiles a program.
-///
-/// Inputs:
-/// - `program`: the entry file's tree, after the per-file pass.
-/// - `source_path`: where it is, which imports resolve from.
-/// - `output_path`: the binary to write.
-/// - `emit`: what to produce.
-/// - `lib_cache`: where compiled std library instances are kept and reused,
-///   `crate::codegen::default_lib_cache()` for `jade build`; `None` compiles
-///   the library with the program every time. `--emit ir`, `--emit mir`,
-///   `--emit asm` and `--emit kernels` never use it.
-///
-/// Outputs: the IR, MIR or assembly text when asked for it, or the first
-/// error.
 pub fn compile(
     program: Program,
     source_path: Option<&Path>,
@@ -217,17 +174,6 @@ pub fn compile(
     }
 }
 
-/// Purpose: This function turns MIR into a binary: codegen writes the object
-/// files, through LLVM, and the linker joins them and the C library into the
-/// program.
-///
-/// Inputs:
-/// - `mir`: the program.
-/// - `out`: the binary to write.
-/// - `lib_cache`: where compiled std library instances are kept, or `None`
-///   to compile the library into the program's own object.
-///
-/// Outputs: what the build did with the library cache, or the first error.
 pub fn binary(
     mir: &crate::mir::Program,
     out: &Path,
@@ -241,9 +187,6 @@ pub fn binary(
         if report.hits() == 0 {
             return Err(e);
         }
-        // A cached object that does not link may be damaged, the one thing a
-        // cache adds, so the build tries once more with the library compiled
-        // into the program's object.
         let whole = crate::codegen::objects(mir, out, None)?;
         let again = crate::link::link(&whole.files, out, mir.rust.as_ref());
         whole.remove();
@@ -256,13 +199,6 @@ pub fn binary(
     Ok(report)
 }
 
-/// Purpose: This function reads the plan of the model a program runs.
-///
-/// Inputs:
-/// - `source_path`: the program's file, whose project may name the model.
-///
-/// Outputs: the plan, or a message: the machine cannot run a model yet, dovata
-/// is not running, or its plan describes what the kernels cannot run.
 fn model_plan(
     source_path: Option<&Path>,
     named: Option<&str>,
@@ -291,14 +227,11 @@ fn model_plan(
     Ok(plan)
 }
 
-/// Purpose: This function reads the plan of the model a program runs, as
-/// the scripted model or dovata gives it.
 fn model_plan_of(
     source_path: Option<&Path>,
     named: Option<&str>,
 ) -> Result<crate::infer::plan::InferPlan, String> {
     use crate::infer::plan::Gpu;
-    // Tests build against the scripted model, on any machine, with no dovata.
     if crate::infer::scripted::enabled() {
         let name = source_path.and_then(|p| p.parent()).and_then(|d| {
             let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
@@ -337,13 +270,6 @@ fn model_plan_of(
     }
 }
 
-/// Purpose: This function words the error reading a program's own model gave.
-///
-/// Inputs:
-/// - `e`: the error.
-/// - `named`: the other models the program names.
-///
-/// Outputs: the error, saying it is the program's own model when it names others.
 fn own_model_error(e: String, named: &[String]) -> String {
     if named.is_empty() {
         e
@@ -355,18 +281,6 @@ fn own_model_error(e: String, named: &[String]) -> String {
     }
 }
 
-/// Purpose: This function reads the plan of every model a program runs: its
-/// own, the one jade.toml names, when an undecorated prompt or a `dovata::kv`
-/// call without `model =` runs it, and each model `promptkit.model` named.
-/// Each runs in the program on a runtime of its own, in one GPU context.
-///
-/// Inputs:
-/// - `mir`: the program.
-/// - `source_path`: the program's file, whose project may name its model.
-///
-/// Outputs: the first model's plan and the others', or a message: a model
-/// dovata does not hold, one on another GPU, or one whose chat template
-/// promptkit cannot use.
 fn model_plans(
     mir: &crate::mir::Program,
     source_path: Option<&Path>,
@@ -399,13 +313,6 @@ fn model_plans(
     Ok((first, plans))
 }
 
-/// Compile `program` to `out`.
-///
-/// `source_path` anchors import resolution: imports resolve relative to the file
-/// being compiled, not the working directory. `lib_cache` is where compiled std
-/// library instances are kept, `crate::codegen::default_lib_cache()` for the
-/// CLI; tests pass a directory of their own, or `None` for no cache. An IR,
-/// MIR or assembly emit is written to stdout.
 pub fn build(
     program: &Program,
     source_path: &Path,

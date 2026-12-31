@@ -1,14 +1,17 @@
 // With thinking on, the model thinks freely: the grammar starts once it closes
 // its thinking, and shapes only the answer after it.
-use std::gbnf
-use dovata::promptkit
+use std::gbnf;
+use dovata::promptkit;
 
-grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
+grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
 
-let m = promptkit.model("scripted")
+fn main() {
 
-@promptkit.user(model = m, think = true)
-prompt q = "Is the grass red?"
+    const m = promptkit.model("scripted");
 
-?q |> YesNo |> promptkit.mask(think = true) |> print
-print("")
+    @promptkit.user(model = m, think = true)
+    prompt q = "Is the grass red?";
+
+    ?q |> YesNo |> promptkit.mask(think = true) |> print;
+    print("");
+}

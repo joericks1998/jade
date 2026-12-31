@@ -1,10 +1,13 @@
 // The model is part of a prompt's type, so its name is a literal.
-use dovata::promptkit
+use dovata::promptkit;
 
-let name = "qwen3-0.6b"
-let qwen = promptkit.model(name)
+fn main() {
 
-@promptkit.user(model = qwen)
-prompt ask = "Hi"
+    const name = "qwen3-0.6b";
+    const qwen = promptkit.model(name);
 
-print(?ask)
+    @promptkit.user(model = qwen)
+    prompt ask = "Hi";
+
+    print(?ask);
+}

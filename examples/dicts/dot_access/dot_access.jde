@@ -5,30 +5,33 @@
 // dot reads a class field and nothing else, and a dict reads with brackets;
 // dot_access_error.jde pins the refusal. A std result that used to be a dict,
 // such as sh.output's, is a class now, so both spellings still read it.
-use std::sh
-
-let r = sh.output("printf hi")
-print(r.code)
-print(r.stdout)
-
-// Bracket and dot are the same read on a class.
-print(r["code"] == r.code)
+use std::sh;
 
 // Nested classes read through one dot each.
 class Inner {
-    @public deep
+    @public deep;
 }
 class Outer {
-    @public code
-    @public nested
+    @public code;
+    @public nested;
 }
-let d = Outer { code: 0, nested: Inner { deep: 7 } }
-print(d.nested.deep)
 
-// A dict key that is not there is an error, not a nil.
-let m = {"k": 1}
-try {
-    print(m["missing"])
-} catch e {
-    print("missing key raises")
+fn main() {
+
+    const r = sh.output("printf hi");
+    print(r.code);
+    print(r.stdout);
+
+    // Bracket and dot are the same read on a class.
+    print(r["code"] == r.code);
+    const d = Outer { code: 0, nested: Inner { deep: 7 } };
+    print(d.nested.deep);
+
+    // A dict key that is not there is an error, not a nil.
+    const m = {"k": 1};
+    try {
+        print(m["missing"]);
+    } catch e {
+        print("missing key raises");
+    }
 }

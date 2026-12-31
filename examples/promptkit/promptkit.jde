@@ -10,24 +10,27 @@
 // its `<|im_end|>`, then `Blue.`. The golden gate runs it on the scripted
 // model, which promptkit.replies has give the same answers.
 
-use dovata::promptkit
+use dovata::promptkit;
 
-let qwen = promptkit.model("qwen3-0.6b")
+fn main() {
 
-@promptkit.system_prompt(model = qwen)
-prompt rules = "Be brief."
+    const qwen = promptkit.model("qwen3-0.6b");
 
-@promptkit.user(model = qwen)
-prompt ask = "What is 17 * 3? Answer with the number."
+    @promptkit.system_prompt(model = qwen)
+    prompt rules = "Be brief.";
 
-let raw = ""
-?(rules + ask) |> ?raw |> promptkit.mask |> print
-print(raw)
+    @promptkit.user(model = qwen)
+    prompt ask = "What is 17 * 3? Answer with the number.";
 
-// A conversation built in a loop, with the model's earlier answer in it.
-let history = [["user", "Name a primary color."], ["assistant", "Red."], ["user", "Name another."]]
-let convo = promptkit.turn("Answer in one word.", role = "system", model = qwen)
-for t in history {
-    convo = convo + promptkit.turn(t[1], role = t[0], model = qwen)
+    const raw = "";
+    ?(rules + ask) |> ?raw |> promptkit.mask |> print;
+    print(raw);
+
+    // A conversation built in a loop, with the model's earlier answer in it.
+    const history = [["user", "Name a primary color."], ["assistant", "Red."], ["user", "Name another."]];
+    const convo = [ promptkit.turn("Answer in one word.", role = "system", model = qwen)];
+    for t in history {
+        convo[0] = convo[0] + promptkit.turn(t[1], role = t[0], model = qwen);
+    }
+    ?convo[0] |> promptkit.mask |> print;
 }
-?convo |> promptkit.mask |> print

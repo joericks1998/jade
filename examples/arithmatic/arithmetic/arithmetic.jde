@@ -1,21 +1,24 @@
-let add_int = 3 + 4          // 7
-let sub_int = 10 - 3         // 7
-let mul_int = 3 * 4          // 12
-let div_int = 10 / 2         // 5
-let mod_int = 10 % 3         // 1
 
-let add_float = 1.5 + 2.5    // 4.0
-let sub_float = 5.0 - 1.5    // 3.5
-let mul_float = 2.0 * 3.5    // 7.0
-let div_float = 5.0 / 2.0    // 2.5
-let mod_float = 5.0 % 2.0    // 1.0
+fn main() {
+    const add_int = 3 + 4;          // 7
+    const sub_int = 10 - 3;         // 7
+    const mul_int = 3 * 4;          // 12
+    const div_int = 10 / 2;         // 5
+    const mod_int = 10 % 3;         // 1
 
-// int + float promotes to float
-let promoted_add = 1 + 0.5   // 1.5
-let promoted_mul = 2 * 1.5   // 3.0
-let promoted_div = 5 / 2.0   // 2.5
-let promoted_sub = 3.0 - 1   // 2.0
+    const add_float = 1.5 + 2.5;    // 4.0
+    const sub_float = 5.0 - 1.5;    // 3.5
+    const mul_float = 2.0 * 3.5;    // 7.0
+    const div_float = 5.0 / 2.0;    // 2.5
+    const mod_float = 5.0 % 2.0;    // 1.0
 
-// operator precedence: * before +
-let chained = 2 + 3 * 4      // 14
-let grouped = (2 + 3) * 4    // 20
+    // int + float promotes to float
+    const promoted_add = 1 + 0.5;   // 1.5
+    const promoted_mul = 2 * 1.5;   // 3.0
+    const promoted_div = 5 / 2.0;   // 2.5
+    const promoted_sub = 3.0 - 1;   // 2.0
+
+    // operator precedence: * before +
+    const chained = 2 + 3 * 4;      // 14
+    const grouped = (2 + 3) * 4;    // 20
+}

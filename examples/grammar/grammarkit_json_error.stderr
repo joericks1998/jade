@@ -1,1 +1,1 @@
-examples/grammar/grammarkit_json_error.jde: [8:7] `grammarkit.json` takes one class of this file, whose fields the JSON has: write `grammarkit.json(City)`
+examples/grammar/grammarkit_json_error.jde: [10:11] `grammarkit.json` takes one class of this file, whose fields the JSON has: write `grammarkit.json(City)`

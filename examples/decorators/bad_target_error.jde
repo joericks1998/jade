@@ -3,8 +3,11 @@
 // ignoring the decorator would be worse than refusing it.
 
 fn shout(s) {
-    return s.upper()
+    return s.upper();
 }
 
-@shout
-print("hello")
+fn main() {
+
+    @shout
+    print("hello");
+}

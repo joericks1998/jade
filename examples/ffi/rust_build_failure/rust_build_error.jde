@@ -4,6 +4,9 @@
 //   error[E0277]: `HashMap<String, i64>` cannot be returned to Jade
 // with a note listing the types that do cross.
 
-use badpkg
+use badpkg;
 
-print(badpkg.counts(["a", "b", "a"]))
+fn main() {
+
+    print(badpkg.counts(["a", "b", "a"]));
+}

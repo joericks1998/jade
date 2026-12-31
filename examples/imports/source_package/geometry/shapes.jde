@@ -1,8 +1,11 @@
 // A module inside the package, reached only through its entry module.
 class Shape {
-    @public let label = "shape"
+    @public let label = "shape";
 }
 
 fn kind(s) {
-    return s.label
+    return s.label;
+}
+
+fn main() {
 }

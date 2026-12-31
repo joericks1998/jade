@@ -1,40 +1,43 @@
 // A reply runs until the model ends it, and one that never ends stops when the
 // conversation fills the model's context. A pipe whose stage returns early stops
 // the model there.
-use std::gbnf
-use dovata::kv
+use std::gbnf;
+use dovata::kv;
 
-grammar Digits = gbnf.compile("[0-9]+ \".\"")
-
-prompt p = "Count."
-print(len(toString(?p)))
-
-let streamed = ""
-for piece in ?p {
-    streamed = streamed + piece
-}
-print(len(streamed))
-print(len(toString(?p |> Digits)))
+grammar Digits = gbnf.compile("[0-9]+ \".\"");
 
 // Passes on the first `n` pieces of a reply; the model then stops writing.
 pipe fn first(src, n = 1) {
-    let k = 0
+    let k = 0;
     for piece in src {
-        yield piece
-        k = k + 1
+        yield piece;
+        k = k + 1;
         if (k >= n) {
-            return
+            return;
         }
     }
 }
 
-let before = kv.tokens_read()
-?p |> first(n = 5) |> print
-print(kv.tokens_read() - before < 10)
+fn main() {
 
-prompt q = "Ramble."
-try {
-    print(?q)
-} catch ContextFull e {
-    print(f"{e.reason} {e.capacity} {len(e.partial) > 256}")
+    prompt p = "Count.";
+    print(len(toString(?p)));
+
+    const streamed = [ ""];
+    for piece in ?p {
+        streamed[0] = streamed[0] + piece;
+    }
+    print(len(streamed[0]));
+    print(len(toString(?p |> Digits)));
+
+    const before = kv.tokens_read();
+    ?p |> first(n = 5) |> print;
+    print(kv.tokens_read() - before < 10);
+
+    prompt q = "Ramble.";
+    try {
+        print(?q);
+    } catch ContextFull e {
+        print(f"{e.reason} {e.capacity} {len(e.partial) > 256}");
+    }
 }

@@ -24,11 +24,9 @@ pub fn scaffold(dir: &Path, name: &str, template: &str) {
     // main.jde
     let main_jde = match template {
         "llm" => format!(
-            "prompt p = \"Say exactly: Hello from {name}!\"\n\
-             let response = ?p\n\
-             print(response)\n"
+            "fn main() {{\n    prompt p = \"Say exactly: Hello from {name}!\";\n    let response = ?p;\n    print(response);\n}}\n"
         ),
-        _ => format!("print(\"Hello from {name}!\")\n"),
+        _ => format!("fn main() {{\n    print(\"Hello from {name}!\");\n}}\n"),
     };
     fs::write(dir.join("main.jde"), main_jde).unwrap_or_else(|e| {
         eprintln!("error: could not write main.jde: {}", e);
@@ -109,11 +107,9 @@ pub fn run_init(template: &str) {
     if !has_main {
         let main_jde = match template {
             "llm" => format!(
-                "prompt p = \"Say exactly: Hello from {name}!\"\n\
-                 let response = ?p\n\
-                 print(response)\n"
+                "fn main() {{\n    prompt p = \"Say exactly: Hello from {name}!\";\n    let response = ?p;\n    print(response);\n}}\n"
             ),
-            _ => format!("print(\"Hello from {name}!\")\n"),
+            _ => format!("fn main() {{\n    print(\"Hello from {name}!\");\n}}\n"),
         };
         fs::write(cwd.join("main.jde"), main_jde).unwrap_or_else(|e| {
             eprintln!("error: could not write main.jde: {}", e);

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Every `.jde` file here is a test fixture that pins what the language accepts, refuses and prints, and a language change starts by writing the fixture, then making the compiler match it. `<name>.jde` must pass `jade check`, build, and print exactly its `<name>.expected` (exiting with the status in `<name>.expected-exit`, when there is one), while `<name>_error.jde` must fail `jade check` with the message recorded in `<name>.stderr`; a panic fails any fixture. A prompt dereference runs on the scripted model, which answers from `<name>.replies` beside the fixture or else echoes the prompt, so no fixture needs dovata or a GPU.
+Every `.jde` file here is a test fixture that pins what the language accepts, refuses and prints, and a language change starts by writing the fixture, then making the compiler match it. Executable statements live in `fn main()`, and file-scope bindings use `const`. `<name>.jde` must pass `jade check`, build, and print exactly its `<name>.expected` (exiting with the status in `<name>.expected-exit`, when there is one), while `<name>_error.jde` must fail `jade check` with the message recorded in `<name>.stderr`; a panic fails any fixture. A prompt dereference runs on the scripted model, which answers from `<name>.replies` beside the fixture or else echoes the prompt, so no fixture needs dovata or a GPU.
 
 ## Dependencies
 
@@ -23,7 +23,7 @@ One folder per language area, with one subfolder per case, each holding the `.jd
 - `closures/`: named functions and the pipe in place of closures, and the closure refusal.
 - [`collections/`](collections/README.md): methods shared by strings, arrays and dicts.
 - [`control_flow/`](control_flow/README.md): `if`, `elif`, `while`, `break`, `continue` and parenthesized conditions.
-- `decorators/`: `@dec` on a `let` and on a `prompt`.
+- `decorators/`: `@dec` on a `const` and on a `prompt`.
 - [`dicts/`](dicts/README.md): dicts, `toDict` and `toString`.
 - [`env/`](env/README.md): `std::env`.
 - `exceptions/`: `try`, `catch`, `raise`, error values and leaving a `try` by `return` or `break`.

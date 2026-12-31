@@ -5,7 +5,10 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Report {
-    @public @cached title
+    @public @cached title;
 }
 
-print(Report { title: "q3" }.title)
+fn main() {
+
+    print(Report { title: "q3" }.title);
+}

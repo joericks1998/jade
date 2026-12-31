@@ -9,31 +9,34 @@
 // Nothing else in this directory would have caught it: the other fixtures only
 // ever use whole strings.
 
-use std::fs
-use std::sh
+use std::fs;
+use std::sh;
 
-fs.write_bytes("/tmp/jade_taint_fixture.bin", "echo pwned".encode())
+fn main() {
 
-// Tainted, because it came from a file.
-let cmd = fs.read_bytes("/tmp/jade_taint_fixture.bin").decode()
+    fs.write_bytes("/tmp/jade_taint_fixture.bin", "echo pwned".encode());
 
-// The refusal is a raise, so it is catchable — and catching it is what lets
-// this be an ordinary parity fixture rather than a program that dies.
-try {
-    sh.exec(cmd)
-    print("LAUNDERED — the taint was lost")
-} catch e {
-    print("refused")
+    // Tainted, because it came from a file.
+    const cmd = fs.read_bytes("/tmp/jade_taint_fixture.bin").decode();
+
+    // The refusal is a raise, so it is catchable — and catching it is what lets
+    // this be an ordinary parity fixture rather than a program that dies.
+    try {
+        sh.exec(cmd);
+        print("LAUNDERED — the taint was lost");
+    } catch e {
+        print("refused");
+    }
+
+    // A char taken from the decoded string is tainted too, so rebuilding the
+    // command one character at a time does not launder it either.
+    const rebuilt = "" + cmd[0] + cmd[1];
+    try {
+        sh.exec(rebuilt);
+        print("LAUNDERED via chars");
+    } catch e {
+        print("refused");
+    }
+
+    fs.delete("/tmp/jade_taint_fixture.bin");
 }
-
-// A char taken from the decoded string is tainted too, so rebuilding the
-// command one character at a time does not launder it either.
-let rebuilt = "" + cmd[0] + cmd[1]
-try {
-    sh.exec(rebuilt)
-    print("LAUNDERED via chars")
-} catch e {
-    print("refused")
-}
-
-fs.delete("/tmp/jade_taint_fixture.bin")
