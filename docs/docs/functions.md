@@ -477,7 +477,7 @@ Keyword arguments configure the stage and are never sources, so `both(label = ">
 
 ## Decorators
 
-A decorator is a `decorator fn` applied to a declaration. Write it on the line above, with a leading `@`. Decorators work on `let` and `prompt`. The parser also accepts one on a `fn` or `async fn`, but the build stops there; see [On a function](#on-a-function).
+A decorator is a `decorator fn` applied to a declaration. Write it on the line above, with a leading `@`. Use a decorator on a `const`, `let`, `prompt`, [`fn` or `async fn`](#on-a-function).
 
 On a `let`, `@f let x = v` means exactly `let x = f(v)`. The point is not to save characters. The wrapping sits above the declaration instead of around it, which keeps the value itself easy to read.
 
@@ -486,10 +486,12 @@ decorator fn shout(s) {
     return s.upper()
 }
 
-@shout
-let greeting = "hello"
+fn main() {
+    @shout
+    let greeting = "hello"
 
-print(greeting)   // HELLO
+    print(greeting)   // HELLO
+}
 ```
 
 ### Decorators with arguments
@@ -501,30 +503,47 @@ decorator fn fence(s, tag = "div") {
     return f"<{tag}>{s}</{tag}>"
 }
 
-@fence(tag = "note")
-let body = "keep it short"
+fn main() {
+    @fence(tag = "note")
+    let body = "keep it short"
 
-print(body)   // <note>keep it short</note>
+    print(body)   // <note>keep it short</note>
+}
 ```
 
 ### Stacking
 
-Decorators stack. *The one written first is applied first*, so you write the outermost wrapper last. That is the reverse of Python's rule.
+For bindings and prompts, Jade applies decorators in the order you write them.
 
 ```jade
 decorator fn a(s) { return s + "-a" }
 decorator fn b(s) { return s + "-b" }
 
-@a
-@b
-let x = "v"
+fn main() {
+    @a
+    @b
+    let x = "v"
 
-print(x)   // v-a-b
+    print(x)   // v-a-b
+}
 ```
 
 ### On a function
 
-`@f fn g() { … }` is meant to define `g`, then rebind the name to `f(g)`. The compiler does not build it yet: `jade check` and `jade build` stop with `jade cannot compile decorators yet`. Until then, call the function on the other where you need it, as in `register(inc)`.
+A function decorator receives the original function. The name then refers to the result of the decorator. With stacked function decorators, the one closest to the function runs first. Here `identity` receives the function and `evaluate` calls the result with `4`.
+
+```jade
+decorator fn identity(f) { return f }
+decorator fn evaluate(f, x = 1) { return f(x) }
+
+@evaluate(x = 4)
+@identity
+fn answer(n) { return n + 1 }
+
+fn main() { print(answer) }  // 5
+```
+
+Put `pub` on the function declaration to let another file import the decorated result.
 
 ### One trap
 
