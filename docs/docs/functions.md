@@ -309,11 +309,10 @@ print(upto(3))   // [0, 1, 2]
 ```
 
 :::warning
-*A function that yields cannot also return a value.* Writing `return x` inside a generator asks it to be a stream producer and a plain function at the same time, which is a compile error:
+A generator produces a stream. Jade rejects `return x` inside a generator with the following error.
 
 ```
-a function that yields cannot also return a value — it produces a stream,
-not a single value (a bare 'return' to stop early is fine)
+a function that yields cannot also return a value. Use a bare 'return' to end the stream
 ```
 :::
 
