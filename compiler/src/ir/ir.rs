@@ -7,30 +7,8 @@ use crate::type_inferer::infer::{InstKey, StructType, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// A decorator and its arguments, as `@name(arg, key = arg)` parses.
-///
-/// Each entry is `(name, args)`, and each argument is `(keyword, expr)` with the
-/// keyword absent for a positional one.
-///
-/// Named once because it travels: the parser builds it, the per-file pass
-/// rewrites inside it, the import pass renames through it, and the checker
-/// reads it.
-pub type DecoratorList = Vec<(String, Vec<(Option<String>, Expr)>)>;
-
-/// The keyword argument the parser adds, last, to a call it builds from a
-/// decorator, `@f let x = v` becoming `f(v, $decorator = true)`, so the
-/// checker can require `f` to be a `decorator fn`. No source can write the
-/// name. The checker and MIR read a call's arguments through [`split_marker`].
-pub const DECORATOR_MARK: &str = "$decorator";
-
-/// Purpose: This function splits a call's keyword arguments into the ones the
-/// source wrote and whether the parser marked the call as a decorator's.
-pub fn split_marker(kwargs: &[(String, Expr)]) -> (&[(String, Expr)], bool) {
-    match kwargs.last() {
-        Some((k, _)) if k == DECORATOR_MARK => (&kwargs[..kwargs.len() - 1], true),
-        _ => (kwargs, false),
-    }
-}
+/// Parsed names, arguments and source locations before attaching a target.
+pub(crate) type DecoratorList = Vec<(String, Vec<(Option<String>, Expr)>, Span)>;
 
 /// Purpose: This function finds the first dereference in a list of expressions.
 fn first_prompt_deref_in<'a>(xs: impl Iterator<Item = &'a Expr>) -> Option<Span> {
@@ -49,6 +27,10 @@ pub(crate) fn first_prompt_deref(e: &Expr) -> Option<Span> {
         | ExprKind::FieldAccess { object: x, .. }
         | ExprKind::Await { expr: x }
         | ExprKind::PromptLiteral { body: x } => first_prompt_deref(x),
+        ExprKind::Function(_) => None,
+        ExprKind::Decorator { callee, target, kwargs } => first_prompt_deref_in(
+            [callee.as_ref(), target.as_ref()].into_iter().chain(kwargs.iter().map(|(_, v)| v)),
+        ),
         ExprKind::Call { callee, args, kwargs } => first_prompt_deref_in(
             std::iter::once(callee.as_ref())
                 .chain(args.iter())
@@ -94,11 +76,9 @@ pub(crate) fn first_prompt_deref(e: &Expr) -> Option<Span> {
     }
 }
 
-/// Apply decorators to a value declaration, producing the call expressions that
-/// later compiler stages already understand.
-pub(crate) fn apply_decorators(value: Expr, decorators: DecoratorList, span: Span) -> Result<Expr> {
+pub(crate) fn apply_decorators(value: Expr, decorators: DecoratorList) -> Result<Expr> {
     let mut acc = value;
-    for (name, dec_args) in decorators {
+    for (name, dec_args, span) in decorators {
         // `@tools::register` arrived here normalized to "tools.register".
         // Rebuild it as a field access so it resolves exactly as a
         // hand-written `tools.register(v)` would.
@@ -111,9 +91,6 @@ pub(crate) fn apply_decorators(value: Expr, decorators: DecoratorList, span: Spa
                 span,
             );
         }
-        // The decorated value is the first argument; the decorator's own
-        // arguments follow, keeping positional and keyword forms apart.
-        let args = vec![acc];
         let mut kwargs = Vec::new();
         for (kw, arg) in dec_args {
             match kw {
@@ -131,8 +108,10 @@ pub(crate) fn apply_decorators(value: Expr, decorators: DecoratorList, span: Spa
                 }
             }
         }
-        kwargs.push((DECORATOR_MARK.to_string(), Expr::new(ExprKind::Bool(true), span)));
-        acc = Expr::new(ExprKind::Call { callee: Box::new(callee), args, kwargs }, span);
+        acc = Expr::new(
+            ExprKind::Decorator { callee: Box::new(callee), target: Box::new(acc), kwargs },
+            span,
+        );
     }
     Ok(acc)
 }
@@ -149,7 +128,7 @@ pub(crate) fn apply_decorators(value: Expr, decorators: DecoratorList, span: Spa
 /// `@int` or `@byte`.
 pub(crate) fn apply_type_decorators(decorators: &DecoratorList, mut default: Expr) -> Expr {
     let span = default.span;
-    for (n, _) in decorators.iter() {
+    for (n, _, _) in decorators.iter() {
         let is_type = matches!(
             n.as_str(),
             "int"
@@ -307,10 +286,13 @@ impl Ir {
     }
 
     pub fn functions(&self) -> impl Iterator<Item = &Stmt> {
-        self.stmts.iter().filter(|s| matches!(s, Stmt::FnDef { .. } | Stmt::AsyncFnDef { .. }))
+        self.stmts
+            .iter()
+            .map(Stmt::definition)
+            .filter(|s| matches!(s, Stmt::FnDef { .. } | Stmt::AsyncFnDef { .. }))
     }
     pub fn constants(&self) -> impl Iterator<Item = &Stmt> {
-        self.stmts.iter().filter(|s| matches!(s, Stmt::Let { .. }))
+        self.stmts.iter().filter(|s| matches!(s.definition(), Stmt::Let { .. }))
     }
     pub fn classes(&self) -> impl Iterator<Item = &Stmt> {
         self.stmts.iter().filter(|s| matches!(s, Stmt::StructDef { .. }))
@@ -332,8 +314,6 @@ impl Ir {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Signature {
-    #[serde(skip)]
-    pub(crate) id: usize,
     pub public: bool,
     pub params: Vec<Option<Ty>>,
     pub result: Option<Ty>,
@@ -381,8 +361,6 @@ pub enum Stmt {
         /// Each entry is `(param_name, default_expr)`. Required params have `None`.
         params: Vec<(String, Option<Expr>)>,
         body: Vec<Stmt>,
-        /// Each entry is `(decorator_name, positional_args)`.
-        decorators: DecoratorList,
         /// `fn`, `decorator fn` or `pipe fn`.
         #[serde(default)]
         kind: FnKind,
@@ -479,7 +457,6 @@ pub enum Stmt {
     ExtendBlock {
         type_name: String,
         methods: Vec<Stmt>,
-        decorators: DecoratorList,
         /// True for `fn TypeName::method(…)`, a definition outside the class
         /// body, which the body must declare.
         #[serde(default)]
@@ -560,8 +537,6 @@ pub enum Stmt {
         /// Each entry is `(param_name, default_expr)`. Required params have `None`.
         params: Vec<(String, Option<Expr>)>,
         body: Vec<Stmt>,
-        /// Each entry is `(decorator_name, positional_args)`.
-        decorators: DecoratorList,
         /// `Plain` for `async fn`, `Pipe` for `async pipe fn`.
         #[serde(default)]
         kind: FnKind,
@@ -607,8 +582,18 @@ impl Expr {
 /// What an expression is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ExprKind {
+    /// The original named function before its decorators run.
+    Function(Box<Stmt>),
+    Decorator {
+        callee: Box<Expr>,
+        target: Box<Expr>,
+        kwargs: Vec<(String, Expr)>,
+    },
     /// `value is Class`: whether a value holds that class or a descendant.
-    Is { value: Box<Expr>, class: String },
+    Is {
+        value: Box<Expr>,
+        class: String,
+    },
 
     /// An integer literal, e.g. `42`
     Integer(i64),
@@ -635,10 +620,17 @@ pub enum ExprKind {
     },
 
     /// A binary operation, e.g. `1 + 1` or `a && b`
-    BinOp { op: BinOpKind, left: Box<Expr>, right: Box<Expr> },
+    BinOp {
+        op: BinOpKind,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
 
     /// A unary operation, e.g. `~x`, `!flag`, `-n`
-    UnaryOp { op: UnaryOpKind, operand: Box<Expr> },
+    UnaryOp {
+        op: UnaryOpKind,
+        operand: Box<Expr>,
+    },
 
     /// A class literal, `Point { x: 1, y: 2 }`, or a copy of an existing value
     /// with some fields replaced: `Point { ...p, x: 99 }`.
@@ -672,21 +664,33 @@ pub enum ExprKind {
     },
 
     /// Field access on a class value, e.g. `p.x` or `obj.method`
-    FieldAccess { object: Box<Expr>, field: String },
+    FieldAccess {
+        object: Box<Expr>,
+        field: String,
+    },
 
     /// Indexing, e.g. `s[0]` or `d["k"]`
-    Index { object: Box<Expr>, index: Box<Expr> },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
 
     /// An array literal, e.g. `[1, 2, 3]` or `[]`
-    Array { elements: Vec<Expr> },
+    Array {
+        elements: Vec<Expr>,
+    },
 
     /// An interpolated string, e.g. `f"hello, {name}!"`
-    FStr { parts: Vec<FStrPart> },
+    FStr {
+        parts: Vec<FStrPart>,
+    },
 
     /// `prompt <expr>` — produce a prompt value from a string expression.
     /// Expression form of the `prompt p = "text"` declaration; valid anywhere an
     /// expression is allowed, e.g. `let p = prompt "text"` inside a function.
-    PromptLiteral { body: Box<Expr> },
+    PromptLiteral {
+        body: Box<Expr>,
+    },
 
     /// `?expr`: dereference a prompt, which runs the model. Called with a
     /// whole dereference as its one argument, a converter or a class asks the
@@ -707,10 +711,14 @@ pub enum ExprKind {
     },
 
     /// A dictionary literal, e.g. `{"key": 1, "other": 2}` or `{}`
-    Dict { entries: Vec<(Expr, Expr)> },
+    Dict {
+        entries: Vec<(Expr, Expr)>,
+    },
 
     /// `await expr`
-    Await { expr: Box<Expr> },
+    Await {
+        expr: Box<Expr>,
+    },
 
     /// `source |> f |> g(n = 2)`, a whole chain
     /// (`design/v2-pipe-fns-and-processes.md`).
@@ -722,7 +730,10 @@ pub enum ExprKind {
     /// each is yielded; any other source is one piece. The whole chain
     /// compiles into one loop nest. The per-file pass builds this from the
     /// parser's `RawPipe`.
-    Pipe { source: Box<Expr>, stages: Vec<PipeStage> },
+    Pipe {
+        source: Box<Expr>,
+        stages: Vec<PipeStage>,
+    },
 
     /// `value |> stage`, one pipe stage as the parser reads it: `a |> f |> g`
     /// nests as `RawPipe(RawPipe(a, f), g)`.
@@ -733,7 +744,10 @@ pub enum ExprKind {
     /// function, is refused there with a message naming the fix. The per-file
     /// pass replaces every `RawPipe` with a `Pipe`, so no later stage sees
     /// one; a stage that does reports an internal error at its span.
-    RawPipe { value: Box<Expr>, stage: Box<Expr> },
+    RawPipe {
+        value: Box<Expr>,
+        stage: Box<Expr>,
+    },
 
     /// `?a, ?b |> foo`: several sources heading one pipe, as the parser reads
     /// them. Only a pipe's source holds one, and only at a statement, a `let`
@@ -742,7 +756,9 @@ pub enum ExprKind {
     /// each of which it reads with `for x in a`; `infer/rewrite.rs` turns the
     /// whole into `?foo(<a's reply as a handle>, …)` and nothing after it sees
     /// this node.
-    Sources { items: Vec<Expr> },
+    Sources {
+        items: Vec<Expr>,
+    },
 }
 
 /// Purpose: This struct holds one stage of a pipe: the `pipe fn` it calls and
@@ -818,12 +834,6 @@ const NODE_STRIDE: usize = 16;
 impl Ir {
     pub(crate) fn index_nodes(&mut self) {
         let mut next = NODE_STRIDE;
-        for stmt in &mut self.stmts {
-            if let Stmt::FnDef { signature, .. } | Stmt::AsyncFnDef { signature, .. } = stmt {
-                signature.id = next;
-                next += NODE_STRIDE;
-            }
-        }
         each_expr_mut(&mut self.stmts, &mut |e| {
             e.id = next;
             next += NODE_STRIDE;
@@ -832,6 +842,20 @@ impl Ir {
 }
 
 impl Stmt {
+    /// Declaration passes need the original function, even when its name binds a wrapper.
+    pub(crate) fn definition(&self) -> &Stmt {
+        if let Self::Let { value, .. } = self {
+            let mut expr = value;
+            while let ExprKind::Decorator { target, .. } = &expr.kind {
+                expr = target;
+            }
+            if let ExprKind::Function(def) = &expr.kind {
+                return def;
+            }
+        }
+        self
+    }
+
     pub(crate) fn binding_id(&self) -> usize {
         let value = match self {
             Self::Let { value, .. } | Self::Assign { value, .. } => value,
@@ -861,16 +885,6 @@ pub(crate) fn visit_nodes(
 }
 
 fn each_in_stmt(s: &mut Stmt, visit_stmt: &mut dyn FnMut(&mut Stmt), f: &mut dyn FnMut(&mut Expr)) {
-    if let Stmt::FnDef { decorators, .. }
-    | Stmt::AsyncFnDef { decorators, .. }
-    | Stmt::ExtendBlock { decorators, .. } = s
-    {
-        for (_, args) in decorators {
-            for (_, expr) in args {
-                each_in_expr(expr, f);
-            }
-        }
-    }
     match s {
         Stmt::Let { value, .. }
         | Stmt::Assign { value, .. }
@@ -879,29 +893,29 @@ fn each_in_stmt(s: &mut Stmt, visit_stmt: &mut dyn FnMut(&mut Stmt), f: &mut dyn
         | Stmt::Raise { value, .. }
         | Stmt::Expr(value)
         | Stmt::GrammarDecl { body: value, .. }
-        | Stmt::PromptDecl { body: value, .. } => each_in_expr(value, f),
-        Stmt::Return { value: Some(v), .. } => each_in_expr(v, f),
+        | Stmt::PromptDecl { body: value, .. } => walk_expr(value, visit_stmt, f),
+        Stmt::Return { value: Some(v), .. } => walk_expr(v, visit_stmt, f),
         Stmt::IndexAssign { index, value, .. } => {
-            each_in_expr(index, f);
-            each_in_expr(value, f);
+            walk_expr(index, visit_stmt, f);
+            walk_expr(value, visit_stmt, f);
         }
         Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } => {
             for (_, d) in params.iter_mut() {
                 if let Some(d) = d {
-                    each_in_expr(d, f);
+                    walk_expr(d, visit_stmt, f);
                 }
             }
             visit_nodes(body, visit_stmt, f);
         }
         Stmt::If { condition, then_body, else_body, .. } => {
-            each_in_expr(condition, f);
+            walk_expr(condition, visit_stmt, f);
             visit_nodes(then_body, visit_stmt, f);
             if let Some(b) = else_body {
                 visit_nodes(b, visit_stmt, f);
             }
         }
         Stmt::While { condition: x, body, .. } | Stmt::For { iterable: x, body, .. } => {
-            each_in_expr(x, f);
+            walk_expr(x, visit_stmt, f);
             visit_nodes(body, visit_stmt, f);
         }
         Stmt::ExtendBlock { methods, .. } => visit_nodes(methods, visit_stmt, f),
@@ -916,7 +930,7 @@ fn each_in_stmt(s: &mut Stmt, visit_stmt: &mut dyn FnMut(&mut Stmt), f: &mut dyn
                 if let StructFieldDef::Let { default, .. }
                 | StructFieldDef::Prompt { default, .. } = fd
                 {
-                    each_in_expr(default, f);
+                    walk_expr(default, visit_stmt, f);
                 }
             }
         }
@@ -931,68 +945,83 @@ fn each_in_stmt(s: &mut Stmt, visit_stmt: &mut dyn FnMut(&mut Stmt), f: &mut dyn
 /// Purpose: This function calls `f` on an expression, then on every one
 /// inside it.
 pub(crate) fn each_in_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    walk_expr(e, &mut |_| {}, f);
+}
+
+fn walk_expr(e: &mut Expr, visit_stmt: &mut dyn FnMut(&mut Stmt), f: &mut dyn FnMut(&mut Expr)) {
     f(e);
     match &mut e.kind {
+        ExprKind::Function(def) => {
+            visit_stmt(def);
+            each_in_stmt(def, visit_stmt, f);
+        }
+        ExprKind::Decorator { callee, target, kwargs } => {
+            walk_expr(callee, visit_stmt, f);
+            walk_expr(target, visit_stmt, f);
+            for (_, v) in kwargs {
+                walk_expr(v, visit_stmt, f);
+            }
+        }
         ExprKind::Is { value: x, .. }
         | ExprKind::UnaryOp { operand: x, .. }
         | ExprKind::FieldAccess { object: x, .. }
         | ExprKind::Await { expr: x }
-        | ExprKind::PromptLiteral { body: x } => each_in_expr(x, f),
+        | ExprKind::PromptLiteral { body: x } => walk_expr(x, visit_stmt, f),
         ExprKind::Call { callee, args, kwargs } => {
-            each_in_expr(callee, f);
+            walk_expr(callee, visit_stmt, f);
             for a in args {
-                each_in_expr(a, f);
+                walk_expr(a, visit_stmt, f);
             }
             for (_, v) in kwargs {
-                each_in_expr(v, f);
+                walk_expr(v, visit_stmt, f);
             }
         }
         ExprKind::BinOp { left, right, .. } | ExprKind::Index { object: left, index: right } => {
-            each_in_expr(left, f);
-            each_in_expr(right, f);
+            walk_expr(left, visit_stmt, f);
+            walk_expr(right, visit_stmt, f);
         }
         ExprKind::RawPipe { value, stage } => {
-            each_in_expr(value, f);
-            each_in_expr(stage, f);
+            walk_expr(value, visit_stmt, f);
+            walk_expr(stage, visit_stmt, f);
         }
         ExprKind::Sources { items } => {
             for x in items {
-                each_in_expr(x, f);
+                walk_expr(x, visit_stmt, f);
             }
         }
         ExprKind::StructLiteral { base, fields, .. } => {
             if let Some(b) = base {
-                each_in_expr(b, f);
+                walk_expr(b, visit_stmt, f);
             }
             for (_, v, _) in fields {
-                each_in_expr(v, f);
+                walk_expr(v, visit_stmt, f);
             }
         }
         ExprKind::Array { elements } => {
             for x in elements {
-                each_in_expr(x, f);
+                walk_expr(x, visit_stmt, f);
             }
         }
         ExprKind::FStr { parts } => {
             for p in parts {
                 if let FStrPart::Expr(x) = p {
-                    each_in_expr(x, f);
+                    walk_expr(x, visit_stmt, f);
                 }
             }
         }
         ExprKind::Dict { entries } => {
             for (k, v) in entries {
-                each_in_expr(k, f);
-                each_in_expr(v, f);
+                walk_expr(k, visit_stmt, f);
+                walk_expr(v, visit_stmt, f);
             }
         }
-        ExprKind::PromptDeref { expr, .. } => each_in_expr(expr, f),
+        ExprKind::PromptDeref { expr, .. } => walk_expr(expr, visit_stmt, f),
         ExprKind::Pipe { source, stages } => {
-            each_in_expr(source, f);
+            walk_expr(source, visit_stmt, f);
             for st in stages {
-                each_in_expr(&mut st.callee, f);
+                walk_expr(&mut st.callee, visit_stmt, f);
                 for (_, v) in &mut st.kwargs {
-                    each_in_expr(v, f);
+                    walk_expr(v, visit_stmt, f);
                 }
             }
         }

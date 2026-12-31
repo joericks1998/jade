@@ -309,6 +309,7 @@ impl Seen {
     fn for_program(stmts: &[Stmt]) -> Seen {
         let mut seen = Seen::default();
         for s in stmts {
+            let s = s.definition();
             if let Stmt::FnDef { name, kind: FnKind::Pipe, .. }
             | Stmt::AsyncFnDef { name, kind: FnKind::Pipe, .. } = s
             {
@@ -325,7 +326,7 @@ impl Seen {
         loop {
             let mut more: Vec<String> = Vec::new();
             for s in stmts {
-                if let Stmt::FnDef { name, kind: FnKind::Plain, body, .. } = s
+                if let Stmt::FnDef { name, kind: FnKind::Plain, body, .. } = s.definition()
                     && !seen.pipe_fns.contains(name)
                     && seen.returns_pipe(body)
                 {
@@ -597,41 +598,54 @@ fn start_in(
             Start { segs, whole: r.whole, kit, model }
         }
         ExprKind::Call { callee, args, kwargs } => {
-            let Some(f) = promptkit_fn(callee) else { return Start::default() };
-            let role = match f {
-                "system_prompt" => "system",
-                "user" => "user",
-                "turn" => match kwargs.iter().find(|(k, _)| k == "role").map(|(_, v)| &v.kind) {
-                    None => "user",
-                    Some(ExprKind::Str(r)) => r.as_str(),
-                    Some(_) => return Start::default(),
-                },
-                _ => return Start::default(),
-            };
-            let (pre, post) = match role {
-                "system" => (5, 6),
-                "user" => (7, 8),
-                "assistant" => (9, 10),
-                _ => return Start::default(),
-            };
-            let kit = Some(role == "system");
-            let model = match kwargs.iter().find(|(k, _)| k == "model").map(|(_, v)| &v.kind) {
-                Some(ExprKind::Identifier(v)) => vars.get(v).cloned(),
-                _ => None,
-            };
-            let mut segs = vec![Seg::Data(pre)];
-            let Some(body) = args.first() else {
-                return Start { segs, whole: false, kit, model };
-            };
-            let b = start(body, decls);
-            segs.extend(b.segs);
-            if b.whole {
-                segs.push(Seg::Data(post));
-            }
-            Start { segs, whole: b.whole, kit, model }
+            promptkit_start(callee, args.first(), kwargs, decls, vars)
+        }
+        ExprKind::Decorator { callee, target, kwargs } => {
+            promptkit_start(callee, Some(target), kwargs, decls, vars)
         }
         _ => Start::default(),
     }
+}
+
+fn promptkit_start(
+    callee: &Expr,
+    body: Option<&Expr>,
+    kwargs: &[(String, Expr)],
+    decls: &std::collections::HashMap<String, Start>,
+    vars: &std::collections::HashMap<String, String>,
+) -> Start {
+    let Some(f) = promptkit_fn(callee) else { return Start::default() };
+    let role = match f {
+        "system_prompt" => "system",
+        "user" => "user",
+        "turn" => match kwargs.iter().find(|(k, _)| k == "role").map(|(_, v)| &v.kind) {
+            None => "user",
+            Some(ExprKind::Str(r)) => r.as_str(),
+            Some(_) => return Start::default(),
+        },
+        _ => return Start::default(),
+    };
+    let (pre, post) = match role {
+        "system" => (5, 6),
+        "user" => (7, 8),
+        "assistant" => (9, 10),
+        _ => return Start::default(),
+    };
+    let kit = Some(role == "system");
+    let model = match kwargs.iter().find(|(k, _)| k == "model").map(|(_, v)| &v.kind) {
+        Some(ExprKind::Identifier(v)) => vars.get(v).cloned(),
+        _ => None,
+    };
+    let mut segs = vec![Seg::Data(pre)];
+    let Some(body) = body else {
+        return Start { segs, whole: false, kit, model };
+    };
+    let b = start_in(body, decls, vars);
+    segs.extend(b.segs);
+    if b.whole {
+        segs.push(Seg::Data(post));
+    }
+    Start { segs, whole: b.whole, kit, model }
 }
 
 /// Purpose: This function writes a fixed start as a Jade expression, for
@@ -754,6 +768,14 @@ fn expr(e: &mut Expr, found: &mut Seen) -> Result<(), String> {
                 args: vec![text_of(inner, span), kit],
                 kwargs: Vec::new(),
             };
+        }
+        ExprKind::Function(def) => stmt(def, found)?,
+        ExprKind::Decorator { callee, target, kwargs } => {
+            expr(callee, found)?;
+            expr(target, found)?;
+            for (_, v) in kwargs {
+                expr(v, found)?;
+            }
         }
         ExprKind::Is { value, .. } => expr(value, found)?,
         ExprKind::Call { callee, args, kwargs } => {

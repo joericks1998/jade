@@ -340,7 +340,6 @@ impl<'a, 'l> Fx<'a, 'l> {
             && super::ops::body_yields(def.body)
         {
             self.inlining_check(&k, span)?;
-            let (kwargs, _) = ir::split_marker(kwargs);
             let vals = self.instance_vals(&k, def, callee, args, kwargs, span)?;
             let argv = self.instance_args(&k, def, vals, span)?;
             let (_, ptys, _) = self.l.sig(&k, span)?;

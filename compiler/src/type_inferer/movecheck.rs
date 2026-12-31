@@ -116,7 +116,7 @@ fn body_of<'a>(top: &'a [Stmt], func: &FnKey) -> Option<(Vec<String>, &'a [Stmt]
     let params = |ps: &[(String, Option<Expr>)]| ps.iter().map(|(n, _)| n.clone()).collect();
     match func {
         FnKey::Main => Some((Vec::new(), top)),
-        FnKey::Named(name) => top.iter().find_map(|s| match s {
+        FnKey::Named(name) => top.iter().find_map(|s| match s.definition() {
             Stmt::FnDef { name: n, params: ps, body, .. }
             | Stmt::AsyncFnDef { name: n, params: ps, body, .. }
                 if n == name =>
@@ -156,7 +156,7 @@ fn names_read_by_functions(top: &[Stmt]) -> HashSet<String> {
         out.extend(used.into_iter().filter(|n| !bound.contains(n)));
     };
     for s in top {
-        match s {
+        match s.definition() {
             Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } => {
                 each(params, body)
             }
@@ -286,6 +286,14 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Identifier(_) => {}
+        ExprKind::Function(_) => {}
+        ExprKind::Decorator { callee, target, kwargs } => {
+            f(callee);
+            f(target);
+            for (_, v) in kwargs {
+                f(v);
+            }
+        }
         ExprKind::Call { callee, args, kwargs } => {
             f(callee);
             args.iter().for_each(&mut *f);
@@ -524,6 +532,41 @@ impl Checker<'_> {
         self.read(e, s)
     }
 
+    fn read_call(
+        &self,
+        e: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        s: &mut Names,
+    ) -> Result<(), JadeError> {
+        self.read(callee, s)?;
+
+        // `dovata::kv`'s functions read a prompt's conversation, to
+        // move its pages between tiers or say where they are: none
+        // keeps the prompt.
+        let builtin = match self.program.target(self.key, e) {
+            Some(Target::Builtin(_)) | None => true,
+            Some(Target::Instance(InstKey { func: FnKey::Named(n), .. })) => {
+                crate::stdlib::owner(n).is_some_and(|(lib, _)| lib.import_name() == "dovata/kv")
+            }
+            Some(Target::Instance(_) | Target::Dispatch(_)) => false,
+        };
+        let what = match &callee.kind {
+            ExprKind::Identifier(n) => format!("a call to {n}"),
+            ExprKind::FieldAccess { field, .. } => format!("a call to {field}"),
+            _ => "a call".to_string(),
+        };
+        for a in args.iter().chain(kwargs.iter().map(|(_, v)| v)) {
+            if builtin {
+                self.read(a, s)?;
+            } else {
+                self.consume(a, s, &what, a.span)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Purpose: This function walks an expression read in place.
     fn read(&self, e: &Expr, s: &mut Names) -> Result<(), JadeError> {
         match &e.kind {
@@ -533,33 +576,10 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            ExprKind::Call { callee, args, kwargs } => {
-                self.read(callee, s)?;
-
-                // `dovata::kv`'s functions read a prompt's conversation, to
-                // move its pages between tiers or say where they are: none
-                // keeps the prompt.
-                let builtin = match self.program.target(self.key, e) {
-                    Some(Target::Builtin(_)) | None => true,
-                    Some(Target::Instance(InstKey { func: FnKey::Named(n), .. })) => {
-                        crate::stdlib::owner(n)
-                            .is_some_and(|(lib, _)| lib.import_name() == "dovata/kv")
-                    }
-                    Some(Target::Instance(_) | Target::Dispatch(_)) => false,
-                };
-                let what = match &callee.kind {
-                    ExprKind::Identifier(n) => format!("a call to {n}"),
-                    ExprKind::FieldAccess { field, .. } => format!("a call to {field}"),
-                    _ => "a call".to_string(),
-                };
-                for a in args.iter().chain(kwargs.iter().map(|(_, v)| v)) {
-                    if builtin {
-                        self.read(a, s)?;
-                    } else {
-                        self.consume(a, s, &what, a.span)?;
-                    }
-                }
-                Ok(())
+            ExprKind::Function(_) => Ok(()),
+            ExprKind::Call { callee, args, kwargs } => self.read_call(e, callee, args, kwargs, s),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                self.read_call(e, callee, std::slice::from_ref(target.as_ref()), kwargs, s)
             }
             ExprKind::StructLiteral { base, fields, type_name, .. } => {
                 if let Some(b) = base {

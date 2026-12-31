@@ -284,6 +284,7 @@ fn cache_format_version_is_stable() {
     // 24 in 2.0.28: `Stmt::GrammarDecl` is new and `ExprKind::PromptDeref`
     // lost `grammar_expr`.
     // 28 stores typed declaration slots in the parser IR.
-    assert_eq!(CACHE_FORMAT_VERSION, 28);
+    // 29 stores decorators as expressions.
+    assert_eq!(CACHE_FORMAT_VERSION, 29);
     assert!(!JADE_VERSION.is_empty());
 }

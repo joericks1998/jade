@@ -1249,7 +1249,7 @@ mod parser {
             "@trace\npub fn f() {}",
         ] {
             let program = parse_src(src);
-            match &program.stmts()[0] {
+            match program.functions().next().unwrap() {
                 Stmt::FnDef { signature, .. } | Stmt::AsyncFnDef { signature, .. } => {
                     assert!(signature.public)
                 }
@@ -1901,150 +1901,72 @@ mod parser {
         assert!(matches!(params[1].1, Some(Expr { kind: ExprKind::Integer(0), .. })));
     }
 
-    // ── decorator argument parsing ────────────────────────────────────────────
-
     #[test]
-    fn test_parse_decorator_no_args() {
-        let p = parse_src("@tag\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(decorators.len(), 1);
-        assert_eq!(decorators[0].0, "tag");
-        assert!(decorators[0].1.is_empty());
-    }
-
-    #[test]
-    fn test_parse_decorator_positional_str_arg() {
-        let p = parse_src("@tag(\"hello\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let (kw, expr) = &decorators[0].1[0];
-        assert!(kw.is_none());
-        assert!(matches!(expr, Expr { kind: ExprKind::Str(value), .. } if value == "hello"));
-    }
-
-    #[test]
-    fn test_parse_decorator_positional_int_arg() {
-        let p = parse_src("@retry(3)\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let (kw, expr) = &decorators[0].1[0];
-        assert!(kw.is_none());
-        assert!(matches!(expr, Expr { kind: ExprKind::Integer(3), .. }));
-    }
-
-    #[test]
-    fn test_parse_decorator_kwarg() {
-        let p = parse_src("@route(on = \"action\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let (kw, expr) = &decorators[0].1[0];
-        assert_eq!(kw.as_deref(), Some("on"));
-        assert!(matches!(expr, Expr { kind: ExprKind::Str(value), .. } if value == "action"));
-    }
-
-    #[test]
-    fn test_parse_decorator_multiple_args_mixed() {
-        let p = parse_src("@dec(\"pos\", key = \"val\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let args = &decorators[0].1;
-        assert_eq!(args.len(), 2);
-        assert!(args[0].0.is_none());
-        assert_eq!(args[1].0.as_deref(), Some("key"));
-    }
-
-    #[test]
-    fn test_parse_decorator_multiple_decorators() {
-        let p = parse_src("@a\n@b(\"x\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(decorators.len(), 2);
-        assert_eq!(decorators[0].0, "a");
-        assert_eq!(decorators[1].0, "b");
-    }
-
-    // ── decorators on declarations ────────────────────────────────────────────
-    //
-    // These desugar in the parser: `@f let x = v` becomes `let x = f(v)` and
-    // nothing downstream sees a decorator at all. So the assertions are about
-    // the *call* the parser built, not about a `decorators` field — there isn't
-    // one on `Stmt::Let`, and adding one would push this syntax through every
-    // later stage for no gain.
-
-    #[test]
-    fn a_decorated_let_desugars_to_a_call() {
-        let p = parse_src("@shout\nlet x = \"hi\"");
-        let Stmt::Let { name, value, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(name, "x");
-        let Expr { kind: ExprKind::Call { callee, args, kwargs, .. }, .. } = value else {
-            panic!("not a call")
-        };
+    fn stacked_decorators_own_the_public_function() {
+        let p = parse_src("@outer\n@tools::tag(key = 2)\npub fn f(x) { return x }");
+        assert_eq!(p.constants().count(), 0);
+        assert_eq!(p.functions().count(), 1);
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
+        assert!(value.typ3.is_none());
+        let ExprKind::Decorator { callee, target, kwargs } = &value.kind else { panic!() };
+        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "outer"));
+        assert!(kwargs.is_empty());
+        assert_eq!(value.span.line, 1);
+        assert_eq!(target.span.line, 2);
+        let ExprKind::Decorator { callee, target, kwargs } = &target.kind else { panic!() };
         assert!(
-            matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "shout")
+            matches!(&callee.kind, ExprKind::FieldAccess { object, field } if field == "tag" && matches!(&object.kind, ExprKind::Identifier(n) if n == "tools"))
         );
-        assert_eq!(args.len(), 1);
-        assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        // Only the marker that says it was written after `@`.
-        let (rest, marked) = crate::ir::split_marker(kwargs);
-        assert!(rest.is_empty() && marked);
+        assert_eq!(kwargs.len(), 1);
+        assert_eq!(kwargs[0].0, "key");
+        assert!(matches!(kwargs[0].1.kind, ExprKind::Integer(2)));
+        let ExprKind::Function(def) = &target.kind else { panic!() };
+        let Stmt::FnDef { name, signature, body, .. } = def.as_ref() else { panic!() };
+        assert!(signature.public);
+        assert_eq!(name, "f");
+        assert_eq!(body.len(), 1);
+    }
+
+    #[test]
+    fn decorator_depth_is_bounded() {
+        let src = format!("{}fn f() {{}}", "@identity\n".repeat(10000));
+        assert!(matches!(parse_src_err(&src), JadeError::MisplacedDecorator { .. }));
+    }
+
+    #[test]
+    fn decorator_owns_async_function() {
+        let p = parse_src("@tag\nasync fn f() {}");
+        assert!(matches!(p.functions().next(), Some(Stmt::AsyncFnDef { .. })));
+    }
+
+    #[test]
+    fn value_decorators_apply_in_source_order() {
+        let p = parse_src("@a\n@b(key = 2)\nconst n = 1");
+        let Stmt::Let { value, .. } = p.constants().next().unwrap() else { panic!() };
+        let ExprKind::Decorator { callee, target, kwargs } = &value.kind else { panic!() };
+        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "b"));
+        assert_eq!(kwargs.len(), 1);
+        let ExprKind::Decorator { callee, target, .. } = &target.kind else { panic!() };
+        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "a"));
+        assert!(matches!(target.kind, ExprKind::Integer(1)));
     }
 
     #[test]
     fn a_decorated_prompt_wraps_its_text() {
-        let p = parse_src("@tagged\nprompt p = \"ask\"");
-        let Stmt::PromptDecl { name, body, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(name, "p");
-        let Expr { kind: ExprKind::Call { callee, args, .. }, .. } = body else {
-            panic!("not a call")
-        };
-        assert!(
-            matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "tagged")
-        );
-        assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "ask"));
-    }
-
-    #[test]
-    fn decorator_arguments_are_keywords_after_the_decorated_value() {
-        let p = parse_src("@fence(tag = \"p\", cls = \"lead\")\nlet x = \"hi\"");
-        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
-        let Expr { kind: ExprKind::Call { args, kwargs, .. }, .. } = value else { panic!() };
-        // The decorated value is the one positional argument; the decorator's
-        // own arguments are keywords.
-        assert_eq!(args.len(), 1);
-        assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        let (rest, marked) = crate::ir::split_marker(kwargs);
-        assert!(marked);
-        assert_eq!(rest.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["tag", "cls"]);
+        let p = parse_src("fn f() {\n@tagged\nprompt p = \"ask\"\n}");
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
+        let Stmt::PromptDecl { body, .. } = &body[0] else { panic!() };
+        let ExprKind::Decorator { target, .. } = &body.kind else { panic!() };
+        assert!(matches!(&target.kind, ExprKind::Str(v) if v == "ask"));
     }
 
     #[test]
     fn a_positional_decorator_argument_is_refused() {
-        let err = parse_src_err("@fence(\"p\")\nlet x = \"hi\"");
-        assert!(matches!(err, JadeError::FnKindRule { .. }), "got {err}");
-    }
-
-    #[test]
-    fn the_first_decorator_written_is_applied_first() {
-        // Matching `fn`, whose decorators emit in source order. The reverse of
-        // Python's rule, and the two forms have to agree with each other before
-        // they agree with anything else.
-        let p = parse_src("@a\n@b\nlet x = 1");
-        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
-        let Expr { kind: ExprKind::Call { callee, args, .. }, .. } = value else { panic!() };
-        assert!(matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "b"));
-        let Expr { kind: ExprKind::Call { callee: inner, .. }, .. } = &args[0] else {
-            panic!("b's arg is not a call")
-        };
-        assert!(matches!(&**inner, Expr { kind: ExprKind::Identifier(name), .. } if name == "a"));
-    }
-
-    #[test]
-    fn a_namespaced_decorator_becomes_a_field_access() {
-        let p = parse_src("@style::tagged\nprompt p = \"ask\"");
-        let Stmt::PromptDecl { body, .. } = &p.stmts()[0] else { panic!() };
-        let Expr { kind: ExprKind::Call { callee, .. }, .. } = body else { panic!() };
-        let Expr { kind: ExprKind::FieldAccess { object, field, .. }, .. } = &**callee else {
-            panic!("not a field access")
-        };
-        assert_eq!(field, "tagged");
-        assert!(
-            matches!(&**object, Expr { kind: ExprKind::Identifier(name), .. } if name == "style")
-        );
+        for src in
+            ["@fence(1)\nfn f() {}", "@fence(\"p\")\nconst x = 1", "@fence(k = 1, 2)\nfn f() {}"]
+        {
+            assert!(matches!(parse_src_err(src), JadeError::FnKindRule { .. }));
+        }
     }
 
     #[test]
@@ -2059,14 +1981,10 @@ mod parser {
 
     #[test]
     fn a_decorated_let_works_inside_a_function() {
-        // The decorator branch lives in `parse_stmt`, which is also the block
-        // parser, so this comes free — but a `fn` decorator on a nested
-        // definition is silently dropped at emit time, and that trap should not
-        // quietly extend to declarations.
         let p = parse_src("fn f() {\n    @shout\n    let x = \"hi\"\n    return x\n}");
         let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         let Stmt::Let { value, .. } = &body[0] else { panic!("not a let") };
-        assert!(matches!(value, Expr { kind: ExprKind::Call { .. }, .. }));
+        assert!(matches!(value.kind, ExprKind::Decorator { .. }));
     }
 
     /// `struct` and `extend` were replaced by `class` in 2.0.1, and a class takes
@@ -2105,13 +2023,6 @@ mod parser {
             e.to_string().contains("`pub` marks a top-level function or class member"),
             "got: {e}"
         );
-    }
-
-    /// A decorator on a `let` still works; only the class target is refused.
-    #[test]
-    fn a_decorator_on_a_let_still_parses() {
-        let p = parse_src("@shout\nlet greeting = \"hi\"");
-        assert!(!p.stmts().is_empty());
     }
 
     #[test]
@@ -2162,14 +2073,6 @@ mod parser {
     fn test_parse_use_dot_separator_is_error() {
         // The old `.` separator is no longer accepted in module-path position.
         let _ = parse_src_err("use std.math");
-    }
-
-    #[test]
-    fn test_parse_decorator_namespaced_colon_colon() {
-        // `@tools::register` normalizes to the dot-joined internal name `tools.register`.
-        let p = parse_src("@tools::register\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(decorators[0].0, "tools.register");
     }
 
     /// A hundred nested expressions parse on a compiler-sized stack.

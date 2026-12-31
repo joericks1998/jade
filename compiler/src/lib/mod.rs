@@ -154,7 +154,7 @@ fn read_public(lib: &Library, values: bool) -> Vec<String> {
     let Ok(ir) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
     ir.into_stmts()
         .iter()
-        .filter_map(|s| match s {
+        .filter_map(|s| match s.definition() {
             Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. }
                 if signature.public =>
             {

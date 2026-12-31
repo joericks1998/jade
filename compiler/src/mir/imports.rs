@@ -256,10 +256,6 @@ struct Registry {
     library_types: HashMap<u32, HashSet<String>>,
 }
 
-/// One decorator on a definition: its name, and its arguments, as one entry
-/// of `ir::DecoratorList`.
-type Decorator = (String, Vec<(Option<String>, Expr)>);
-
 impl Registry {
     fn new() -> Self {
         Registry {
@@ -441,7 +437,8 @@ fn load_dep(reg: &mut Registry, dep_canon: &Path) -> Result<(), ResolveError> {
     let mut exported = values.clone();
     let mut private = HashSet::new();
     for stmt in &stmts {
-        if let Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. } = stmt
+        if let Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. } =
+            stmt.definition()
         {
             // Constructors inherit visibility from their class declaration.
             if !signature.public && !name.contains("::") {
@@ -1114,24 +1111,6 @@ impl Renamer {
         resolved
     }
 
-    /// Resolve a decorator target (`alias.dec` or bare `dec`) — a value, applied at
-    /// the (top-level) definition site so no local shadowing applies.
-    fn ref_decorator(&self, name: &str) -> Option<String> {
-        if let Some((alias, field)) = name.split_once('.') {
-            let (id, values, _) = self.aliases.get(alias)?;
-            return values.contains(field).then(|| mangle(field, *id));
-        }
-        if let Some(m) = self.from_value.get(name) {
-            return Some(m.clone());
-        }
-        if let Some(id) = self.self_id
-            && self.self_values.contains(name)
-        {
-            return Some(mangle(name, id));
-        }
-        None
-    }
-
     /// Mangle a top-level value *definition* name (no-op for `main`).
     fn def_value(&self, name: &str) -> Option<String> {
         self.self_id.filter(|_| self.self_values.contains(name)).map(|id| mangle(name, id))
@@ -1176,10 +1155,9 @@ impl Renamer {
                     *name = m;
                 }
             }
-            Stmt::FnDef { name, params, body, decorators, signature, span, .. }
-            | Stmt::AsyncFnDef { name, params, body, decorators, signature, span, .. } => {
+            Stmt::FnDef { name, params, body, signature, .. }
+            | Stmt::AsyncFnDef { name, params, body, signature, .. } => {
                 self.rename_signature(signature);
-                self.rename_decorators(decorators, *span);
                 if top {
                     if let Some(m) = self.def_value(name) {
                         *name = m;
@@ -1233,19 +1211,17 @@ impl Renamer {
                     *name = m;
                 }
             }
-            Stmt::ExtendBlock { type_name, methods, decorators, span, .. } => {
-                self.rename_decorators(decorators, *span);
+            Stmt::ExtendBlock { type_name, methods, .. } => {
                 if let Some(m) = self.ref_type(type_name) {
                     *type_name = m;
                 }
                 // Methods are FnDefs; their names are NOT globals (they key as
                 // `Type$id__method` off the already-mangled type_name).
                 for meth in methods.iter_mut() {
-                    if let Stmt::FnDef { params, body, decorators, signature, span, .. }
-                    | Stmt::AsyncFnDef { params, body, decorators, signature, span, .. } = meth
+                    if let Stmt::FnDef { params, body, signature, .. }
+                    | Stmt::AsyncFnDef { params, body, signature, .. } = meth
                     {
                         self.rename_signature(signature);
-                        self.rename_decorators(decorators, *span);
                         self.push_scope();
                         for (pname, default) in params.iter_mut() {
                             if let Some(d) = default {
@@ -1354,20 +1330,6 @@ impl Renamer {
         self.pop_scope();
     }
 
-    fn rename_decorators(&mut self, decorators: &mut [Decorator], span: Span) {
-        for (dname, dargs) in decorators.iter_mut() {
-            if let Some((alias, field)) = dname.split_once('.') {
-                self.check_exported(alias, field, span);
-            }
-            if let Some(m) = self.ref_decorator(dname) {
-                *dname = m;
-            }
-            for (_, e) in dargs.iter_mut() {
-                self.rename_expr(e);
-            }
-        }
-    }
-
     // ── Expressions ───────────────────────────────────────────────────────────
 
     /// Purpose: This function renames `alias.field` where `alias` is an import.
@@ -1435,6 +1397,14 @@ impl Renamer {
                 } else if let Some(m) = self.ref_type(n) {
                     // `Animal(x)`, a class view of a value.
                     *n = m;
+                }
+            }
+            ExprKind::Function(def) => self.rename_stmt(def, true),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                self.rename_expr(callee);
+                self.rename_expr(target);
+                for (_, v) in kwargs {
+                    self.rename_expr(v);
                 }
             }
             ExprKind::Call { callee, args, kwargs } => {
@@ -1590,6 +1560,23 @@ mod tests {
             let err = crate::cli::check::check_source(src, &path).unwrap_err();
             assert!(err.contains("function 'sum' is private"), "{src}: {err}");
         }
+    }
+
+    #[test]
+    fn decorated_functions_keep_their_visibility_across_files() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/decorators/functions.jde");
+        crate::cli::check::check_source(
+            include_str!("../../../examples/decorators/functions.jde"),
+            &path,
+        )
+        .unwrap();
+        let path = path.with_file_name("imported.jde");
+        let src = include_str!("../../../examples/decorators/imported.jde");
+        crate::cli::check::check_source(src, &path).unwrap();
+        let err = crate::cli::check::check_source("from functions use answer\nfn main() {}", &path)
+            .unwrap_err();
+        assert!(err.contains("function 'answer' is private"), "{err}");
     }
 
     #[test]

@@ -63,7 +63,8 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///     `grammar_expr` field (2.0.28), when `grammar G = gbnf.compile(...)`
 ///     replaced `Grammar.new` and `?p |> G` replaced `g(?p)`.
 /// v28: declaration types are IR types and parameters have optional type slots.
-pub const CACHE_FORMAT_VERSION: u32 = 28;
+/// v29: decorator expressions own their targets.
+pub const CACHE_FORMAT_VERSION: u32 = 29;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 

@@ -178,8 +178,6 @@ pub struct TypeInferer<'a> {
     /// Each class member's decorators, with whether the member is a field and
     /// where its class is: `(class, member, decorators, is_field, span)`.
     member_decorators: Vec<(String, String, Vec<String>, bool, Span)>,
-    /// Globals bound to the result of a decorator applied to a function.
-    decorated: HashMap<String, crate::ir::DecoratorList>,
     /// Std package names, which a variable or function of the same name shadows.
     packages: HashSet<String>,
     instances: HashMap<InstKey, Instance>,
@@ -308,7 +306,20 @@ fn fill_declarations(program: &mut Ir) {
     }
     for stmt in &mut program.stmts {
         match stmt {
-            Stmt::Let { name, typ3: ty, .. } => *ty = program.globals.get(name).cloned(),
+            Stmt::Let { name, typ3: ty, value, .. } => {
+                *ty = program.globals.get(name).cloned();
+                let mut expr = value;
+                loop {
+                    match &mut expr.kind {
+                        crate::ir::ExprKind::Decorator { target, .. } => expr = target,
+                        crate::ir::ExprKind::Function(def) => {
+                            fill_signature(def, None, &signatures);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             Stmt::StructDef { name, members, .. } => {
                 if let Some(layout) = program.structs.get(name) {
                     members.field_types = layout.fields.clone();
@@ -370,7 +381,6 @@ impl<'a> TypeInferer<'a> {
             field_defaults: Vec::new(),
             default_exprs: HashMap::new(),
             globals: HashMap::new(),
-            decorated: HashMap::new(),
             member_decorators: Vec::new(),
             packages: HashSet::new(),
             instances: HashMap::new(),
@@ -409,10 +419,11 @@ impl<'a> TypeInferer<'a> {
         // program that does.
         self.packages.insert(crate::stdlib::SYS.to_string());
         for s in stmts {
-            match s {
-                Stmt::FnDef { name, params, body, decorators, kind, .. }
-                | Stmt::AsyncFnDef { name, params, body, decorators, kind, .. } => {
-                    let is_async = matches!(s, Stmt::AsyncFnDef { .. });
+            let declaration = s.definition();
+            match declaration {
+                Stmt::FnDef { name, params, body, kind, .. }
+                | Stmt::AsyncFnDef { name, params, body, kind, .. } => {
+                    let is_async = matches!(declaration, Stmt::AsyncFnDef { .. });
                     let kind = *kind;
                     self.store
                         .arities
@@ -428,10 +439,9 @@ impl<'a> TypeInferer<'a> {
                             kind,
                         },
                     );
-                    if !decorators.is_empty() {
+                    if matches!(s, Stmt::Let { .. }) {
                         let slot = self.store.fresh();
                         self.globals.insert(name.clone(), slot);
-                        self.decorated.insert(name.clone(), decorators.clone());
                     }
                 }
                 Stmt::StructDef { name, fields, parents, members, span } => {
@@ -531,7 +541,7 @@ impl<'a> TypeInferer<'a> {
     // Resolve names after every class, including forward references, is registered.
     fn register_types(&mut self, stmts: &[Stmt], owner: Option<&str>) -> Result<(), JadeError> {
         for stmt in stmts {
-            match stmt {
+            match stmt.definition() {
                 Stmt::Let { name, typ3: Some(ty), span, .. } => {
                     let slot = self.globals[name].clone();
                     self.declare_slot(name.clone(), slot, ty, *span)?;
