@@ -1083,12 +1083,12 @@ mod parser {
     #[test]
     fn the_message_shows_the_fix_and_names_jade_fmt() {
         let msg = parse_src_err("if x > 0 {\n}").to_string();
-        assert!(msg.contains("an if condition goes in parentheses"), "{msg}");
-        assert!(msg.contains("write 'if (x > 0) {'"), "{msg}");
+        assert!(msg.contains("wrap the entire 'if' condition in parentheses"), "{msg}");
+        assert!(msg.contains("Write 'if (x > 0) {'"), "{msg}");
         assert!(msg.contains("jade fmt"), "{msg}");
         let msg = parse_src_err("while running {\n}").to_string();
-        assert!(msg.contains("a while condition goes in parentheses"), "{msg}");
-        assert!(msg.contains("write 'while (running) {'"), "{msg}");
+        assert!(msg.contains("wrap the entire 'while' condition in parentheses"), "{msg}");
+        assert!(msg.contains("Write 'while (running) {'"), "{msg}");
     }
 
     /// Parentheses that close before the condition does are refused the same
@@ -2194,11 +2194,6 @@ mod error {
         assert_eq!(e.to_string(), "[2:2] class 'Point' has no field 'z'");
     }
 
-    /// The same variant reports a non-struct differently, because it used to
-    /// say "struct" for every one of them: a missing method on an array read
-    /// `struct 'array' has no field 'map'`, which is wrong three times over.
-    /// The owner is carried rather than guessed from the name — `struct array
-    /// {}` is a legal declaration, so the name cannot settle it.
     #[test]
     fn test_display_undefined_field_on_a_value() {
         use crate::frontend::error::FieldOwner;
@@ -2219,9 +2214,6 @@ mod error {
         assert_eq!(d.to_string(), "[1:1] dict has no key or method 'k'");
     }
 
-    /// A stdlib package names itself and lists what it has. The namespace is a
-    /// dict at run time, so this used to surface as `struct 'dict' has no field
-    /// 'round'` — naming neither the module nor a type the reader would know.
     #[test]
     fn test_display_unknown_package_fn() {
         let e = JadeError::UnknownPackageFn {
@@ -2232,8 +2224,19 @@ mod error {
         };
         assert_eq!(
             e.to_string(),
-            "[3:7] std::math has no function 'round'\n  It provides: floor, ceil."
+            "[3:7] std::math has no function 'round'\n  Available functions: floor, ceil"
         );
+    }
+
+    #[test]
+    fn unknown_package_function_omits_an_empty_list() {
+        let error = JadeError::UnknownPackageFn {
+            package: "tools".into(),
+            name: "run".into(),
+            available: Vec::new(),
+            span: span(1, 2),
+        };
+        assert_eq!(error.to_string(), "[1:2] tools has no function 'run'");
     }
 
     #[test]
@@ -2260,7 +2263,7 @@ mod error {
         // The Display impl strips `.jde` and rewrites `/` to `::` in the suggestion.
         let e = JadeError::QuotedImport { path: "lib/helper.jde".into(), span: span(1, 1) };
         assert!(e.to_string().starts_with(
-            "[1:1] quoted file imports were removed. Import by module name with `::` notation: `use lib::helper`"
+            "[1:1] quoted file imports were removed. Import the module by name with `use lib::helper`"
         ), "got: {}", e);
     }
 
@@ -2268,6 +2271,48 @@ mod error {
     fn test_display_import_alias_removed() {
         let e = JadeError::ImportAlias { span: span(1, 1) };
         assert!(e.to_string().starts_with("[1:1] the `as` import alias was removed"), "got: {}", e);
+    }
+
+    #[test]
+    fn unexpected_eof_does_not_guess_the_missing_token() {
+        let error = JadeError::UnexpectedEof { span: span(2, 7) };
+        assert_eq!(error.to_string(), "[2:7] syntax error: unexpected end of file");
+    }
+
+    #[test]
+    fn prompt_field_hint_uses_the_field_name_in_both_forms() {
+        let error = JadeError::PrefixDerefOnField { field: "question".into(), span: span(4, 1) };
+        assert_eq!(
+            error.to_string(),
+            "[4:1] prefix '?' cannot read a prompt field. Write 'obj.(?question)' or 'obj~>question'"
+        );
+    }
+
+    #[test]
+    fn prompt_failure_uses_the_attempt_count() {
+        for (attempts, ending) in [(1, "1 attempt"), (2, "2 attempts")] {
+            let error =
+                JadeError::PromptOverflow { name: "query".into(), attempts, span: span(1, 4) };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "[1:4] prompt 'query' produced no valid value of the requested type after {ending}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn missing_rust_export_explains_how_to_expose_a_symbol() {
+        let error = JadeError::UnknownFfiSymbol {
+            module: "math".into(),
+            symbol: "sum".into(),
+            suggestion: None,
+            span: span(3, 2),
+        };
+        let message = error.to_string();
+        assert!(message.starts_with("[3:2] Rust package 'math' does not export 'sum'"));
+        assert!(message.contains("#[jade::export]"));
     }
 
     #[test]

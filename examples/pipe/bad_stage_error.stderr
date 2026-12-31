@@ -1,1 +1,1 @@
-examples/pipe/bad_stage_error.jde: [19:20] '|>' needs a function on its right, to call once per piece; got int
+examples/pipe/bad_stage_error.jde: [19:20] expected a function after '|>', found int

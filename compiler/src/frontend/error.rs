@@ -16,18 +16,18 @@ pub struct Span {
 pub fn undefined_variable_hint(name: &str) -> &'static str {
     match name {
         "exit" => {
-            "\n  Jade has no `exit`. An uncaught `raise` at the top level exits 1, \
-             so write `if (code != 0) { raise \"failed\" }`."
+            "\n  Jade has no `exit` function. An uncaught `raise` ends the program with status 1. \
+             Use `if (code != 0) { raise \"failed\" }`."
         }
         _ => "",
     }
 }
 
-fn condition_example(keyword: &str) -> (&'static str, &'static str) {
+fn condition_example(keyword: &str) -> &'static str {
     match keyword {
-        "elif" => ("an", "elif (x == 0) {"),
-        "while" => ("a", "while (running) {"),
-        _ => ("an", "if (x > 0) {"),
+        "elif" => "elif (x == 0) {",
+        "while" => "while (running) {",
+        _ => "if (x > 0) {",
     }
 }
 
@@ -368,14 +368,12 @@ impl std::fmt::Display for JadeError {
                 "[{}:{}] syntax error: expected {}, found {}",
                 span.line, span.col, expected, got
             ),
-            JadeError::UnexpectedEof { span } => write!(
-                f,
-                "[{}:{}] syntax error: unexpected end of file — did you forget a closing `}}`?",
-                span.line, span.col
-            ),
+            JadeError::UnexpectedEof { span } => {
+                write!(f, "[{}:{}] syntax error: unexpected end of file", span.line, span.col)
+            }
             JadeError::LocalConst { span } => write!(
                 f,
-                "[{}:{}] syntax error: `const` is only allowed at file scope. Use `let` here",
+                "[{}:{}] syntax error: `const` is only allowed at file scope. Use `let` for a local binding or class field",
                 span.line, span.col
             ),
             JadeError::MisplacedPub { span } => {
@@ -387,19 +385,15 @@ impl std::fmt::Display for JadeError {
             }
             JadeError::TopLevelCode { span } => write!(
                 f,
-                "[{}:{}] syntax error: executable code must be inside a function; global declarations use `const`",
+                "[{}:{}] syntax error: executable code belongs inside a function. Use `const` for global bindings",
                 span.line, span.col
             ),
             JadeError::UnknownPackageFn { package, name, available, span } => {
-                write!(
-                    f,
-                    "[{}:{}] {} has no function '{}'\n  It provides: {}.",
-                    span.line,
-                    span.col,
-                    package,
-                    name,
-                    available.join(", ")
-                )
+                write!(f, "[{}:{}] {package} has no function '{name}'", span.line, span.col)?;
+                if available.is_empty() {
+                    return Ok(());
+                }
+                write!(f, "\n  Available functions: {}", available.join(", "))
             }
             JadeError::UndefinedVariable { name, span } => {
                 write!(
@@ -427,7 +421,11 @@ impl std::fmt::Display for JadeError {
                 write!(f, "[{}:{}] syntax error: {}", span.line, span.col, reason)
             }
             JadeError::LiteralOverflow { span } => {
-                write!(f, "[{}:{}] numeric literal overflows its type", span.line, span.col)
+                write!(
+                    f,
+                    "[{}:{}] numeric literal exceeds the range of the target type",
+                    span.line, span.col
+                )
             }
             JadeError::ArityMismatch { expected, got, span } => write!(
                 f,
@@ -436,25 +434,25 @@ impl std::fmt::Display for JadeError {
             ),
             JadeError::YieldOutsideFunction { span } => write!(
                 f,
-                "[{}:{}] 'yield' outside a function — it appends to the stream a function produces, so there must be one",
+                "[{}:{}] 'yield' outside a function. Use 'yield' inside a `pipe fn` to produce a stream",
                 span.line, span.col
             ),
             JadeError::YieldAndReturn { span } => write!(
                 f,
-                "[{}:{}] a function that yields cannot also return a value — it produces a stream, not a single value (a bare 'return' to stop early is fine)",
+                "[{}:{}] a function that yields cannot also return a value. Use a bare 'return' to end the stream",
                 span.line, span.col
             ),
             JadeError::ReturnOutsideFunction { span } => {
-                write!(f, "[{}:{}] 'return' used outside of a function", span.line, span.col)
+                write!(f, "[{}:{}] 'return' outside a function", span.line, span.col)
             }
             JadeError::BreakOutsideLoop { span } => write!(
                 f,
-                "[{}:{}] 'break' outside a loop — it leaves the innermost 'for' or 'while', so there must be one (a loop outside the enclosing function does not count)",
+                "[{}:{}] 'break' outside a loop. Place 'break' inside a 'for' or 'while' loop in the same function",
                 span.line, span.col
             ),
             JadeError::ContinueOutsideLoop { span } => write!(
                 f,
-                "[{}:{}] 'continue' outside a loop — it starts the innermost 'for' or 'while' on its next iteration, so there must be one (a loop outside the enclosing function does not count)",
+                "[{}:{}] 'continue' outside a loop. Place 'continue' inside a 'for' or 'while' loop in the same function",
                 span.line, span.col
             ),
             JadeError::NestedFunction { span } => {
@@ -464,11 +462,7 @@ impl std::fmt::Display for JadeError {
                 write!(f, "[{}:{}] integer overflow", span.line, span.col)
             }
             JadeError::NotAStruct { span } => {
-                write!(
-                    f,
-                    "[{}:{}] value is not a class value, so it has no fields",
-                    span.line, span.col
-                )
+                write!(f, "[{}:{}] field access requires a class instance", span.line, span.col)
             }
             JadeError::UndefinedField { type_name, field, owner, span } => match owner {
                 FieldOwner::Struct => write!(
@@ -505,17 +499,17 @@ impl std::fmt::Display for JadeError {
             ),
             JadeError::StructRemoved { span } => write!(
                 f,
-                "[{}:{}] `struct` became `class` in 2.0.1; write `class Name {{ … }}`, with its methods inside it or defined as `fn Name::method(…)`",
+                "[{}:{}] `struct` was replaced by `class`. Write `class Name {{ … }}` and define methods in the class body",
                 span.line, span.col
             ),
             JadeError::ExtendRemoved { span } => write!(
                 f,
-                "[{}:{}] `extend` was removed in 2.0.1; move these methods into the class body, or declare each in the class as `fn method(…)` and define it as `fn Type::method(…) {{ … }}`",
+                "[{}:{}] `extend` was removed. Define methods inside the class or declare `fn method(…)` in the class and define `fn Type::method(…) {{ … }}` outside",
                 span.line, span.col
             ),
             JadeError::SelfIsImplicit { span } => write!(
                 f,
-                "[{}:{}] `self` is implicit in 2.0.1; remove it from the parameter list, and it is still available in the method",
+                "[{}:{}] `self` is implicit in methods. Remove `self` from the parameter list",
                 span.line, span.col
             ),
             JadeError::ClassNotAtTopLevel { span } => {
@@ -528,16 +522,15 @@ impl std::fmt::Display for JadeError {
             }
             JadeError::ClosureRemoved { span } => write!(
                 f,
-                "[{}:{}] closures were removed in 2.0.1; write a named function and pass it by name, or pipe a value into one: `5 |> scale(3)` calls `scale(5, 3)`",
+                "[{}:{}] closures were removed. Pass a named function or use a pipe. `5 |> scale(3)` calls `scale(5, 3)`",
                 span.line, span.col
             ),
             JadeError::ConditionNeedsParens { keyword, span } => {
-                let (article, example) = condition_example(keyword);
+                let example = condition_example(keyword);
                 write!(
                     f,
-                    "[{}:{}] syntax error: {} {} condition goes in parentheses: write '{}', \
-                     or run 'jade fmt' to add them",
-                    span.line, span.col, article, keyword, example
+                    "[{}:{}] syntax error: wrap the entire '{keyword}' condition in parentheses. Write '{example}' or run 'jade fmt'",
+                    span.line, span.col
                 )
             }
             JadeError::NotYetStatic { what, span } => {
@@ -545,7 +538,7 @@ impl std::fmt::Display for JadeError {
             }
             JadeError::InterfaceRemoved { span } => write!(
                 f,
-                "[{}:{}] `interface` was removed. It only checked that a type declared a set of methods and meant nothing at run time; a shared parent (`class Child(Parent)`) is what to reach for instead.",
+                "[{}:{}] `interface` was removed. To share methods across classes, define a parent class and inherit with `class Child(Parent)`",
                 span.line, span.col
             ),
             JadeError::UnknownParent { child, parent, span } => write!(
@@ -555,12 +548,12 @@ impl std::fmt::Display for JadeError {
             ),
             JadeError::InheritedFieldClash { field, owner, other, span } => write!(
                 f,
-                "[{}:{}] field '{}' comes from both '{}' and '{}'; a field name may appear once across a class and everything it inherits",
+                "[{}:{}] field '{}' is declared in both '{}' and '{}'. Keep only one declaration in the class hierarchy",
                 span.line, span.col, field, owner, other
             ),
             JadeError::InheritedMethodClash { method, first, second, span } => write!(
                 f,
-                "[{}:{}] '{}' and '{}' both supply a method named '{}'; define `{}` in the class itself to settle which one it runs",
+                "[{}:{}] '{}' and '{}' both define '{}'. Override `{}` in the child class",
                 span.line, span.col, first, second, method, method
             ),
             JadeError::InheritanceCycle { chain, span } => write!(
@@ -576,8 +569,7 @@ impl std::fmt::Display for JadeError {
             }
             JadeError::NoInferenceBackend { span } => write!(
                 f,
-                "[{}:{}] no inference backend available — run `jade register` to \
-                    choose a provider and set your API key",
+                "[{}:{}] no inference backend available for the prompt",
                 span.line, span.col
             ),
             JadeError::NotAPrompt { name, span } => {
@@ -585,32 +577,34 @@ impl std::fmt::Display for JadeError {
             }
             JadeError::PromptOverflow { name, attempts, span } => write!(
                 f,
-                "[{}:{}] prompt '{}' failed to produce a valid typed value after {} attempt(s)",
-                span.line, span.col, name, attempts
+                "[{}:{}] prompt '{}' produced no valid value of the requested type after {} {}",
+                span.line,
+                span.col,
+                name,
+                attempts,
+                if *attempts == 1 { "attempt" } else { "attempts" }
             ),
             JadeError::InvalidPipeStage { got, span } => write!(
                 f,
-                "[{}:{}] '|>' needs a function on its right, to call once per piece; got {}",
+                "[{}:{}] expected a function after '|>', found {}",
                 span.line, span.col, got
             ),
             JadeError::WholeReplyStage { stage, fix, span } => write!(
                 f,
-                "[{}:{}] '?p |> {}' would call {} on each piece of the reply as the model \
-                 writes it; to apply it to the whole reply, write {}",
+                "[{}:{}] '?p |> {}' calls {} on each piece of the reply. Use {} to process the whole reply",
                 span.line, span.col, stage, stage, fix
             ),
             JadeError::PrefixDerefOnField { field, span } => write!(
                 f,
-                "[{}:{}] prefix '?' cannot be applied to a field — write 'obj.(?{})' or 'obj~>{}' instead",
+                "[{}:{}] prefix '?' cannot read a prompt field. Write 'obj.(?{})' or 'obj~>{}'",
                 span.line, span.col, field, field
             ),
-            JadeError::MovedPrompt { name, span, detail } => {
-                let _ = name;
+            JadeError::MovedPrompt { span, detail, .. } => {
                 write!(f, "[{}:{}] {detail}", span.line, span.col)
             }
             JadeError::DoubleDeref { span } => write!(
                 f,
-                "[{}:{}] a '?' inside another '?''s prompt: each '?' heads its own pipe over a reply; combine replies in a pipe fn, or name the reply first ('let r = ?p') and build the prompt from 'r'",
+                "[{}:{}] nested prompt dereference. Save the first reply with 'let r = ?p' before using 'r' in another prompt",
                 span.line, span.col
             ),
             JadeError::KeyNotFound { key, span } => {
@@ -622,16 +616,16 @@ impl std::fmt::Display for JadeError {
                 span.line, span.col, field
             ),
             JadeError::QuotedImport { path, span } => {
-                let dotted = path.trim_end_matches(".jde").replace('/', "::");
+                let module = path.trim_end_matches(".jde").replace('/', "::");
                 write!(
                     f,
-                    "[{}:{}] quoted file imports were removed. Import by module name with `::` notation: `use {}` (a sibling `.jde` file, a subdir with `sub::name`, a stdlib package like `std::math`, or a registered `[lib]`/dependency).",
-                    span.line, span.col, dotted
+                    "[{}:{}] quoted file imports were removed. Import the module by name with `use {}`",
+                    span.line, span.col, module
                 )
             }
             JadeError::ImportAlias { span } => write!(
                 f,
-                "[{}:{}] the `as` import alias was removed; an import binds its module's last path segment automatically (`use sub::helper` binds `helper`).",
+                "[{}:{}] the `as` import alias was removed. Use the final module name. `use sub::helper` binds `helper`",
                 span.line, span.col
             ),
             JadeError::ImportNotFound { path, span } => write!(
@@ -646,22 +640,20 @@ impl std::fmt::Display for JadeError {
             ),
             JadeError::NotExported { package, name, span } => write!(
                 f,
-                "[{}:{}] package '{}' does not export '{}'; its jade.toml lists what other \
-                 projects may use under [package] exports",
+                "[{}:{}] package '{}' does not export '{}'. Check `exports` under `[package]` in the package's `jade.toml`",
                 span.line, span.col, package, name
             ),
             JadeError::UnknownFfiSymbol { module, symbol, suggestion, span } => {
                 write!(
                     f,
-                    "[{}:{}] the Rust package '{}' exports nothing named '{}'",
+                    "[{}:{}] Rust package '{}' does not export '{}'",
                     span.line, span.col, module, symbol
                 )?;
                 match suggestion {
-                    Some(s) => write!(f, " — did you mean '{}'?", s)?,
+                    Some(s) => write!(f, ". Did you mean '{}'?", s)?,
                     None => write!(
                         f,
-                        "; mark the function or struct #[jade::export] in the package, or call \
-                         one it exports"
+                        ". Mark the Rust function or struct with `#[jade::export]` or use an exported name"
                     )?,
                 }
                 Ok(())
@@ -669,8 +661,8 @@ impl std::fmt::Display for JadeError {
             JadeError::SharedMutation { task, what, span } => write!(
                 f,
                 "[{}:{}] async function '{}' {}\n  \
-                 tasks run concurrently on a shared heap, so this is a data race\n  \
-                 help: pass the value in as a parameter and return the result instead",
+                 concurrent reads and writes to shared data can cause a data race\n  \
+                 help: pass the value as a parameter and return the result",
                 span.line, span.col, task, what
             ),
             JadeError::CircularImport { path, span } => write!(
@@ -682,7 +674,7 @@ impl std::fmt::Display for JadeError {
                 write!(f, "[{}:{}] unhandled exception: {}", span.line, span.col, message)
             }
             JadeError::NotAFuture { span } => {
-                write!(f, "[{}:{}] 'await' applied to a non-Future value", span.line, span.col)
+                write!(f, "[{}:{}] 'await' requires a Future", span.line, span.col)
             }
             JadeError::DoubleAwait { span } => write!(
                 f,
@@ -690,7 +682,7 @@ impl std::fmt::Display for JadeError {
                 span.line, span.col
             ),
             JadeError::TaskCancelled { span } => {
-                write!(f, "[{}:{}] awaiting a cancelled task", span.line, span.col)
+                write!(f, "[{}:{}] cannot await a cancelled task", span.line, span.col)
             }
             JadeError::AsyncPanic { message, span } => {
                 write!(f, "[{}:{}] async task panicked: {}", span.line, span.col, message)

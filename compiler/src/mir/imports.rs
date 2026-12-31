@@ -1768,16 +1768,14 @@ mod rust_symbol_tests {
     fn a_near_miss_suggests_the_real_name() {
         let mut r = native_renamer(&["init", "key_pressed"]);
         r.ref_native_qual("gfx", "key_press", SPAN);
-        assert!(r.errors[0].contains("did you mean 'key_pressed'?"), "{}", r.errors[0]);
+        assert!(r.errors[0].contains("Did you mean 'key_pressed'?"), "{}", r.errors[0]);
     }
 
-    /// A name nothing resembles names the fix in the package instead of a
-    /// suggestion — proposing an unrelated name would be worse than silence.
     #[test]
     fn a_wild_miss_names_the_attribute_instead_of_guessing() {
         let mut r = native_renamer(&["init"]);
         r.ref_native_qual("gfx", "totally_unrelated_thing", SPAN);
-        assert!(!r.errors[0].contains("did you mean"), "guessed: {}", r.errors[0]);
+        assert!(!r.errors[0].contains("Did you mean"), "guessed: {}", r.errors[0]);
         assert!(r.errors[0].contains("#[jade::export]"), "{}", r.errors[0]);
     }
 
