@@ -421,13 +421,13 @@ impl Parser {
                 });
             }
         };
-        let ty = if global { self.annotation()? } else { None };
+        let typ3 = if global { self.annotation()? } else { None };
         self.expect(&TokenKind::Equals)?;
         let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
         let value = crate::ir::apply_decorators(value, decorators, span)?;
-        Ok(Stmt::Let { name, value, ty, span })
+        Ok(Stmt::Let { name, value, typ3, span })
     }
 
     fn annotation(&mut self) -> Result<Option<Ty>> {

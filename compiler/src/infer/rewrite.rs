@@ -1313,17 +1313,19 @@ const ENTRIES: &[&str] = &[
 /// it on that model. The program's own copy goes when nothing calls it.
 ///
 /// Inputs:
-/// - `stmts`: the checked program, which this changes.
+/// - `program`: the inferred IR, which this changes.
 /// - `pinned`: the start each model's prompts share, from [`inject_routed`].
 ///
 /// Outputs: whether anything changed, so the program is checked again, or a
 /// message: a function that dereferences prompts for two models through one
 /// parameter.
 pub fn route(
-    stmts: &mut Vec<Stmt>,
+    program: &mut crate::ir::Ir,
     pinned: &std::collections::HashMap<String, String>,
 ) -> Result<bool, String> {
     use crate::type_inferer::infer::Ty;
+    let stmts = &mut program.stmts;
+    let instance_types = &program.instance_types;
     let suffix = format!("${PRELUDE_ID}");
     let mut models: Vec<String> = Vec::new();
     let mut plain = false;
@@ -1345,7 +1347,9 @@ pub fn route(
         let Some(p) = prompt else { return };
         let mut seen: Vec<Option<String>> = Vec::new();
         {
-            for t in p.ty.iter().chain(p.specializations.iter().flat_map(|types| types.values())) {
+            for t in p.typ3.iter().chain(
+                instance_types.get(&p.id).into_iter().flat_map(std::collections::HashMap::values),
+            ) {
                 let m = match t {
                     Ty::Prompt(Some(k)) => Some(k.model.clone()),
                     _ => None,

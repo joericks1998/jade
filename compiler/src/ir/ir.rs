@@ -258,6 +258,9 @@ pub struct Ir {
     /// Every instance reached from `main`, with its parameter and return types.
     #[serde(skip)]
     pub instances: Vec<(InstKey, Vec<Ty>, Ty)>,
+    /// Only populated when a shared expression has different types across calls.
+    #[serde(skip)]
+    pub(crate) instance_types: HashMap<usize, HashMap<InstKey, Ty>>,
     /// What every call resolved to, by instance and call node ID.
     #[serde(skip)]
     pub targets: HashMap<(InstKey, usize), Target>,
@@ -315,6 +318,13 @@ impl Ir {
     pub fn imports(&self) -> impl Iterator<Item = &Stmt> {
         self.stmts.iter().filter(|s| matches!(s, Stmt::Use { .. } | Stmt::FromUse { .. }))
     }
+    pub fn type_of<'a>(&'a self, instance: &InstKey, expr: &'a Expr) -> Option<&'a Ty> {
+        if let Some(t) = &expr.typ3 {
+            return Some(t);
+        }
+        self.instance_types.get(&expr.id)?.get(instance)
+    }
+
     pub fn target(&self, instance: &InstKey, expr: &Expr) -> Option<&Target> {
         self.targets.get(&(instance.clone(), expr.id))
     }
@@ -359,7 +369,7 @@ impl ClassMembers {
 pub enum Stmt {
     /// `let name = expr`
     Let {
-        ty: Option<Ty>,
+        typ3: Option<Ty>,
         name: String,
         value: Expr,
         span: Span,
@@ -574,10 +584,7 @@ pub enum Stmt {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Expr {
     #[serde(skip)]
-    pub ty: Option<Ty>,
-    /// Only expressions whose types vary across calls need this map.
-    #[serde(skip)]
-    pub(crate) specializations: Option<Box<HashMap<InstKey, Ty>>>,
+    pub typ3: Option<Ty>,
     #[serde(skip)]
     pub(crate) id: usize,
     pub kind: ExprKind,
@@ -593,26 +600,7 @@ impl Expr {
     ///
     /// Outputs: the node.
     pub fn new(kind: ExprKind, span: Span) -> Self {
-        Expr { kind, span, id: 0, ty: None, specializations: None }
-    }
-
-    pub(crate) fn set_types(&mut self, entries: Option<HashMap<InstKey, Ty>>) {
-        self.ty = None;
-        self.specializations = None;
-        let Some(entries) = entries else { return };
-        let Some(first) = entries.values().next() else { return };
-        if entries.values().all(|ty| ty == first) {
-            self.ty = Some(first.clone());
-        } else {
-            self.specializations = Some(Box::new(entries));
-        }
-    }
-
-    pub fn type_in(&self, key: &InstKey) -> Option<&Ty> {
-        match &self.specializations {
-            Some(types) => types.get(key),
-            None => self.ty.as_ref(),
-        }
+        Expr { kind, span, id: 0, typ3: None }
     }
 }
 

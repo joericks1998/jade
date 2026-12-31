@@ -1155,7 +1155,7 @@ impl Renamer {
     /// Only module level definitions get mangled names.
     fn rename_stmt(&mut self, s: &mut Stmt, top: bool) {
         match s {
-            Stmt::Let { name, value, ty, .. } => {
+            Stmt::Let { name, value, typ3: ty, .. } => {
                 if let Some(crate::ir::Ty::Struct(ty)) = ty
                     && let Some(m) = self.ref_type(ty)
                 {

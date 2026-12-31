@@ -350,7 +350,7 @@ struct Checker<'a> {
 impl Checker<'_> {
     /// Purpose: This function says whether an expression is a prompt here.
     fn is_prompt(&self, e: &Expr) -> bool {
-        matches!(e.type_in(self.key), Some(Ty::Prompt(_)))
+        matches!(self.program.type_of(self.key, e), Some(Ty::Prompt(_)))
     }
 
     /// Purpose: This function walks a block from a state.
