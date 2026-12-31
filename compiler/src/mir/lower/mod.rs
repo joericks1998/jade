@@ -11,7 +11,7 @@ mod pipe;
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{self, Expr, ExprKind, FStrPart};
 use crate::ir::{BinOpKind, UnaryOpKind};
 use crate::type_inferer::infer::{FnKey, InstKey, StaticTest, Target};

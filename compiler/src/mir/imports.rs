@@ -49,7 +49,7 @@ use crate::type_inferer::infer::native::NativeSig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{Expr, ExprKind, FStrPart, Stmt, StructFieldDef};
 
 /// Mangle a module-global `name` into module `id`'s namespace.

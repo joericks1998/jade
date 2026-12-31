@@ -306,7 +306,7 @@ fn spawn_checkers<'scope, 'env>(
 ) {
     for _ in 0..workers {
         std::thread::Builder::new()
-            .stack_size(crate::frontend::error::COMPILER_STACK_SIZE)
+            .stack_size(crate::errors::COMPILER_STACK_SIZE)
             .spawn_scoped(scope, move || check_inputs(next, inputs, failures))
             .expect("spawn a checking thread");
     }

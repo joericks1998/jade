@@ -220,7 +220,7 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
     /// Where in the source each statement came from, one per statement, for
     /// the passes that report on MIR, such as `taskcheck`.
-    pub spans: Vec<crate::frontend::error::Span>,
+    pub spans: Vec<crate::errors::Span>,
     pub term: Term,
 }
 

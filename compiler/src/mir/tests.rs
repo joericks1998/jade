@@ -4,7 +4,7 @@
 //! shows the code that was produced.
 
 use super::*;
-use crate::frontend::error::JadeError;
+use crate::errors::JadeError;
 
 /// Purpose: This function runs a source program through the frontend, the
 /// checker and the lowering.

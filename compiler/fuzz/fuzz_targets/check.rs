@@ -24,7 +24,7 @@ fn check_bytes(data: &[u8]) {
     // a stack sized for that, so the harness does the same. A panic on this
     // thread still aborts the process, which is how libFuzzer sees a crash.
     std::thread::Builder::new()
-        .stack_size(jade::frontend::error::COMPILER_STACK_SIZE)
+        .stack_size(jade::errors::COMPILER_STACK_SIZE)
         .spawn(move || {
             let _ = jade::cli::check::check_detached(&source);
         })

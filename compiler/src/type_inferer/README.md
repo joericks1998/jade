@@ -8,7 +8,7 @@ A function body can serve several argument types. Each expression stores its com
 
 ## Dependencies
 
-- [`frontend/`](../frontend/README.md): `JadeError`.
+- [`errors/`](../errors/README.md): `JadeError`.
 - [`builtins/`](../builtins/README.md): `register_core_names`, the globals every program has, and `std_global_name` and `is_std_package` for a std `use`.
 - `stdlib`: `SYS`, the hook package only library code may use, and which library module owns a name.
 

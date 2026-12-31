@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 
 use super::{Fx, internal, is_heap};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{self, Expr, ExprKind, PipeStage};
 use crate::mir::*;
 use crate::type_inferer::infer::{InstKey, Target, display_type_name};

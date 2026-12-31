@@ -50,7 +50,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{Func, FuncId, Op, Operand, Place, Program, Rvalue, Stmt, Term, is_heap};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 
 /// Purpose: This struct holds where a value may have come from.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

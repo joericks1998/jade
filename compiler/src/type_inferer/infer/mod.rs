@@ -39,7 +39,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{Expr, ExprKind, FnKind, Ir, Stmt, StructFieldDef};
 
 pub(crate) use builtins::canonical;

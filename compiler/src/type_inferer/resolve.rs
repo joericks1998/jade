@@ -31,7 +31,7 @@ use crate::ir::{
 };
 use crate::{
     builtins,
-    frontend::error::{FieldOwner, JadeError, Result, Span},
+    errors::{FieldOwner, JadeError, Result, Span},
 };
 
 // ── The name table ───────────────────────────────────────────────────────────

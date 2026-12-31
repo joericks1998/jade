@@ -13,7 +13,7 @@
 //! does, as `Op::Sys`.
 
 use super::{Fx, internal, not_yet};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::Expr;
 use crate::mir::*;
 
