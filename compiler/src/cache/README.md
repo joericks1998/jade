@@ -6,7 +6,7 @@ cache is a content-addressed store of each file's tree after the per-file pass, 
 
 ## Dependencies
 
-- [`ir.rs`](../ir.rs) defines the cached `Ir`. The cache stores declarations and their explicit annotations. Node IDs, expression types and function instances are rebuilt after imports are merged.
+- [`ir/`](../ir/README.md) defines the cached `Ir`. The cache stores declarations and their explicit annotations. Node IDs, expression types and function instances are rebuilt after imports are merged.
 - `sha2`: the hash of the file's raw bytes that keys each entry.
 - `bincode`: the tree in `ir.bin`.
 - `serde`, `serde_json`: each entry's `meta.json`, with its versions, source path and hash.

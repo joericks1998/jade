@@ -1,0 +1,28 @@
+# `compiler/src/ir/`
+
+## Purpose
+
+The parser builds an `Ir` in source order. Type inference fills missing types on declarations and expressions before MIR lowering reads the program.
+
+## Dependencies
+
+- [`frontend/`](../frontend/README.md) supplies source spans and diagnostics.
+- [`type_inferer/infer/`](../type_inferer/infer/README.md) defines types, function instances, class layouts and call targets.
+- `serde` serializes declarations for the compiler cache. Tests use `serde_json` for round trips.
+
+## Files
+
+- `mod.rs` exposes the IR through `crate::ir` and includes the tests.
+- `ir.rs` defines the program, declarations, statements, expressions and traversal helpers.
+- `tests.rs` checks node construction, source spans, cloning and serialization.
+
+## Build and test
+
+```sh
+cargo build -p jade
+cargo test -p jade --lib -- ir::tests:: --skip mir::tests::
+```
+
+## Who uses it
+
+The parser, import resolver, type inferer, prompt rewriting pass, cache and MIR lowering all share the same IR.
