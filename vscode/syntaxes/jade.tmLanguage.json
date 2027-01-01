@@ -58,6 +58,9 @@
           "include": "#decorator"
         },
         {
+          "include": "#const-annotation"
+        },
+        {
           "include": "#class-declaration"
         },
         {
@@ -353,6 +356,16 @@
             }
           ]
         }
+      }
+    },
+    "const-annotation": {
+      "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?:(int|long|float|double|bool|str|char|bytes|nil|byte|short|ushort|int32|uint32|ulong|float32)\\b(?!\\s*\\.)|(?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)?([A-Za-z_][A-Za-z0-9_]*))",
+      "captures": {
+        "1": { "name": "keyword.declaration.jade" },
+        "2": { "name": "variable.other.constant.jade" },
+        "3": { "name": "punctuation.separator.type.jade" },
+        "4": { "name": "storage.type.jade" },
+        "5": { "name": "entity.name.type.jade" }
       }
     },
     "class-declaration": {

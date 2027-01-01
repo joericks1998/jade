@@ -34,6 +34,7 @@ Every string may span lines, in single or double quotes, and the triple-quoted f
 
 | construct | example | scope |
 |---|---|---|
+| file constant | `const limit: uint32 = toUint32(1)`, `const origin: shapes.Point = base` | `keyword.declaration.jade`, name `variable.other.constant.jade`, type `storage.type.jade` or `entity.name.type.jade` |
 | function | `fn add(a, b = 2)` | name `entity.name.function.jade`, parameters `variable.parameter.jade` |
 | async function | `async fn fetch(url)` | the same |
 | method defined outside its class | `fn Dog::speak()`, `fn shapes.Point::area()` | class `entity.name.type.jade`, method `entity.name.function.jade` |
