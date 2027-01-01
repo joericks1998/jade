@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The fixtures for `|>`, which since 2.0.4 calls each stage once per piece of a value as it arrives, while a call, `f(x)`, waits for all of it: a generator gives each value as it is yielded, a held stream its values in order, a prompt's reply its text a piece at a time, and anything else is one piece. They also pin `pipe fn` and `async pipe fn` stages, handles, several sources on one pipe, taps, and the typed dereference written as a call around the reply, `toInt(?p)`. `design/v2-pipes.md` and `design/v2-pipe-fns-and-processes.md` have the rules.
+The fixtures for `|>`, which since 2.0.4 calls each stage once per piece of a value as it arrives, while a call, `f(x)`, waits for all of it: a generator gives each value as it is yielded, a held stream its values in order, a prompt's reply its text a piece at a time, and anything else is one piece. They also pin `pipe fn` and `async pipe fn` stages, handles, several sources on one pipe, taps, and the typed dereference written as a call around the reply, `toInt(?p)`.
 
 ## Dependencies
 

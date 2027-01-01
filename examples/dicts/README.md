@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The fixtures for dicts, which map string keys to one kind of value settled when the program is checked: building and reading one, what a dot means on one, a dict of dicts read repeatedly, and JSON text read with `toDict(text)` and written with `toString(d)`. A `toDict` dict's value type comes from how the program uses it, and is `str` when nothing says otherwise, as part 2 of `design/v2-simplify.md` decided.
+The fixtures for dicts, which map string keys to one kind of value settled when the program is checked: building and reading one, what a dot means on one, a dict of dicts read repeatedly, and JSON text read with `toDict(text)` and written with `toString(d)`. A `toDict` dict's value type comes from how the program uses it, and is `str` when nothing says otherwise.
 
 ## Dependencies
 

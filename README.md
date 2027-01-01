@@ -45,7 +45,6 @@ The repo holds two programs and an editor extension. Each is a directory with it
 The rest is shared:
 
 - [`examples/`](examples/README.md) is the `.jde` fixture suite. CI checks every one, and builds and runs most of them.
-- [`design/`](design/README.md) holds design documents for work in progress.
 - [`docs/`](docs/README.md) is the jadelang.org site, for people using Jade.
 - [`bench/`](bench/README.md) holds benchmarks against CPython.
 - [`.github/workflows/`](.github/workflows/README.md) tests and releases all three.
