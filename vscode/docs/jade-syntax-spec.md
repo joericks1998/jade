@@ -1,8 +1,8 @@
 # Jade syntax, and how the grammar colors it
 
-This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage.json` gives it. The source of truth is the compiler: `compiler/src/frontend/lexer.rs` for words and symbols, `compiler/src/frontend/parser.rs` for constructs, and `compiler/src/frontend/error.rs` for syntax that was removed. When the language changes, update this list, the grammar and `test/cases.js` together.
+The TextMate grammar in `syntaxes/jade.tmLanguage.json` follows the lexer and parser in `compiler/src/frontend/`. Update the grammar, the examples below and `test/cases.js` together when the language changes.
 
-`test/` checks each row: `cases.js` holds one case per construct, and `node grammar.js test` also tokenizes every `.jde` file in the repo. The colors for each scope are in `package.json`, under `configurationDefaults`.
+Run `npm test` in `vscode/test/` to check the expected scopes and scan Jade files in `examples/`, `compiler/src/` and `vscode/examples/`. The default colors are in `package.json` under `configurationDefaults`.
 
 ## Words and literals
 
@@ -15,9 +15,9 @@ This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage
 | `self` | `self.count` | `keyword.other.jade` |
 | booleans | `true false` | `constant.language.boolean.jade` |
 | the nil value, three spellings | `nil None null` | `constant.language.null.jade` |
-| integers and floats, decimal only | `42`, `3.14` | `constant.numeric.integer.jade`, `constant.numeric.float.jade` |
-| built-in types | `int float bool str char` | `storage.type.jade` |
-| globals with no import, from `compiler/src/core/mod.rs`, plus `join` | `print len write input wait route join cancelled max_tasks set_max_tasks` | `support.function.builtin.jade` |
+| decimal and hexadecimal integers, decimal floats | `42`, `0xFF`, `0Xad12`, `3.14` | `constant.numeric.integer.jade`, `constant.numeric.float.jade` |
+| built-in types | `int long float double bool str char byte short ushort int32 uint32 ulong float32` | `storage.type.jade` |
+| globals with no import, from `compiler/src/core/mod.rs`, plus `join` | `print len input wait route join cancelled max_tasks set_max_tasks` and converters such as `toInt` and `toUint32` | `support.function.builtin.jade` |
 
 ## Strings
 
@@ -35,17 +35,24 @@ Every string may span lines, in single or double quotes, and the triple-quoted f
 | construct | example | scope |
 |---|---|---|
 | file constant | `const limit: uint32 = toUint32(1)`, `const origin: shapes.Point = base` | `keyword.declaration.jade`, name `variable.other.constant.jade`, type `storage.type.jade` or `entity.name.type.jade` |
-| function | `fn add(a, b = 2)` | name `entity.name.function.jade`, parameters `variable.parameter.jade` |
+| type annotation | `size: int32`, `data: bytes`, `result: nil` | colon `punctuation.separator.type.jade`, built-in type `storage.type.jade` |
+| qualified class type | `shapes.Point`, `shapes::Point` | module `entity.name.namespace.jade`, separator `keyword.operator.path.jade`, class `entity.name.type.jade` |
+| return type | `-> float32`, `-> shapes.Point` | arrow `keyword.operator.return-type.jade`, type as above |
+| function kind | `pipe fn scale(src)`, `async pipe fn read(src)`, `decorator fn shout(text)` | `pipe` and `decorator` get `keyword.declaration.jade` only before `fn` |
+| function | `fn add(a: int, b: int = 2) -> int` | name `entity.name.function.jade`, parameters `variable.parameter.jade` |
 | async function | `async fn fetch(url)` | the same |
 | method defined outside its class | `fn Dog::speak()`, `fn shapes.Point::area()` | class `entity.name.type.jade`, method `entity.name.function.jade` |
 | class, with parents | `class Dog(Animal, shapes.Pet)` | name `entity.name.type.jade`, parents `entity.other.inherited-class.jade` |
+| typed class fields | `pub name: str`, `pub let legs: int = 4` | name `variable.other.member.jade`, type as above |
 | class members | `name`, `let legs = 4`, `prompt system = "…"`, `fn speak()` | fields plain, methods as functions |
 | visibility | `pub name`, `pub fn add(a, b)`, `pub async fn fetch(url)` | `storage.modifier.visibility.jade` |
 | type decorator | `@int let n = "42"`, `@Animal let a = d`, `pub @int count` | `storage.type.jade` or `entity.name.type.jade` |
-| other decorators | `@tools::register`, `@retry(3)`, `@route(on = "x")` | `entity.name.function.decorator.jade`, with `punctuation.decorator.jade` on `@` |
+| other decorators | `@tools::register`, `@retry(count = 3)`, `@route(on = "x")` | `entity.name.function.decorator.jade`, with `punctuation.decorator.jade` on `@` |
 | imports | `use std::math`, `use sub::helper`, `from mod use a, b` | keywords, with `::` as `keyword.operator.path.jade` |
 
-A decorator ends at its name, so it may share a line with what it decorates.
+Only file scope allows `const`. Inside class and function bodies, including nested blocks, the grammar marks `const` as `invalid.illegal.const.jade`. Local bindings use `let` and infer their types.
+
+Decorators can take keyword arguments and share a line with the declaration. A file function needs `pub` for other files to import the function.
 
 ## Expressions
 
@@ -75,16 +82,19 @@ All of these are jade green, `keyword.other.prompt.jade`, and the name after `?`
 | declaration | `prompt p = "Name a city."` |
 | prompt literal | `let p = prompt "text"`, `?prompt "text"` |
 | dereference | `?p`, `?(a + b)`, `?items[0]` |
-| typed read | `?p \|> int` |
+| typed read | `toInt(?p)` |
 | member dereference | `obj~>verdict`, `obj.(?verdict)` |
 | prompt field | `pub prompt system = "…"` in a class |
 
 ## Removed syntax
 
-The lexer still reads these, so the compiler can name what replaced them. The grammar marks each `invalid.deprecated.removed.jade`, drawn struck through in red, rather than coloring it as working code.
+The grammar marks removed keywords and calls with `invalid.deprecated.removed.jade`, shown in red with a strikethrough.
 
 | removed | replaced by |
 |---|---|
+| `@public` | `pub` |
+| `write(x)` | `print(x, end = "")` |
+| `max_tokens()`, `set_max_tokens(n)` | end a pipe stage when the reply is long enough |
 | `struct`, `extend` | `class`, with methods in the body or defined as `fn Type::method` |
 | `interface` | a shared parent class |
 | `use "file.jde"`, `from "file.jde" use …` | `use name`, `use sub::name` |

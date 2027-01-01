@@ -1,155 +1,124 @@
-// A tour of Jade 2.0.2's syntax, for checking the grammar by eye.
-// Open it in the window F5 starts. `jade check vscode/examples/demo.jde` passes.
-
+// Open this file in the VS Code extension host to inspect Jade highlighting.
+use shapes
 use std::gbnf
-use std::math
-use std::string
 use std::time
 
-// --- Classes: parents, pub, type decorators, constructors, destructors ---
+const mask: int = 0xFF
+const limit: uint32 = toUint32(9)
 
 class Animal {
-    pub name
-    pub @int legs
-    pub let sound = "..."
+    pub name: str
+    pub legs: int
+    pub let sound: str = "..."
 
-    pub fn new(name, legs)
     pub fn speak()
-    fn drop()
-}
-
-fn Animal::new(name, legs) {
-    return Animal { name: name, legs: legs }
 }
 
 fn Animal::speak() {
     return f"{.name} says {.sound}"
 }
 
-fn Animal::drop() { }
-
 class Dog(Animal) {
-    pub let tricks = 0
+    pub tricks: int = 0
 
     pub fn speak() {
         return Animal::speak() + "!"
     }
 
-    pub fn learn(trick) {
+    pub fn learn(trick: str) {
         print(f"{.name} learns {trick}")
         .tricks = .tricks + 1
     }
 }
 
-let rex = Dog { name: "Rex", legs: 4, sound: "woof" }
-rex.learn("sit")
-print(rex.speak())
-
-// A class test, a class view, and a copy with one field changed
-if (rex is Dog and not (rex.legs == 2)) {
-    let pet = Animal(rex)
-    print(pet.name)
-}
-let older = Dog { ...rex, name: "Rex II" }
-
-// Type decorators convert or declare
-@int
-let n = "42"
-@float let ratio = 1
-@Animal let creature = Dog { name: "Fido", legs: 4 }
-
-// --- Functions: defaults, keyword arguments, pipes, streams ---
-
-fn scale(x, by = 2, offset = math.floor(0.5)) {
-    return x * by + offset
+pub fn describe(pet: Dog) -> str {
+    return pet.speak()
 }
 
-fn count_to(limit) {
-    let i = 0
-    while (i < limit) {
-        i = i + 1
-        if (i % 2 == 0) { continue }
-        yield i
+fn offset(point: shapes::Point, dx: int = 1) -> shapes.Point {
+    return shapes.Point { ...point, x: point.x + dx }
+}
+
+pipe fn scale(src, by = 2) {
+    for value in src {
+        yield value * by
     }
 }
 
-let big = 5 |> scale(by = 10)
-for odd in count_to(9) {
-    if (odd > 7) { break }
-    print(odd)
+decorator fn shout(text) {
+    return text.upper()
 }
 
-// --- Async: tasks, await, join ---
-
-async fn square(x) {
+async fn square(x: int) -> int {
     return x * x
 }
 
-let squares = join(square(2), square(3))
-let one = await square(4)
-set_max_tasks(max_tasks() * 2)
-
-// --- Exceptions: raising a class, typed and catch-all arms ---
-
 class ValueError {
-    pub message
+    pub message: str
 }
-
-try {
-    raise ValueError { message: "bad input" }
-} catch ValueError e {
-    print(e.message)
-} catch e {
-    print("something else")
-}
-
-// --- Prompts: declarations, ?p, typed reads, prompt fields, grammars ---
 
 grammar YesNo = gbnf.compile("\"yes\" | \"no\"")
 
 class Critic {
-    pub name
+    pub name: str
     pub prompt verdict = "Review Jade in one word."
 }
 
-prompt summary = "Summarize Jade in one sentence."
-prompt score = "Rate Jade from 1 to 10. Answer with a number."
+fn main() {
+    prompt summary = "Summarize Jade in one sentence."
+    prompt score = "Rate Jade from 1 to 10. Answer with a number."
 
-let critic = Critic { name: "Ada" }
-let words = ?summary
-let rating = ?score |> int
-let short = critic~>verdict
-let long = critic.(?verdict)
-let inline = ?prompt "Name a color."
-let agreed = toString(?summary |> YesNo)
+    let rex = Dog { name: "Rex", legs: 4, sound: "woof" }
+    rex.learn("sit")
+    print(describe(rex))
+    if (rex is Dog and not (rex.legs == 2)) {
+        let pet = Animal(rex)
+        print(pet.name)
+    }
+    let older = Dog { ...rex, name: "Rex II" }
 
-// --- Decorators on let, fn and prompt ---
+    @shout
+    let greeting = "hello"
+    print(greeting)
+    5 |> scale(by = 10) |> print
+    let squares = join(square(2), square(3))
+    let one = await square(4)
 
-fn shout(text) {
-    return string.upper(text)
-}
+    try {
+        raise ValueError { message: "bad input" }
+    } catch ValueError e {
+        print(e.message)
+    } catch e {
+        print("something else")
+    }
 
-@shout
-let greeting = "hello"
+    let critic = Critic { name: "Ada" }
+    let words = ?summary
+    let rating = toInt(?score)
+    let short = critic~>verdict
+    let long_reply = critic.(?verdict)
+    let inline = ?prompt "Name a color."
+    let agreed = toString(?summary |> YesNo)
 
-// --- Literals and operators ---
-
-let empty = [nil, None, null]
-let flags = true && !false || false
-let limits = { "min": -9223372036854775808, "max": 9223372036854775807 }
-let pi = 3.14159
-let bits = (6 & 3) | (1 << 4) ^ ~0 >> 1
-let compare = 1 <= 2 and 3 != 4 and 5 >= 5
-let missing = "z" not in ["a", "b"]
-let quoted = 'single, with \'escape\''
-let escapes = "tab\tnewline\nquote\"backslash\\"
-let block = """
+    let empty = [nil, None, null]
+    let flags = true && !false || false
+    let limits = { "min": -9223372036854775808, "max": 9223372036854775807 }
+    let pi = 3.14159
+    let bits = (6 & mask) | (1 << 4) ^ ~0 >> 1
+    let compare = 1 <= 2 and 3 != 4 and 5 >= 5
+    let missing = "z" not in ["a", "b"]
+    let quoted = 'single, with \'escape\''
+    let escapes = "tab\tnewline\nquote\"backslash\\"
+    let block = """
 a string over
 several lines
 """
-let started = time.now()
-let report = f"""
+    let started = time.now()
+    let origin = shapes.Point { x: 0, y: 0 }
+    print(offset(origin).x)
+    let report = f"""
 {rex.name} knows {rex.tricks} trick, {len(words)} characters of summary, \{braces\} are literal,
 and {Dog { name: "Ace", legs: 3 }.name} has three legs
 """
-write(report)
+    print(report)
+}
