@@ -39,26 +39,26 @@ use std::__infer
 // Purpose: This function names a model a program's prompts go to. The name
 // is a literal: it is the prompt's type, and the build checks it against
 // the model dovata holds.
-fn model(name) {
+pub fn model(name) {
     return name
 }
 
 // Purpose: This function wraps a prompt's text as a system turn. With a
 // literal text, the build pins the turn in the model's KV cache.
-decorator fn system_prompt(body, model = "") {
+pub decorator fn system_prompt(body, model = "") {
     return __infer.data(5, model) + body + __infer.data(6, model)
 }
 
 // Purpose: This function wraps a prompt's text as a user turn. `think =
 // true` has `?` open the assistant's turn with thinking on.
-decorator fn user(body, model = "", think = false) {
+pub decorator fn user(body, model = "", think = false) {
     return __infer.data(7, model) + body + __infer.data(8, model)
 }
 
 // Purpose: This function builds one turn of a conversation, for building
 // whole conversations in a loop: `role` is "system", "user" or
 // "assistant".
-fn turn(text, role = "user", model = "") {
+pub fn turn(text, role = "user", model = "") {
     if (role == "system") {
         return __infer.data(5, model) + text + __infer.data(6, model)
     }
@@ -76,7 +76,7 @@ fn turn(text, role = "user", model = "") {
 // included. `tokens = true` keeps the special tokens, and `think = true` the
 // thinking. What the model samples does not change; only what goes on. The
 // build gives it the model of the prompt at the pipe's head.
-pipe fn mask(src, tokens = false, think = false, model = "") {
+pub pipe fn mask(src, tokens = false, think = false, model = "") {
     let special = {}
     for t in __infer.data(16, model).split("\n") {
         if (len(t) > 0) {

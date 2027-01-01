@@ -1,6 +1,6 @@
 //! MIR: the typed middle layer between the checked program and LLVM.
 //!
-//! The checker in `typechecker::infer` gives every value one type and every call
+//! The checker in `type_inferer::infer` gives every value one type and every call
 //! one target. MIR writes that down as code a backend can lower without asking
 //! any question about types: one function per checked instance, every local
 //! with its type, control flow as basic blocks, and reference counting as
@@ -47,7 +47,7 @@ pub mod taskcheck;
 #[cfg(test)]
 mod tests;
 
-pub use crate::typechecker::infer::{SizedNum, Ty};
+pub use crate::type_inferer::infer::{SizedNum, Ty};
 pub use lower::{lower_program, lower_program_with};
 
 /// Purpose: This struct names a local of the current function.
@@ -220,7 +220,7 @@ pub struct Block {
     pub stmts: Vec<Stmt>,
     /// Where in the source each statement came from, one per statement, for
     /// the passes that report on MIR, such as `taskcheck`.
-    pub spans: Vec<crate::frontend::error::Span>,
+    pub spans: Vec<crate::errors::Span>,
     pub term: Term,
 }
 

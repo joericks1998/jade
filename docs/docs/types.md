@@ -32,7 +32,7 @@ fn main() {
 
 A required field can use `pub value: int`. A field with a default can use `pub let value: int = 0`. Only file scope allows `const`. The field follows Jade's usual visibility and assignment rules. For a method defined outside the class, put the types on the definition.
 
-Annotations accept numeric types, `bool`, `char`, `str`, `bytes`, `nil` and class names. Use a qualified name such as `shapes.Point` for an imported class. Jade checks values against the declared types without converting them.
+Annotations accept numeric types, `bool`, `char`, `str`, `bytes`, `nil` and class names. For an imported class, write `shapes.Point` or `shapes::Point`. Jade checks values against the declared types without converting them.
 
 These are Jade's value types.
 

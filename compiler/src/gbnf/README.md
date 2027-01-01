@@ -23,5 +23,5 @@ cargo test gbnf::
 ## Who uses it
 
 - [`src/builtins/`](../builtins/README.md): lists `GBNF_PKG` in `PACKAGES`.
-- `src/typechecker/resolve.rs`: compiles each grammar declaration's literal and reports its errors.
+- `src/type_inferer/resolve.rs`: compiles each grammar declaration's literal and reports its errors.
 - [`src/infer/`](../infer/README.md): `rewrite.rs` collects each declared grammar's `Dfa` and builds each `grammarkit.json(City)` with `json_object`, and `grammar.rs` builds the token tables from it.

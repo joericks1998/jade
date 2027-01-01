@@ -29,37 +29,37 @@ class HttpBytesResponse {
 }
 
 // Purpose: This function sends a GET request.
-fn get(url, headers = nil) {
+pub fn get(url, headers = nil) {
     return _text(_fetch("GET", str(url), nil, headers, false))
 }
 
 // Purpose: This function sends a GET request and keeps the body as octets.
-fn get_bytes(url, headers = nil) {
+pub fn get_bytes(url, headers = nil) {
     return _octets(_fetch("GET", str(url), nil, headers, false))
 }
 
 // Purpose: This function sends a POST request with a body of octets.
-fn post_bytes(url, body, headers = nil) {
+pub fn post_bytes(url, body, headers = nil) {
     return _text(_fetch("POST", str(url), body, headers, false))
 }
 
 // Purpose: This function sends a POST request.
-fn post(url, body, headers = nil) {
+pub fn post(url, body, headers = nil) {
     return _text(_fetch("POST", str(url), str(body).encode(), headers, false))
 }
 
 // Purpose: This function sends a PUT request.
-fn put(url, body, headers = nil) {
+pub fn put(url, body, headers = nil) {
     return _text(_fetch("PUT", str(url), str(body).encode(), headers, false))
 }
 
 // Purpose: This function sends a DELETE request.
-fn delete(url, headers = nil) {
+pub fn delete(url, headers = nil) {
     return _text(_fetch("DELETE", str(url), nil, headers, false))
 }
 
 // Purpose: This function sends a HEAD request. Its body is empty.
-fn head(url, headers = nil) {
+pub fn head(url, headers = nil) {
     return _text(_fetch("HEAD", str(url), nil, headers, false))
 }
 

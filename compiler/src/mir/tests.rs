@@ -4,7 +4,7 @@
 //! shows the code that was produced.
 
 use super::*;
-use crate::frontend::error::JadeError;
+use crate::errors::JadeError;
 
 /// Purpose: This function runs a source program through the frontend, the
 /// checker and the lowering.
@@ -16,10 +16,10 @@ use crate::frontend::error::JadeError;
 fn lower(src: &str) -> Result<Program, JadeError> {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
     let program = crate::frontend::parser::parse(tokens).expect("parse");
-    let mut tree = crate::typechecker::resolve::resolve(program).expect("resolve");
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
-    let typed = crate::typechecker::infer::check_program(&tree).expect("check");
-    lower_program(&tree, &typed)
+    let mut tree = crate::type_inferer::resolve::resolve(program).expect("resolve");
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    let typed = crate::type_inferer::infer::infer_program(tree).expect("check");
+    lower_program(&typed)
 }
 
 /// Purpose: This function lowers a program that must lower and prints it.

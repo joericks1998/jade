@@ -344,11 +344,11 @@ fn a_piped_prompt_compiles_against_a_plan() {
                ?p |> shout |> print\nprint(toInt(?p))\nprint(?p)\n";
     let tokens = crate::frontend::lexer::tokenize(src).unwrap();
     let program = crate::frontend::parser::parse(tokens).unwrap();
-    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
-    tree.stmts = crate::infer::rewrite::inject(tree.stmts).unwrap();
-    let typed = crate::typechecker::infer::check_program(&tree).unwrap();
-    let mut mir = crate::mir::lower_program(&tree, &typed).unwrap();
+    let mut tree = crate::type_inferer::resolve::resolve(program).unwrap();
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
+    tree = crate::ir::Program::new(crate::infer::rewrite::inject(tree.into_stmts()).unwrap());
+    let typed = crate::type_inferer::infer::infer_program(tree).unwrap();
+    let mut mir = crate::mir::lower_program(&typed).unwrap();
     mir.infer = Some(plan);
     let ir = crate::codegen::ir(&mir).unwrap();
     assert!(ir.contains("jade.infer.next.body"), "the token step is in the program");
@@ -443,12 +443,15 @@ fn a_kv_handler_compiles_against_a_plan() {
                print(kv.held() + kv.capacity())\nkv.clear()\n";
     let tokens = crate::frontend::lexer::tokenize(src).unwrap();
     let program = crate::frontend::parser::parse(tokens).unwrap();
-    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
-    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
-    tree.stmts = crate::stdlib::dedupe(crate::infer::rewrite::inject(tree.stmts).unwrap());
-    let typed = crate::typechecker::infer::check_program(&tree).unwrap();
-    let mut mir = crate::mir::lower_program(&tree, &typed).unwrap();
+    let mut tree = crate::type_inferer::resolve::resolve(program).unwrap();
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
+    tree =
+        crate::ir::Program::new(crate::mir::imports::namespace_program(tree.into_stmts()).unwrap());
+    tree = crate::ir::Program::new(crate::stdlib::dedupe(
+        crate::infer::rewrite::inject(tree.into_stmts()).unwrap(),
+    ));
+    let typed = crate::type_inferer::infer::infer_program(tree).unwrap();
+    let mut mir = crate::mir::lower_program(&typed).unwrap();
     mir.infer = Some(plan);
     let ir = crate::codegen::ir(&mir).unwrap();
     assert!(ir.contains("jade.infer.kv.locked"), "the cache's operations are in the program");
@@ -462,11 +465,12 @@ fn a_program_cannot_raise_a_kv_signal_itself() {
     let src = "use dovata::kv\nprint(kv._raise(kv.FULL, 1, 1, \"\"))\n";
     let tokens = crate::frontend::lexer::tokenize(src).unwrap();
     let program = crate::frontend::parser::parse(tokens).unwrap();
-    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
+    let mut tree = crate::type_inferer::resolve::resolve(program).unwrap();
     // The import pass leaves the private name out of what `kv` reaches, so the
     // checker refuses it.
-    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
-    assert!(crate::typechecker::infer::check_program(&tree).is_err());
+    tree =
+        crate::ir::Program::new(crate::mir::imports::namespace_program(tree.into_stmts()).unwrap());
+    assert!(crate::type_inferer::infer::infer_program(tree).is_err());
 }
 
 /// A view of the KV cache has cells, not tokens, even when the cache is
@@ -552,12 +556,15 @@ fn a_slide_on_apple_compiles_the_host_rope() {
                kv.handle(kv.FULL, on_full)\nprompt p = \"hi\"\nprint(?p)\n";
     let tokens = crate::frontend::lexer::tokenize(src).unwrap();
     let program = crate::frontend::parser::parse(tokens).unwrap();
-    let mut tree = crate::typechecker::resolve::resolve(program).unwrap();
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
-    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).unwrap();
-    tree.stmts = crate::stdlib::dedupe(crate::infer::rewrite::inject(tree.stmts).unwrap());
-    let typed = crate::typechecker::infer::check_program(&tree).unwrap();
-    let mut mir = crate::mir::lower_program(&tree, &typed).unwrap();
+    let mut tree = crate::type_inferer::resolve::resolve(program).unwrap();
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).unwrap();
+    tree =
+        crate::ir::Program::new(crate::mir::imports::namespace_program(tree.into_stmts()).unwrap());
+    tree = crate::ir::Program::new(crate::stdlib::dedupe(
+        crate::infer::rewrite::inject(tree.into_stmts()).unwrap(),
+    ));
+    let typed = crate::type_inferer::infer::infer_program(tree).unwrap();
+    let mut mir = crate::mir::lower_program(&typed).unwrap();
     mir.infer = Some(plan);
     let ir = crate::codegen::ir(&mir).unwrap();
     assert!(ir.contains("jade.infer.rope"), "the host rope is in the program");

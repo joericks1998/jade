@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use crate::frontend::ast::Stmt;
+use crate::ir::Stmt;
 
 /// The first namespace id the library's packages are mangled with, as
 /// `name$<id>`. Far above any id the import pass hands out, and below the
@@ -93,8 +93,7 @@ impl Library {
     }
 
     /// Purpose: This function lists the functions a program can call, in the
-    /// order the source defines them: every top-level `fn` whose name does
-    /// not start with `_`. A name starting with `_` is the module's own.
+    /// order the source defines them, as marked by `pub`.
     ///
     /// Outputs: the names, read from the source the first time they are asked
     /// for. A source that does not parse has none; building with it reports why.
@@ -126,13 +125,13 @@ impl Library {
     /// Outputs: its statements, not yet namespaced, or why it does not
     /// compile, which is a compiler bug.
     pub fn statements(&self) -> Result<Vec<Stmt>, String> {
-        let fail = |e: crate::frontend::error::JadeError| {
+        let fail = |e: crate::errors::JadeError| {
             format!("internal compiler error in {}::{}: {e}", self.root, self.name)
         };
         let tokens = crate::frontend::lexer::tokenize(self.source).map_err(fail)?;
-        let ast = crate::frontend::parser::parse(tokens).map_err(fail)?;
-        let tree = crate::typechecker::resolve::resolve_library(ast).map_err(fail)?;
-        Ok(tree.stmts)
+        let ir = crate::frontend::parser::parse(tokens).map_err(fail)?;
+        let tree = crate::type_inferer::resolve::resolve_library(ir).map_err(fail)?;
+        Ok(tree.into_stmts())
     }
 }
 
@@ -152,11 +151,13 @@ fn read_public_names(lib: &Library) -> Vec<String> {
 /// `dovata::kv`'s `FULL` and `dovata::grammarkit`'s `int`.
 fn read_public(lib: &Library, values: bool) -> Vec<String> {
     let Ok(tokens) = crate::frontend::lexer::tokenize(lib.source) else { return Vec::new() };
-    let Ok(ast) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
-    ast.stmts
+    let Ok(ir) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
+    ir.into_stmts()
         .iter()
-        .filter_map(|s| match s {
-            Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } if !name.starts_with('_') => {
+        .filter_map(|s| match s.definition() {
+            Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. }
+                if signature.public =>
+            {
                 Some(name.clone())
             }
             Stmt::Let { name, .. } | Stmt::GrammarDecl { name, .. }

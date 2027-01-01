@@ -25,11 +25,11 @@
 
 use std::collections::HashMap;
 
-use super::{Fx, addr, internal, is_heap};
-use crate::frontend::ast::{self, Expr, ExprKind, PipeStage};
-use crate::frontend::error::{JadeError, Span};
+use super::{Fx, internal, is_heap};
+use crate::errors::{JadeError, Span};
+use crate::ir::{self, Expr, ExprKind, PipeStage};
 use crate::mir::*;
-use crate::typechecker::infer::{InstKey, Target, display_type_name};
+use crate::type_inferer::infer::{InstKey, Target, display_type_name};
 
 type Result<T> = std::result::Result<T, JadeError>;
 
@@ -38,7 +38,6 @@ type Result<T> = std::result::Result<T, JadeError>;
 /// state `Fx` holds.
 pub(super) struct Cx<'l> {
     pub key: InstKey,
-    pub types: &'l HashMap<usize, Ty>,
     pub targets: &'l HashMap<usize, Target>,
     pub slots: &'l HashMap<usize, Ty>,
     pub scopes: Vec<HashMap<String, Local>>,
@@ -51,7 +50,7 @@ pub(super) struct Cx<'l> {
 /// Purpose: This enum holds what one link of a chain is.
 enum Link<'a> {
     /// A `pipe fn`, a source or a stage, whose body is inlined.
-    Body { body: &'a [ast::Stmt], src: Option<&'a str> },
+    Body { body: &'a [ir::Stmt], src: Option<&'a str> },
     /// A stream already held, walked in order.
     Held { arr: Local, elem: Ty },
     /// Any other value: one piece.
@@ -91,7 +90,7 @@ struct LinkState<'a, 'l> {
     end: BlockId,
     /// For a stage whose loop over the stream lowering has reached: the loop
     /// statement, its variable, body, and the block past it.
-    reading: Option<(&'a ast::Stmt, &'a str, &'a [ast::Stmt], BlockId)>,
+    reading: Option<(&'a ir::Stmt, &'a str, &'a [ir::Stmt], BlockId)>,
 }
 
 /// Purpose: This struct holds one pipe being lowered: its links, source first,
@@ -107,7 +106,6 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Purpose: This function swaps the state of one body with what `Fx` holds.
     fn swap_cx(&mut self, cx: &mut Cx<'l>) {
         std::mem::swap(&mut self.key, &mut cx.key);
-        std::mem::swap(&mut self.types, &mut cx.types);
         std::mem::swap(&mut self.targets, &mut cx.targets);
         std::mem::swap(&mut self.slots, &mut cx.slots);
         std::mem::swap(&mut self.scopes, &mut cx.scopes);
@@ -121,7 +119,6 @@ impl<'a, 'l> Fx<'a, 'l> {
     fn empty_cx(&self) -> Cx<'l> {
         Cx {
             key: self.key.clone(),
-            types: self.types,
             targets: self.targets,
             slots: self.slots,
             scopes: Vec::new(),
@@ -205,7 +202,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 cxs.push(None);
                 continue;
             }
-            match self.targets.get(&addr(&st.callee)).cloned() {
+            match self.targets.get(&st.callee.id).cloned() {
                 Some(Target::Builtin(b)) if b == "print" && last => {
                     sink_print = Some(self.print_args(&st.kwargs, st.span)?);
                 }
@@ -245,7 +242,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             links.push(LinkState { what: c, cx: None, end: pipe_end, reading: None });
         }
         for st in &all {
-            if let Some(Target::Instance(k)) = self.targets.get(&addr(&st.callee)) {
+            if let Some(Target::Instance(k)) = self.targets.get(&st.callee.id) {
                 self.inlining_check(k, st.span)?;
             }
         }
@@ -337,13 +334,12 @@ impl<'a, 'l> Fx<'a, 'l> {
         cxs: &mut Vec<Option<Cx<'l>>>,
     ) -> Result<()> {
         if let ExprKind::Call { callee, args, kwargs } = &source.kind
-            && let Some(Target::Instance(k)) = self.targets.get(&addr(source)).cloned()
+            && let Some(Target::Instance(k)) = self.targets.get(&source.id).cloned()
             && let Some(def) = self.l.def_of(&k.func)
             && !def.is_async
             && super::ops::body_yields(def.body)
         {
             self.inlining_check(&k, span)?;
-            let (kwargs, _) = ast::split_marker(kwargs);
             let vals = self.instance_vals(&k, def, callee, args, kwargs, span)?;
             let argv = self.instance_args(&k, def, vals, span)?;
             let (_, ptys, _) = self.l.sig(&k, span)?;
@@ -368,7 +364,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         let held = self.new_local(t.clone(), None);
         let v = self.consume(v);
         self.emit(Stmt::Assign(Place::Local(held), Rvalue::Use(v)));
-        let streamed = self.l.streams.contains(&(self.key.clone(), addr(source)));
+        let streamed = matches!(self.l.program.type_of(&self.key, source), Some(Ty::Stream(_)));
         let what = match (&t, streamed) {
             (Ty::Handle(el), _) => {
                 // One consumer at a time: a second raises `PipeBusy`.
@@ -436,7 +432,6 @@ impl<'a, 'l> Fx<'a, 'l> {
         let empty_t = EMPTY_T.get_or_init(HashMap::new);
         Cx {
             key: k.clone(),
-            types: self.l.exprs.get(k).unwrap_or(empty),
             targets: self.l.targets.get(k).unwrap_or(empty_t),
             slots: self.l.slots.get(k).unwrap_or(empty),
             scopes: vec![scope],
@@ -521,7 +516,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     }
 
     /// Purpose: This function lowers statements one by one.
-    fn lower_stmts(&mut self, body: &'a [ast::Stmt]) -> Result<()> {
+    fn lower_stmts(&mut self, body: &'a [ir::Stmt]) -> Result<()> {
         for s in body {
             self.stmt(s)?;
         }
@@ -706,9 +701,9 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// the loop's body.
     pub(super) fn read_stream(
         &mut self,
-        s: &'a ast::Stmt,
+        s: &'a ir::Stmt,
         var: &'a str,
-        body: &'a [ast::Stmt],
+        body: &'a [ir::Stmt],
     ) -> Result<()> {
         let (r, i) = self.current_link().ok_or_else(|| internal("a stage loop", self.span))?;
         let after = self.new_block();
@@ -781,7 +776,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let cont = self.new_block();
                 self.enter(Some(j));
                 self.scopes.push(HashMap::new());
-                let (vp, vty) = self.declare(var, addr(s) + 1, span)?;
+                let (vp, vty) = self.declare(var, s.binding_id() + 1, span)?;
                 self.store(vp, &vty, Operand::Copy(Place::Local(held)), t, span)?;
                 self.loops.push((cont, after, self.scopes.len()));
                 let res = self.lower_stmts(body);

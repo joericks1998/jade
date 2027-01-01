@@ -17,39 +17,39 @@ use std::bytes
 use std::http
 
 // Purpose: This function sends a GET request over a Unix socket.
-fn get(url, headers = nil) {
+pub fn get(url, headers = nil) {
     return http._text(http._fetch("GET", str(url), nil, headers, true))
 }
 
 // Purpose: This function sends a POST request over a Unix socket.
-fn post(url, body, headers = nil) {
+pub fn post(url, body, headers = nil) {
     return http._text(http._fetch("POST", str(url), str(body).encode(), headers, true))
 }
 
 // Purpose: This function sends a PUT request over a Unix socket.
-fn put(url, body, headers = nil) {
+pub fn put(url, body, headers = nil) {
     return http._text(http._fetch("PUT", str(url), str(body).encode(), headers, true))
 }
 
 // Purpose: This function sends a DELETE request over a Unix socket.
-fn delete(url, headers = nil) {
+pub fn delete(url, headers = nil) {
     return http._text(http._fetch("DELETE", str(url), nil, headers, true))
 }
 
 // Purpose: This function sends a HEAD request over a Unix socket.
-fn head(url, headers = nil) {
+pub fn head(url, headers = nil) {
     return http._text(http._fetch("HEAD", str(url), nil, headers, true))
 }
 
 // Purpose: This function sends a GET request over a Unix socket and keeps the
 // body as octets.
-fn get_bytes(url, headers = nil) {
+pub fn get_bytes(url, headers = nil) {
     return http._octets(http._fetch("GET", str(url), nil, headers, true))
 }
 
 // Purpose: This function sends a POST request over a Unix socket with a body
 // of octets.
-fn post_bytes(url, body, headers = nil) {
+pub fn post_bytes(url, body, headers = nil) {
     return http._text(http._fetch("POST", str(url), body, headers, true))
 }
 
@@ -58,7 +58,7 @@ fn post_bytes(url, body, headers = nil) {
 // handler returns false. A handler that raises stops it too, and its error
 // reaches the caller. A stream that ends with curl failing raises once its
 // lines are in.
-fn stream(url, handler, headers = nil) {
+pub fn stream(url, handler, headers = nil) {
     let t = http._unix_target(str(url), "uhttp stream")
     let argv = ["curl", "-sS", "-N", "--unix-socket", t[0]]
     http._header_args(argv, headers)

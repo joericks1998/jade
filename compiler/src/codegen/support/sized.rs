@@ -345,7 +345,7 @@ impl<'a, 'ctx> F<'a, 'ctx> {
         let sb = self.sb_new();
         self.sb_push_str(sb, text);
         self.release(&Ty::Str, text.into());
-        let a = crate::typechecker::infer::with_article(name);
+        let a = crate::type_inferer::infer::with_article(name);
         self.sb_push_lit(sb, &format!(" does not fit {a}{holds}"));
         let m = self.sb_finish(sb);
         self.raise_str(m);

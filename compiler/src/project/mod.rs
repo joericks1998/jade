@@ -730,10 +730,10 @@ pub fn find_project_root_from(start: &Path) -> Option<PathBuf> {
 /// Add the project entry call when `source` is the configured project entry.
 /// Standalone files and imported modules do not need an entry function.
 pub fn prepare_project_entry(
-    program: &mut crate::frontend::ast::Program,
+    program: &mut crate::ir::Program,
     source: &Path,
 ) -> Result<bool, String> {
-    use crate::frontend::ast::{Expr, ExprKind, Stmt};
+    use crate::ir::{Expr, ExprKind, Stmt};
 
     let Some(source) = source.canonicalize().ok() else { return Ok(false) };
     let Some(dir) = source.parent() else { return Ok(false) };
@@ -749,8 +749,8 @@ pub fn prepare_project_entry(
     }
 
     let mut main = None;
-    for stmt in &program.stmts {
-        match stmt {
+    for stmt in program.stmts() {
+        match stmt.definition() {
             Stmt::FnDef { name, span, .. } if name == "main" => {
                 if main.replace((*span, false)).is_some() {
                     return Err("the project entry can define `main` only once".to_string());
@@ -775,7 +775,7 @@ pub fn prepare_project_entry(
     );
     let entry =
         if is_async { Expr::new(ExprKind::Await { expr: Box::new(call) }, span) } else { call };
-    program.stmts.push(Stmt::Expr(entry));
+    program.stmts_mut().push(Stmt::Expr(entry));
     Ok(true)
 }
 

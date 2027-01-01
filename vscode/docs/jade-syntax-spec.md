@@ -1,6 +1,6 @@
 # Jade syntax, and how the grammar colors it
 
-This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage.json` gives it. The source of truth is the compiler: `compiler/src/frontend/lexer.rs` for words and symbols, `compiler/src/frontend/parser.rs` for constructs, and `compiler/src/frontend/error.rs` for syntax that was removed. When the language changes, update this list, the grammar and `test/cases.js` together.
+This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage.json` gives it. The source of truth is the compiler: `compiler/src/frontend/lexer.rs` for words and symbols, `compiler/src/frontend/parser.rs` for constructs, and `compiler/src/errors/errors.rs` for syntax that was removed. When the language changes, update this list, the grammar and `test/cases.js` together.
 
 `test/` checks each row: `cases.js` holds one case per construct, and `node grammar.js test` also tokenizes every `.jde` file in the repo. The colors for each scope are in `package.json`, under `configurationDefaults`.
 
@@ -40,7 +40,7 @@ Every string may span lines, in single or double quotes, and the triple-quoted f
 | method defined outside its class | `fn Dog::speak()`, `fn shapes.Point::area()` | class `entity.name.type.jade`, method `entity.name.function.jade` |
 | class, with parents | `class Dog(Animal, shapes.Pet)` | name `entity.name.type.jade`, parents `entity.other.inherited-class.jade` |
 | class members | `name`, `let legs = 4`, `prompt system = "…"`, `fn speak()` | fields plain, methods as functions |
-| visibility | `pub name` | `storage.modifier.visibility.jade` |
+| visibility | `pub name`, `pub fn add(a, b)`, `pub async fn fetch(url)` | `storage.modifier.visibility.jade` |
 | type decorator | `@int let n = "42"`, `@Animal let a = d`, `pub @int count` | `storage.type.jade` or `entity.name.type.jade` |
 | other decorators | `@tools::register`, `@retry(3)`, `@route(on = "x")` | `entity.name.function.decorator.jade`, with `punctuation.decorator.jade` on `@` |
 | imports | `use std::math`, `use sub::helper`, `from mod use a, b` | keywords, with `::` as `keyword.operator.path.jade` |

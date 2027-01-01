@@ -29,9 +29,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::infer::{FnKey, InstKey, Target, Ty, Typed};
-use crate::frontend::ast::{Expr, ExprKind, FStrPart, Program, Stmt};
-use crate::frontend::error::{JadeError, Span};
+use super::infer::{FnKey, InstKey, Target, Ty};
+use crate::errors::{JadeError, Span};
+use crate::ir::{Expr, ExprKind, FStrPart, Ir, Stmt};
 
 /// Purpose: This enum says what a prompt name holds at one point.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,20 +86,15 @@ fn join_all(states: impl IntoIterator<Item = Names>) -> Option<Names> {
 
 /// Purpose: This function checks a program's prompts for use after a move.
 ///
-/// Inputs:
-/// - `program`: the checked program, the very tree `typed` was made from, since
-///   the checker's answers are keyed by node address.
-/// - `typed`: the checker's answers.
-///
 /// Outputs: the first use of a moved prompt, in instance order, as an error.
-pub fn check(program: &Program, typed: &Typed) -> Result<(), JadeError> {
-    let globals_read = names_read_by_functions(&program.stmts);
-    for (key, params, _) in &typed.instances {
-        let Some((names, body)) = body_of(&program.stmts, &key.func) else {
+pub fn check(program: &Ir) -> Result<(), JadeError> {
+    let globals_read = names_read_by_functions(program.stmts());
+    for (key, params, _) in &program.instances {
+        let Some((names, body)) = body_of(program.stmts(), &key.func) else {
             continue;
         };
         let mut c = Checker {
-            typed,
+            program,
             key,
             top: key.func == FnKey::Main,
             globals_read: &globals_read,
@@ -121,7 +116,7 @@ fn body_of<'a>(top: &'a [Stmt], func: &FnKey) -> Option<(Vec<String>, &'a [Stmt]
     let params = |ps: &[(String, Option<Expr>)]| ps.iter().map(|(n, _)| n.clone()).collect();
     match func {
         FnKey::Main => Some((Vec::new(), top)),
-        FnKey::Named(name) => top.iter().find_map(|s| match s {
+        FnKey::Named(name) => top.iter().find_map(|s| match s.definition() {
             Stmt::FnDef { name: n, params: ps, body, .. }
             | Stmt::AsyncFnDef { name: n, params: ps, body, .. }
                 if n == name =>
@@ -161,7 +156,7 @@ fn names_read_by_functions(top: &[Stmt]) -> HashSet<String> {
         out.extend(used.into_iter().filter(|n| !bound.contains(n)));
     };
     for s in top {
-        match s {
+        match s.definition() {
             Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } => {
                 each(params, body)
             }
@@ -291,6 +286,14 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Identifier(_) => {}
+        ExprKind::Function(_) => {}
+        ExprKind::Decorator { callee, target, kwargs } => {
+            f(callee);
+            f(target);
+            for (_, v) in kwargs {
+                f(v);
+            }
+        }
         ExprKind::Call { callee, args, kwargs } => {
             f(callee);
             args.iter().for_each(&mut *f);
@@ -342,7 +345,7 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 
 /// Purpose: This struct holds one instance's walk.
 struct Checker<'a> {
-    typed: &'a Typed,
+    program: &'a Ir,
     key: &'a InstKey,
     /// Whether this is the program's top level, whose names are globals.
     top: bool,
@@ -355,8 +358,7 @@ struct Checker<'a> {
 impl Checker<'_> {
     /// Purpose: This function says whether an expression is a prompt here.
     fn is_prompt(&self, e: &Expr) -> bool {
-        let addr = e as *const Expr as usize;
-        matches!(self.typed.types.get(&(self.key.clone(), addr)), Some(Ty::Prompt(_)))
+        matches!(self.program.type_of(self.key, e), Some(Ty::Prompt(_)))
     }
 
     /// Purpose: This function walks a block from a state.
@@ -530,6 +532,41 @@ impl Checker<'_> {
         self.read(e, s)
     }
 
+    fn read_call(
+        &self,
+        e: &Expr,
+        callee: &Expr,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        s: &mut Names,
+    ) -> Result<(), JadeError> {
+        self.read(callee, s)?;
+
+        // `dovata::kv`'s functions read a prompt's conversation, to
+        // move its pages between tiers or say where they are: none
+        // keeps the prompt.
+        let builtin = match self.program.target(self.key, e) {
+            Some(Target::Builtin(_)) | None => true,
+            Some(Target::Instance(InstKey { func: FnKey::Named(n), .. })) => {
+                crate::stdlib::owner(n).is_some_and(|(lib, _)| lib.import_name() == "dovata/kv")
+            }
+            Some(Target::Instance(_) | Target::Dispatch(_)) => false,
+        };
+        let what = match &callee.kind {
+            ExprKind::Identifier(n) => format!("a call to {n}"),
+            ExprKind::FieldAccess { field, .. } => format!("a call to {field}"),
+            _ => "a call".to_string(),
+        };
+        for a in args.iter().chain(kwargs.iter().map(|(_, v)| v)) {
+            if builtin {
+                self.read(a, s)?;
+            } else {
+                self.consume(a, s, &what, a.span)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Purpose: This function walks an expression read in place.
     fn read(&self, e: &Expr, s: &mut Names) -> Result<(), JadeError> {
         match &e.kind {
@@ -539,33 +576,10 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            ExprKind::Call { callee, args, kwargs } => {
-                self.read(callee, s)?;
-                let addr = e as *const Expr as usize;
-                // `dovata::kv`'s functions read a prompt's conversation, to
-                // move its pages between tiers or say where they are: none
-                // keeps the prompt.
-                let builtin = match self.typed.targets.get(&(self.key.clone(), addr)) {
-                    Some(Target::Builtin(_)) | None => true,
-                    Some(Target::Instance(InstKey { func: FnKey::Named(n), .. })) => {
-                        crate::stdlib::owner(n)
-                            .is_some_and(|(lib, _)| lib.import_name() == "dovata/kv")
-                    }
-                    Some(Target::Instance(_) | Target::Dispatch(_)) => false,
-                };
-                let what = match &callee.kind {
-                    ExprKind::Identifier(n) => format!("a call to {n}"),
-                    ExprKind::FieldAccess { field, .. } => format!("a call to {field}"),
-                    _ => "a call".to_string(),
-                };
-                for a in args.iter().chain(kwargs.iter().map(|(_, v)| v)) {
-                    if builtin {
-                        self.read(a, s)?;
-                    } else {
-                        self.consume(a, s, &what, a.span)?;
-                    }
-                }
-                Ok(())
+            ExprKind::Function(_) => Ok(()),
+            ExprKind::Call { callee, args, kwargs } => self.read_call(e, callee, args, kwargs, s),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                self.read_call(e, callee, std::slice::from_ref(target.as_ref()), kwargs, s)
             }
             ExprKind::StructLiteral { base, fields, type_name, .. } => {
                 if let Some(b) = base {

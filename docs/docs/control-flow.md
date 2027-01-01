@@ -37,7 +37,7 @@ while (count < 10) {
 A condition without them is a compile error at the condition, and the message shows the fix:
 
 ```text
-syntax error: an if condition goes in parentheses: write 'if (x > 0) {', or run 'jade fmt' to add them
+syntax error: wrap the entire 'if' condition in parentheses. Write 'if (x > 0) {' or run 'jade fmt'
 ```
 
 The parentheses have to wrap the whole condition. `if (a) and (b) {` is refused the same way, because its first pair closes before the condition ends. Write `if ((a) and (b)) {` or `if (a and b) {`.

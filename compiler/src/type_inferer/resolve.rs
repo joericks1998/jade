@@ -17,7 +17,7 @@
 //! What it keeps is a table of what each name is, [`NameKind`]: a function, a
 //! class, a grammar, a prompt, a package, or some other value. The pipe and
 //! dereference rewrites need that and nothing more. Every type is worked out
-//! once, by the whole-program checker in `typechecker/infer/`, after imports
+//! once, by the whole-program checker in `type_inferer/infer/`, after imports
 //! are merged, and the type errors are its to report.
 //!
 //! [`fill_struct_literal_defaults`] is the half that has to wait for the
@@ -26,15 +26,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::ir::{
+    CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt, StructFieldDef,
+};
 use crate::{
     builtins,
-    frontend::{
-        ast::{
-            CatchArm, DecoratorList, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt,
-            StructFieldDef,
-        },
-        error::{FieldOwner, JadeError, Result, Span},
-    },
+    errors::{FieldOwner, JadeError, Result, Span},
 };
 
 // ── The name table ───────────────────────────────────────────────────────────
@@ -87,7 +84,7 @@ pub struct Names {
     /// Every class a class inherits, nearest first, flattened transitively.
     struct_ancestors: HashMap<String, Vec<String>>,
     /// Each class's member decorators and declarations, as its body wrote them.
-    struct_members: HashMap<String, crate::frontend::ast::ClassMembers>,
+    struct_members: HashMap<String, crate::ir::ClassMembers>,
     /// Where each class was declared, so an inheritance error points at the
     /// child rather than at wherever the clash was noticed.
     struct_spans: HashMap<String, Span>,
@@ -406,10 +403,10 @@ pub fn resolve_library(program: Program) -> Result<Program> {
 
 /// Purpose: This function runs the per-file pass with a name table to start from.
 fn resolve_with(program: Program, mut ctx: Names) -> Result<Program> {
-    pre_pass(&program.stmts, &mut ctx);
+    pre_pass(program.stmts(), &mut ctx);
     resolve_inheritance(&mut ctx)?;
-    let stmts = resolve_stmts(program.stmts, &mut ctx)?;
-    Ok(Program { stmts })
+    let stmts = resolve_stmts(program.into_stmts(), &mut ctx)?;
+    Ok(Program::new(stmts))
 }
 
 // ── Cross-file struct-literal default fill ────────────────────────────────────
@@ -430,7 +427,7 @@ fn resolve_with(program: Program, mut ctx: Names) -> Result<Program> {
 pub fn fill_struct_literal_defaults(program: &mut Program) -> Result<()> {
     // Collect every StructDef (from this file and from inlined imports).
     let mut defs: HashMap<String, Vec<StructFieldDef>> = HashMap::new();
-    collect_struct_defs_into(&program.stmts, &mut defs);
+    collect_struct_defs_into(program.stmts(), &mut defs);
 
     // Then finish any inheritance that crossed a file boundary.
     //
@@ -441,12 +438,12 @@ pub fn fill_struct_literal_defaults(program: &mut Program) -> Result<()> {
     // into `defs`, because a literal's missing defaults are filled from `defs`
     // just below while the checker and MIR read the nodes.
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
-    collect_struct_parents_into(&program.stmts, &mut parents);
+    collect_struct_parents_into(program.stmts(), &mut parents);
     fold_inherited_fields(&mut defs, &parents);
-    write_back_struct_fields(&mut program.stmts, &defs);
+    write_back_struct_fields(program.stmts_mut(), &defs);
 
     let mut filling = Vec::new();
-    fill_in_stmts(&mut program.stmts, &defs, &mut filling)
+    fill_in_stmts(program.stmts_mut(), &defs, &mut filling)
 }
 
 fn collect_struct_parents_into(stmts: &[Stmt], out: &mut HashMap<String, Vec<String>>) {
@@ -618,6 +615,14 @@ fn fill_in_expr(
         ExprKind::Await { expr } | ExprKind::Is { value: expr, .. } => {
             fill_in_expr(expr, defs, filling)?
         }
+        ExprKind::Function(def) => fill_in_stmt(def, defs, filling)?,
+        ExprKind::Decorator { callee, target, kwargs } => {
+            fill_in_expr(callee, defs, filling)?;
+            fill_in_expr(target, defs, filling)?;
+            for (_, v) in kwargs {
+                fill_in_expr(v, defs, filling)?;
+            }
+        }
         ExprKind::Call { callee, args, kwargs } => {
             fill_in_expr(callee, defs, filling)?;
             for a in args.iter_mut() {
@@ -730,7 +735,7 @@ fn fill_in_expr(
 /// Outputs: `Ok(())` with `class` pushed, which the caller pops, or the error.
 fn enter_fill(filling: &mut Vec<String>, class: &str, field: &str, span: Span) -> Result<()> {
     if filling.iter().any(|c| c == class) {
-        let c = crate::typechecker::infer::display_type_name(class).to_string();
+        let c = crate::type_inferer::infer::display_type_name(class).to_string();
         return Err(JadeError::TypeError {
             message: format!(
                 "the default of {c}'s field '{field}' builds another {c}, whose default builds \
@@ -968,7 +973,7 @@ fn flatten_struct(
 /// called before its definition, or a class used before its own, resolves.
 fn pre_pass(stmts: &[Stmt], ctx: &mut Names) {
     for stmt in stmts {
-        match stmt {
+        match stmt.definition() {
             Stmt::FnDef { name, body, .. } => {
                 let kind = if body_yields(body) { NameKind::Generator } else { NameKind::Function };
                 ctx.define(name.clone(), kind);
@@ -1076,16 +1081,12 @@ fn resolve_stmts(stmts: Vec<Stmt>, ctx: &mut Names) -> Result<Vec<Stmt>> {
     stmts.into_iter().map(|s| resolve_stmt(s, ctx)).collect()
 }
 
-/// Purpose: This function rewrites one function's parameters, body and
-/// decorators, binding the parameters inside the body.
-///
-/// Outputs: the parameters, body and decorators, rewritten.
+/// Resolve defaults in the outer scope and the body in the parameter scope.
 fn resolve_function(
     params: Params,
     body: Vec<Stmt>,
-    decorators: DecoratorList,
     ctx: &mut Names,
-) -> Result<(Params, Vec<Stmt>, DecoratorList)> {
+) -> Result<(Params, Vec<Stmt>)> {
     ctx.push_scope();
     for (pname, _) in &params {
         ctx.define(pname.clone(), NameKind::Value);
@@ -1102,8 +1103,7 @@ fn resolve_function(
         .into_iter()
         .map(|(pname, default)| Ok((pname, default.map(|e| resolve_expr(e, ctx)).transpose()?)))
         .collect::<Result<Vec<_>>>()?;
-    let decorators = resolve_decorators(decorators, ctx)?;
-    Ok((params, body, decorators))
+    Ok((params, body))
 }
 
 fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
@@ -1117,10 +1117,10 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Variable bindings ─────────────────────────────────────────────────
-        Stmt::Let { name, value, annotation, span } => {
+        Stmt::Let { name, value, typ3, span } => {
             let value = resolve_expr(value, ctx)?;
             ctx.define(name.clone(), ctx.kind_of(&value));
-            Stmt::Let { name, value, annotation, span }
+            Stmt::Let { name, value, typ3, span }
         }
 
         Stmt::Assign { name, value, span } => {
@@ -1130,19 +1130,19 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Functions ─────────────────────────────────────────────────────────
-        Stmt::FnDef { name, params, body, decorators, kind, signature, span } => {
+        Stmt::FnDef { name, params, body, kind, signature, span } => {
             check_fn_kind(&name, kind, false, &params, &body, span)?;
-            let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
+            let (params, body) = resolve_function(params, body, ctx)?;
             let nk = if body_yields(&body) { NameKind::Generator } else { NameKind::Function };
             ctx.define(name.clone(), nk);
-            Stmt::FnDef { name, params, body, decorators, kind, signature, span }
+            Stmt::FnDef { name, params, body, kind, signature, span }
         }
 
-        Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span } => {
+        Stmt::AsyncFnDef { name, params, body, kind, signature, span } => {
             check_fn_kind(&name, kind, true, &params, &body, span)?;
-            let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
+            let (params, body) = resolve_function(params, body, ctx)?;
             ctx.define(name.clone(), NameKind::AsyncFunction);
-            Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span }
+            Stmt::AsyncFnDef { name, params, body, kind, signature, span }
         }
 
         Stmt::Yield { value, span } => Stmt::Yield { value: resolve_expr(value, ctx)?, span },
@@ -1209,12 +1209,11 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
             Stmt::StructDef { name, fields: fields?, parents, members, span }
         }
 
-        Stmt::ExtendBlock { type_name, methods, decorators, outside, span } => {
+        Stmt::ExtendBlock { type_name, methods, outside, span } => {
             // Each method is a FnDef, which binds its own parameters, `self`
             // first, in a scope of its own.
             let methods = resolve_stmts(methods, ctx)?;
-            let decorators = resolve_decorators(decorators, ctx)?;
-            Stmt::ExtendBlock { type_name, methods, decorators, outside, span }
+            Stmt::ExtendBlock { type_name, methods, outside, span }
         }
 
         // ── Mutations ─────────────────────────────────────────────────────────
@@ -1307,20 +1306,6 @@ fn resolve_block(body: Vec<Stmt>, ctx: &mut Names) -> Result<Vec<Stmt>> {
     let out = resolve_stmts(body, ctx);
     ctx.pop_block_scope();
     out
-}
-
-/// Purpose: This function rewrites a definition's decorator arguments.
-fn resolve_decorators(decorators: DecoratorList, ctx: &mut Names) -> Result<DecoratorList> {
-    decorators
-        .into_iter()
-        .map(|(name, args)| {
-            let args = args
-                .into_iter()
-                .map(|(kw, a)| Ok((kw, resolve_expr(a, ctx)?)))
-                .collect::<Result<Vec<_>>>()?;
-            Ok((name, args))
-        })
-        .collect()
 }
 
 /// Purpose: This function checks a definition against the rules of its kind
@@ -1531,6 +1516,27 @@ fn expr_names(e: &Expr, n: &str) -> bool {
 pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {
+        ExprKind::Function(def) => {
+            if let Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } =
+                def.as_ref()
+            {
+                for (_, default) in params {
+                    if let Some(value) = default {
+                        visit_expr(value, f);
+                    }
+                }
+                for stmt in body {
+                    walk_stmt_exprs(stmt, &mut |value| visit_expr(value, f));
+                }
+            }
+        }
+        ExprKind::Decorator { callee, target, kwargs } => {
+            visit_expr(callee, f);
+            visit_expr(target, f);
+            for (_, v) in kwargs {
+                visit_expr(v, f);
+            }
+        }
         ExprKind::Is { value, .. } => visit_expr(value, f),
         ExprKind::Call { callee, args, kwargs } => {
             visit_expr(callee, f);
@@ -1646,7 +1652,7 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
         ExprKind::Is { value, class } => {
             // Library code may test a built-in type: `x is int`.
             let builtin = ctx.library
-                && crate::typechecker::infer::builtin_test_type(&class).is_some()
+                && crate::type_inferer::infer::builtin_test_type(&class).is_some()
                 && !ctx.struct_defs.contains_key(&class);
             if !builtin
                 && !class.contains('.')
@@ -1702,6 +1708,15 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
             ExprKind::UnaryOp { op, operand: boxed(*operand, ctx)? }
         }
 
+        ExprKind::Function(def) => ExprKind::Function(Box::new(resolve_stmt(*def, ctx)?)),
+        ExprKind::Decorator { callee, target, kwargs } => ExprKind::Decorator {
+            callee: boxed(*callee, ctx)?,
+            target: boxed(*target, ctx)?,
+            kwargs: kwargs
+                .into_iter()
+                .map(|(k, v)| Ok((k, resolve_expr(v, ctx)?)))
+                .collect::<Result<_>>()?,
+        },
         // ── Calls ─────────────────────────────────────────────────────────────
         ExprKind::Call { callee, args, kwargs } => {
             return resolve_call(*callee, args, kwargs, span, ctx);
@@ -1850,7 +1865,7 @@ fn resolve_call(
     if let ExprKind::Identifier(name) = &callee.kind
         && ctx.struct_defs.contains_key(name)
     {
-        if args.len() == 1 && crate::frontend::ast::split_marker(&kwargs).0.is_empty() {
+        if args.len() == 1 && kwargs.is_empty() {
             let arg = args.into_iter().map(|a| resolve_expr(a, ctx)).collect::<Result<_>>()?;
             return Ok(Expr::new(
                 ExprKind::Call { callee: Box::new(callee), args: arg, kwargs: Vec::new() },
@@ -1977,7 +1992,7 @@ fn resolve_struct_literal(
     // Required fields. With a base, a field the literal leaves out is read
     // from it, and whether the base's class has it is the whole-program
     // checker's question. A private field is left to
-    // `typechecker::infer::members`, which knows whether the literal is inside
+    // `type_inferer::infer::members`, which knows whether the literal is inside
     // the class and can name a constructor in its message.
     for def_field in &def_fields {
         if let StructFieldDef::Required(req) = def_field
@@ -2390,4 +2405,4 @@ fn extract_type_name(expr: &Expr) -> Option<String> {
     }
 }
 
-// Tests for this module live in `src/typechecker/tests.rs` (`mod resolve`).
+// Tests for this module live in `src/type_inferer/tests.rs` (`mod resolve`).

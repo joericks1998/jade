@@ -1,15 +1,8 @@
 //! Lowering the checked program into MIR.
 //!
-//! The checker's answer (`typechecker::infer::Typed`) says, for every instance it
-//! reached, the type of every expression and slot and the target of every call,
-//! keyed by the address of the syntax node. This walks each instance's body
-//! once with those answers in hand and writes MIR: locals for variables and
-//! temporaries, blocks for control flow, and an explicit conversion wherever a
-//! value meets a slot of a wider type, such as an `int` stored in an `int?`.
-//!
-//! Anything the static backend does not compile yet stops here with
-//! `JadeError::NotYetStatic`, naming the feature. The phases that add them are
-//! listed in `design/v2-static-values.md`.
+//! Each expression carries its inferred type. A function instance selects
+//! the type of a polymorphic expression. Lowering writes MIR with explicit
+//! control flow, temporaries and conversions.
 
 mod ops;
 mod packages;
@@ -18,10 +11,10 @@ mod pipe;
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::frontend::ast::{self, Expr, ExprKind, FStrPart};
-use crate::frontend::ast::{BinOpKind, UnaryOpKind};
-use crate::frontend::error::{JadeError, Span};
-use crate::typechecker::infer::{FnKey, InstKey, StaticTest, Target, Typed};
+use crate::errors::{JadeError, Span};
+use crate::ir::{self, Expr, ExprKind, FStrPart};
+use crate::ir::{BinOpKind, UnaryOpKind};
+use crate::type_inferer::infer::{FnKey, InstKey, StaticTest, Target};
 
 type Result<T> = std::result::Result<T, JadeError>;
 
@@ -29,16 +22,16 @@ type Result<T> = std::result::Result<T, JadeError>;
 #[derive(Clone, Copy)]
 pub(super) struct FnDef<'a> {
     pub params: &'a [(String, Option<Expr>)],
-    pub body: &'a [ast::Stmt],
+    pub body: &'a [ir::Stmt],
     pub is_async: bool,
 }
 
 /// Purpose: This struct holds what every function's lowering shares.
 pub(super) struct Lowerer<'a> {
-    top: &'a [ast::Stmt],
+    program: &'a ir::Ir,
     /// What each Rust package function takes and returns, by
     /// `__native$<pkg>$<fn>`.
-    native_sigs: HashMap<String, crate::typechecker::infer::native::NativeSig>,
+    native_sigs: HashMap<String, crate::type_inferer::infer::native::NativeSig>,
     fns: HashMap<&'a str, FnDef<'a>>,
     methods: HashMap<(&'a str, &'a str), FnDef<'a>>,
     /// Each class field's declared default, by class and field, for a
@@ -47,7 +40,6 @@ pub(super) struct Lowerer<'a> {
     func_ids: HashMap<InstKey, FuncId>,
     /// Each instance's parameter and return types.
     sigs: HashMap<InstKey, (Vec<Ty>, Ty)>,
-    exprs: HashMap<InstKey, HashMap<usize, Ty>>,
     targets: HashMap<InstKey, HashMap<usize, Target>>,
     slots: HashMap<InstKey, HashMap<usize, Ty>>,
     pub(super) globals: HashMap<String, (GlobalId, Ty)>,
@@ -60,63 +52,35 @@ pub(super) struct Lowerer<'a> {
     extra: std::cell::RefCell<Vec<Extra>>,
     /// How many instances there are, so a made function's id follows them.
     n_instances: usize,
-    /// Every expression the checker typed as a stream, by instance and
-    /// address. MIR's types read a stream as an array, and a pipe needs to
-    /// know which it has.
-    pub(super) streams: HashSet<(InstKey, usize)>,
-    /// How `?` opens each promptkit prompt, by instance and node: 1 with
-    /// thinking off, 2 with it on. `__infer.kit` reads it; any other prompt
-    /// is 0.
-    pub(super) kits: HashMap<(InstKey, usize), i64>,
-    /// The expressions whose value is a prompt, so assigning one to a
-    /// variable hands the variable's KV cache sequence on.
-    pub(super) prompts: std::collections::HashSet<(InstKey, usize)>,
-    /// Each expression whose type is a promptkit model, by instance and node,
-    /// with the model's name: `dovata::kv`'s `model =` routes by it.
-    pub(super) model_args: HashMap<(InstKey, usize), String>,
 }
 
 /// Purpose: This struct holds one function made while lowering.
 struct Extra {
     /// For an adapter, the named function and the joined type it stands
     /// behind, so a second request finds it.
-    adapter: Option<(String, crate::typechecker::infer::FnTy)>,
+    adapter: Option<(String, crate::type_inferer::infer::FnTy)>,
     func: Func,
 }
 
-/// Purpose: This function lowers a whole checked program into MIR.
-///
-/// Inputs:
-/// - `program`: the merged program the checker checked.
-/// - `typed`: the checker's answer for it.
-///
-/// Outputs: the MIR program, or the first feature the static backend cannot
-/// compile yet.
-pub fn lower_program(program: &ast::Program, typed: &Typed) -> Result<Program> {
-    lower_program_with(program, typed, None, &HashMap::new())
+/// Lower a typed program without native dependencies.
+pub fn lower_program(program: &ir::Ir) -> Result<Program> {
+    lower_program_with(program, None, &HashMap::new())
 }
 
-/// Purpose: This function lowers a program that calls Rust packages.
-///
-/// Inputs:
-/// - `program`, `typed`: as for [`lower_program`].
-/// - `rust`: the staticlib to link and its system libraries, when the program
-///   calls a Rust package.
-/// - `sigs`: what each Rust function takes and returns, by
-///   `__native$<pkg>$<fn>`.
-///
-/// Outputs: the MIR program.
+/// Lower each inferred instance to basic blocks with explicit ownership operations.
 pub fn lower_program_with(
-    program: &ast::Program,
-    typed: &Typed,
+    program: &ir::Ir,
     rust: Option<crate::rustpkg::Link>,
-    sigs: &HashMap<String, crate::typechecker::infer::native::NativeSig>,
+    sigs: &HashMap<String, crate::type_inferer::infer::native::NativeSig>,
 ) -> Result<Program> {
-    let mut l = Lowerer::new(&program.stmts, typed);
+    if !program.instances.iter().any(|(k, _, _)| k.func == FnKey::Main) {
+        return Err(internal("IR has not been inferred", Span { line: 0, col: 0 }));
+    }
+    let mut l = Lowerer::new(program);
     l.native_sigs = sigs.clone();
-    l.collect(&program.stmts);
+    l.collect(program.stmts());
 
-    let mut keys: Vec<&(InstKey, Vec<Ty>, Ty)> = typed.instances.iter().collect();
+    let mut keys: Vec<&(InstKey, Vec<Ty>, Ty)> = program.instances.iter().collect();
     keys.sort_by_key(|(k, _, _)| (k.func != FnKey::Main, inst_label(k)));
     for (i, (k, params, ret)) in keys.iter().enumerate() {
         l.func_ids.insert(k.clone(), FuncId(i as u32));
@@ -139,7 +103,7 @@ pub fn lower_program_with(
         .collect();
     globals.sort_by_key(|(id, _)| id.0);
     let mut drops: Vec<(String, Vec<FuncId>)> = Vec::new();
-    for (class, keys) in typed.drops.iter() {
+    for (class, keys) in program.drops.iter() {
         drops.push((
             class.clone(),
             keys.iter().filter_map(|k| l.func_ids.get(k).copied()).collect(),
@@ -154,7 +118,7 @@ pub fn lower_program_with(
         drops,
         rust,
         infer: None,
-        models: typed.models.clone(),
+        models: program.models.clone(),
         more: Vec::new(),
     })
 }
@@ -175,7 +139,7 @@ pub(super) fn inst_label(k: &InstKey) -> String {
     format!("{base}({})", args.join(", "))
 }
 
-/// Purpose: This function replaces any slot the checker left empty with `nil`.
+/// Purpose: This function replaces any slot the inferer left empty with `nil`.
 ///
 /// Inputs:
 /// - `t`: a resolved type.
@@ -197,16 +161,6 @@ pub fn norm(t: &Ty) -> Ty {
         Ty::Prompt(_) | Ty::Model(_) => Ty::Str,
         other => other.clone(),
     }
-}
-
-/// Purpose: This function gives a syntax node its identity, as the checker does.
-///
-/// Inputs:
-/// - `x`: any node.
-///
-/// Outputs: its address.
-pub(super) fn addr<T>(x: &T) -> usize {
-    x as *const T as usize
 }
 
 /// Purpose: This function makes the error for a feature not compiled yet.
@@ -244,7 +198,7 @@ pub(super) fn internal(what: impl std::fmt::Display, span: Span) -> JadeError {
 ///
 /// Outputs: nothing.
 fn note_if_named(e: &Expr, name: &str, found: &mut bool) {
-    crate::typechecker::resolve::visit_expr(e, &mut |x| {
+    crate::type_inferer::resolve::visit_expr(e, &mut |x| {
         *found |= matches!(&x.kind, ExprKind::Identifier(n) if n == name)
     })
 }
@@ -285,62 +239,21 @@ fn cmp_op(o: &BinOpKind) -> Option<CmpOp> {
 }
 
 impl<'a> Lowerer<'a> {
-    /// Purpose: This function makes the shared state, regrouping the checker's
-    /// answers by instance.
-    ///
-    /// Inputs:
-    /// - `top`: the program's statements.
-    /// - `typed`: the checker's answer.
-    ///
-    /// Outputs: the lowerer.
-    fn new(top: &'a [ast::Stmt], typed: &'a Typed) -> Self {
-        let mut exprs: HashMap<InstKey, HashMap<usize, Ty>> = HashMap::new();
-        for ((k, a), t) in &typed.types {
-            exprs.entry(k.clone()).or_default().insert(*a, norm(t));
-        }
+    fn new(program: &'a ir::Ir) -> Self {
         let mut targets: HashMap<InstKey, HashMap<usize, Target>> = HashMap::new();
-        for ((k, a), t) in &typed.targets {
+        for ((k, a), t) in &program.targets {
             targets.entry(k.clone()).or_default().insert(*a, t.clone());
         }
         let mut slots: HashMap<InstKey, HashMap<usize, Ty>> = HashMap::new();
-        for ((k, a), t) in &typed.slots {
+        for ((k, a), t) in &program.slots {
             slots.entry(k.clone()).or_default().insert(*a, norm(t));
         }
-        let prompts = typed
-            .types
-            .iter()
-            .filter(|(_, t)| matches!(t, Ty::Prompt(_)))
-            .map(|(k, _)| k.clone())
-            .collect();
-        let kits = typed
-            .types
-            .iter()
-            .filter_map(|(k, t)| match t {
-                Ty::Prompt(Some(kit)) => Some((k.clone(), if kit.think { 2 } else { 1 })),
-                _ => None,
-            })
-            .collect();
-        let model_args = typed
-            .types
-            .iter()
-            .filter_map(|(k, t)| match t {
-                Ty::Model(m) => Some((k.clone(), m.clone())),
-                _ => None,
-            })
-            .collect();
-        let streams = typed
-            .types
-            .iter()
-            .filter(|(_, t)| matches!(t, Ty::Stream(_)))
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let mut names: Vec<&String> = typed.structs.keys().collect();
+        let mut names: Vec<&String> = program.structs.keys().collect();
         names.sort();
         let mut structs = Vec::new();
         let mut struct_ids = HashMap::new();
         for n in names {
-            let info = &typed.structs[n];
+            let info = &program.structs[n];
             struct_ids.insert(n.clone(), structs.len() as u32);
             structs.push(StructDef {
                 name: n.clone(),
@@ -349,34 +262,29 @@ impl<'a> Lowerer<'a> {
             });
         }
 
-        let mut gnames: Vec<&String> = typed.globals.keys().collect();
+        let mut gnames: Vec<&String> = program.globals.keys().collect();
         gnames.sort();
         let globals = gnames
             .into_iter()
             .enumerate()
-            .map(|(i, n)| (n.clone(), (GlobalId(i as u32), norm(&typed.globals[n]))))
+            .map(|(i, n)| (n.clone(), (GlobalId(i as u32), norm(&program.globals[n]))))
             .collect();
 
         Lowerer {
-            top,
+            program,
             native_sigs: HashMap::new(),
             fns: HashMap::new(),
             methods: HashMap::new(),
             defaults: HashMap::new(),
             func_ids: HashMap::new(),
             sigs: HashMap::new(),
-            exprs,
             targets,
             slots,
             globals,
             struct_ids,
             structs,
             extra: std::cell::RefCell::new(Vec::new()),
-            n_instances: typed.instances.len(),
-            streams,
-            kits,
-            prompts,
-            model_args,
+            n_instances: program.instances.len(),
             packages: crate::builtins::all_packages()
                 .iter()
                 .map(|p| p.global_name.to_string())
@@ -392,20 +300,21 @@ impl<'a> Lowerer<'a> {
     /// - `stmts`: the program's statements.
     ///
     /// Outputs: none.
-    fn collect(&mut self, stmts: &'a [ast::Stmt]) {
+    fn collect(&mut self, stmts: &'a [ir::Stmt]) {
         for s in stmts {
-            match s {
-                ast::Stmt::FnDef { name, params, body, .. }
-                | ast::Stmt::AsyncFnDef { name, params, body, .. } => {
-                    let is_async = matches!(s, ast::Stmt::AsyncFnDef { .. });
+            let declaration = s.definition();
+            match declaration {
+                ir::Stmt::FnDef { name, params, body, .. }
+                | ir::Stmt::AsyncFnDef { name, params, body, .. } => {
+                    let is_async = matches!(declaration, ir::Stmt::AsyncFnDef { .. });
                     self.fns.insert(name, FnDef { params, body, is_async });
                 }
-                ast::Stmt::ExtendBlock { type_name, methods, .. } => {
+                ir::Stmt::ExtendBlock { type_name, methods, .. } => {
                     for m in methods {
-                        if let ast::Stmt::FnDef { name, params, body, .. }
-                        | ast::Stmt::AsyncFnDef { name, params, body, .. } = m
+                        if let ir::Stmt::FnDef { name, params, body, .. }
+                        | ir::Stmt::AsyncFnDef { name, params, body, .. } = m
                         {
-                            let is_async = matches!(m, ast::Stmt::AsyncFnDef { .. });
+                            let is_async = matches!(m, ir::Stmt::AsyncFnDef { .. });
                             self.methods.insert(
                                 (type_name.as_str(), name.as_str()),
                                 FnDef { params, body, is_async },
@@ -413,10 +322,10 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                 }
-                ast::Stmt::StructDef { name, fields, .. } => {
+                ir::Stmt::StructDef { name, fields, .. } => {
                     for f in fields {
-                        if let ast::StructFieldDef::Let { name: field, default }
-                        | ast::StructFieldDef::Prompt { name: field, default } = f
+                        if let ir::StructFieldDef::Let { name: field, default }
+                        | ir::StructFieldDef::Prompt { name: field, default } = f
                         {
                             self.defaults.insert((name.as_str(), field.as_str()), default);
                         }
@@ -431,7 +340,7 @@ impl<'a> Lowerer<'a> {
     /// stand behind a pointer of a joined function type, making it the first
     /// time.
     ///
-    /// The checker checked the function at the joined type's parameter types,
+    /// The inferer checked the function at the joined type's parameter types,
     /// with its remaining parameters' defaults after them. The adapter takes
     /// exactly the joined type's parameters, fills the defaults, calls that
     /// instance, and converts its result to the joined type's.
@@ -445,7 +354,7 @@ impl<'a> Lowerer<'a> {
     pub(super) fn adapter(
         &self,
         name: &str,
-        ft: &crate::typechecker::infer::FnTy,
+        ft: &crate::type_inferer::infer::FnTy,
         span: Span,
     ) -> Result<FuncId> {
         let mut made = None;
@@ -549,11 +458,11 @@ impl<'a> Lowerer<'a> {
     /// Outputs: their ids, first set first.
     pub(super) fn global_order(&self) -> Vec<GlobalId> {
         let mut out = Vec::new();
-        for s in self.top {
+        for s in self.program.stmts() {
             let name = match s {
-                ast::Stmt::Let { name, .. }
-                | ast::Stmt::Assign { name, .. }
-                | ast::Stmt::PromptDecl { name, .. } => name,
+                ir::Stmt::Let { name, .. }
+                | ir::Stmt::Assign { name, .. }
+                | ir::Stmt::PromptDecl { name, .. } => name,
                 _ => continue,
             };
             if let Some((g, _)) = self.globals.get(name)
@@ -666,7 +575,7 @@ impl<'a> Lowerer<'a> {
         let mut check = |e: &Expr| note_if_named(e, name, &mut found);
         for d in self.fns.values().chain(self.methods.values()) {
             for st in d.body {
-                crate::typechecker::resolve::walk_stmt_exprs(st, &mut check);
+                crate::type_inferer::resolve::walk_stmt_exprs(st, &mut check);
             }
         }
         found
@@ -689,7 +598,6 @@ impl<'a> Lowerer<'a> {
         Fx {
             l: self,
             key: k.clone(),
-            types: self.exprs.get(k).unwrap_or(empty),
             targets: self.targets.get(k).unwrap_or(empty_t),
             slots: self.slots.get(k).unwrap_or(empty),
             is_main: k.func == FnKey::Main,
@@ -722,7 +630,7 @@ impl<'a> Lowerer<'a> {
         let (params, ret) = self.sigs[k].clone();
         let mut fx = self.new_fx(k, ret);
         let (name, body) = match &k.func {
-            FnKey::Main => ("main".to_string(), self.top),
+            FnKey::Main => ("main".to_string(), self.program.stmts()),
             other => {
                 let Some(def) = self.def_of(other) else {
                     return Err(internal(
@@ -768,7 +676,7 @@ impl<'a> Lowerer<'a> {
         }
         fx.defer_lets(body);
         fx.lower_body(body)?;
-        let library = crate::typechecker::infer::is_library_fn(&k.func);
+        let library = crate::type_inferer::infer::is_library_fn(&k.func);
         Ok(Func {
             name,
             params: nparams,
@@ -781,23 +689,23 @@ impl<'a> Lowerer<'a> {
 }
 
 /// Purpose: This function notes every name a statement assigns, at any depth.
-fn collect_assigned<'a>(st: &'a ast::Stmt, out: &mut std::collections::HashSet<&'a str>) {
+fn collect_assigned<'a>(st: &'a ir::Stmt, out: &mut std::collections::HashSet<&'a str>) {
     match st {
-        ast::Stmt::Assign { name, .. }
-        | ast::Stmt::IndexAssign { name, .. }
-        | ast::Stmt::FieldAssign { object: name, .. } => {
+        ir::Stmt::Assign { name, .. }
+        | ir::Stmt::IndexAssign { name, .. }
+        | ir::Stmt::FieldAssign { object: name, .. } => {
             out.insert(name.as_str());
         }
-        ast::Stmt::If { then_body, else_body, .. } => {
+        ir::Stmt::If { then_body, else_body, .. } => {
             then_body.iter().for_each(|s| collect_assigned(s, out));
             if let Some(e) = else_body {
                 e.iter().for_each(|s| collect_assigned(s, out));
             }
         }
-        ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } => {
+        ir::Stmt::While { body, .. } | ir::Stmt::For { body, .. } => {
             body.iter().for_each(|s| collect_assigned(s, out))
         }
-        ast::Stmt::TryCatch { body, arms, .. } => {
+        ir::Stmt::TryCatch { body, arms, .. } => {
             body.iter().for_each(|s| collect_assigned(s, out));
             for a in arms {
                 a.body.iter().for_each(|s| collect_assigned(s, out));
@@ -813,37 +721,36 @@ fn collect_assigned<'a>(st: &'a ast::Stmt, out: &mut std::collections::HashSet<&
 /// - `s`: the statement.
 ///
 /// Outputs: its span, or `None` for one that carries none.
-fn stmt_span(s: &ast::Stmt) -> Option<Span> {
+fn stmt_span(s: &ir::Stmt) -> Option<Span> {
     Some(match s {
-        ast::Stmt::Let { span, .. }
-        | ast::Stmt::Assign { span, .. }
-        | ast::Stmt::FnDef { span, .. }
-        | ast::Stmt::Return { span, .. }
-        | ast::Stmt::Yield { span, .. }
-        | ast::Stmt::If { span, .. }
-        | ast::Stmt::While { span, .. }
-        | ast::Stmt::For { span, .. }
-        | ast::Stmt::Break { span, .. }
-        | ast::Stmt::Continue { span, .. }
-        | ast::Stmt::StructDef { span, .. }
-        | ast::Stmt::ExtendBlock { span, .. }
-        | ast::Stmt::FieldAssign { span, .. }
-        | ast::Stmt::IndexAssign { span, .. }
-        | ast::Stmt::PromptDecl { span, .. }
-        | ast::Stmt::GrammarDecl { span, .. }
-        | ast::Stmt::Use { span, .. }
-        | ast::Stmt::FromUse { span, .. }
-        | ast::Stmt::Raise { span, .. }
-        | ast::Stmt::TryCatch { span, .. }
-        | ast::Stmt::AsyncFnDef { span, .. } => *span,
-        ast::Stmt::Expr(e) => e.span,
+        ir::Stmt::Let { span, .. }
+        | ir::Stmt::Assign { span, .. }
+        | ir::Stmt::FnDef { span, .. }
+        | ir::Stmt::Return { span, .. }
+        | ir::Stmt::Yield { span, .. }
+        | ir::Stmt::If { span, .. }
+        | ir::Stmt::While { span, .. }
+        | ir::Stmt::For { span, .. }
+        | ir::Stmt::Break { span, .. }
+        | ir::Stmt::Continue { span, .. }
+        | ir::Stmt::StructDef { span, .. }
+        | ir::Stmt::ExtendBlock { span, .. }
+        | ir::Stmt::FieldAssign { span, .. }
+        | ir::Stmt::IndexAssign { span, .. }
+        | ir::Stmt::PromptDecl { span, .. }
+        | ir::Stmt::GrammarDecl { span, .. }
+        | ir::Stmt::Use { span, .. }
+        | ir::Stmt::FromUse { span, .. }
+        | ir::Stmt::Raise { span, .. }
+        | ir::Stmt::TryCatch { span, .. }
+        | ir::Stmt::AsyncFnDef { span, .. } => *span,
+        ir::Stmt::Expr(e) => e.span,
     })
 }
 
 /// Purpose: This struct holds the state of lowering one function.
 pub(super) struct Fx<'a, 'l> {
     pub(super) l: &'l Lowerer<'a>,
-    pub(super) types: &'l HashMap<usize, Ty>,
     pub(super) targets: &'l HashMap<usize, Target>,
     /// The instance being lowered.
     pub(super) key: InstKey,
@@ -1079,9 +986,10 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its type.
     pub(super) fn ty(&self, e: &Expr) -> Result<Ty> {
-        self.types
-            .get(&addr(e))
-            .cloned()
+        self.l
+            .program
+            .type_of(&self.key, e)
+            .map(norm)
             .ok_or_else(|| internal("an expression with no type", e.span))
     }
 
@@ -1094,12 +1002,12 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Outputs: the answer, or `NotOne` outside library code, where `x is
     /// int` names a class.
     pub(super) fn static_answer(&self, condition: &Expr) -> StaticTest {
-        if !crate::typechecker::infer::is_library_fn(&self.key.func) {
+        if !crate::type_inferer::infer::is_library_fn(&self.key.func) {
             return StaticTest::NotOne;
         }
-        // The type the checker recorded for each tested variable where it is
+        // The type the inferer recorded for each tested variable where it is
         // tested, which is its narrowed type inside a branch that narrowed it.
-        crate::typechecker::infer::static_test(condition, &mut |e| self.ty(e).ok())
+        crate::type_inferer::infer::static_test(condition, &mut |e| self.ty(e).ok())
     }
 
     /// Purpose: This function finds a variable: a local in scope, then a global.
@@ -1121,7 +1029,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Inputs:
     /// - `name`: the variable.
-    /// - `node`: the address of the statement that made its slot.
+    /// - `node`: the ID of the statement that made its slot.
     /// - `span`: where, for errors.
     ///
     /// Outputs: its place and type.
@@ -1157,7 +1065,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         if from == to {
             return Ok(op);
         }
-        // A number literal takes the sized type it meets; the checker made
+        // A number literal takes the sized type it meets; the inferer made
         // sure it fits.
         if let Ty::Sized(s) = to {
             match (&op, s.is_float()) {
@@ -1192,7 +1100,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             (Ty::Struct(_), Ty::Struct(_)) => Ok(op),
             // A named function joining others becomes a pointer to an adapter
             // with the joined signature.
-            (Ty::Func(crate::typechecker::infer::FuncRef::Named(n)), Ty::Fn(ft)) => {
+            (Ty::Func(crate::type_inferer::infer::FuncRef::Named(n)), Ty::Fn(ft)) => {
                 let id = self.l.adapter(n, ft, span)?;
                 Ok(self.assign_temp(to.clone(), Rvalue::FnAddr(id)))
             }
@@ -1228,11 +1136,11 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `body`: the statements.
     ///
     /// Outputs: `Ok(())` or the first error.
-    fn lower_body(&mut self, body: &'a [ast::Stmt]) -> Result<()> {
+    fn lower_body(&mut self, body: &'a [ir::Stmt]) -> Result<()> {
         // A function's trailing bare expression is its return value.
         if !self.is_main
             && self.stream.is_none()
-            && let Some(ast::Stmt::Expr(e)) = body.last()
+            && let Some(ir::Stmt::Expr(e)) = body.last()
         {
             for s in &body[..body.len() - 1] {
                 self.stmt(s)?;
@@ -1285,13 +1193,13 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `body`: the function's statements.
     ///
     /// Outputs: none; the names go in `deferred`.
-    pub(super) fn defer_lets(&mut self, body: &'a [ast::Stmt]) {
+    pub(super) fn defer_lets(&mut self, body: &'a [ir::Stmt]) {
         let mut assigned = std::collections::HashSet::new();
         for st in body {
             collect_assigned(st, &mut assigned);
         }
         for st in body {
-            let ast::Stmt::Let { name, value, .. } = st else { continue };
+            let ir::Stmt::Let { name, value, .. } = st else { continue };
             if assigned.contains(name.as_str()) {
                 continue;
             }
@@ -1301,7 +1209,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             let streams = matches!(self.ty(value), Ok(Ty::Array(_)));
             let pipe = match &value.kind {
                 ExprKind::Pipe { .. } => true,
-                ExprKind::Call { .. } => match self.targets.get(&addr(value)) {
+                ExprKind::Call { .. } => match self.targets.get(&value.id) {
                     Some(Target::Instance(k)) => self
                         .l
                         .def_of(&k.func)
@@ -1322,7 +1230,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `body`: the statements.
     ///
     /// Outputs: `Ok(())` or the first error.
-    fn block(&mut self, body: &'a [ast::Stmt]) -> Result<()> {
+    fn block(&mut self, body: &'a [ir::Stmt]) -> Result<()> {
         self.scopes.push(HashMap::new());
         for s in body {
             self.stmt(s)?;
@@ -1345,7 +1253,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `s`: the statement.
     ///
     /// Outputs: `Ok(())` or the first error.
-    fn stmt(&mut self, s: &'a ast::Stmt) -> Result<()> {
+    fn stmt(&mut self, s: &'a ir::Stmt) -> Result<()> {
         let outer = self.span;
         if let Some(sp) = stmt_span(s) {
             self.span = sp;
@@ -1388,24 +1296,24 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `s`: the statement.
     ///
     /// Outputs: `Ok(())` or the first error.
-    fn stmt_inner(&mut self, s: &'a ast::Stmt) -> Result<()> {
+    fn stmt_inner(&mut self, s: &'a ir::Stmt) -> Result<()> {
         match s {
             // The merge step removes every grammar declaration.
-            ast::Stmt::GrammarDecl { span, .. } => {
+            ir::Stmt::GrammarDecl { span, .. } => {
                 Err(internal("a grammar declaration reached MIR", *span))
             }
             // A deferred pipe runs where its name is used.
-            ast::Stmt::Let { name, value, .. }
+            ir::Stmt::Let { name, value, .. }
                 if self.deferred.get(name.as_str()).is_some_and(|d| std::ptr::eq(*d, value)) =>
             {
                 Ok(())
             }
-            ast::Stmt::Let { name, value, span, .. }
-            | ast::Stmt::PromptDecl { name, body: value, span } => {
+            ir::Stmt::Let { name, value, span, .. }
+            | ir::Stmt::PromptDecl { name, body: value, span } => {
                 let (v, vt) = self.expr(value)?;
                 // A prompt's text is a string of its own, which owns the
                 // prompt's KV cache sequence (codegen/infer/owners.rs).
-                let v = if matches!(s, ast::Stmt::PromptDecl { .. }) {
+                let v = if matches!(s, ir::Stmt::PromptDecl { .. }) {
                     let t = self.temp(Ty::Str);
                     let op = Op::Infer(InferFn::Own, None);
                     let v = match v {
@@ -1426,19 +1334,19 @@ impl<'a, 'l> Fx<'a, 'l> {
                         .ok_or_else(|| internal("an unknown global", *span))?;
                     (Place::Global(g), t)
                 } else {
-                    self.declare(name, addr(s), *span)?
+                    self.declare(name, s.binding_id(), *span)?
                 };
                 self.store(place, &pt, v, &vt, *span)
             }
-            ast::Stmt::Assign { name, value, span } => {
+            ir::Stmt::Assign { name, value, span } => {
                 let (v, vt) = self.expr(value)?;
                 let (place, pt) = match self.lookup(name) {
                     Some(p) => p,
-                    None => self.declare(name, addr(s), *span)?,
+                    None => self.declare(name, s.binding_id(), *span)?,
                 };
                 // A prompt variable keeps its KV cache sequence through every
                 // assignment: `p = p + reply` extends its conversation in place.
-                if self.l.prompts.contains(&(self.key.clone(), addr(value))) {
+                if matches!(self.l.program.type_of(&self.key, value), Some(Ty::Prompt(_))) {
                     let new = match &v {
                         Operand::Move(l) => Operand::Copy(Place::Local(*l)),
                         o => o.clone(),
@@ -1449,27 +1357,21 @@ impl<'a, 'l> Fx<'a, 'l> {
                 }
                 self.store(place, &pt, v, &vt, *span)
             }
-            ast::Stmt::FnDef { decorators, span, .. }
-            | ast::Stmt::AsyncFnDef { decorators, span, .. } => {
-                if !decorators.is_empty() {
-                    return Err(not_yet("decorators", *span));
-                }
-                Ok(())
-            }
-            ast::Stmt::StructDef { .. }
-            | ast::Stmt::ExtendBlock { .. }
-            | ast::Stmt::Use { .. }
-            | ast::Stmt::FromUse { .. } => Ok(()),
-            ast::Stmt::Return { .. } if self.current_link().is_some() => {
+            ir::Stmt::FnDef { .. } | ir::Stmt::AsyncFnDef { .. } => Ok(()),
+            ir::Stmt::StructDef { .. }
+            | ir::Stmt::ExtendBlock { .. }
+            | ir::Stmt::Use { .. }
+            | ir::Stmt::FromUse { .. } => Ok(()),
+            ir::Stmt::Return { .. } if self.current_link().is_some() => {
                 self.return_in_link();
                 Ok(())
             }
-            ast::Stmt::Return { span, .. } if self.stream.is_some() => {
+            ir::Stmt::Return { span, .. } if self.stream.is_some() => {
                 let (s, _) = self.stream.clone().ok_or_else(|| internal("no stream", *span))?;
                 self.terminate(Term::Return(Operand::Copy(Place::Local(s))));
                 Ok(())
             }
-            ast::Stmt::Return { value, span } => {
+            ir::Stmt::Return { value, span } => {
                 let ret = self.ret.clone();
                 let v = match value {
                     Some(e) => {
@@ -1484,8 +1386,8 @@ impl<'a, 'l> Fx<'a, 'l> {
                 self.terminate(Term::Return(v));
                 Ok(())
             }
-            ast::Stmt::If { condition, then_body, else_body, .. } => {
-                // Library code's `if (x is int)`, which the checker answered for
+            ir::Stmt::If { condition, then_body, else_body, .. } => {
+                // Library code's `if (x is int)`, which the inferer answered for
                 // this instance: only the branch it checked is lowered.
                 if let StaticTest::Known(taken) = self.static_answer(condition) {
                     return match (taken, else_body) {
@@ -1512,7 +1414,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 self.switch_to(end);
                 Ok(())
             }
-            ast::Stmt::While { condition, body, .. } => {
+            ir::Stmt::While { condition, body, .. } => {
                 let head = self.new_block();
                 let bb = self.new_block();
                 let exit = self.new_block();
@@ -1530,27 +1432,27 @@ impl<'a, 'l> Fx<'a, 'l> {
                 self.switch_to(exit);
                 Ok(())
             }
-            ast::Stmt::For { var, iterable, body, .. } if self.reads_stream(iterable) => {
+            ir::Stmt::For { var, iterable, body, .. } if self.reads_stream(iterable) => {
                 self.read_stream(s, var, body)
             }
-            ast::Stmt::For { var, iterable, body, span } => {
+            ir::Stmt::For { var, iterable, body, span } => {
                 self.for_loop(s, var, iterable, body, *span)
             }
-            ast::Stmt::Break { span } => {
+            ir::Stmt::Break { span } => {
                 let (_, brk, depth) =
                     *self.loops.last().ok_or_else(|| internal("break outside a loop", *span))?;
                 self.drop_scopes_from(depth);
                 self.terminate(Term::Goto(brk));
                 Ok(())
             }
-            ast::Stmt::Continue { span } => {
+            ir::Stmt::Continue { span } => {
                 let (cont, _, depth) =
                     *self.loops.last().ok_or_else(|| internal("continue outside a loop", *span))?;
                 self.drop_scopes_from(depth);
                 self.terminate(Term::Goto(cont));
                 Ok(())
             }
-            ast::Stmt::FieldAssign { object, field, value, span } => {
+            ir::Stmt::FieldAssign { object, field, value, span } => {
                 let (v, vt) = self.expr(value)?;
                 let (place, ot) =
                     self.lookup(object).ok_or_else(|| internal("an unknown variable", *span))?;
@@ -1569,7 +1471,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 });
                 Ok(())
             }
-            ast::Stmt::IndexAssign { name, index, value, span } => {
+            ir::Stmt::IndexAssign { name, index, value, span } => {
                 let (i, it) = self.expr(index)?;
                 let (v, vt) = self.expr(value)?;
                 let (place, tt) =
@@ -1603,10 +1505,10 @@ impl<'a, 'l> Fx<'a, 'l> {
                     other => Err(internal(format!("an index assignment into {other}"), *span)),
                 }
             }
-            ast::Stmt::Yield { value, span } if self.current_link().is_some() => {
+            ir::Stmt::Yield { value, span } if self.current_link().is_some() => {
                 self.yield_in_link(value, *span)
             }
-            ast::Stmt::Yield { value, span } if self.chan.is_some() => {
+            ir::Stmt::Yield { value, span } if self.chan.is_some() => {
                 let (ch, el) = self.chan.clone().expect("checked");
                 let (v, t) = self.expr(value)?;
                 let v = self.coerce(v, &t, &el, *span)?;
@@ -1628,7 +1530,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 self.switch_to(go);
                 Ok(())
             }
-            ast::Stmt::Yield { value, span } => {
+            ir::Stmt::Yield { value, span } => {
                 let (s, el) = self
                     .stream
                     .clone()
@@ -1642,7 +1544,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 )));
                 Ok(())
             }
-            ast::Stmt::Raise { value, span } => {
+            ir::Stmt::Raise { value, span } => {
                 let (v, vt) = self.expr(value)?;
                 let obj = match &vt {
                     // `raise "x"` raises a RuntimeError carrying the message.
@@ -1662,14 +1564,14 @@ impl<'a, 'l> Fx<'a, 'l> {
                 self.terminate(Term::Goto(h));
                 Ok(())
             }
-            ast::Stmt::TryCatch { body, arms, .. } => self.try_catch(body, arms),
+            ir::Stmt::TryCatch { body, arms, .. } => self.try_catch(body, arms),
             // A pipe written as a statement: what it makes is dropped.
-            ast::Stmt::Expr(e @ Expr { kind: ExprKind::Pipe { source, stages }, .. }) => {
+            ir::Stmt::Expr(e @ Expr { kind: ExprKind::Pipe { source, stages }, .. }) => {
                 let et = self.ty(e)?;
                 self.pipe(e, &et, source, stages, true)?;
                 Ok(())
             }
-            ast::Stmt::Expr(e) => {
+            ir::Stmt::Expr(e) => {
                 self.expr(e)?;
                 Ok(())
             }
@@ -1689,11 +1591,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `arms`: the catch arms.
     ///
     /// Outputs: `Ok(())` or an error.
-    fn try_catch(
-        &mut self,
-        body: &'a [ast::Stmt],
-        arms: &'a [crate::frontend::ast::CatchArm],
-    ) -> Result<()> {
+    fn try_catch(&mut self, body: &'a [ir::Stmt], arms: &'a [crate::ir::CatchArm]) -> Result<()> {
         let h = self.new_block();
         let end = self.new_block();
         self.handlers.push(h);
@@ -1753,17 +1651,17 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// dict's keys.
     ///
     /// Inputs:
-    /// - `s`: the statement, whose address names the loop variable's slot.
+    /// - `s`: the statement, whose ID names the loop variable's slot.
     /// - `var`, `iterable`, `body`: its parts.
     /// - `span`: where.
     ///
     /// Outputs: `Ok(())` or an error.
     fn for_loop(
         &mut self,
-        s: &'a ast::Stmt,
+        s: &'a ir::Stmt,
         var: &str,
         iterable: &'a Expr,
-        body: &'a [ast::Stmt],
+        body: &'a [ir::Stmt],
         span: Span,
     ) -> Result<()> {
         let (it, itt) = self.expr(iterable)?;
@@ -1826,7 +1724,7 @@ impl<'a, 'l> Fx<'a, 'l> {
 
         self.switch_to(bb);
         self.scopes.push(HashMap::new());
-        let (vp, vty) = self.declare(var, addr(s) + 1, span)?;
+        let (vp, vty) = self.declare(var, s.binding_id() + 1, span)?;
         let mark = self.temps.len();
         let el = self.assign_temp(
             elem.clone(),
@@ -1871,12 +1769,12 @@ impl<'a, 'l> Fx<'a, 'l> {
     #[allow(clippy::too_many_arguments)]
     fn for_handle(
         &mut self,
-        s: &'a ast::Stmt,
+        s: &'a ir::Stmt,
         var: &str,
         it: Operand,
         hty: Ty,
         elem: Ty,
-        body: &'a [ast::Stmt],
+        body: &'a [ir::Stmt],
         span: Span,
     ) -> Result<()> {
         let held = self.new_local(hty, None);
@@ -1901,7 +1799,7 @@ impl<'a, 'l> Fx<'a, 'l> {
 
         self.switch_to(bb);
         self.scopes.push(HashMap::new());
-        let (vp, vty) = self.declare(var, addr(s) + 1, span)?;
+        let (vp, vty) = self.declare(var, s.binding_id() + 1, span)?;
         let mark = self.temps.len();
         let el = self.assign_temp(elem.clone(), Rvalue::Op(Op::ChanTake(elem.clone()), vec![ch()]));
         self.store(vp, &vty, el, &elem, span)?;
@@ -1967,11 +1865,11 @@ impl<'a, 'l> Fx<'a, 'l> {
             // type, and for a `T?` whether it holds its value, or for `x is
             // nil` whether it does not.
             ExprKind::Is { value, class }
-                if let Some(want) = crate::typechecker::infer::builtin_test_type(class)
-                    && crate::typechecker::infer::is_library_fn(&self.key.func) =>
+                if let Some(want) = crate::type_inferer::infer::builtin_test_type(class)
+                    && crate::type_inferer::infer::is_library_fn(&self.key.func) =>
             {
                 let (v, t) = self.expr(value)?;
-                match crate::typechecker::infer::type_test(&t, &want) {
+                match crate::type_inferer::infer::type_test(&t, &want) {
                     StaticTest::Known(answer) => Operand::Const(Const::Bool(answer)),
                     _ => {
                         let missing = self.assign_temp(Ty::Bool, Rvalue::IsNil(v));
@@ -2013,8 +1911,11 @@ impl<'a, 'l> Fx<'a, 'l> {
                     return Err(internal(format!("an unknown name '{name}'"), span));
                 }
             }
+            ExprKind::Function(_) => Operand::Const(Const::Static(et.clone())),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                return self.call(e, &et, callee, std::slice::from_ref(target.as_ref()), kwargs);
+            }
             ExprKind::Call { callee, args, kwargs } => {
-                let (kwargs, _) = crate::frontend::ast::split_marker(kwargs);
                 return self.call(e, &et, callee, args, kwargs);
             }
             ExprKind::BinOp { op, left, right } => self.binop(op, left, right, &et, span)?,
@@ -2260,7 +2161,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                             self.coerce(v, &bft, fty, span)?
                         }
                         // The base's class lacks the field, so it takes its
-                        // declared default, which the checker checked here.
+                        // declared default, which the inferer checked here.
                         None => {
                             let default = self
                                 .l
@@ -2497,7 +2398,7 @@ impl<'a, 'l> Fx<'a, 'l> {
 
     // ── calls ────────────────────────────────────────────────────────────
 
-    /// Purpose: This function lowers a call, by what the checker resolved it to.
+    /// Purpose: This function lowers a call, by what the inferer resolved it to.
     ///
     /// Inputs:
     /// - `e`: the call node.
@@ -2514,7 +2415,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         kwargs: &'a [(String, Expr)],
     ) -> Result<(Operand, Ty)> {
         let span = e.span;
-        let target = self.targets.get(&addr(e)).cloned();
+        let target = self.targets.get(&e.id).cloned();
         match target {
             Some(Target::Instance(k)) => {
                 let def = self
@@ -2727,7 +2628,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its value and type.
     fn default_arg(&mut self, d: &'a Expr) -> Result<(Operand, Ty)> {
-        if self.types.contains_key(&addr(d)) {
+        if self.l.program.type_of(&self.key, d).is_some() {
             return self.expr(d);
         }
         Ok(match &d.kind {

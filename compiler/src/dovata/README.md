@@ -20,6 +20,6 @@ dovata holds the dovata library, the Jade packages a program imports as `use dov
 
 - `src/lib/mod.rs`: embeds each file in `LIBRARIES`, which the import pass loads when a program or the prelude `use`s one.
 - `src/infer/prelude.jde`: `use dovata::kv`, to raise its signals and apply the slides a handler asked for.
-- `src/typechecker/infer/check.rs`: `promptkit_call` types the calls into `dovata::promptkit`, whose model is part of a prompt's type.
+- `src/type_inferer/infer/check.rs`: `promptkit_call` types the calls into `dovata::promptkit`, whose model is part of a prompt's type.
 - `src/infer/rewrite.rs`: reads the `system_prompt`, `user` and `turn` calls a prompt starts with, for its role, its kit and its model.
 - Programs that run a model: `use dovata::kv`, `use dovata::experts` and `use dovata::promptkit`.

@@ -1,6 +1,6 @@
 //! The `jade` library crate.
 //!
-//! Exposes the whole toolchain: the frontend (lex → parse), the type checker,
+//! Exposes the whole toolchain: the frontend (lex → parse), the type inferer,
 //! MIR, codegen, the linker, prompts, and the package manager. The `jade` binary
 //! (`src/main.rs`) is a thin CLI on top of this.
 
@@ -27,10 +27,12 @@ pub mod cli;
 /// MIR → LLVM IR → object files, with no runtime library: the support code
 /// each program uses is written into it. LLVM turns the IR into machine code.
 pub mod codegen;
+pub mod errors;
 pub mod frontend;
 /// Prompts: the model's plan from dovata, the Jade tokenizer prelude, and the
-/// Metal kernels. Type inference is `typechecker`, not this.
+/// Metal kernels. Type inference is `type_inferer`, not this.
 pub mod infer;
+pub mod ir;
 /// Object files → a binary, with LLD inside the compiler, against the C
 /// library alone.
 pub mod link;
@@ -50,9 +52,9 @@ pub mod stdio;
 /// `src/lib/`, which a module named `lib` beside `lib.rs` cannot use.
 #[path = "lib/mod.rs"]
 pub mod stdlib;
-/// The type checker: `resolve` rewrites each file's tree on its own, and
+/// The type inferer: `resolve` rewrites each file's tree on its own, and
 /// `infer` gives every value of the merged program one static type.
-pub mod typechecker;
+pub mod type_inferer;
 
 // Native built-in packages (the `std/*` + core intrinsic registry).
 // The registry types live in `builtins`; each package is a flat top-level module.

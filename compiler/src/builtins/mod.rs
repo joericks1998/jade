@@ -2,8 +2,8 @@
 //!
 //! Each package is a flat top-level module (`crate::array`, `crate::bytes`, …)
 //! that declares its function names. Nothing here runs: the per-file pass in
-//! `typechecker/resolve.rs` binds a package's name where a `use` names it,
-//! `typechecker/infer/builtins.rs` types each call, `mir/` lowers it, and
+//! `type_inferer/resolve.rs` binds a package's name where a `use` names it,
+//! `type_inferer/infer/builtins.rs` types each call, `mir/` lowers it, and
 //! `src/codegen/` emits the code. Since 2.0.8 the table holds only the value
 //! types' own packages, `string`, `array`, `dict` and `bytes`, and the
 //! inference prelude's `__infer`.
@@ -13,7 +13,7 @@
 //! the bottom of this file answer for both kinds, for the places that only
 //! need to know whether a `use` names a std package and what it has.
 
-use crate::typechecker::resolve::Names;
+use crate::type_inferer::resolve::Names;
 
 // The built-in packages are flat top-level modules; pull them into scope so the
 // registry can refer to them by bare name.

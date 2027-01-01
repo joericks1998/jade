@@ -1,1 +1,1 @@
-examples/ffi/rust_values/unknown_function_error.jde: [9:11] the Rust package 'values' exports nothing named 'ad' — did you mean 'add'?
+examples/ffi/rust_values/unknown_function_error.jde: [9:11] Rust package 'values' does not export 'ad'. Did you mean 'add'?

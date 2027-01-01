@@ -13,7 +13,7 @@
 use std::__sys
 
 // Purpose: This function draws an int from `lo` to `hi`, both ends included.
-fn int(lo, hi) {
+pub fn int(lo, hi) {
     let a = long(lo)
     let b = long(hi)
     if (a > b) {
@@ -27,13 +27,13 @@ fn int(lo, hi) {
 
 // Purpose: This function draws a float from 0 up to but not including 1: the
 // top 53 bits of a draw, which a float holds exactly, scaled down.
-fn float() {
+pub fn float() {
     let bits = (__sys.rand_below(0) >> 11) & 0x1FFFFFFFFFFFFF
     return toFloat(bits) / 9007199254740992.0
 }
 
 // Purpose: This function picks one element of an array.
-fn choice(a) {
+pub fn choice(a) {
     let n = len(a)
     if (n == 0) {
         raise "random.choice: the array is empty"
@@ -43,7 +43,7 @@ fn choice(a) {
 
 // Purpose: This function shuffles an array in place, Fisher-Yates from the
 // last element down.
-fn shuffle(a) {
+pub fn shuffle(a) {
     let i = len(a) - 1
     while (i > 0) {
         let j = __sys.rand_below(i + 1)
@@ -56,6 +56,6 @@ fn shuffle(a) {
 
 // Purpose: This function fixes the sequence: every program seeded with the
 // same number draws the same values.
-fn seed(n) {
+pub fn seed(n) {
     __sys.rand_seed(long(n))
 }

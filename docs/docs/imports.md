@@ -4,7 +4,7 @@ title: Imports
 sidebar_label: Imports
 ---
 
-The `use` statement loads another `.jde` file or a standard-library package, and makes its definitions available in the file doing the importing. There is only *one import form*. A `use` statement names a *module*, either with `::` notation or as a bare name, and the import binds under the module's last path segment. There are no quoted file paths, and there is no `as` alias.
+The `use` statement loads another `.jde` file or a standard-library package, and makes its definitions available in the file doing the importing. Use `from module use name` to import a specific name. A `use` statement names a *module*, either with `::` notation or as a bare name, and the import binds under the module's last path segment. There are no quoted file paths, and there is no `as` alias.
 
 ```jade
 use utils          // a sibling ./utils.jde        → binds `utils`
@@ -25,8 +25,10 @@ A bare name resolves to a *sibling `.jde` file*. A `::` path descends into subdi
 Here is `math_lib.jde`, a sibling of the importer:
 
 ```jade
-fn add(a, b) { return a + b }
-fn mul(a, b) { return a * b }
+fn sum(a, b) { return a + b }
+
+pub fn add(a, b) { return sum(a, b) }
+pub fn mul(a, b) { return a * b }
 ```
 
 And here is `main.jde`, the importer:
@@ -34,8 +36,10 @@ And here is `main.jde`, the importer:
 ```jade
 use math_lib
 
-let x = math_lib.add(2, 3)   // 5
-let y = math_lib.mul(4, 5)   // 20
+fn main() {
+    let x = math_lib.add(2, 3)   // 5
+    let y = math_lib.mul(4, 5)   // 20
+}
 ```
 
 ```jade
@@ -97,12 +101,14 @@ Rules:
 
 ## What Gets Imported
 
-The imported module's top-level functions, variables, and classes are all reachable through the bound name, written `<name>.<member>`. The imported file runs all the way through before the importing file continues past the `use` statement.
+A function is private to its file unless you write `pub fn`. In the example above, `add` can call `sum` inside `math_lib.jde`. Both `math_lib.sum(2, 3)` and `from math_lib use sum` are errors in another file.
+
+The same rule applies to `pub async fn`, `pub pipe fn` and `pub decorator fn`. File constants and classes remain available through the module name. The imported file runs all the way through before the importing file continues past the `use` statement.
 
 | Exported from `mathlib.jde` (`use mathlib`) | Available after `use` |
 |----------------------------------------------|-----------------------|
-| `fn add(a, b) { … }` | `mathlib.add(2, 3)` works |
-| `let PI = 3.14159` | `mathlib.PI` is in scope |
+| `pub fn add(a, b) { … }` | `mathlib.add(2, 3)` works |
+| `const PI = 3.14159` | `mathlib.PI` is in scope |
 | `class Point { … }`, with public fields `x` and `y` | `mathlib.Point { x: 1, y: 2 }` works |
 
 ## Multiple Imports
@@ -121,13 +127,13 @@ let greeting = stringlib.concat("hello", " world")
 
 Imports are not passed along. If `a.jde` uses `b.jde`, then a third file that uses `a.jde` does *not* get access to what `b.jde` defined. Every file imports what it needs directly.
 
-The same rule decides what a *package* exposes. A package built from several files compiles all of them into one artifact, but only the entry module's own top-level functions become bindings. Everything its imports defined stays internal. To publish one of those, forward it:
+The same rule decides what a *package* exposes. A package built from several files compiles all of them into one artifact, but only the entry module's own public functions become function bindings. Everything its imports defined stays internal. To publish one of those, forward it:
 
 ```jade
 // mathlib.jde is the entry module, so it is the package's API
 use geometry
 
-fn area(w, h) { return geometry.area(w, h) }
+pub fn area(w, h) { return geometry.area(w, h) }
 ```
 
 So adding a helper to `geometry.jde` never quietly widens what users of `mathlib` can call. See [Packages](packages#jade-source-packages).

@@ -9,7 +9,7 @@ plan holds the tests of `infer/plan.rs`, the reader that turns a dovata plan and
 - `infer/plan.rs`: the module under test, which `plan.rs` declares as `mod tests` at its end.
 - `dovata`: `dovata::host`'s record types and `dovata::target`'s region kinds, to write the record a test reads.
 - `serde_json`: the plan's entries and ops, written as JSON.
-- `frontend/`, `typechecker/`, `infer/rewrite.rs`, `mir/` and `codegen/`: the tests that compile a short prompt program against a plan all the way to LLVM IR.
+- `frontend/`, `type_inferer/`, `infer/rewrite.rs`, `mir/` and `codegen/`: the tests that compile a short prompt program against a plan all the way to LLVM IR.
 
 ## Files
 

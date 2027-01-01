@@ -99,6 +99,8 @@ module.exports = [
   ['    pub name', [['pub', 'storage.modifier.visibility.jade'], ['name', '!decorator']]],
   ['    pub @int count', [['pub', 'storage.modifier.visibility.jade'], ['int', 'storage.type.jade'], ['count', '!decorator']]],
   ['    pub let legs = 4', [['let', 'keyword.declaration.jade'], ['legs', '!decorator']]],
+  ['pub fn add(a, b)', [['pub', 'storage.modifier.visibility.jade'], ['add', 'entity.name.function.jade']]],
+  ['pub async fn fetch(url)', [['pub', 'storage.modifier.visibility.jade'], ['fetch', 'entity.name.function.jade']]],
   ['    pub fn speak()', [['speak', 'entity.name.function.jade']]],
   ['    fn new(name) { }', [['new', 'entity.name.function.jade']]],
   ['fn Dog::speak() { }', [['Dog', 'entity.name.type.jade'], ['::', 'keyword.operator.path.jade'], ['speak', 'entity.name.function.jade']]],

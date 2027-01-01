@@ -40,11 +40,13 @@ impl Drop for Scratch {
 fn mir_of(src: &str) -> mir::Program {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
     let program = crate::frontend::parser::parse(tokens).expect("parse");
-    let mut tree = crate::typechecker::resolve::resolve(program).expect("resolve");
-    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
-    let typed = crate::typechecker::infer::check_program(&tree).expect("check");
-    mir::lower_program(&tree, &typed).expect("lowers")
+    let mut tree = crate::type_inferer::resolve::resolve(program).expect("resolve");
+    tree = crate::ir::Program::new(
+        crate::mir::imports::namespace_program(tree.into_stmts()).expect("imports"),
+    );
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    let typed = crate::type_inferer::infer::infer_program(tree).expect("check");
+    mir::lower_program(&typed).expect("lowers")
 }
 
 /// Purpose: This function builds a program's binary with the library cache
@@ -367,14 +369,14 @@ fn demoting_an_instance_demotes_its_callers() {
 /// one, which answers a prompt with the prompt's own text.
 fn prompt_mir(src: &str) -> mir::Program {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
-    let ast = crate::frontend::parser::parse(tokens).expect("parse");
-    let tree = crate::typechecker::resolve::resolve(ast).expect("resolve");
+    let ir = crate::frontend::parser::parse(tokens).expect("parse");
+    let tree = crate::type_inferer::resolve::resolve(ir).expect("resolve");
     let merged = crate::build::merge(tree, None).map_err(|e| e.to_string()).expect("merges");
-    let mut prog = crate::build::lower(&merged).expect("lowers");
+    let (mut prog, grammars) = crate::build::lower(merged).expect("lowers");
     let mut plan = crate::infer::scripted::plan("scripted").expect("the scripted plan");
     let (pieces, added, stops) = (&plan.pieces, &plan.added, &plan.stops);
     let n_vocab = plan.n_vocab as usize;
-    plan.grammar = crate::infer::grammar::tables(&merged.grammars, pieces, added, stops, n_vocab);
+    plan.grammar = crate::infer::grammar::tables(&grammars, pieces, added, stops, n_vocab);
     prog.infer = Some(plan);
     prog
 }

@@ -1,0 +1,8 @@
+use functions
+
+@functions.identity
+fn next(n) {
+    return functions.increment(n)
+}
+
+const result = next(2)

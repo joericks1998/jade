@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::frontend::ast::{ExprKind, Program, Stmt};
+use crate::ir::{ExprKind, Program, Stmt};
 
 /// Monotonic counter making each test's temp directory name unique.  A
 /// timestamp is not sufficient: two tests starting in the same nanosecond tick
@@ -122,27 +122,27 @@ fn cache_dir_uses_two_char_prefix() {
     assert_eq!(dir.parent().unwrap().file_name().unwrap(), "de");
 }
 
-// ── AST cache round-trip ──────────────────────────────────────────────────
+// ── IR cache round-trip ──────────────────────────────────────────────────
 
 #[test]
-fn ast_cache_write_then_read() {
+fn ir_cache_write_then_read() {
     let _home = temp_home();
     let hash = [7u8; 32];
-    let prog = Program { stmts: vec![] };
-    assert!(read_ast_cache(&hash).is_none(), "cold cache should miss");
-    write_ast_cache(&hash, "test.jde", &prog);
-    let loaded = read_ast_cache(&hash).expect("should hit after write");
-    assert_eq!(loaded.stmts.len(), 0);
+    let prog = Program::new(vec![]);
+    assert!(read_ir_cache(&hash).is_none(), "cold cache should miss");
+    write_ir_cache(&hash, "test.jde", &prog);
+    let loaded = read_ir_cache(&hash).expect("should hit after write");
+    assert_eq!(loaded.stmts().len(), 0);
 }
 
 #[test]
-fn ast_cache_miss_for_unknown_hash() {
+fn ir_cache_miss_for_unknown_hash() {
     let _home = temp_home();
     let hash = [1u8; 32];
-    write_ast_cache(&hash, "a.jde", &Program { stmts: vec![] });
+    write_ir_cache(&hash, "a.jde", &Program::new(vec![]));
     // Different hash → miss.
     let other = [2u8; 32];
-    assert!(read_ast_cache(&other).is_none());
+    assert!(read_ir_cache(&other).is_none());
 }
 
 // ── A tree the per-file pass rewrote ──────────────────────────────────────
@@ -150,20 +150,22 @@ fn ast_cache_miss_for_unknown_hash() {
 /// The cache holds the per-file pass's output, so what comes back must be the
 /// rewritten tree: a pipe with its stages, rather than the parser's raw pipe.
 #[test]
-fn ast_cache_round_trips_a_resolved_tree() {
+fn ir_cache_round_trips_a_resolved_tree() {
     let _home = temp_home();
-    let src = "pipe fn double(src) -> int { for x in src { yield x * 2 } }\nconst n = 5 |> double";
+    let src =
+        "pub pipe fn double(src) -> int { for x in src { yield x * 2 } }\nconst n = 5 |> double";
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let program = crate::frontend::parser::parse(tokens).expect("parses");
-    let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
+    let resolved = crate::type_inferer::resolve::resolve(program).expect("resolves");
     let hash = [9u8; 32];
-    assert!(read_ast_cache(&hash).is_none());
-    write_ast_cache(&hash, "test.jde", &resolved);
-    let loaded = read_ast_cache(&hash).expect("should hit after write");
-    assert_eq!(loaded.stmts.len(), 2);
-    let Stmt::FnDef { signature, .. } = &loaded.stmts[0] else { panic!("expected FnDef") };
-    assert_eq!(signature.result.as_deref(), Some("int"));
-    let Stmt::Let { value, .. } = &loaded.stmts[1] else { panic!("expected Let") };
+    assert!(read_ir_cache(&hash).is_none());
+    write_ir_cache(&hash, "test.jde", &resolved);
+    let loaded = read_ir_cache(&hash).expect("should hit after write");
+    assert_eq!(loaded.stmts().len(), 2);
+    let Stmt::FnDef { signature, .. } = &loaded.stmts()[0] else { panic!("expected FnDef") };
+    assert!(signature.public);
+    assert_eq!(signature.result, Some(crate::ir::Ty::Int));
+    let Stmt::Let { value, .. } = &loaded.stmts()[1] else { panic!("expected Let") };
     let ExprKind::Pipe { stages, .. } = &value.kind else {
         panic!("expected a Pipe, got {:?}", value.kind)
     };
@@ -176,8 +178,8 @@ fn ast_cache_round_trips_a_resolved_tree() {
 fn list_entries_reflects_written_cache() {
     let _home = temp_home();
     assert_eq!(list_entries().len(), 0);
-    write_ast_cache(&[3u8; 32], "x.jde", &Program { stmts: vec![] });
-    write_ast_cache(&[4u8; 32], "y.jde", &Program { stmts: vec![] });
+    write_ir_cache(&[3u8; 32], "x.jde", &Program::new(vec![]));
+    write_ir_cache(&[4u8; 32], "y.jde", &Program::new(vec![]));
     let entries = list_entries();
     assert_eq!(entries.len(), 2);
     for e in &entries {
@@ -189,7 +191,7 @@ fn list_entries_reflects_written_cache() {
 #[test]
 fn purge_dry_run_removes_nothing() {
     let _home = temp_home();
-    write_ast_cache(&[5u8; 32], "x.jde", &Program { stmts: vec![] });
+    write_ir_cache(&[5u8; 32], "x.jde", &Program::new(vec![]));
     let (count, bytes) = purge_entries(|_| true, true);
     assert_eq!(count, 1);
     assert!(bytes > 0);
@@ -200,8 +202,8 @@ fn purge_dry_run_removes_nothing() {
 #[test]
 fn purge_removes_matching_entries() {
     let _home = temp_home();
-    write_ast_cache(&[6u8; 32], "x.jde", &Program { stmts: vec![] });
-    write_ast_cache(&[8u8; 32], "y.jde", &Program { stmts: vec![] });
+    write_ir_cache(&[6u8; 32], "x.jde", &Program::new(vec![]));
+    write_ir_cache(&[8u8; 32], "y.jde", &Program::new(vec![]));
     let (count, _) = purge_entries(|_| true, false);
     assert_eq!(count, 2);
     assert_eq!(list_entries().len(), 0);
@@ -210,7 +212,7 @@ fn purge_removes_matching_entries() {
 #[test]
 fn purge_predicate_filters() {
     let _home = temp_home();
-    write_ast_cache(&[10u8; 32], "keep.jde", &Program { stmts: vec![] });
+    write_ir_cache(&[10u8; 32], "keep.jde", &Program::new(vec![]));
     // Predicate that never matches → nothing removed.
     let (count, _) = purge_entries(|_| false, false);
     assert_eq!(count, 0);
@@ -281,6 +283,8 @@ fn cache_format_version_is_stable() {
     // 23 in 2.0.25: `ExprKind::Sources`, the sources of `?a, ?b |> f`, is new.
     // 24 in 2.0.28: `Stmt::GrammarDecl` is new and `ExprKind::PromptDeref`
     // lost `grammar_expr`.
-    assert_eq!(CACHE_FORMAT_VERSION, 26);
+    // 28 stores typed declaration slots in the parser IR.
+    // 29 stores decorators as expressions.
+    assert_eq!(CACHE_FORMAT_VERSION, 29);
     assert!(!JADE_VERSION.is_empty());
 }

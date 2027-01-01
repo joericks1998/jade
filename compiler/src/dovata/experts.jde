@@ -17,19 +17,19 @@ use std::__infer
 
 // Purpose: This function gives the layers whose picks are counted: the
 // model's layers with experts, or 0.
-fn layers(model = "") {
+pub fn layers(model = "") {
     return __infer.kv(10, 0, 0, 0, model)
 }
 
 // Purpose: This function gives the experts of each such layer, or 0.
-fn count(model = "") {
+pub fn count(model = "") {
     return __infer.kv(11, 0, 0, 0, model)
 }
 
 // Purpose: This function gives every layer's pick counts so far, a list per
 // layer with a count per expert, by expert id. Empty when nothing is counted
 // or the model is not set up yet.
-fn picks(model = "") {
+pub fn picks(model = "") {
     let out = [[0]]
     out.pop()
     if (__infer.kv(12, 0, 0, 0, model) == 0) {
@@ -54,7 +54,7 @@ fn picks(model = "") {
 // Purpose: This function gives every layer's expert ids, most picked first,
 // fewer ids first among equal counts: the order dovata offloads from the end
 // of.
-fn order(model = "") {
+pub fn order(model = "") {
     let out = [[0]]
     out.pop()
     for row in picks(model = model) {
@@ -88,7 +88,7 @@ fn order(model = "") {
 // `expert_order` asset: `n_layers`, `n_experts`, and `expert_order`, a list of
 // ids per layer, most picked first. `tokens` says how much text the counts
 // came from, for the asset's provenance.
-fn order_json(tokens, model = "") {
+pub fn order_json(tokens, model = "") {
     let rows = ""
     for ids in order(model = model) {
         let row = ""

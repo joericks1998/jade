@@ -1,6 +1,6 @@
 //! Whole-program type inference for Jade 2.0's static values.
 //!
-//! The checker works out one concrete type for every value in a program, so the
+//! The inferer works out one concrete type for every value in a program, so the
 //! backend can compile ints to registers and structs to fixed layouts with no
 //! type tags. It needs no annotations. A function's parameter types come from
 //! each call: `add(1, 2)` checks `add`'s body with both parameters `int`, and
@@ -11,14 +11,14 @@
 //! ## How it settles
 //!
 //! Types flow in every direction: `let xs = []` learns its element type from a
-//! `push` three functions away. So the checker does not try to get everything
+//! `push` three functions away. So the inferer does not try to get everything
 //! right in one walk. Every value lives in a slot in [`ty::Store`], slots only
-//! ever widen, and the checker repeats a pass over `main` and every instance it
+//! ever widen, and the inferer repeats a pass over `main` and every instance it
 //! reaches until a whole pass changes no slot. Errors are collected only on the
 //! last pass, once every type has settled; a type that is merely not known yet
 //! on an early pass is not an error.
 //!
-//! Slots are cached per instance by the address of the syntax node that made
+//! Slots are cached per instance by the ID of the IR node that made
 //! them, so a second pass reuses the first pass's slots instead of making new
 //! ones. That is what makes "nothing changed" mean the types have settled.
 //!
@@ -39,8 +39,8 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::ast::{Expr, ExprKind, FnKind, Program, Stmt, StructFieldDef};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
+use crate::ir::{Expr, ExprKind, FnKind, Ir, Stmt, StructFieldDef};
 
 pub(crate) use builtins::canonical;
 pub use members::check_members;
@@ -52,7 +52,7 @@ pub use ty::{FnTy, FuncRef, SizedNum, Ty, display_name as display_type_name, wit
 /// instances forever; this is where that is refused.
 const MAX_INSTANCES_PER_FN: usize = 64;
 
-/// The most passes the checker makes before it calls the types unsettled.
+/// The most passes the inferer makes before it calls the types unsettled.
 const MAX_PASSES: usize = 200;
 
 /// Purpose: This enum names the code an instance checks.
@@ -74,7 +74,7 @@ pub struct InstKey {
     pub args: Vec<Ty>,
 }
 
-/// Purpose: This struct holds one function's definition, as the checker reads it.
+/// Purpose: This struct holds one function's definition, as the inferer reads it.
 #[derive(Debug, Clone)]
 struct FnInfo<'a> {
     /// The name as the program wrote it, possibly mangled by the import pass.
@@ -87,7 +87,7 @@ struct FnInfo<'a> {
     kind: FnKind,
 }
 
-/// Purpose: This struct holds what the checker knows about one struct type.
+/// Purpose: This struct holds what the inferer knows about one struct type.
 #[derive(Debug, Clone, Default)]
 struct StructInfo {
     /// Every field, inherited ones included, in layout order.
@@ -118,7 +118,7 @@ struct Instance {
     ret: Ty,
     /// For a generator, the slot every `yield` joins into.
     elem: Option<Ty>,
-    /// Slots made while checking this instance, by syntax node address.
+    /// Slots made while checking this instance, by syntax node ID.
     slots: HashMap<usize, Ty>,
     /// The pass this instance was last checked in.
     checked_in: usize,
@@ -136,34 +136,6 @@ pub enum Target {
     Builtin(String),
 }
 
-/// Purpose: This struct holds the checker's answer for a whole program.
-#[derive(Debug, Default)]
-pub struct Typed {
-    /// Every instance reached from `main`, with its parameter and return types.
-    pub instances: Vec<(InstKey, Vec<Ty>, Ty)>,
-    /// The resolved type of every expression, by instance and node address.
-    pub types: HashMap<(InstKey, usize), Ty>,
-    /// What every call resolved to, by instance and call node address.
-    pub targets: HashMap<(InstKey, usize), Target>,
-    /// Each global's resolved type.
-    pub globals: HashMap<String, Ty>,
-    /// Each struct field's resolved type, by struct and field.
-    pub fields: HashMap<(String, String), Ty>,
-    /// Every slot an instance made, resolved, by instance and the address of
-    /// the node that made it. A variable's type is its slot's, which can be
-    /// wider than the expression that first set it: `let x = nil` later
-    /// assigned `5` is `int?`.
-    pub slots: HashMap<(InstKey, usize), Ty>,
-    /// Every struct type, built-in ones included, by name.
-    pub structs: HashMap<String, StructType>,
-    /// Each class that has a destructor chain, with the `drop` instances to run
-    /// when a value of it is freed: its own first, then its ancestors', nearest
-    /// first, a shared ancestor's once and last.
-    pub drops: HashMap<String, Vec<InstKey>>,
-    /// Every model `promptkit.model` names.
-    pub models: Vec<String>,
-}
-
 /// Purpose: This struct holds one struct type's layout as the backend needs it.
 #[derive(Debug, Clone)]
 pub struct StructType {
@@ -177,7 +149,7 @@ pub struct StructType {
 }
 
 /// Purpose: This struct holds the whole checker's state.
-pub struct Checker<'a> {
+pub struct TypeInferer<'a> {
     annotations: Vec<(String, Ty, Ty, Span)>,
     signatures: HashMap<FnKey, DeclaredSignature>,
     typed_definitions: Vec<InstKey>,
@@ -206,8 +178,6 @@ pub struct Checker<'a> {
     /// Each class member's decorators, with whether the member is a field and
     /// where its class is: `(class, member, decorators, is_field, span)`.
     member_decorators: Vec<(String, String, Vec<String>, bool, Span)>,
-    /// Globals bound to the result of a decorator applied to a function.
-    decorated: HashMap<String, crate::frontend::ast::DecoratorList>,
     /// Std package names, which a variable or function of the same name shadows.
     packages: HashSet<String>,
     instances: HashMap<InstKey, Instance>,
@@ -220,7 +190,7 @@ pub struct Checker<'a> {
     /// type the literal has when nothing else decides: `int`, or `float` for a
     /// literal with a decimal point. A literal takes the type of a sized slot,
     /// so it waits for the rest of the program to fill the slot first. Rebuilt
-    /// each pass; see `Checker::accept`.
+    /// each pass; see `TypeInferer::accept`.
     pending_literals: Vec<(Ty, Ty)>,
     /// Every model `promptkit.model` names, which the build checks against
     /// the model dovata holds.
@@ -237,7 +207,7 @@ pub struct Checker<'a> {
     /// passes have settled and nothing else will.
     force_eq: bool,
     error: Option<JadeError>,
-    out: Typed,
+    out: Ir,
     /// Where a program first calls each instance of library code, and what it
     /// called, such as `path.join(int, int)`. An instance one library function
     /// makes for another takes its caller's.
@@ -248,43 +218,156 @@ pub struct Checker<'a> {
     lib_site: Option<(Span, String)>,
 }
 
-/// Purpose: This function checks a whole merged program.
-///
-/// Inputs:
-/// - `program`: the program after imports are merged and struct defaults filled.
-///
-/// Outputs: the types of everything in it, or the first type error.
-pub fn check_program(program: &Program) -> Result<Typed, JadeError> {
-    check_program_with(program, &HashMap::new())
+pub fn infer_program(program: Ir) -> Result<Ir, JadeError> {
+    infer_program_with(program, &HashMap::new())
 }
 
-/// Purpose: This function checks a program that calls Rust packages, with what
-/// their libraries describe.
-///
-/// Inputs:
-/// - `program`: the merged program.
-/// - `natives`: each Rust package function, by its `__native$<pkg>$<fn>` name.
-///
-/// Outputs: the checker's answer, as `check_program` gives it.
-pub fn check_program_with(
-    program: &Program,
+pub fn infer_program_with(
+    program: Ir,
     natives: &HashMap<String, native::NativeSig>,
-) -> Result<Typed, JadeError> {
-    let mut c = Checker::new(&program.stmts);
-    c.natives = natives.clone();
-    c.register(&program.stmts)?;
-    c.run()
+) -> Result<Ir, JadeError> {
+    let mut program = infer_pass(program, natives)?;
+    fill_declarations(&mut program);
+    Ok(program)
 }
 
-impl<'a> Checker<'a> {
+pub(crate) fn infer_routed(
+    program: Ir,
+    natives: &HashMap<String, native::NativeSig>,
+    pinned: &HashMap<String, String>,
+) -> Result<Ir, String> {
+    let mut program = infer_pass(program, natives).map_err(|e| e.to_string())?;
+    if !program.models.is_empty() && crate::infer::rewrite::route(&mut program, pinned)? {
+        program = infer_pass(program, natives).map_err(|e| e.to_string())?;
+    }
+    fill_declarations(&mut program);
+    Ok(program)
+}
+
+fn infer_pass(
+    mut program: Ir,
+    natives: &HashMap<String, native::NativeSig>,
+) -> Result<Ir, JadeError> {
+    program.index_nodes();
+    let mut c = TypeInferer::new(program.stmts());
+    c.natives = natives.clone();
+    c.register(program.stmts())?;
+    let mut result = c.run()?;
+    result.stmts = program.into_stmts();
+    let mut bindings = HashMap::new();
+    for ((_, id), ty) in &result.slots {
+        let common = bindings.entry(*id).or_insert(Some(ty));
+        if *common != Some(ty) {
+            *common = None;
+        }
+    }
+    crate::ir::visit_nodes(
+        &mut result.stmts,
+        &mut |stmt| {
+            if !matches!(stmt, Stmt::Let { .. }) {
+                return;
+            }
+            let slot = bindings.get(&stmt.binding_id());
+            if let (Some(common), Stmt::Let { typ3: ty, .. }) = (slot, stmt) {
+                *ty = common.cloned();
+            }
+        },
+        &mut |e| e.typ3 = take_common_type(&mut result.instance_types, e.id),
+    );
+    result.instance_types.shrink_to_fit();
+    Ok(result)
+}
+
+// Leave only the expressions that need a different type for each call.
+fn take_common_type(types: &mut HashMap<usize, HashMap<InstKey, Ty>>, id: usize) -> Option<Ty> {
+    let entries = types.get(&id)?;
+    let first = entries.values().next()?;
+    if entries.values().any(|ty| ty != first) {
+        return None;
+    }
+    types.remove(&id)?.into_values().next()
+}
+
+fn fill_declarations(program: &mut Ir) {
+    let mut signatures = InferredSignatures::new();
+    for (key, params, result) in &program.instances {
+        let signature = signatures.entry(key.func.clone()).or_insert_with(|| {
+            let args: Vec<_> = params.iter().cloned().map(Some).collect();
+            (args, Some(result.clone()))
+        });
+        for (slot, ty) in signature.0.iter_mut().zip(params) {
+            if slot.as_ref() != Some(ty) {
+                *slot = None;
+            }
+        }
+        if signature.1.as_ref() != Some(result) {
+            signature.1 = None;
+        }
+    }
+    for stmt in &mut program.stmts {
+        match stmt {
+            Stmt::Let { name, typ3: ty, value, .. } => {
+                *ty = program.globals.get(name).cloned();
+                let mut expr = value;
+                loop {
+                    match &mut expr.kind {
+                        crate::ir::ExprKind::Decorator { target, .. } => expr = target,
+                        crate::ir::ExprKind::Function(def) => {
+                            fill_signature(def, None, &signatures);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            Stmt::StructDef { name, members, .. } => {
+                if let Some(layout) = program.structs.get(name) {
+                    members.field_types = layout.fields.clone();
+                }
+            }
+            Stmt::ExtendBlock { type_name, methods, .. } => {
+                for method in methods {
+                    fill_signature(method, Some(type_name), &signatures);
+                }
+            }
+            _ => fill_signature(stmt, None, &signatures),
+        }
+    }
+}
+
+type InferredSignatures = HashMap<FnKey, (Vec<Option<Ty>>, Option<Ty>)>;
+
+fn fill_signature(stmt: &mut Stmt, owner: Option<&str>, signatures: &InferredSignatures) {
+    let (name, signature) = match stmt {
+        Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. } => {
+            (name, signature)
+        }
+        _ => return,
+    };
+    let key = match owner {
+        Some(class) => FnKey::Method(class.into(), name.clone()),
+        None => FnKey::Named(name.clone()),
+    };
+    let Some((params, result)) = signatures.get(&key) else { return };
+    for (slot, ty) in signature.params.iter_mut().zip(params) {
+        if slot.is_none() {
+            *slot = ty.clone();
+        }
+    }
+    if signature.result.is_none() {
+        signature.result = result.clone();
+    }
+}
+
+impl<'a> TypeInferer<'a> {
     /// Purpose: This function makes an empty checker for a program's statements.
     ///
     /// Inputs:
     /// - `top`: the program's top-level statements.
     ///
-    /// Outputs: the checker.
+    /// Outputs: the inferer.
     fn new(top: &'a [Stmt]) -> Self {
-        Checker {
+        TypeInferer {
             annotations: Vec::new(),
             signatures: HashMap::new(),
             typed_definitions: Vec::new(),
@@ -298,7 +381,6 @@ impl<'a> Checker<'a> {
             field_defaults: Vec::new(),
             default_exprs: HashMap::new(),
             globals: HashMap::new(),
-            decorated: HashMap::new(),
             member_decorators: Vec::new(),
             packages: HashSet::new(),
             instances: HashMap::new(),
@@ -313,7 +395,7 @@ impl<'a> Checker<'a> {
             deferred_eq: false,
             force_eq: false,
             error: None,
-            out: Typed::default(),
+            out: Ir::default(),
             lib_sites: HashMap::new(),
             lib_site: None,
         }
@@ -324,7 +406,7 @@ impl<'a> Checker<'a> {
     /// Inputs:
     /// - `stmts`: the program's top-level statements.
     ///
-    /// Outputs: `Ok(())`, or an error for a definition the checker cannot accept.
+    /// Outputs: `Ok(())`, or an error for a definition the inferer cannot accept.
     fn register(&mut self, stmts: &'a [Stmt]) -> Result<(), JadeError> {
         builtins::register_builtin_structs(self);
         // The import pass drops a std `use` once it has checked it, so every
@@ -337,10 +419,11 @@ impl<'a> Checker<'a> {
         // program that does.
         self.packages.insert(crate::stdlib::SYS.to_string());
         for s in stmts {
-            match s {
-                Stmt::FnDef { name, params, body, decorators, kind, .. }
-                | Stmt::AsyncFnDef { name, params, body, decorators, kind, .. } => {
-                    let is_async = matches!(s, Stmt::AsyncFnDef { .. });
+            let declaration = s.definition();
+            match declaration {
+                Stmt::FnDef { name, params, body, kind, .. }
+                | Stmt::AsyncFnDef { name, params, body, kind, .. } => {
+                    let is_async = matches!(declaration, Stmt::AsyncFnDef { .. });
                     let kind = *kind;
                     self.store
                         .arities
@@ -356,10 +439,9 @@ impl<'a> Checker<'a> {
                             kind,
                         },
                     );
-                    if !decorators.is_empty() {
+                    if matches!(s, Stmt::Let { .. }) {
                         let slot = self.store.fresh();
                         self.globals.insert(name.clone(), slot);
-                        self.decorated.insert(name.clone(), decorators.clone());
                     }
                 }
                 Stmt::StructDef { name, fields, parents, members, span } => {
@@ -447,28 +529,20 @@ impl<'a> Checker<'a> {
         self.register_types(stmts, None)
     }
 
-    fn declared_type(&self, name: &str, span: Span) -> Result<Ty, JadeError> {
-        if self.structs.contains_key(name) {
-            return Ok(Ty::Struct(name.to_string()));
+    fn declared_type(&self, ty: &Ty, span: Span) -> Result<Ty, JadeError> {
+        if let Ty::Struct(name) = ty
+            && !self.structs.contains_key(name)
+        {
+            return Err(JadeError::TypeError { message: format!("unknown type '{name}'"), span });
         }
-        if let Some(t) = SizedNum::from_name(name) {
-            return Ok(Ty::Sized(t));
-        }
-        match name {
-            "long" => Ok(Ty::Int),
-            "double" => Ok(Ty::Float),
-            _ => builtin_test_type(name).ok_or_else(|| JadeError::TypeError {
-                message: format!("unknown type '{name}'"),
-                span,
-            }),
-        }
+        Ok(ty.clone())
     }
 
     // Resolve names after every class, including forward references, is registered.
     fn register_types(&mut self, stmts: &[Stmt], owner: Option<&str>) -> Result<(), JadeError> {
         for stmt in stmts {
-            match stmt {
-                Stmt::Let { name, annotation: Some(ty), span, .. } => {
+            match stmt.definition() {
+                Stmt::Let { name, typ3: Some(ty), span, .. } => {
                     let slot = self.globals[name].clone();
                     self.declare_slot(name.clone(), slot, ty, *span)?;
                 }
@@ -485,7 +559,8 @@ impl<'a> Checker<'a> {
                 Stmt::FnDef { name, params, signature, span, .. }
                 | Stmt::AsyncFnDef { name, params, signature, span, .. } => {
                     let entry = owner.is_none() && name == "main" && params.is_empty();
-                    let inferred = signature.params.is_empty() && signature.result.is_none();
+                    let inferred =
+                        signature.params.iter().all(Option::is_none) && signature.result.is_none();
                     if inferred && !entry {
                         continue;
                     }
@@ -500,13 +575,15 @@ impl<'a> Checker<'a> {
                         });
                     }
                     let mut declared = Vec::new();
-                    for (index, ty) in &signature.params {
+                    for (index, (ty, (param, default))) in
+                        signature.params.iter().zip(params).enumerate()
+                    {
+                        let Some(ty) = ty else { continue };
                         let want = self.declared_type(ty, *span)?;
-                        let (param, default) = &params[*index];
                         if let Some(have) = default.as_ref().and_then(default_type) {
                             Self::verify_type(&mut self.store, param, &have, &want, *span)?;
                         }
-                        declared.push((*index, param.clone(), want));
+                        declared.push((index, param.clone(), want));
                     }
                     let result = signature
                         .result
@@ -537,7 +614,7 @@ impl<'a> Checker<'a> {
         &mut self,
         name: String,
         slot: Ty,
-        ty: &str,
+        ty: &Ty,
         span: Span,
     ) -> Result<(), JadeError> {
         let want = self.declared_type(ty, span)?;
@@ -745,7 +822,7 @@ impl<'a> Checker<'a> {
     /// Inputs: none.
     ///
     /// Outputs: the program's types, or its first type error.
-    fn run(mut self) -> Result<Typed, JadeError> {
+    fn run(mut self) -> Result<Ir, JadeError> {
         let mut settled = false;
         for _ in 0..MAX_PASSES {
             let before = self.store.version;
@@ -1135,16 +1212,7 @@ impl<'a> Checker<'a> {
 ///
 /// Outputs: the type, or `None` for a name that is not a built-in type.
 pub fn builtin_test_type(name: &str) -> Option<Ty> {
-    Some(match name {
-        "int" => Ty::Int,
-        "float" => Ty::Float,
-        "str" => Ty::Str,
-        "bool" => Ty::Bool,
-        "char" => Ty::Char,
-        "bytes" => Ty::Bytes,
-        "nil" => Ty::Nil,
-        _ => return None,
-    })
+    Ty::builtin(name)
 }
 
 /// Purpose: This function says whether an instance's code is the std
@@ -1207,7 +1275,7 @@ pub fn type_test(t: &Ty, want: &Ty) -> StaticTest {
 ///
 /// Outputs: the answer, as [`StaticTest`] says.
 pub fn static_test(e: &Expr, type_of: &mut dyn FnMut(&Expr) -> Option<Ty>) -> StaticTest {
-    use crate::frontend::ast::{BinOpKind, UnaryOpKind};
+    use crate::ir::{BinOpKind, UnaryOpKind};
     match &e.kind {
         ExprKind::Is { value, class } => {
             let (Some(want), ExprKind::Identifier(_)) = (builtin_test_type(class), &value.kind)
@@ -1290,17 +1358,6 @@ fn body_yields(body: &[Stmt]) -> bool {
         }
         _ => false,
     })
-}
-
-/// Purpose: This function gives a syntax node an identity that stays the same
-/// across passes.
-///
-/// Inputs:
-/// - `x`: any node of the program, which outlives the checker.
-///
-/// Outputs: the node's address.
-fn addr<T>(x: &T) -> usize {
-    x as *const T as usize
 }
 
 /// Purpose: This function says whether an expression is the literal `nil`.

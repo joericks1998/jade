@@ -177,7 +177,7 @@ impl<'ctx> Cx<'ctx> {
                 }
                 Ty::Struct(_) => f.cx.lit("<struct>"),
                 // Functions print the way v1 named them.
-                Ty::Func(crate::typechecker::infer::FuncRef::Builtin(n)) => match n.as_str() {
+                Ty::Func(crate::type_inferer::infer::FuncRef::Builtin(n)) => match n.as_str() {
                     "str" | "int" | "float" | "bool" | "char" | "byte" | "short" | "ushort"
                     | "int32" | "uint32" | "long" | "ulong" | "float32" | "double" => {
                         f.cx.lit(&format!("<type {n}>"))

@@ -14,7 +14,7 @@ string holds the names of `std::string` and of the methods a `str` value has, an
 
 ## Who uses it
 
-- [`src/builtins/`](../builtins/README.md): lists `STRING_PKG` in `PACKAGES`, which the per-file pass in `typechecker/resolve.rs` reads to bind the `string` name and refuse a function the package does not have, and lists `STR_METHODS` in `primitive_method_tables`.
-- `src/typechecker/infer/builtins.rs`: reads `STR_METHODS` to know which methods a `str` has, and types each call.
+- [`src/builtins/`](../builtins/README.md): lists `STRING_PKG` in `PACKAGES`, which the per-file pass in `type_inferer/resolve.rs` reads to bind the `string` name and refuse a function the package does not have, and lists `STR_METHODS` in `primitive_method_tables`.
+- `src/type_inferer/infer/builtins.rs`: reads `STR_METHODS` to know which methods a `str` has, and types each call.
 - `src/mir/lower/packages.rs` and `src/mir/lower/ops.rs`: lower each call to a MIR operation.
 - [`src/codegen/support/text.rs`](../codegen/support/README.md): emits the code, into a program only when it uses it.

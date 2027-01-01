@@ -17,6 +17,6 @@ future holds the names of the two methods the value an `async fn` call returns h
 ## Who uses it
 
 - [`src/builtins/`](../builtins/README.md): lists `FUTURE_METHODS` under `future` in `primitive_method_tables`.
-- `src/typechecker/infer/builtins.rs`: reads `FUTURE_METHODS` to know which methods a future has, and types each call.
+- `src/type_inferer/infer/builtins.rs`: reads `FUTURE_METHODS` to know which methods a future has, and types each call.
 - `src/mir/lower/ops.rs`: lowers `ready` to `Op::Ready` and `cancel` to `Op::Cancel`.
 - [`src/codegen/func/mod.rs`](../codegen/func/README.md): answers both from the job's state and cancel words, at the offsets [`src/codegen/tasks/`](../codegen/tasks/README.md) defines.

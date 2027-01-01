@@ -599,7 +599,7 @@ fn validate_refuses_package_on_a_source_dependency() {
 
 /// Parse a source string and hand back its import paths, the way
 /// `walk_imports`'s caller does.
-fn paths_of(source: &str) -> Vec<(String, crate::frontend::error::Span)> {
+fn paths_of(source: &str) -> Vec<(String, crate::errors::Span)> {
     let tokens = crate::frontend::lexer::tokenize(source).expect("lex");
     let program = crate::frontend::parser::parse(tokens).expect("parse");
     program_import_paths(&program)

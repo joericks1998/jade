@@ -1,10 +1,10 @@
 // A module inside the package, reached only through its entry module.
 class Shape {
-    pub let label = "shape";
+    pub let label = "shape"
 }
 
-fn kind(s) {
-    return s.label;
+pub fn kind(s) {
+    return s.label
 }
 
 fn main() {

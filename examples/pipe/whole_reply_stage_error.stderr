@@ -1,1 +1,1 @@
-examples/pipe/whole_reply_stage_error.jde: [14:19] '?p |> toInt' would call toInt on each piece of the reply as the model writes it; to apply it to the whole reply, write toInt(?p)
+examples/pipe/whole_reply_stage_error.jde: [14:19] '?p |> toInt' calls toInt on each piece of the reply. Use toInt(?p) to process the whole reply

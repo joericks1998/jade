@@ -20,8 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::frontend::ast::{ClassMembers, Expr, ExprKind, FStrPart, Program, Stmt, StructFieldDef};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
+use crate::ir::{ClassMembers, Expr, ExprKind, FStrPart, Program, Stmt, StructFieldDef};
 
 use super::ty::display_name;
 
@@ -72,8 +72,8 @@ struct Pass<'a> {
 /// Outputs: `Ok(())`, or the first rule a program breaks.
 pub fn check_members(program: &Program) -> Result<(), JadeError> {
     let mut pass = Pass { classes: HashMap::new(), ancestors: HashMap::new(), fns: HashSet::new() };
-    for s in &program.stmts {
-        match s {
+    for s in program.stmts() {
+        match s.definition() {
             Stmt::StructDef { name, fields, parents, members, span } => {
                 let fields = fields
                     .iter()
@@ -100,8 +100,8 @@ pub fn check_members(program: &Program) -> Result<(), JadeError> {
         let line = pass.ancestry(n);
         pass.ancestors.insert(n.clone(), line);
     }
-    pass.check_definitions(&program.stmts)?;
-    for s in &program.stmts {
+    pass.check_definitions(program.stmts())?;
+    for s in program.stmts() {
         pass.stmt(s, None)?;
     }
     Ok(())
@@ -270,6 +270,15 @@ impl<'a> Pass<'a> {
                     self.expr(b, inside)?;
                 }
                 self.literal(type_name, base.is_some(), given, inside, e.span)
+            }
+            ExprKind::Function(def) => self.stmt(def, inside),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                self.expr(callee, inside)?;
+                self.expr(target, inside)?;
+                for (_, v) in kwargs {
+                    self.expr(v, inside)?;
+                }
+                Ok(())
             }
             ExprKind::Call { callee, args, kwargs } => {
                 self.expr(callee, inside)?;

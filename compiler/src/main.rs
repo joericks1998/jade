@@ -231,7 +231,7 @@ fn main() {
     // with a stack sized for that. See `COMPILER_STACK_SIZE`.
     std::thread::Builder::new()
         .name("jade-main".to_string())
-        .stack_size(jade::frontend::error::COMPILER_STACK_SIZE)
+        .stack_size(jade::errors::COMPILER_STACK_SIZE)
         .spawn(move || run_cli(cli))
         .unwrap_or_else(|e| report_thread_limit(e))
         .join()
