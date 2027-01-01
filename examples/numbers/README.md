@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The fixtures for Jade's numbers: the int's range and the `integer overflow` arithmetic past it raises, the sized number types of 2.0.4, hex literals, how a float prints, and `std::math`. The rules for the sized types are in `design/v2-number-types.md`, and since 2.0.8 `std::math` is written in Jade, each one-instruction function a call to an LLVM intrinsic.
+The fixtures for Jade's numbers: the int's range and the `integer overflow` arithmetic past it raises, the sized number types of 2.0.4, hex literals, how a float prints, and `std::math`. Since 2.0.8 `std::math` is written in Jade, each one-instruction function a call to an LLVM intrinsic.
 
 ## Dependencies
 
