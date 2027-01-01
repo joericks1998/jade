@@ -518,6 +518,35 @@ mod lexer {
     }
 
     #[test]
+    fn only_fstrings_accept_escaped_braces() {
+        assert_eq!(
+            kinds(r"f'\{x\}'")[0],
+            TokenKind::FStr(vec![RawFStrPart::Literal("{x}".into())])
+        );
+        assert!(matches!(tokenize(r"'\{x\}'"), Err(JadeError::UnexpectedChar { ch: '{', .. })));
+    }
+
+    #[test]
+    fn multiline_strings_track_the_next_token() {
+        for source in ["'a\nb' next", "f'{a\nb}' next"] {
+            let tokens = tokenize(source).unwrap();
+            let span = tokens[1].span;
+            assert_eq!(span.line, 2);
+            assert_eq!(span.col, source.lines().last().unwrap().find("next").unwrap() + 1);
+        }
+    }
+
+    #[test]
+    fn unfinished_strings_report_the_opening_position() {
+        for source in ["  'abc\\", "  f'abc\\", "  f'{abc"] {
+            let Err(JadeError::UnterminatedString { span }) = tokenize(source) else {
+                panic!("expected an unterminated string for {source:?}");
+            };
+            assert_eq!((span.line, span.col), (1, 3));
+        }
+    }
+
+    #[test]
     fn test_str_unterminated() {
         let err = tokenize(r#""hello"#).unwrap_err();
         assert!(matches!(err, JadeError::UnterminatedString { .. }));
