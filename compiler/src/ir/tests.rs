@@ -44,7 +44,7 @@ fn test_span_carried_on_expr() {
 #[test]
 fn test_span_carried_on_stmt() {
     let s = Stmt::Let {
-        ty: None,
+        typ3: None,
         name: "a".into(),
         value: Expr::new(ExprKind::Bool(true), span()),
         span: Span { line: 9, col: 2 },
@@ -160,7 +160,7 @@ fn test_binopkind_debug_format() {
 #[test]
 fn test_program_serde_roundtrip() {
     let p = Program::new(vec![Stmt::Let {
-        ty: None,
+        typ3: None,
         name: "x".into(),
         value: Expr::new(
             ExprKind::BinOp {
@@ -195,4 +195,18 @@ fn test_call_kwargs_default_on_deserialize() {
     let back: Expr = serde_json::from_str(&json).unwrap();
     let Expr { kind: ExprKind::Call { kwargs, .. }, .. } = back else { panic!() };
     assert!(kwargs.is_empty());
+}
+
+#[test]
+fn parser_ir_displays_typ3_and_keeps_spans() {
+    let tokens = crate::frontend::lexer::tokenize("const answer = 42").unwrap();
+    let program = crate::frontend::parser::parse(tokens).unwrap();
+    let stmt = &program.stmts()[0];
+    let Stmt::Let { typ3: None, value, .. } = stmt else { panic!() };
+    assert_eq!(value.typ3, None);
+    assert_eq!(value.span.col, 16);
+    let output = format!("{stmt:?}");
+    assert!(output.contains("Let { typ3: None"), "{output}");
+    assert!(output.contains("Expr { typ3: None"), "{output}");
+    assert!(!output.contains("specializations"));
 }

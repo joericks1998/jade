@@ -210,7 +210,6 @@ pub struct TypeInferer<'a> {
     force_eq: bool,
     error: Option<JadeError>,
     out: Ir,
-    expression_types: ExpressionTypes,
     /// Where a program first calls each instance of library code, and what it
     /// called, such as `path.join(int, int)`. An instance one library function
     /// makes for another takes its caller's.
@@ -220,10 +219,6 @@ pub struct TypeInferer<'a> {
     /// since the program's call is what made it.
     lib_site: Option<(Span, String)>,
 }
-
-// The solver borrows the program while it follows calls. Only the final
-// pass writes these results back to the expressions it visited.
-type ExpressionTypes = HashMap<usize, HashMap<InstKey, Ty>>;
 
 pub fn infer_program(program: Ir) -> Result<Ir, JadeError> {
     infer_program_with(program, &HashMap::new())
@@ -244,7 +239,7 @@ pub(crate) fn infer_routed(
     pinned: &HashMap<String, String>,
 ) -> Result<Ir, String> {
     let mut program = infer_pass(program, natives).map_err(|e| e.to_string())?;
-    if !program.models.is_empty() && crate::infer::rewrite::route(program.stmts_mut(), pinned)? {
+    if !program.models.is_empty() && crate::infer::rewrite::route(&mut program, pinned)? {
         program = infer_pass(program, natives).map_err(|e| e.to_string())?;
     }
     fill_declarations(&mut program);
@@ -259,7 +254,7 @@ fn infer_pass(
     let mut c = TypeInferer::new(program.stmts());
     c.natives = natives.clone();
     c.register(program.stmts())?;
-    let (mut result, mut types) = c.run()?;
+    let mut result = c.run()?;
     result.stmts = program.into_stmts();
     let mut bindings = HashMap::new();
     for ((_, id), ty) in &result.slots {
@@ -275,13 +270,24 @@ fn infer_pass(
                 return;
             }
             let slot = bindings.get(&stmt.binding_id());
-            if let (Some(common), Stmt::Let { ty, .. }) = (slot, stmt) {
+            if let (Some(common), Stmt::Let { typ3: ty, .. }) = (slot, stmt) {
                 *ty = common.cloned();
             }
         },
-        &mut |e| e.set_types(types.remove(&e.id)),
+        &mut |e| e.typ3 = take_common_type(&mut result.instance_types, e.id),
     );
+    result.instance_types.shrink_to_fit();
     Ok(result)
+}
+
+// Leave only the expressions that need a different type for each call.
+fn take_common_type(types: &mut HashMap<usize, HashMap<InstKey, Ty>>, id: usize) -> Option<Ty> {
+    let entries = types.get(&id)?;
+    let first = entries.values().next()?;
+    if entries.values().any(|ty| ty != first) {
+        return None;
+    }
+    types.remove(&id)?.into_values().next()
 }
 
 fn fill_declarations(program: &mut Ir) {
@@ -302,7 +308,7 @@ fn fill_declarations(program: &mut Ir) {
     }
     for stmt in &mut program.stmts {
         match stmt {
-            Stmt::Let { name, ty, .. } => *ty = program.globals.get(name).cloned(),
+            Stmt::Let { name, typ3: ty, .. } => *ty = program.globals.get(name).cloned(),
             Stmt::StructDef { name, members, .. } => {
                 if let Some(layout) = program.structs.get(name) {
                     members.field_types = layout.fields.clone();
@@ -380,7 +386,6 @@ impl<'a> TypeInferer<'a> {
             force_eq: false,
             error: None,
             out: Ir::default(),
-            expression_types: HashMap::new(),
             lib_sites: HashMap::new(),
             lib_site: None,
         }
@@ -527,7 +532,7 @@ impl<'a> TypeInferer<'a> {
     fn register_types(&mut self, stmts: &[Stmt], owner: Option<&str>) -> Result<(), JadeError> {
         for stmt in stmts {
             match stmt {
-                Stmt::Let { name, ty: Some(ty), span, .. } => {
+                Stmt::Let { name, typ3: Some(ty), span, .. } => {
                     let slot = self.globals[name].clone();
                     self.declare_slot(name.clone(), slot, ty, *span)?;
                 }
@@ -807,7 +812,7 @@ impl<'a> TypeInferer<'a> {
     /// Inputs: none.
     ///
     /// Outputs: the program's types, or its first type error.
-    fn run(mut self) -> Result<(Ir, ExpressionTypes), JadeError> {
+    fn run(mut self) -> Result<Ir, JadeError> {
         let mut settled = false;
         for _ in 0..MAX_PASSES {
             let before = self.store.version;
@@ -864,7 +869,7 @@ impl<'a> TypeInferer<'a> {
         self.check_annotations()?;
         self.finish();
         self.out.models = self.kit_models.iter().cloned().collect();
-        Ok((self.out, self.expression_types))
+        Ok(self.out)
     }
 
     /// Purpose: This function checks `main` and every instance it reaches, once each.

@@ -365,7 +365,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         let held = self.new_local(t.clone(), None);
         let v = self.consume(v);
         self.emit(Stmt::Assign(Place::Local(held), Rvalue::Use(v)));
-        let streamed = matches!(source.type_in(&self.key), Some(Ty::Stream(_)));
+        let streamed = matches!(self.l.program.type_of(&self.key, source), Some(Ty::Stream(_)));
         let what = match (&t, streamed) {
             (Ty::Handle(el), _) => {
                 // One consumer at a time: a second raises `PipeBusy`.

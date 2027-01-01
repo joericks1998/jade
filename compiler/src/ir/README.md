@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The parser builds an `Ir` in source order. Type inference fills missing types on declarations and expressions before MIR lowering reads the program.
+The parser builds an `Ir` in source order. Expressions and bindings keep their source spans and an optional `typ3` field. Type inference fills missing types on declarations and expressions before MIR lowering reads the program.
 
 ## Dependencies
 
