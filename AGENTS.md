@@ -27,7 +27,7 @@ The repository has four main parts:
 - *The compiler:* `compiler/` holds `jade`: the lexer, parser, type checker, LLVM backend, package manager and CLI.
 - *Model memory:* `dovata/` holds dovata, the process that holds a model's memory, plans where every tensor lives and hands that memory to compiled programs.
 - *Rust packages and the editor:* `jade-rs/` holds the crate a Rust library depends on to be called from a Jade program, and `vscode/` holds the VS Code extension for `.jde` files.
-- *Tests, docs and release:* `examples/` holds the `.jde` fixtures CI checks, `docs/` holds the jadelang.org site, `design/` holds design documents for work in progress, and `.github/workflows/` holds the pipelines that test and release each part.
+- *Tests, docs and release:* `examples/` holds the `.jde` fixtures CI checks, `docs/` holds the jadelang.org site, and `.github/workflows/` holds the pipelines that test and release each part.
 
 *Finding more:*
 
@@ -158,7 +158,6 @@ jade/
 ├── vscode/                   the VS Code extension for .jde files
 ├── examples/                 the .jde fixtures CI checks
 ├── docs/                     the jadelang.org site
-├── design/                   design documents for work in progress
 ├── bench/                    benchmarks against CPython
 ├── tools/
 │   └── chat/                 a chat REPL over the model dovata holds

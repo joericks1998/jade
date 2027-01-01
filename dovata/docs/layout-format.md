@@ -645,8 +645,7 @@ Four places were awkward to write, and are open for review:
 9B v2 and the Nemotron 3 and 3.5 models built on Mamba-2. Each layer is one thing, told by
 its per-layer keys: Mamba-2 when `n_head_kv` and `n_ff` are both 0, attention when
 `n_head_kv` is not, else the FFN or the experts. They needed the `ssm_` symbols, `n_rs`, the
-two ops above, and state, which `design/recurrent-state.md` in the repository's root
-describes.
+two ops above, and recurrent state.
 
 `nemotron_h_moe` counts its draft layers in `block_count`, so `n_layer` leaves out the last
 `nextn_predict_layers`. Some of its models give each layer its own number of experts; the
