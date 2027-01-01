@@ -74,8 +74,8 @@ fn moved_packages_keep_their_functions_in_order() {
 #[test]
 fn only_library_code_reaches_a_modules_private_functions() {
     let tokens = crate::frontend::lexer::tokenize("use std::uhttp\n").expect("lexes");
-    let ast = crate::frontend::parser::parse(tokens).expect("parses");
-    let tree = crate::type_inferer::resolve::resolve(ast).expect("resolves");
+    let ir = crate::frontend::parser::parse(tokens).expect("parses");
+    let tree = crate::type_inferer::resolve::resolve(ir).expect("resolves");
     let stmts = crate::mir::imports::namespace_program(tree.into_stmts()).expect("namespaces");
     let http = by_name("http").expect("http is written in Jade").id();
     let fetch = format!("_fetch${http}");
@@ -84,8 +84,8 @@ fn only_library_code_reaches_a_modules_private_functions() {
 
     let src = "use std::http\nfn main() { http._fetch(\"GET\", \"x\", nil, nil, false) }\n";
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
-    let ast = crate::frontend::parser::parse(tokens).expect("parses");
-    let e = crate::type_inferer::resolve::resolve(ast).map(|_| ()).expect_err("refused");
+    let ir = crate::frontend::parser::parse(tokens).expect("parses");
+    let e = crate::type_inferer::resolve::resolve(ir).map(|_| ()).expect_err("refused");
     assert!(e.to_string().contains("has no function '_fetch'"), "{e}");
 }
 
@@ -109,8 +109,8 @@ fn namespace_ids_are_distinct_and_map_back() {
 #[test]
 fn dedupe_keeps_one_copy_of_each_library_definition() {
     let tokens = crate::frontend::lexer::tokenize("use std::path\n").expect("lexes");
-    let ast = crate::frontend::parser::parse(tokens).expect("parses");
-    let tree = crate::type_inferer::resolve::resolve(ast).expect("resolves");
+    let ir = crate::frontend::parser::parse(tokens).expect("parses");
+    let tree = crate::type_inferer::resolve::resolve(ir).expect("resolves");
     let one = crate::mir::imports::namespace_program(tree.into_stmts()).expect("namespaces");
     assert!(one.iter().any(|s| matches!(s, Stmt::FnDef { name, .. } if is_library_name(name))));
     let mut twice = one.clone();

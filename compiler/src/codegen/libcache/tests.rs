@@ -369,8 +369,8 @@ fn demoting_an_instance_demotes_its_callers() {
 /// one, which answers a prompt with the prompt's own text.
 fn prompt_mir(src: &str) -> mir::Program {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
-    let ast = crate::frontend::parser::parse(tokens).expect("parse");
-    let tree = crate::type_inferer::resolve::resolve(ast).expect("resolve");
+    let ir = crate::frontend::parser::parse(tokens).expect("parse");
+    let tree = crate::type_inferer::resolve::resolve(ir).expect("resolve");
     let merged = crate::build::merge(tree, None).map_err(|e| e.to_string()).expect("merges");
     let (mut prog, grammars) = crate::build::lower(merged).expect("lowers");
     let mut plan = crate::infer::scripted::plan("scripted").expect("the scripted plan");

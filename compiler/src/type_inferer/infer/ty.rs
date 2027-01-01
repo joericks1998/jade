@@ -13,13 +13,14 @@
 //! the two. Joining never narrows a slot, which is what lets the checker repeat
 //! its passes until nothing changes.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
 /// Purpose: This enum lists the sized number types, each with a fixed width.
 /// `int` and `float` are not here: they are `Ty::Int` and `Ty::Float`, also
 /// spelled `long` and `double`. See `design/v2-number-types.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SizedNum {
     Byte,
     Short,
@@ -160,7 +161,7 @@ pub fn with_article(name: &str) -> String {
 }
 
 /// Purpose: This enum lists the types the checker gives a value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
     Int,
     Float,
@@ -207,7 +208,7 @@ pub enum Ty {
 }
 
 /// Purpose: This struct holds what a promptkit prompt's type says.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Kit {
     /// The model's name, as `promptkit.model` was given it.
     pub model: String,
@@ -216,7 +217,7 @@ pub struct Kit {
 }
 
 /// Purpose: This struct holds the shape of a function value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FnTy {
     pub params: Vec<Ty>,
     pub ret: Ty,
@@ -224,7 +225,7 @@ pub struct FnTy {
 }
 
 /// Purpose: This enum names a function used as a value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FuncRef {
     /// A top-level `fn` or `async fn`, by its global name.
     Named(String),
@@ -233,6 +234,31 @@ pub enum FuncRef {
 }
 
 impl Ty {
+    pub(super) fn builtin(name: &str) -> Option<Ty> {
+        Some(match name {
+            "int" => Ty::Int,
+            "float" => Ty::Float,
+            "str" => Ty::Str,
+            "bool" => Ty::Bool,
+            "char" => Ty::Char,
+            "bytes" => Ty::Bytes,
+            "nil" => Ty::Nil,
+            _ => return None,
+        })
+    }
+
+    /// Class names stay symbolic until imports and forward declarations resolve.
+    pub fn from_annotation(name: String) -> Self {
+        if let Some(n) = SizedNum::from_name(&name) {
+            return Self::Sized(n);
+        }
+        match name.as_str() {
+            "long" => Self::Int,
+            "double" => Self::Float,
+            _ => Self::builtin(&name).unwrap_or(Self::Struct(name)),
+        }
+    }
+
     /// Purpose: This function wraps a type as "maybe absent", keeping the
     /// invariant that an optional never wraps nil or another optional.
     ///

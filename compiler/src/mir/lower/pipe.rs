@@ -38,7 +38,6 @@ type Result<T> = std::result::Result<T, JadeError>;
 /// state `Fx` holds.
 pub(super) struct Cx<'l> {
     pub key: InstKey,
-    pub types: &'l HashMap<usize, Ty>,
     pub targets: &'l HashMap<usize, Target>,
     pub slots: &'l HashMap<usize, Ty>,
     pub scopes: Vec<HashMap<String, Local>>,
@@ -107,7 +106,6 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Purpose: This function swaps the state of one body with what `Fx` holds.
     fn swap_cx(&mut self, cx: &mut Cx<'l>) {
         std::mem::swap(&mut self.key, &mut cx.key);
-        std::mem::swap(&mut self.types, &mut cx.types);
         std::mem::swap(&mut self.targets, &mut cx.targets);
         std::mem::swap(&mut self.slots, &mut cx.slots);
         std::mem::swap(&mut self.scopes, &mut cx.scopes);
@@ -121,7 +119,6 @@ impl<'a, 'l> Fx<'a, 'l> {
     fn empty_cx(&self) -> Cx<'l> {
         Cx {
             key: self.key.clone(),
-            types: self.types,
             targets: self.targets,
             slots: self.slots,
             scopes: Vec::new(),
@@ -368,7 +365,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         let held = self.new_local(t.clone(), None);
         let v = self.consume(v);
         self.emit(Stmt::Assign(Place::Local(held), Rvalue::Use(v)));
-        let streamed = self.l.streams.contains(&(self.key.clone(), source.id));
+        let streamed = matches!(source.type_in(&self.key), Some(Ty::Stream(_)));
         let what = match (&t, streamed) {
             (Ty::Handle(el), _) => {
                 // One consumer at a time: a second raises `PipeBusy`.
@@ -436,7 +433,6 @@ impl<'a, 'l> Fx<'a, 'l> {
         let empty_t = EMPTY_T.get_or_init(HashMap::new);
         Cx {
             key: k.clone(),
-            types: self.l.exprs.get(k).unwrap_or(empty),
             targets: self.l.targets.get(k).unwrap_or(empty_t),
             slots: self.l.slots.get(k).unwrap_or(empty),
             scopes: vec![scope],

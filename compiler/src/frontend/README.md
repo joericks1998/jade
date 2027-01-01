@@ -2,7 +2,7 @@
 
 ## Purpose
 
-frontend turns `.jde` source text into tokens and then `Ir<Untyped>`. The parser preserves declared types and source locations. The per-file pass in `type_inferer/resolve.rs` rewrites the IR before imports are merged. It is the first stage of the compiler's one-way chain, so nothing here knows about MIR or LLVM, and it also defines `JadeError` and `Span`, which every stage reports errors with. Structural rules that depend only on where a statement sits, such as `return` and `yield` needing a function and `break` and `continue` needing a loop, are settled here by the parser's `fn_depth` and `loop_depth` counters.
+frontend turns `.jde` source text into tokens and then directly into `Ir`. The parser stores explicit annotations as `Ty` values and leaves omitted types and expression types empty. Qualified class names remain symbolic until imports resolve. The per-file pass in `type_inferer/resolve.rs` rewrites the IR before imports are merged. It is the first stage of the compiler's one-way chain, so nothing here knows about MIR or LLVM, and it also defines `JadeError` and `Span`, which every stage reports errors with. Structural rules that depend only on where a statement sits, such as `return` and `yield` needing a function and `break` and `continue` needing a loop, are settled here by the parser's `fn_depth` and `loop_depth` counters.
 
 ## Dependencies
 

@@ -153,8 +153,8 @@ pub fn uses_library(stmts: &[Stmt]) -> bool {
 /// `std` packages only.
 pub fn namespace_source(source: &str, label: &str, id: u32) -> Result<Vec<Stmt>, String> {
     let tokens = crate::frontend::lexer::tokenize(source).map_err(|e| format!("{label}: {e}"))?;
-    let ast = crate::frontend::parser::parse(tokens).map_err(|e| format!("{label}: {e}"))?;
-    let tp = crate::type_inferer::resolve::resolve(ast).map_err(|e| format!("{label}: {e}"))?;
+    let ir = crate::frontend::parser::parse(tokens).map_err(|e| format!("{label}: {e}"))?;
+    let tp = crate::type_inferer::resolve::resolve(ir).map_err(|e| format!("{label}: {e}"))?;
     let (values, types) = collect_globals(tp.stmts());
     let mut reg = Registry::new();
     let body = process_file(&mut reg, tp.into_stmts(), Path::new("."), Some(id), values, types)
@@ -257,7 +257,7 @@ struct Registry {
 }
 
 /// One decorator on a definition: its name, and its arguments, as one entry
-/// of `ast::DecoratorList`.
+/// of `ir::DecoratorList`.
 type Decorator = (String, Vec<(Option<String>, Expr)>);
 
 impl Registry {
@@ -362,8 +362,8 @@ fn parse_and_infer(canon: &Path) -> Result<Vec<Stmt>, ResolveError> {
     let src =
         std::fs::read_to_string(canon).map_err(|e| format!("import '{}': {e}", canon.display()))?;
     let tokens = crate::frontend::lexer::tokenize(&src).map_err(|e| e.to_string())?;
-    let ast = crate::frontend::parser::parse(tokens).map_err(|e| e.to_string())?;
-    let tp = crate::type_inferer::resolve::resolve(ast).map_err(|e| e.to_string())?;
+    let ir = crate::frontend::parser::parse(tokens).map_err(|e| e.to_string())?;
+    let tp = crate::type_inferer::resolve::resolve(ir).map_err(|e| e.to_string())?;
     Ok(tp.into_stmts())
 }
 
@@ -1144,7 +1144,8 @@ impl Renamer {
     // ── Statements ────────────────────────────────────────────────────────────
 
     fn rename_signature(&self, signature: &mut crate::ir::Signature) {
-        for ty in signature.params.iter_mut().map(|(_, ty)| ty).chain(&mut signature.result) {
+        for ty in signature.params.iter_mut().flatten().chain(&mut signature.result) {
+            let crate::ir::Ty::Struct(ty) = ty else { continue };
             if let Some(m) = self.ref_type(ty) {
                 *ty = m;
             }
@@ -1154,8 +1155,8 @@ impl Renamer {
     /// Only module level definitions get mangled names.
     fn rename_stmt(&mut self, s: &mut Stmt, top: bool) {
         match s {
-            Stmt::Let { name, value, annotation, .. } => {
-                if let Some(ty) = annotation
+            Stmt::Let { name, value, ty, .. } => {
+                if let Some(crate::ir::Ty::Struct(ty)) = ty
                     && let Some(m) = self.ref_type(ty)
                 {
                     *ty = m;
@@ -1208,6 +1209,7 @@ impl Renamer {
                     }
                 }
                 for (_, ty) in &mut members.field_types {
+                    let crate::ir::Ty::Struct(ty) = ty else { continue };
                     if let Some(m) = self.ref_type(ty) {
                         *ty = m;
                     }
@@ -1554,6 +1556,17 @@ fn fold_long_call(callee: &Expr, args: &mut Vec<Expr>, kwargs: &[(String, Expr)]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ir_resolves_imported_annotations() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/imports/class_methods/class_methods.jde");
+        let source = std::fs::read_to_string(&path).unwrap();
+        crate::cli::check::check_source(&source, &path).unwrap();
+        let wrong = "use shapes\nfn take(p: shapes::Point) { return 1 }\nconst wrong = take(1)";
+        let error = crate::cli::check::check_source(wrong, &path).unwrap_err();
+        assert!(error.contains("expects Point"), "{error}");
+    }
 
     #[test]
     fn jade_function_visibility() {

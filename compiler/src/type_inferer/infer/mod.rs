@@ -40,7 +40,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use crate::frontend::error::{JadeError, Span};
-use crate::ir::{Expr, ExprKind, FnKind, Ir, Program, Stmt, StructFieldDef, Typed};
+use crate::ir::{Expr, ExprKind, FnKind, Ir, Stmt, StructFieldDef};
 
 pub(crate) use builtins::canonical;
 pub use members::check_members;
@@ -209,7 +209,8 @@ pub struct TypeInferer<'a> {
     /// passes have settled and nothing else will.
     force_eq: bool,
     error: Option<JadeError>,
-    out: Typed,
+    out: Ir,
+    expression_types: ExpressionTypes,
     /// Where a program first calls each instance of library code, and what it
     /// called, such as `path.join(int, int)`. An instance one library function
     /// makes for another takes its caller's.
@@ -220,48 +221,125 @@ pub struct TypeInferer<'a> {
     lib_site: Option<(Span, String)>,
 }
 
-/// Infer a merged program without native dependencies.
-pub fn infer_program(program: Program) -> Result<Ir<Typed>, JadeError> {
+// The solver borrows the program while it follows calls. Only the final
+// pass writes these results back to the expressions it visited.
+type ExpressionTypes = HashMap<usize, HashMap<InstKey, Ty>>;
+
+pub fn infer_program(program: Ir) -> Result<Ir, JadeError> {
     infer_program_with(program, &HashMap::new())
 }
 
 pub fn infer_program_with(
-    mut program: Program,
+    program: Ir,
     natives: &HashMap<String, native::NativeSig>,
-) -> Result<Ir<Typed>, JadeError> {
-    let facts = infer_facts(&mut program, natives)?;
-    Ok(program.with_types(facts))
+) -> Result<Ir, JadeError> {
+    let mut program = infer_pass(program, natives)?;
+    fill_declarations(&mut program);
+    Ok(program)
 }
 
-/// Model routing can insert copies of the prelude. Reindex and infer the
-/// rewritten program before exposing any of its types to later passes.
 pub(crate) fn infer_routed(
-    mut program: Program,
+    program: Ir,
     natives: &HashMap<String, native::NativeSig>,
     pinned: &HashMap<String, String>,
-) -> Result<Ir<Typed>, String> {
-    let mut facts = infer_facts(&mut program, natives).map_err(|e| e.to_string())?;
-    if !facts.models.is_empty() {
-        let mut by_node: HashMap<usize, Vec<Ty>> = HashMap::new();
-        for ((_, id), ty) in &facts.types {
-            by_node.entry(*id).or_default().push(ty.clone());
-        }
-        if crate::infer::rewrite::route(program.stmts_mut(), &by_node, pinned)? {
-            facts = infer_facts(&mut program, natives).map_err(|e| e.to_string())?;
-        }
+) -> Result<Ir, String> {
+    let mut program = infer_pass(program, natives).map_err(|e| e.to_string())?;
+    if !program.models.is_empty() && crate::infer::rewrite::route(program.stmts_mut(), pinned)? {
+        program = infer_pass(program, natives).map_err(|e| e.to_string())?;
     }
-    Ok(program.with_types(facts))
+    fill_declarations(&mut program);
+    Ok(program)
 }
 
-fn infer_facts(
-    program: &mut Program,
+fn infer_pass(
+    mut program: Ir,
     natives: &HashMap<String, native::NativeSig>,
-) -> Result<Typed, JadeError> {
+) -> Result<Ir, JadeError> {
     program.index_nodes();
     let mut c = TypeInferer::new(program.stmts());
     c.natives = natives.clone();
     c.register(program.stmts())?;
-    c.run()
+    let (mut result, mut types) = c.run()?;
+    result.stmts = program.into_stmts();
+    let mut bindings = HashMap::new();
+    for ((_, id), ty) in &result.slots {
+        let common = bindings.entry(*id).or_insert(Some(ty));
+        if *common != Some(ty) {
+            *common = None;
+        }
+    }
+    crate::ir::visit_nodes(
+        &mut result.stmts,
+        &mut |stmt| {
+            if !matches!(stmt, Stmt::Let { .. }) {
+                return;
+            }
+            let slot = bindings.get(&stmt.binding_id());
+            if let (Some(common), Stmt::Let { ty, .. }) = (slot, stmt) {
+                *ty = common.cloned();
+            }
+        },
+        &mut |e| e.set_types(types.remove(&e.id)),
+    );
+    Ok(result)
+}
+
+fn fill_declarations(program: &mut Ir) {
+    let mut signatures = InferredSignatures::new();
+    for (key, params, result) in &program.instances {
+        let signature = signatures.entry(key.func.clone()).or_insert_with(|| {
+            let args: Vec<_> = params.iter().cloned().map(Some).collect();
+            (args, Some(result.clone()))
+        });
+        for (slot, ty) in signature.0.iter_mut().zip(params) {
+            if slot.as_ref() != Some(ty) {
+                *slot = None;
+            }
+        }
+        if signature.1.as_ref() != Some(result) {
+            signature.1 = None;
+        }
+    }
+    for stmt in &mut program.stmts {
+        match stmt {
+            Stmt::Let { name, ty, .. } => *ty = program.globals.get(name).cloned(),
+            Stmt::StructDef { name, members, .. } => {
+                if let Some(layout) = program.structs.get(name) {
+                    members.field_types = layout.fields.clone();
+                }
+            }
+            Stmt::ExtendBlock { type_name, methods, .. } => {
+                for method in methods {
+                    fill_signature(method, Some(type_name), &signatures);
+                }
+            }
+            _ => fill_signature(stmt, None, &signatures),
+        }
+    }
+}
+
+type InferredSignatures = HashMap<FnKey, (Vec<Option<Ty>>, Option<Ty>)>;
+
+fn fill_signature(stmt: &mut Stmt, owner: Option<&str>, signatures: &InferredSignatures) {
+    let (name, signature) = match stmt {
+        Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. } => {
+            (name, signature)
+        }
+        _ => return,
+    };
+    let key = match owner {
+        Some(class) => FnKey::Method(class.into(), name.clone()),
+        None => FnKey::Named(name.clone()),
+    };
+    let Some((params, result)) = signatures.get(&key) else { return };
+    for (slot, ty) in signature.params.iter_mut().zip(params) {
+        if slot.is_none() {
+            *slot = ty.clone();
+        }
+    }
+    if signature.result.is_none() {
+        signature.result = result.clone();
+    }
 }
 
 impl<'a> TypeInferer<'a> {
@@ -301,7 +379,8 @@ impl<'a> TypeInferer<'a> {
             deferred_eq: false,
             force_eq: false,
             error: None,
-            out: Typed::default(),
+            out: Ir::default(),
+            expression_types: HashMap::new(),
             lib_sites: HashMap::new(),
             lib_site: None,
         }
@@ -435,28 +514,20 @@ impl<'a> TypeInferer<'a> {
         self.register_types(stmts, None)
     }
 
-    fn declared_type(&self, name: &str, span: Span) -> Result<Ty, JadeError> {
-        if self.structs.contains_key(name) {
-            return Ok(Ty::Struct(name.to_string()));
+    fn declared_type(&self, ty: &Ty, span: Span) -> Result<Ty, JadeError> {
+        if let Ty::Struct(name) = ty
+            && !self.structs.contains_key(name)
+        {
+            return Err(JadeError::TypeError { message: format!("unknown type '{name}'"), span });
         }
-        if let Some(t) = SizedNum::from_name(name) {
-            return Ok(Ty::Sized(t));
-        }
-        match name {
-            "long" => Ok(Ty::Int),
-            "double" => Ok(Ty::Float),
-            _ => builtin_test_type(name).ok_or_else(|| JadeError::TypeError {
-                message: format!("unknown type '{name}'"),
-                span,
-            }),
-        }
+        Ok(ty.clone())
     }
 
     // Resolve names after every class, including forward references, is registered.
     fn register_types(&mut self, stmts: &[Stmt], owner: Option<&str>) -> Result<(), JadeError> {
         for stmt in stmts {
             match stmt {
-                Stmt::Let { name, annotation: Some(ty), span, .. } => {
+                Stmt::Let { name, ty: Some(ty), span, .. } => {
                     let slot = self.globals[name].clone();
                     self.declare_slot(name.clone(), slot, ty, *span)?;
                 }
@@ -473,7 +544,8 @@ impl<'a> TypeInferer<'a> {
                 Stmt::FnDef { name, params, signature, span, .. }
                 | Stmt::AsyncFnDef { name, params, signature, span, .. } => {
                     let entry = owner.is_none() && name == "main" && params.is_empty();
-                    let inferred = signature.params.is_empty() && signature.result.is_none();
+                    let inferred =
+                        signature.params.iter().all(Option::is_none) && signature.result.is_none();
                     if inferred && !entry {
                         continue;
                     }
@@ -488,13 +560,15 @@ impl<'a> TypeInferer<'a> {
                         });
                     }
                     let mut declared = Vec::new();
-                    for (index, ty) in &signature.params {
+                    for (index, (ty, (param, default))) in
+                        signature.params.iter().zip(params).enumerate()
+                    {
+                        let Some(ty) = ty else { continue };
                         let want = self.declared_type(ty, *span)?;
-                        let (param, default) = &params[*index];
                         if let Some(have) = default.as_ref().and_then(default_type) {
                             Self::verify_type(&mut self.store, param, &have, &want, *span)?;
                         }
-                        declared.push((*index, param.clone(), want));
+                        declared.push((index, param.clone(), want));
                     }
                     let result = signature
                         .result
@@ -525,7 +599,7 @@ impl<'a> TypeInferer<'a> {
         &mut self,
         name: String,
         slot: Ty,
-        ty: &str,
+        ty: &Ty,
         span: Span,
     ) -> Result<(), JadeError> {
         let want = self.declared_type(ty, span)?;
@@ -733,7 +807,7 @@ impl<'a> TypeInferer<'a> {
     /// Inputs: none.
     ///
     /// Outputs: the program's types, or its first type error.
-    fn run(mut self) -> Result<Typed, JadeError> {
+    fn run(mut self) -> Result<(Ir, ExpressionTypes), JadeError> {
         let mut settled = false;
         for _ in 0..MAX_PASSES {
             let before = self.store.version;
@@ -790,7 +864,7 @@ impl<'a> TypeInferer<'a> {
         self.check_annotations()?;
         self.finish();
         self.out.models = self.kit_models.iter().cloned().collect();
-        Ok(self.out)
+        Ok((self.out, self.expression_types))
     }
 
     /// Purpose: This function checks `main` and every instance it reaches, once each.
@@ -1123,16 +1197,7 @@ impl<'a> TypeInferer<'a> {
 ///
 /// Outputs: the type, or `None` for a name that is not a built-in type.
 pub fn builtin_test_type(name: &str) -> Option<Ty> {
-    Some(match name {
-        "int" => Ty::Int,
-        "float" => Ty::Float,
-        "str" => Ty::Str,
-        "bool" => Ty::Bool,
-        "char" => Ty::Char,
-        "bytes" => Ty::Bytes,
-        "nil" => Ty::Nil,
-        _ => return None,
-    })
+    Ty::builtin(name)
 }
 
 /// Purpose: This function says whether an instance's code is the std

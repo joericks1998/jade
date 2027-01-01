@@ -1,9 +1,9 @@
 class Point {
-    pub x;
-    pub let y = 10;
+    pub x
+    pub let y = 10
 
     pub fn to_str() {
-        return f"({self.x}, {self.y})";
+        return f"({self.x}, {self.y})"
     }
 }
 

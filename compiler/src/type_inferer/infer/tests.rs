@@ -9,7 +9,7 @@ use super::*;
 /// - `src`: a Jade program.
 ///
 /// Outputs: the checker's answer.
-fn check(src: &str) -> Result<crate::ir::Ir<Typed>, JadeError> {
+fn check(src: &str) -> Result<crate::ir::Ir, JadeError> {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let program = crate::frontend::parser::parse(tokens).expect("parses");
     let mut program =
@@ -30,7 +30,7 @@ fn check(src: &str) -> Result<crate::ir::Ir<Typed>, JadeError> {
 /// - `src`: a Jade program.
 ///
 /// Outputs: the checker's answer.
-fn ok(src: &str) -> crate::ir::Ir<Typed> {
+fn ok(src: &str) -> crate::ir::Ir {
     match check(src) {
         Ok(t) => t,
         Err(e) => panic!("expected the program to check, got: {e}\n{src}"),
@@ -62,8 +62,8 @@ fn rejects(src: &str, want: &str) {
 /// - `name`: the global.
 ///
 /// Outputs: its type.
-fn global(t: &crate::ir::Ir<Typed>, name: &str) -> Ty {
-    t.facts().globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
+fn global(t: &crate::ir::Ir, name: &str) -> Ty {
+    t.globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
 }
 
 #[test]
@@ -83,8 +83,7 @@ fn a_function_is_checked_once_per_argument_types() {
     assert_eq!(global(&t, "i"), Ty::Int);
     assert_eq!(global(&t, "f"), Ty::Float);
     assert_eq!(global(&t, "s"), Ty::Str);
-    let adds =
-        t.facts().instances.iter().filter(|(k, _, _)| k.func == FnKey::Named("add".into())).count();
+    let adds = t.instances.iter().filter(|(k, _, _)| k.func == FnKey::Named("add".into())).count();
     assert_eq!(adds, 3);
 }
 
@@ -633,7 +632,7 @@ fn a_destructor_chain_is_recorded_for_each_class_and_never_called() {
     let src = "class R {\n    pub name\n    fn drop() { print(self.name) }\n}\nclass L(R) {\n    fn drop() { print(\"l\") }\n}\n\
                let a = R { name: \"a\" }\nlet b = L { name: \"b\" }\n";
     let t = ok(src);
-    let chain: Vec<String> = t.facts().drops["L"].iter().map(|k| format!("{:?}", k.func)).collect();
+    let chain: Vec<String> = t.drops["L"].iter().map(|k| format!("{:?}", k.func)).collect();
     assert_eq!(
         chain,
         vec!["Method(\"L\", \"drop\")".to_string(), "Method(\"R\", \"drop\")".to_string()]
@@ -692,7 +691,7 @@ fn typed_ir_keeps_each_specialization_after_a_clone() {
     let Stmt::Return { value: Some(expr), .. } = &body[0] else { panic!() };
     for ty in [Ty::Int, Ty::Str] {
         let key = InstKey { func: FnKey::Named("identity".into()), args: vec![ty.clone()] };
-        assert_eq!(copy.type_of(&key, expr), Some(&ty));
+        assert_eq!(expr.type_in(&key), Some(&ty));
     }
     let main = InstKey { func: FnKey::Main, args: vec![] };
     let Stmt::Let { value, .. } = &copy.stmts()[1] else { panic!() };
@@ -704,21 +703,21 @@ fn typed_ir_keeps_each_specialization_after_a_clone() {
 fn typed_ir_indexes_cached_and_duplicated_expressions() {
     let source = "const a = 1\nconst b = 2";
     let tokens = crate::frontend::lexer::tokenize(source).unwrap();
-    let parsed: Ir<crate::ir::Untyped> = crate::frontend::parser::parse(tokens).unwrap();
+    let parsed: Ir = crate::frontend::parser::parse(tokens).unwrap();
     let bytes = bincode::serialize(&parsed).unwrap();
-    let mut cached: Program = bincode::deserialize(&bytes).unwrap();
+    let mut cached: Ir = bincode::deserialize(&bytes).unwrap();
     let Stmt::Let { value, .. } = &cached.stmts()[0] else { panic!() };
     let first = value.clone();
     let Stmt::Let { value, .. } = &mut cached.stmts_mut()[1] else { panic!() };
     *value = first;
-    let program: Ir<Typed> = infer_program(cached).unwrap();
+    let program: Ir = infer_program(cached).unwrap();
     let [Stmt::Let { value: a, .. }, Stmt::Let { value: b, .. }] = program.stmts() else {
         panic!()
     };
     assert_ne!(a.id, b.id);
     let main = InstKey { func: FnKey::Main, args: vec![] };
-    assert_eq!(program.type_of(&main, a), Some(&Ty::Int));
-    assert_eq!(program.type_of(&main, b), Some(&Ty::Int));
+    assert_eq!(a.type_in(&main), Some(&Ty::Int));
+    assert_eq!(b.type_in(&main), Some(&Ty::Int));
 }
 
 #[test]
@@ -726,6 +725,77 @@ fn typed_ir_separates_loop_and_collection_slots() {
     let program = ok(
         "fn sum() {\nlet result = 0\nfor x in [1, 2] { result = result + x }\nreturn result\n}\nconst n = sum()",
     );
-    assert_eq!(program.facts().globals["n"], Ty::Int);
+    assert_eq!(program.globals["n"], Ty::Int);
+    crate::mir::lower_program(&program).unwrap();
+}
+
+#[test]
+fn direct_ir_fills_only_missing_types() {
+    let source = "pub fn add(a: int, b) -> int { return a + b }\nconst answer = add(40, 2)";
+    let tokens = crate::frontend::lexer::tokenize(source).unwrap();
+    let parsed = crate::frontend::parser::parse(tokens).unwrap();
+    let Stmt::FnDef { signature, body, .. } = parsed.functions().next().unwrap() else { panic!() };
+    assert!(signature.public);
+    assert_eq!(signature.params, [Some(Ty::Int), None]);
+    assert_eq!(signature.result, Some(Ty::Int));
+    let Stmt::Return { value: Some(sum), .. } = &body[0] else { panic!() };
+    assert_eq!(sum.ty, None);
+    assert!(matches!(parsed.constants().next(), Some(Stmt::Let { ty: None, .. })));
+    assert!(crate::mir::lower_program(&parsed).is_err());
+
+    let resolved = crate::type_inferer::resolve::resolve(parsed).unwrap();
+    let inferred = infer_program(resolved).unwrap();
+    let Stmt::FnDef { signature, body, .. } = inferred.functions().next().unwrap() else {
+        panic!()
+    };
+    assert_eq!(signature.params, [Some(Ty::Int), Some(Ty::Int)]);
+    assert_eq!(signature.result, Some(Ty::Int));
+    let Stmt::Return { value: Some(sum), .. } = &body[0] else { panic!() };
+    assert_eq!(sum.ty, Some(Ty::Int));
+    let ExprKind::BinOp { left, right, .. } = &sum.kind else { panic!() };
+    assert_eq!(left.ty, Some(Ty::Int));
+    assert_eq!(right.ty, Some(Ty::Int));
+    let Stmt::Let { ty, value, .. } = inferred.constants().next().unwrap() else { panic!() };
+    assert_eq!(ty, &Some(Ty::Int));
+    assert_eq!(value.ty, Some(Ty::Int));
+    crate::mir::lower_program(&inferred).unwrap();
+}
+
+#[test]
+fn direct_ir_keeps_qualified_types_until_import_resolution() {
+    let source = "use geometry\nclass Line { start: geometry::Point }\nfn origin() -> geometry.Point { return geometry.Point {} }";
+    let tokens = crate::frontend::lexer::tokenize(source).unwrap();
+    let parsed = crate::frontend::parser::parse(tokens).unwrap();
+    assert_eq!(parsed.imports().count(), 1);
+    let Stmt::StructDef { members, .. } = parsed.classes().next().unwrap() else { panic!() };
+    let point = Ty::Struct("geometry.Point".into());
+    assert_eq!(members.field_types, [("start".into(), point.clone())]);
+    let Stmt::FnDef { signature, .. } = parsed.functions().next().unwrap() else { panic!() };
+    assert_eq!(signature.result, Some(point));
+}
+
+#[test]
+fn direct_ir_infers_fields_and_method_results() {
+    let program = ok(
+        "class Box { pub let value = 5\npub fn read() { return self.value } }\nconst box = Box {}\nconst n = box.read()",
+    );
+    let Stmt::StructDef { members, .. } = program.classes().next().unwrap() else { panic!() };
+    assert_eq!(members.field_types, [("value".into(), Ty::Int)]);
+    let Stmt::ExtendBlock { methods, .. } = &program.stmts()[1] else { panic!() };
+    let Stmt::FnDef { signature, .. } = &methods[0] else { panic!() };
+    assert_eq!(signature.params, [Some(Ty::Struct("Box".into()))]);
+    assert_eq!(signature.result, Some(Ty::Int));
+    crate::mir::lower_program(&program).unwrap();
+}
+
+#[test]
+fn direct_ir_keeps_widened_local_separate_from_its_initializer() {
+    let program = ok(
+        "fn maybe(flag: bool) {\nlet x = nil\nif (flag) { x = 2 }\nreturn x\n}\nconst answer = maybe(true)",
+    );
+    let Stmt::FnDef { body, .. } = program.functions().next().unwrap() else { panic!() };
+    let Stmt::Let { ty, value, .. } = &body[0] else { panic!() };
+    assert_eq!(ty, &Some(Ty::opt(Ty::Int)));
+    assert_eq!(value.ty, Some(Ty::Nil));
     crate::mir::lower_program(&program).unwrap();
 }

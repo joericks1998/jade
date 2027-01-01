@@ -62,7 +62,8 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v24: `Stmt::GrammarDecl` was added and `ExprKind::PromptDeref` lost its
 ///     `grammar_expr` field (2.0.28), when `grammar G = gbnf.compile(...)`
 ///     replaced `Grammar.new` and `?p |> G` replaced `g(?p)`.
-pub const CACHE_FORMAT_VERSION: u32 = 27;
+/// v28: declaration types are IR types and parameters have optional type slots.
+pub const CACHE_FORMAT_VERSION: u32 = 28;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 
@@ -97,7 +98,7 @@ fn hex(hash: &[u8; 32]) -> String {
 //    <2-char prefix>/
 //      <64-char full hex>/
 //        meta.json
-//        ast.bin
+//        ir.bin
 //
 // The two-level layout bounds per-directory entry counts on filesystems that
 // slow down with large directories (HFS+, older ext4 configs, etc.).
@@ -151,7 +152,7 @@ fn cache_dir(hash: &[u8; 32]) -> PathBuf {
 /// Returns `None` on any cache miss — file not found, version mismatch,
 /// or corrupt data — so callers can unconditionally fall through to a
 /// full lex, parse and per-file pass.
-pub fn read_ast_cache(hash: &[u8; 32]) -> Option<Program> {
+pub fn read_ir_cache(hash: &[u8; 32]) -> Option<Program> {
     let dir = cache_dir(hash);
 
     let meta_bytes = fs::read(dir.join("meta.json")).ok()?;
@@ -161,8 +162,8 @@ pub fn read_ast_cache(hash: &[u8; 32]) -> Option<Program> {
         return None;
     }
 
-    let ast_bytes = fs::read(dir.join("ast.bin")).ok()?;
-    bincode::deserialize(&ast_bytes).ok()
+    let ir_bytes = fs::read(dir.join("ir.bin")).ok()?;
+    bincode::deserialize(&ir_bytes).ok()
 }
 
 /// Persist a file's tree, after the per-file pass, to the cache keyed by
@@ -170,7 +171,7 @@ pub fn read_ast_cache(hash: &[u8; 32]) -> Option<Program> {
 ///
 /// All I/O errors are silently swallowed — a cache write failure must never
 /// cause `jade check` to error out.
-pub fn write_ast_cache(hash: &[u8; 32], source_path: &str, program: &Program) {
+pub fn write_ir_cache(hash: &[u8; 32], source_path: &str, program: &Program) {
     let dir = cache_dir(hash);
 
     if fs::create_dir_all(&dir).is_err() {
@@ -193,10 +194,10 @@ pub fn write_ast_cache(hash: &[u8; 32], source_path: &str, program: &Program) {
     }
 
     match bincode::serialize(program) {
-        Ok(ast_bytes) => {
-            if let Err(e) = fs::write(dir.join("ast.bin"), ast_bytes) {
+        Ok(ir_bytes) => {
+            if let Err(e) = fs::write(dir.join("ir.bin"), ir_bytes) {
                 #[cfg(debug_assertions)]
-                eprintln!("jade cache: failed to write ast.bin: {e}");
+                eprintln!("jade cache: failed to write ir.bin: {e}");
                 let _ = e;
             }
         }

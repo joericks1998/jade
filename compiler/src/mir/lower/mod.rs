@@ -1,15 +1,8 @@
 //! Lowering the checked program into MIR.
 //!
-//! The inferer's answer (`ir::Typed`) says, for every instance it
-//! reached, the type of every expression and slot and the target of every call,
-//! keyed by the ID of the IR node. This walks each instance's body
-//! once with those answers in hand and writes MIR: locals for variables and
-//! temporaries, blocks for control flow, and an explicit conversion wherever a
-//! value meets a slot of a wider type, such as an `int` stored in an `int?`.
-//!
-//! Anything the static backend does not compile yet stops here with
-//! `JadeError::NotYetStatic`, naming the feature. The phases that add them are
-//! listed in `design/v2-static-values.md`.
+//! Each expression carries its inferred type. A function instance selects
+//! the type of a polymorphic expression. Lowering writes MIR with explicit
+//! control flow, temporaries and conversions.
 
 mod ops;
 mod packages;
@@ -19,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::frontend::error::{JadeError, Span};
-use crate::ir::{self, Expr, ExprKind, FStrPart, Typed};
+use crate::ir::{self, Expr, ExprKind, FStrPart};
 use crate::ir::{BinOpKind, UnaryOpKind};
 use crate::type_inferer::infer::{FnKey, InstKey, StaticTest, Target};
 
@@ -47,7 +40,6 @@ pub(super) struct Lowerer<'a> {
     func_ids: HashMap<InstKey, FuncId>,
     /// Each instance's parameter and return types.
     sigs: HashMap<InstKey, (Vec<Ty>, Ty)>,
-    exprs: HashMap<InstKey, HashMap<usize, Ty>>,
     targets: HashMap<InstKey, HashMap<usize, Target>>,
     slots: HashMap<InstKey, HashMap<usize, Ty>>,
     pub(super) globals: HashMap<String, (GlobalId, Ty)>,
@@ -60,20 +52,6 @@ pub(super) struct Lowerer<'a> {
     extra: std::cell::RefCell<Vec<Extra>>,
     /// How many instances there are, so a made function's id follows them.
     n_instances: usize,
-    /// Every expression the inferer typed as a stream, by instance and
-    /// ID. MIR's types read a stream as an array, and a pipe needs to
-    /// know which it has.
-    pub(super) streams: HashSet<(InstKey, usize)>,
-    /// How `?` opens each promptkit prompt, by instance and node: 1 with
-    /// thinking off, 2 with it on. `__infer.kit` reads it; any other prompt
-    /// is 0.
-    pub(super) kits: HashMap<(InstKey, usize), i64>,
-    /// The expressions whose value is a prompt, so assigning one to a
-    /// variable hands the variable's KV cache sequence on.
-    pub(super) prompts: std::collections::HashSet<(InstKey, usize)>,
-    /// Each expression whose type is a promptkit model, by instance and node,
-    /// with the model's name: `dovata::kv`'s `model =` routes by it.
-    pub(super) model_args: HashMap<(InstKey, usize), String>,
 }
 
 /// Purpose: This struct holds one function made while lowering.
@@ -85,22 +63,24 @@ struct Extra {
 }
 
 /// Lower a typed program without native dependencies.
-pub fn lower_program(program: &ir::Ir<Typed>) -> Result<Program> {
+pub fn lower_program(program: &ir::Ir) -> Result<Program> {
     lower_program_with(program, None, &HashMap::new())
 }
 
 /// Lower each inferred instance to basic blocks with explicit ownership operations.
 pub fn lower_program_with(
-    program: &ir::Ir<Typed>,
+    program: &ir::Ir,
     rust: Option<crate::rustpkg::Link>,
     sigs: &HashMap<String, crate::type_inferer::infer::native::NativeSig>,
 ) -> Result<Program> {
-    let typed = program.facts();
+    if !program.instances.iter().any(|(k, _, _)| k.func == FnKey::Main) {
+        return Err(internal("IR has not been inferred", Span { line: 0, col: 0 }));
+    }
     let mut l = Lowerer::new(program);
     l.native_sigs = sigs.clone();
     l.collect(program.stmts());
 
-    let mut keys: Vec<&(InstKey, Vec<Ty>, Ty)> = typed.instances.iter().collect();
+    let mut keys: Vec<&(InstKey, Vec<Ty>, Ty)> = program.instances.iter().collect();
     keys.sort_by_key(|(k, _, _)| (k.func != FnKey::Main, inst_label(k)));
     for (i, (k, params, ret)) in keys.iter().enumerate() {
         l.func_ids.insert(k.clone(), FuncId(i as u32));
@@ -123,7 +103,7 @@ pub fn lower_program_with(
         .collect();
     globals.sort_by_key(|(id, _)| id.0);
     let mut drops: Vec<(String, Vec<FuncId>)> = Vec::new();
-    for (class, keys) in typed.drops.iter() {
+    for (class, keys) in program.drops.iter() {
         drops.push((
             class.clone(),
             keys.iter().filter_map(|k| l.func_ids.get(k).copied()).collect(),
@@ -138,7 +118,7 @@ pub fn lower_program_with(
         drops,
         rust,
         infer: None,
-        models: typed.models.clone(),
+        models: program.models.clone(),
         more: Vec::new(),
     })
 }
@@ -259,56 +239,23 @@ fn cmp_op(o: &BinOpKind) -> Option<CmpOp> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn new(program: &'a ir::Ir<Typed>) -> Self {
+    fn new(program: &'a ir::Ir) -> Self {
         let top = program.stmts();
-        let typed = program.facts();
-        let mut exprs: HashMap<InstKey, HashMap<usize, Ty>> = HashMap::new();
-        for ((k, a), t) in &typed.types {
-            exprs.entry(k.clone()).or_default().insert(*a, norm(t));
-        }
+
         let mut targets: HashMap<InstKey, HashMap<usize, Target>> = HashMap::new();
-        for ((k, a), t) in &typed.targets {
+        for ((k, a), t) in &program.targets {
             targets.entry(k.clone()).or_default().insert(*a, t.clone());
         }
         let mut slots: HashMap<InstKey, HashMap<usize, Ty>> = HashMap::new();
-        for ((k, a), t) in &typed.slots {
+        for ((k, a), t) in &program.slots {
             slots.entry(k.clone()).or_default().insert(*a, norm(t));
         }
-        let prompts = typed
-            .types
-            .iter()
-            .filter(|(_, t)| matches!(t, Ty::Prompt(_)))
-            .map(|(k, _)| k.clone())
-            .collect();
-        let kits = typed
-            .types
-            .iter()
-            .filter_map(|(k, t)| match t {
-                Ty::Prompt(Some(kit)) => Some((k.clone(), if kit.think { 2 } else { 1 })),
-                _ => None,
-            })
-            .collect();
-        let model_args = typed
-            .types
-            .iter()
-            .filter_map(|(k, t)| match t {
-                Ty::Model(m) => Some((k.clone(), m.clone())),
-                _ => None,
-            })
-            .collect();
-        let streams = typed
-            .types
-            .iter()
-            .filter(|(_, t)| matches!(t, Ty::Stream(_)))
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        let mut names: Vec<&String> = typed.structs.keys().collect();
+        let mut names: Vec<&String> = program.structs.keys().collect();
         names.sort();
         let mut structs = Vec::new();
         let mut struct_ids = HashMap::new();
         for n in names {
-            let info = &typed.structs[n];
+            let info = &program.structs[n];
             struct_ids.insert(n.clone(), structs.len() as u32);
             structs.push(StructDef {
                 name: n.clone(),
@@ -317,12 +264,12 @@ impl<'a> Lowerer<'a> {
             });
         }
 
-        let mut gnames: Vec<&String> = typed.globals.keys().collect();
+        let mut gnames: Vec<&String> = program.globals.keys().collect();
         gnames.sort();
         let globals = gnames
             .into_iter()
             .enumerate()
-            .map(|(i, n)| (n.clone(), (GlobalId(i as u32), norm(&typed.globals[n]))))
+            .map(|(i, n)| (n.clone(), (GlobalId(i as u32), norm(&program.globals[n]))))
             .collect();
 
         Lowerer {
@@ -333,18 +280,13 @@ impl<'a> Lowerer<'a> {
             defaults: HashMap::new(),
             func_ids: HashMap::new(),
             sigs: HashMap::new(),
-            exprs,
             targets,
             slots,
             globals,
             struct_ids,
             structs,
             extra: std::cell::RefCell::new(Vec::new()),
-            n_instances: typed.instances.len(),
-            streams,
-            kits,
-            prompts,
-            model_args,
+            n_instances: program.instances.len(),
             packages: crate::builtins::all_packages()
                 .iter()
                 .map(|p| p.global_name.to_string())
@@ -657,7 +599,6 @@ impl<'a> Lowerer<'a> {
         Fx {
             l: self,
             key: k.clone(),
-            types: self.exprs.get(k).unwrap_or(empty),
             targets: self.targets.get(k).unwrap_or(empty_t),
             slots: self.slots.get(k).unwrap_or(empty),
             is_main: k.func == FnKey::Main,
@@ -811,7 +752,6 @@ fn stmt_span(s: &ir::Stmt) -> Option<Span> {
 /// Purpose: This struct holds the state of lowering one function.
 pub(super) struct Fx<'a, 'l> {
     pub(super) l: &'l Lowerer<'a>,
-    pub(super) types: &'l HashMap<usize, Ty>,
     pub(super) targets: &'l HashMap<usize, Target>,
     /// The instance being lowered.
     pub(super) key: InstKey,
@@ -1047,7 +987,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its type.
     pub(super) fn ty(&self, e: &Expr) -> Result<Ty> {
-        self.types.get(&e.id).cloned().ok_or_else(|| internal("an expression with no type", e.span))
+        e.type_in(&self.key).map(norm).ok_or_else(|| internal("an expression with no type", e.span))
     }
 
     /// Purpose: This function answers a condition made of built-in type
@@ -1403,7 +1343,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 };
                 // A prompt variable keeps its KV cache sequence through every
                 // assignment: `p = p + reply` extends its conversation in place.
-                if self.l.prompts.contains(&(self.key.clone(), value.id)) {
+                if matches!(value.type_in(&self.key), Some(Ty::Prompt(_))) {
                     let new = match &v {
                         Operand::Move(l) => Operand::Copy(Place::Local(*l)),
                         o => o.clone(),
@@ -2688,7 +2628,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its value and type.
     fn default_arg(&mut self, d: &'a Expr) -> Result<(Operand, Ty)> {
-        if self.types.contains_key(&d.id) {
+        if d.type_in(&self.key).is_some() {
             return self.expr(d);
         }
         Ok(match &d.kind {

@@ -6,15 +6,15 @@ cache is a content-addressed store of each file's tree after the per-file pass, 
 
 ## Dependencies
 
-- [`ir.rs`](../ir.rs) defines the cached `Ir<Untyped>`. Node IDs are skipped during serialization and assigned after imports are merged.
+- [`ir.rs`](../ir.rs) defines the cached `Ir`. The cache stores declarations and their explicit annotations. Node IDs, expression types and function instances are rebuilt after imports are merged.
 - `sha2`: the hash of the file's raw bytes that keys each entry.
-- `bincode`: the tree in `ast.bin`.
+- `bincode`: the tree in `ir.bin`.
 - `serde`, `serde_json`: each entry's `meta.json`, with its versions, source path and hash.
 - [`type_inferer/`](../type_inferer/README.md): the tests run `type_inferer::resolve` to round-trip a tree that pass rewrote.
 
 ## Files
 
-- `mod.rs`: `file_hash`, `read_ast_cache` and `write_ast_cache`, `cache_root`, and `list_entries` and `purge_entries` for `jade cache`; also `CACHE_FORMAT_VERSION`, which a change to any serialized shape, or a parser or per-file pass that starts refusing what it accepted, must bump.
+- `mod.rs`: `file_hash`, `read_ir_cache` and `write_ir_cache`, `cache_root`, and `list_entries` and `purge_entries` for `jade cache`; also `CACHE_FORMAT_VERSION`, which a change to any serialized shape, or a parser or per-file pass that starts refusing what it accepted, must bump.
 - `tests.rs`: the cache tests, which redirect the root with a thread-local override instead of setting `HOME`, and a test that pins `CACHE_FORMAT_VERSION`.
 
 ## Build and test

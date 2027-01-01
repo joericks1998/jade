@@ -12,7 +12,7 @@ The fixtures for `use`: a sibling file, a class from another file, a directory r
 ## Files
 
 - `basic/basic.jde`, `basic.expected`: imports the sibling `math_lib.jde`, with its own `math_lib.expected`, by module name and calls its functions.
-- `class_methods/class_methods.jde`, `class_methods.expected`: uses a class `shapes.jde` defines, with its defaults and methods; `shapes.expected` beside it.
+- `class_methods/class_methods.jde`, `class_methods.expected`: uses `shapes::Point` as a parameter type and checks the imported class defaults and methods; `shapes.expected` beside it.
 - `project_lib/`: `jade.toml`, with a `[lib]` entry, `app/project_lib.jde` and `app/project_lib.expected`, which reach `shared/units.jde`, with `shared/units.expected`, outside the importing file's directory.
 - `source_package/`: `app/` imports the source package in `geometry/`; `app/jade.toml`, `app/jade.lock`, `app/source_package.jde` and `app/source_package.expected`, `app/not_exported_error.jde` and `app/not_exported_error.stderr`, which calls a function `geometry/jade.toml`'s `exports` leaves out, and `geometry/geometry.jde`, `geometry/shapes.jde` and their `.expected` files.
 - `missing_error/missing_error.jde`, `missing_error.stderr`: refuses a module that does not exist.

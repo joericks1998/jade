@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The type inferer works out one concrete type for every value in the merged program, checking optional annotations on file constants, class fields, parameters and results, so the backend can compile values without type tags, and it reports every type error by the rules in [`design/v2-static-values.md`](../../../../design/v2-static-values.md). It checks each function once per set of argument types and repeats its pass until the types stop widening. It runs after the per-file pass, the import pass and the struct defaults, and returns `Ir<Typed>`, which [`mir/lower/`](../../mir/lower/README.md) lowers.
+The type inferer works out one concrete type for every value in the merged program, checking optional annotations on file constants, class fields, parameters and results, so the backend can compile values without type tags, and it reports every type error by the rules in [`design/v2-static-values.md`](../../../../design/v2-static-values.md). It checks each function once per set of argument types and repeats its pass until the types stop widening. It runs after the per-file pass, the import pass and the struct defaults, and returns the inferred `Ir`, which [`mir/lower/`](../../mir/lower/README.md) lowers.
 
 ## Dependencies
 
@@ -15,7 +15,7 @@ The type inferer works out one concrete type for every value in the merged progr
 
 ## Files
 
-- `mod.rs`: `infer_program` and `infer_program_with`, `TypeInferer`, registration of every top-level definition, the struct hierarchy and field slots, the pass loop, `instantiate`, `static_test` for a built-in type test in library code, and the `Typed` state: every instance, the type of every expression and slot by instance and node ID, every call's target, and every struct's layout.
+- `mod.rs`: `infer_program` and `infer_program_with`, `TypeInferer`, registration of every top-level definition, the struct hierarchy and field slots, the pass loop, `instantiate`, `static_test` for a built-in type test in library code, and the final pass that fills types in the IR.
 - `members.rs`: `check_members`, the class rules that need what a literal wrote rather than what was filled in, such as setting only public fields from outside the class, so `build/` runs it before defaults are filled.
 - `ty.rs`: `Ty`, `FnTy`, `FuncRef`, `SizedNum`, and the `Store` of slots, with `join`, `resolve`, `occurs`, which refuses a type that contains itself, and the walk to two structs' common ancestor.
 - `check.rs`: statements and expressions inside one instance: scopes, narrowing, calls, operators, class literals, fields and indexing, visibility, the sized number rules of `design/v2-number-types.md`, and the literals and `==` sides that wait in `pending_literals` and `deferred_eq` until the passes settle.
@@ -32,8 +32,8 @@ cargo test type_inferer::infer
 
 ## Who uses it
 
-- [`build/`](../../build/README.md): `check_members` before defaults are filled, and `infer_program_with` with the Rust packages' signatures.
-- [`mir/`](../../mir/README.md): `lower/` reads `Typed`, `imports.rs` turns each Rust export into a `NativeSig` with `native::rust_sig`, and `taskcheck.rs` names types in its messages with `display_type_name`.
+- [`build/`](../../build/README.md): `check_members` before defaults are filled, and `infer_routed` with the Rust packages' signatures.
+- [`mir/`](../../mir/README.md): `lower/` reads the inferred `Ir`, `imports.rs` turns each Rust export into a `NativeSig` with `native::rust_sig`, and `taskcheck.rs` names types in its messages with `display_type_name`.
 - `type_inferer/resolve.rs`: `display_type_name` and `builtin_test_type`.
 - `infer/rewrite.rs`: reads `Ty` to send each dereference to its model's copy of the prelude.
 - `codegen/`: `func/errors.rs`, `support/format.rs` and `support/sized.rs` read type names and `FuncRef`.

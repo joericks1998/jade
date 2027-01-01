@@ -1314,7 +1314,6 @@ const ENTRIES: &[&str] = &[
 ///
 /// Inputs:
 /// - `stmts`: the checked program, which this changes.
-/// - `types`: the inferer's types, by node ID, of every instance.
 /// - `pinned`: the start each model's prompts share, from [`inject_routed`].
 ///
 /// Outputs: whether anything changed, so the program is checked again, or a
@@ -1322,7 +1321,6 @@ const ENTRIES: &[&str] = &[
 /// parameter.
 pub fn route(
     stmts: &mut Vec<Stmt>,
-    types: &std::collections::HashMap<usize, Vec<crate::type_inferer::infer::Ty>>,
     pinned: &std::collections::HashMap<String, String>,
 ) -> Result<bool, String> {
     use crate::type_inferer::infer::Ty;
@@ -1347,7 +1345,7 @@ pub fn route(
         let Some(p) = prompt else { return };
         let mut seen: Vec<Option<String>> = Vec::new();
         {
-            for t in types.get(&p.id).into_iter().flatten() {
+            for t in p.ty.iter().chain(p.specializations.iter().flat_map(|types| types.values())) {
                 let m = match t {
                     Ty::Prompt(Some(k)) => Some(k.model.clone()),
                     _ => None,
