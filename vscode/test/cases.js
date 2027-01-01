@@ -1,6 +1,5 @@
-// One case per construct in compiler/src/frontend/lexer.rs and parser.rs, as of
-// Jade 2.0.2: [source, [[token text, scope it must have], ...]]. A scope starting
-// with `!` must be absent from every token with that text.
+// Each case pairs a source string with the expected token text and scope.
+// A leading ! excludes the scope from every token with that text.
 module.exports = [
   // Comments
   ['let x = 1 // note', [['// note', 'comment.line.double-slash.jade']]],
@@ -47,6 +46,30 @@ module.exports = [
   ['let m = -9223372036854775808', [['9223372036854775808', 'constant.numeric.integer.jade']]],
   ['let b = 0b1010', [['0b1010', '!constant.numeric']]],
 
+  ['const mask: int = 0xFF', [['0xFF', 'constant.numeric.integer.jade']]],
+  ['let mask = 0Xad12', [['0Xad12', 'constant.numeric.integer.jade']]],
+  ['let bad = 0x1G', [['0x1G', '!constant.numeric']]],
+
+  // Annotations and declaration contexts
+  ['const origin: shapes::Point = base', [['shapes', 'entity.name.namespace.jade'], ['::', 'keyword.operator.path.jade'], ['Point', 'entity.name.type.jade']]],
+  ['pub fn read(n: int32, p: shapes.Point) -> float32 { }', [['n', 'variable.parameter.jade'], [':', 'punctuation.separator.type.jade'], ['int32', 'storage.type.jade'], ['Point', 'entity.name.type.jade'], ['->', 'keyword.operator.return-type.jade'], ['float32', 'storage.type.jade']]],
+  ['fn make(\n p: geom::point,\n size: ushort = f(1, 2)\n) -> geom::result { }', [['point', 'entity.name.type.jade'], ['size', 'variable.parameter.jade'], ['ushort', 'storage.type.jade'], ['result', 'entity.name.type.jade']]],
+  ['fn Point::move(dx: double) -> shapes.Point { }', [['double', 'storage.type.jade'], ['shapes', 'entity.name.namespace.jade'], ['->', 'keyword.operator.return-type.jade']]],
+  ['class Box { pub width: uint32 = 2 }', [['width', 'variable.other.member.jade'], ['uint32', 'storage.type.jade']]],
+  ['class Box(Base) {\n pub let pos: geom::Point = base\n label: names.Label\n}', [['pos', 'variable.other.member.jade'], ['Point', 'entity.name.type.jade'], ['Label', 'entity.name.type.jade']]],
+  ['class Box { fn get() -> bytes { return .data } data: bytes }', [['bytes', 'storage.type.jade'], ['data', 'variable.other.member.jade']]],
+  ['class Box { p: Point = Point { x: 1 } }', [['1', 'constant.numeric.integer.jade'], ['p', 'variable.other.member.jade']]],
+  ['pub decorator fn wrap(f) { return f }', [['decorator', 'keyword.declaration.jade'], ['wrap', 'entity.name.function.jade']]],
+  ['async pipe fn step(src) { }', [['pipe', 'keyword.declaration.jade'], ['step', 'entity.name.function.jade']]],
+  ['pipe fn step(src) { }', [['pipe', 'keyword.declaration.jade']]],
+  ['fn f(pipe, decorator) { }', [['pipe', '!keyword'], ['decorator', '!keyword']]],
+  ['fn f() { const n: int = 1 }', [['const', 'invalid.illegal.const.jade']]],
+  ['class Box { pub const n = 1 }', [['const', 'invalid.illegal.const.jade']]],
+  ['class Box { fn f() { if (ok) { const x = 1 } } }', [['const', 'invalid.illegal.const.jade']]],
+  ['fn f() {\n let s = "}" // }\n const x = 1\n}', [['const', 'invalid.illegal.const.jade']]],
+  ['class Box { fn f() { return f"{x}" } }\nconst n: int = 1', [['const', '!invalid'], ['n', 'variable.other.constant.jade']]],
+  ['fn f() { print("const") }', [['const', 'string.quoted.double.jade'], ['const', '!invalid']]],
+
   // Strings and escapes
   ['let s = "a\\n\\t\\r\\\\\\"b"', [['\\n', 'constant.character.escape.jade'], ['\\"', 'constant.character.escape.jade']]],
   ["let s = 'it\\'s'", [["\\'", 'constant.character.escape.jade']]],
@@ -70,9 +93,16 @@ module.exports = [
   ['let v = list.join(",")', [['join', 'entity.name.function.call.jade'], ['join', '!support.function']]],
   ['let v = math.sqrt(2.0)', [['sqrt', 'entity.name.function.call.jade']]],
 
+  ['max_tokens()', [['max_tokens', 'invalid.deprecated.removed.jade']]],
+  ['set_max_tokens(64)', [['set_max_tokens', 'invalid.deprecated.removed.jade']]],
+  ['file.write(x)', [['write', 'entity.name.function.call.jade'], ['write', '!invalid']]],
+  ['const limit: uint32 = toUint32(9)', [['toUint32', 'support.function.builtin.jade']]],
+  ['let n = float32(x)', [['float32', 'storage.type.jade']]],
+  ['let x = obj.int32()', [['int32', '!storage.type']]],
+
   // Built-in globals, from compiler/src/core/mod.rs
   ['print(len(xs))', [['print', 'support.function.builtin.jade'], ['len', 'support.function.builtin.jade']]],
-  ['write(input("> "))', [['write', 'support.function.builtin.jade'], ['input', 'support.function.builtin.jade']]],
+  ['write(input("> "))', [['write', 'invalid.deprecated.removed.jade'], ['input', 'support.function.builtin.jade']]],
   ['wait(f)', [['wait', 'support.function.builtin.jade']]],
   ['route(x)', [['route', 'support.function.builtin.jade']]],
   ['let r = join(f1, f2, settle = true)', [['join', 'support.function.builtin.jade']]],

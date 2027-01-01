@@ -67,6 +67,12 @@
             }
           },
           {
+            "scope": "keyword.operator.return-type.jade",
+            "settings": {
+              "foreground": "#8AA3B0"
+            }
+          },
+          {
             "scope": "keyword.operator.path.jade",
             "settings": {
               "foreground": "#7A93A6"
@@ -121,13 +127,13 @@
             }
           },
           {
-            "scope": "variable.parameter.jade",
+            "scope": ["variable.parameter.jade", "variable.other.member.jade", "variable.other.constant.jade"],
             "settings": {
               "foreground": "#9CDCFE"
             }
           },
           {
-            "scope": "punctuation.decorator.jade",
+            "scope": ["punctuation.decorator.jade", "punctuation.separator.type.jade"],
             "settings": {
               "foreground": "#8AA3B0"
             }
@@ -175,6 +181,12 @@
             "scope": "keyword.operator.spread.jade",
             "settings": {
               "foreground": "#8AA3B0"
+            }
+          },
+          {
+            "scope": "invalid.illegal.const.jade",
+            "settings": {
+              "foreground": "#F44747"
             }
           },
           {

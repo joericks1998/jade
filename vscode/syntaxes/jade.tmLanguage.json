@@ -5,10 +5,13 @@
   "fileTypes": [
     "jde"
   ],
-  "comment": "The syntax of Jade 2.0.2, from compiler/src/frontend/lexer.rs and parser.rs. docs/jade-syntax-spec.md lists each construct and the scope it gets here.",
+  "comment": "Jade syntax from compiler/src/frontend. See docs/jade-syntax-spec.md for examples and scopes.",
   "patterns": [
     {
       "include": "#comment"
+    },
+    {
+      "include": "#block"
     },
     {
       "include": "#expression"
@@ -64,6 +67,9 @@
           "include": "#class-declaration"
         },
         {
+          "include": "#function-kind"
+        },
+        {
           "include": "#function-declaration"
         },
         {
@@ -89,6 +95,10 @@
         },
         {
           "include": "#numbers"
+        },
+        {
+          "name": "invalid.deprecated.removed.jade",
+          "match": "(?<![.:])\\b(write|max_tokens|set_max_tokens)\\b(?=\\s*\\()"
         },
         {
           "include": "#support-functions"
@@ -359,28 +369,45 @@
       }
     },
     "const-annotation": {
-      "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?:(int|long|float|double|bool|str|char|bytes|nil|byte|short|ushort|int32|uint32|ulong|float32)\\b(?!\\s*\\.)|(?:[A-Za-z_][A-Za-z0-9_]*\\s*\\.\\s*)?([A-Za-z_][A-Za-z0-9_]*))",
+      "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(:)\\s*((?:[A-Za-z_][A-Za-z0-9_]*\\s*(?:::|\\.)\\s*)?[A-Za-z_][A-Za-z0-9_]*)",
       "captures": {
-        "1": { "name": "keyword.declaration.jade" },
-        "2": { "name": "variable.other.constant.jade" },
-        "3": { "name": "punctuation.separator.type.jade" },
-        "4": { "name": "storage.type.jade" },
-        "5": { "name": "entity.name.type.jade" }
+        "1": {
+          "name": "keyword.declaration.jade"
+        },
+        "2": {
+          "name": "variable.other.constant.jade"
+        },
+        "3": {
+          "name": "punctuation.separator.type.jade"
+        },
+        "4": {
+          "patterns": [
+            {
+              "include": "#annotation-type"
+            }
+          ]
+        }
       }
     },
     "class-declaration": {
-      "comment": "class Name, with an optional parent list that may span lines: class Dog(Animal, shapes.Pet).",
+      "begin": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.declaration.jade"
+        },
+        "2": {
+          "name": "entity.name.type.jade"
+        }
+      },
+      "end": "(?<=\\})|(?=\\S)(?!\\(|\\{|//)",
       "patterns": [
         {
-          "begin": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(\\()",
+          "include": "#comment"
+        },
+        {
+          "begin": "\\(",
           "beginCaptures": {
-            "1": {
-              "name": "keyword.declaration.jade"
-            },
-            "2": {
-              "name": "entity.name.type.jade"
-            },
-            "3": {
+            "0": {
               "name": "punctuation.definition.inheritance.begin.jade"
             }
           },
@@ -402,17 +429,28 @@
           ]
         },
         {
-          "match": "\\b(class)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": {
-            "1": {
-              "name": "keyword.declaration.jade"
+          "begin": "\\{",
+          "end": "\\}",
+          "patterns": [
+            {
+              "include": "#invalid-const"
             },
-            "2": {
-              "name": "entity.name.type.jade"
+            {
+              "include": "#comment"
+            },
+            {
+              "include": "#block"
+            },
+            {
+              "include": "#field-annotation"
+            },
+            {
+              "include": "#expression"
             }
-          }
+          ]
         }
-      ]
+      ],
+      "comment": "Only the class body admits field annotations. Nested method bodies and object literals use the ordinary block rules."
     },
     "function-declaration": {
       "comment": "fn name(params), or fn Type::method(params) for a method defined outside its class, where Type may be qualified: fn shapes.Point::area(). The parameter list may span lines, and each parameter may have a default.",
@@ -434,10 +472,20 @@
           "name": "punctuation.definition.parameters.begin.jade"
         }
       },
-      "end": "\\)",
+      "end": "(\\))(?:\\s*(->)\\s*((?:[A-Za-z_][A-Za-z0-9_]*\\s*(?:::|\\.)\\s*)?[A-Za-z_][A-Za-z0-9_]*))?",
       "endCaptures": {
-        "0": {
+        "1": {
           "name": "punctuation.definition.parameters.end.jade"
+        },
+        "2": {
+          "name": "keyword.operator.return-type.jade"
+        },
+        "3": {
+          "patterns": [
+            {
+              "include": "#annotation-type"
+            }
+          ]
         }
       },
       "patterns": [
@@ -448,11 +496,20 @@
           "include": "#parameter-nested"
         },
         {
-          "comment": "A parameter is the first name in the list, after a comma, or at the start of a line.",
-          "match": "(?:(?<=[(,])|^)\\s*([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "match": "(?:(?<=[(,])|^)\\s*([A-Za-z_][A-Za-z0-9_]*)\\b(?:\\s*(:)\\s*((?:[A-Za-z_][A-Za-z0-9_]*\\s*(?:::|\\.)\\s*)?[A-Za-z_][A-Za-z0-9_]*))?",
           "captures": {
             "1": {
               "name": "variable.parameter.jade"
+            },
+            "2": {
+              "name": "punctuation.separator.type.jade"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "#annotation-type"
+                }
+              ]
             }
           }
         },
@@ -569,7 +626,7 @@
     "storage-types": {
       "comment": "The built-in types: conversions such as int(x), pipe targets such as ?p |> int, and decorators such as @int. Not after a dot, where the name is a field.",
       "name": "storage.type.jade",
-      "match": "(?<!\\.)\\b(int|float|bool|str|char)\\b"
+      "match": "(?<!\\.)\\b(int|float|bool|str|char|byte|short|ushort|int32|uint32|long|ulong|float32|double)\\b"
     },
     "constants": {
       "name": "constant.language.boolean.jade",
@@ -589,14 +646,14 @@
         },
         {
           "name": "constant.numeric.integer.jade",
-          "match": "\\b\\d+\\b"
+          "match": "\\b(?:0[xX][0-9A-Fa-f]+|\\d+)\\b"
         }
       ]
     },
     "support-functions": {
       "comment": "The globals a program has without an import, from compiler/src/core/mod.rs, plus join. Not after a dot, so list.join(\",\") stays a method call.",
       "name": "support.function.builtin.jade",
-      "match": "(?<!\\.)\\b(print|len|write|input|wait|route|join|cancelled|max_tasks|set_max_tasks)\\b(?=\\s*\\()"
+      "match": "(?<!\\.)\\b(print|len|input|wait|route|join|cancelled|max_tasks|set_max_tasks|toInt|toFloat|toString|toBool|toChar|toDict|toByte|toShort|toUshort|toInt32|toUint32|toLong|toUlong|toFloat32|toDouble)\\b(?=\\s*\\()"
     },
     "removed-grammar-new": {
       "comment": "Grammar.new(pattern) was removed in 2.0.28 for grammar Name = gbnf.compile(\"...\"). The compiler still names the replacement, so Grammar.new is marked removed rather than colored as working code.",
@@ -667,6 +724,77 @@
           "match": "="
         }
       ]
+    },
+    "block": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#invalid-const"
+        },
+        {
+          "include": "#comment"
+        },
+        {
+          "include": "#block"
+        },
+        {
+          "include": "#expression"
+        }
+      ],
+      "comment": "Balance nested blocks and literals so const becomes valid again after the outer closing brace."
+    },
+    "invalid-const": {
+      "match": "\\bconst\\b",
+      "name": "invalid.illegal.const.jade"
+    },
+    "function-kind": {
+      "match": "\\b(?:pipe|decorator)\\b(?=\\s+fn\\b)",
+      "name": "keyword.declaration.jade"
+    },
+    "annotation-type": {
+      "patterns": [
+        {
+          "match": "([A-Za-z_][A-Za-z0-9_]*)\\s*(::|\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "entity.name.namespace.jade"
+            },
+            "2": {
+              "name": "keyword.operator.path.jade"
+            },
+            "3": {
+              "name": "entity.name.type.jade"
+            }
+          }
+        },
+        {
+          "match": "\\b(int|long|float|double|bool|str|char|bytes|nil|byte|short|ushort|int32|uint32|ulong|float32)\\b",
+          "name": "storage.type.jade"
+        },
+        {
+          "match": "[A-Za-z_][A-Za-z0-9_]*",
+          "name": "entity.name.type.jade"
+        }
+      ]
+    },
+    "field-annotation": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(:)(?!:)\\s*((?:[A-Za-z_][A-Za-z0-9_]*\\s*(?:::|\\.)\\s*)?[A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "variable.other.member.jade"
+        },
+        "2": {
+          "name": "punctuation.separator.type.jade"
+        },
+        "3": {
+          "patterns": [
+            {
+              "include": "#annotation-type"
+            }
+          ]
+        }
+      }
     }
   }
 }

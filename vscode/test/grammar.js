@@ -67,7 +67,7 @@ function runCases(grammar) {
 
 // Every word the lexer reads as a keyword or word operator, from
 // compiler/src/frontend/lexer.rs, plus the nil family and self.
-const KEYWORDS = new Set(('const let fn return if elif else while for in is break continue struct extend class ' +
+const KEYWORDS = new Set(('pub grammar const let fn return if elif else while for in is break continue struct extend class ' +
   'interface prompt use raise try catch async await yield from as true false and or not nil None null self').split(' '));
 
 function jdeFiles(dir, acc = []) {
