@@ -2,7 +2,11 @@
 
 Syntax highlighting for the [Jade programming language](https://jadelang.org), in `.jde` files.
 
-The extension colors all of Jade 2.0.2: type annotations on `const` declarations, classes and their parents, `pub` and type decorators, methods defined as `fn Type::method`, functions and their parameters, calls, keywords, strings and f-string interpolation, and the prompt operators, with prompts in jade green. Syntax the compiler has removed, such as `struct`, `use x as y` or a condition outside parentheses, `if x > 0 {`, is struck through in red, and an escape the compiler would refuse is red. It also sets up comment toggling, bracket matching and auto-closing pairs for `.jde` files.
+The extension highlights types on file constants, class fields, function parameters and return values. It recognizes qualified names such as `shapes::Point` and `shapes.Point`, hexadecimal integers, `pub`, `pipe fn` and `decorator fn`. It also highlights methods, strings, interpolated expressions and prompt operators.
+
+VS Code marks `const` inside a class or function in red. Use `let` for local bindings and declare a typed class field as `pub size: int`. Removed syntax such as `@public` appears in red with a line through the text.
+
+The extension also supports comment toggling, bracket matching and auto-closing pairs.
 
 Install it from the Visual Studio Marketplace by searching for *Jade Language*, or with:
 
@@ -20,9 +24,9 @@ What each file does:
 - `syntaxes/jade.tmLanguage.json` is the TextMate grammar: the rules that split a line into scopes, such as `keyword.other.prompt.jade`.
 - `language-configuration.json` sets comments, brackets and auto-closing pairs.
 - `assets/Vector.svg` is the file icon for `.jde` files.
-- `docs/jade-syntax-spec.md` lists every construct in Jade 2.0.2 and the scope the grammar gives it, taken from the compiler's lexer and parser.
-- `examples/demo.jde` uses each construct once, to see every rule at a glance. It is real Jade: `jade check vscode/examples/demo.jde` passes.
-- `test/` checks the grammar with vscode-textmate, the engine VS Code uses. `cases.js` holds one case per construct, and `grammar.js` runs them and then tokenizes every `.jde` file in `examples/`, `compiler/src/` and `vscode/examples/`, failing on valid code marked as an error or a keyword left uncolored. It has its own `package.json`, so the extension itself has no dependencies.
+- `docs/jade-syntax-spec.md` maps Jade syntax to TextMate scopes.
+- `examples/demo.jde` imports `Point` from `examples/shapes.jde` and demonstrates the grammar. Check the sample with `jade check vscode/examples/demo.jde` from the repository root.
+- `test/` checks the grammar with vscode-textmate, the engine VS Code uses. `cases.js` holds examples and expected scopes, and `grammar.js` runs them and then tokenizes every `.jde` file in `examples/`, `compiler/src/` and `vscode/examples/`, failing on valid code marked as an error or a keyword left uncolored. It has its own `package.json`, so the extension itself has no dependencies.
 - `.vscodeignore` lists what the `.vsix` leaves out: the files above that are for working on the extension, not for running it.
 - `.vscode/launch.json` runs the extension in a new VS Code window. Open this directory, `vscode/`, as the workspace folder and press F5.
 
