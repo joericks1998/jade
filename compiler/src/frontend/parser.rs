@@ -3,16 +3,9 @@ use super::{
     lexer::{RawFStrPart, Token, TokenKind, token_kind_desc},
 };
 use crate::ir::{
-    BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Ir, Signature,
-    Stmt, StructFieldDef, Ty, UnaryOpKind,
+    BinOpKind, CatchArm, ClassMembers, DecoratorList as Decorators, DerefStyle, Expr, ExprKind,
+    FStrPart, FnKind, Ir, Signature, Stmt, StructFieldDef, Ty, UnaryOpKind,
 };
-
-/// The `@dec(a, k = v)` lines attached to one declaration, in source order.
-///
-/// Each entry is `(name, args)`, and each argument is `(keyword, expr)` with the
-/// keyword absent for a positional one. A namespaced `@a::b` arrives here as the
-/// single name `"a.b"`; the dot is what every consumer splits on.
-type Decorators = Vec<(String, Vec<(Option<String>, Expr)>)>;
 
 fn integer_magnitude(literal: &str) -> Option<u64> {
     let hex = literal.strip_prefix("0x").or_else(|| literal.strip_prefix("0X"));
@@ -171,9 +164,10 @@ impl Parser {
                 continue;
             }
             let span = self.peek().span;
+            let decorators = self.parse_decorators()?;
             let is_const = self.peek().kind == TokenKind::Const;
-            let stmt = self.parse_stmt()?;
-            let is_declaration = match &stmt {
+            let stmt = self.parse_decorated_stmt(decorators)?;
+            let is_declaration = match stmt.definition() {
                 Stmt::Let { .. } => is_const,
                 Stmt::FnDef { .. }
                 | Stmt::AsyncFnDef { .. }
@@ -243,7 +237,13 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            decorators.push((name, args));
+            if decorators.len() >= 128 {
+                return Err(JadeError::MisplacedDecorator {
+                    reason: "too many nested decorators".into(),
+                    span,
+                });
+            }
+            decorators.push((name, args, span));
             // Consume the auto-semicolon inserted after the decorator line.
             if self.peek().kind == TokenKind::Semicolon {
                 self.advance();
@@ -270,6 +270,10 @@ impl Parser {
     /// Parse a single statement.
     fn parse_stmt(&mut self) -> Result<Stmt> {
         let decorators = self.parse_decorators()?;
+        self.parse_decorated_stmt(decorators)
+    }
+
+    fn parse_decorated_stmt(&mut self, decorators: Decorators) -> Result<Stmt> {
         let span = self.peek().span;
         let public = self.peek().kind == TokenKind::Pub;
         if public {
@@ -426,7 +430,7 @@ impl Parser {
         let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
-        let value = crate::ir::apply_decorators(value, decorators, span)?;
+        let value = crate::ir::apply_decorators(value, decorators)?;
         Ok(Stmt::Let { name, value, typ3, span })
     }
 
@@ -497,6 +501,23 @@ impl Parser {
         Ok(params)
     }
 
+    fn decorate_function(def: Stmt, mut decorators: Decorators) -> Result<Stmt> {
+        if decorators.is_empty() {
+            return Ok(def);
+        }
+        let (name, span) = match &def {
+            Stmt::FnDef { name, span, .. } | Stmt::AsyncFnDef { name, span, .. } => {
+                (name.clone(), *span)
+            }
+            _ => unreachable!(),
+        };
+        // The decorator nearest the function receives the original function.
+        decorators.reverse();
+        let function = Expr::new(ExprKind::Function(Box::new(def)), span);
+        let value = crate::ir::apply_decorators(function, decorators)?;
+        Ok(Stmt::Let { name, value, typ3: None, span })
+    }
+
     /// Parse `fn <ident> ( <params> ) { <body> }` with pre-collected decorators.
     fn parse_fn_with_decorators(&mut self, decorators: Decorators, public: bool) -> Result<Stmt> {
         if self.fn_depth > 0 {
@@ -540,7 +561,10 @@ impl Parser {
         let body = self.parse_fn_body()?;
 
         let kind = std::mem::take(&mut self.fn_kind);
-        Ok(Stmt::FnDef { name, params, body, decorators, kind, signature, span })
+        Self::decorate_function(
+            Stmt::FnDef { name, params, body, kind, signature, span },
+            decorators,
+        )
     }
 
     /// Parse the rest of `fn Type::method(…) { … }`, a method defined outside
@@ -588,13 +612,7 @@ impl Parser {
         if mname == "new" {
             return Ok(def);
         }
-        Ok(Stmt::ExtendBlock {
-            type_name: class,
-            methods: vec![def],
-            decorators: Vec::new(),
-            outside: true,
-            span,
-        })
+        Ok(Stmt::ExtendBlock { type_name: class, methods: vec![def], outside: true, span })
     }
 
     /// Parse `async fn <ident> ( <params> ) { <body> }` with pre-collected decorators.
@@ -665,7 +683,10 @@ impl Parser {
         self.fn_depth -= 1;
 
         let kind = std::mem::take(&mut self.fn_kind);
-        Ok(Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span })
+        Self::decorate_function(
+            Stmt::AsyncFnDef { name, params, body, kind, signature, span },
+            decorators,
+        )
     }
 
     /// Parse `return <expr> ;` or `return ;`
@@ -996,7 +1017,7 @@ impl Parser {
         self.expect(&TokenKind::Equals)?;
         let body = self.parse_pipe()?;
         self.consume_semicolon()?;
-        let body = crate::ir::apply_decorators(body, decorators, span)?;
+        let body = crate::ir::apply_decorators(body, decorators)?;
         Ok(Stmt::PromptDecl { name, body, span })
     }
 
@@ -1106,7 +1127,7 @@ impl Parser {
                 self.advance();
             }
             let decorators = self.parse_decorators()?;
-            if decorators.iter().any(|(_, args)| !args.is_empty()) {
+            if decorators.iter().any(|(_, args, _)| !args.is_empty()) {
                 return Err(JadeError::MisplacedDecorator {
                     reason: "a member's decorators take no arguments".to_string(),
                     span: dec_span,
@@ -1163,7 +1184,9 @@ impl Parser {
                 members.public.push(member.clone());
             }
             if !decorators.is_empty() {
-                members.decorators.push((member, decorators.into_iter().map(|(n, _)| n).collect()));
+                members
+                    .decorators
+                    .push((member, decorators.into_iter().map(|(n, _, _)| n).collect()));
             }
             // Allow a trailing comma or semicolon after each member.
             if self.peek().kind == TokenKind::Comma || self.peek().kind == TokenKind::Semicolon {
@@ -1173,13 +1196,7 @@ impl Parser {
         self.expect(&TokenKind::RBrace)?;
         let mut out = vec![Stmt::StructDef { name: name.clone(), fields, parents, members, span }];
         if !methods.is_empty() {
-            out.push(Stmt::ExtendBlock {
-                type_name: name,
-                methods,
-                decorators: Vec::new(),
-                outside: false,
-                span,
-            });
+            out.push(Stmt::ExtendBlock { type_name: name, methods, outside: false, span });
         }
         out.extend(ctors);
         Ok(out)
@@ -1263,25 +1280,9 @@ impl Parser {
             (mname.to_string(), all)
         };
         if is_async {
-            Stmt::AsyncFnDef {
-                name,
-                params,
-                body,
-                decorators: Vec::new(),
-                signature,
-                kind: FnKind::Plain,
-                span,
-            }
+            Stmt::AsyncFnDef { name, params, body, signature, kind: FnKind::Plain, span }
         } else {
-            Stmt::FnDef {
-                name,
-                params,
-                body,
-                decorators: Vec::new(),
-                kind: FnKind::Plain,
-                signature,
-                span,
-            }
+            Stmt::FnDef { name, params, body, kind: FnKind::Plain, signature, span }
         }
     }
 

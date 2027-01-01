@@ -27,8 +27,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    CatchArm, DecoratorList, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt,
-    StructFieldDef,
+    CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Program, Stmt, StructFieldDef,
 };
 use crate::{
     builtins,
@@ -616,6 +615,14 @@ fn fill_in_expr(
         ExprKind::Await { expr } | ExprKind::Is { value: expr, .. } => {
             fill_in_expr(expr, defs, filling)?
         }
+        ExprKind::Function(def) => fill_in_stmt(def, defs, filling)?,
+        ExprKind::Decorator { callee, target, kwargs } => {
+            fill_in_expr(callee, defs, filling)?;
+            fill_in_expr(target, defs, filling)?;
+            for (_, v) in kwargs {
+                fill_in_expr(v, defs, filling)?;
+            }
+        }
         ExprKind::Call { callee, args, kwargs } => {
             fill_in_expr(callee, defs, filling)?;
             for a in args.iter_mut() {
@@ -966,7 +973,7 @@ fn flatten_struct(
 /// called before its definition, or a class used before its own, resolves.
 fn pre_pass(stmts: &[Stmt], ctx: &mut Names) {
     for stmt in stmts {
-        match stmt {
+        match stmt.definition() {
             Stmt::FnDef { name, body, .. } => {
                 let kind = if body_yields(body) { NameKind::Generator } else { NameKind::Function };
                 ctx.define(name.clone(), kind);
@@ -1074,16 +1081,12 @@ fn resolve_stmts(stmts: Vec<Stmt>, ctx: &mut Names) -> Result<Vec<Stmt>> {
     stmts.into_iter().map(|s| resolve_stmt(s, ctx)).collect()
 }
 
-/// Purpose: This function rewrites one function's parameters, body and
-/// decorators, binding the parameters inside the body.
-///
-/// Outputs: the parameters, body and decorators, rewritten.
+/// Resolve defaults in the outer scope and the body in the parameter scope.
 fn resolve_function(
     params: Params,
     body: Vec<Stmt>,
-    decorators: DecoratorList,
     ctx: &mut Names,
-) -> Result<(Params, Vec<Stmt>, DecoratorList)> {
+) -> Result<(Params, Vec<Stmt>)> {
     ctx.push_scope();
     for (pname, _) in &params {
         ctx.define(pname.clone(), NameKind::Value);
@@ -1100,8 +1103,7 @@ fn resolve_function(
         .into_iter()
         .map(|(pname, default)| Ok((pname, default.map(|e| resolve_expr(e, ctx)).transpose()?)))
         .collect::<Result<Vec<_>>>()?;
-    let decorators = resolve_decorators(decorators, ctx)?;
-    Ok((params, body, decorators))
+    Ok((params, body))
 }
 
 fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
@@ -1128,19 +1130,19 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Functions ─────────────────────────────────────────────────────────
-        Stmt::FnDef { name, params, body, decorators, kind, signature, span } => {
+        Stmt::FnDef { name, params, body, kind, signature, span } => {
             check_fn_kind(&name, kind, false, &params, &body, span)?;
-            let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
+            let (params, body) = resolve_function(params, body, ctx)?;
             let nk = if body_yields(&body) { NameKind::Generator } else { NameKind::Function };
             ctx.define(name.clone(), nk);
-            Stmt::FnDef { name, params, body, decorators, kind, signature, span }
+            Stmt::FnDef { name, params, body, kind, signature, span }
         }
 
-        Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span } => {
+        Stmt::AsyncFnDef { name, params, body, kind, signature, span } => {
             check_fn_kind(&name, kind, true, &params, &body, span)?;
-            let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
+            let (params, body) = resolve_function(params, body, ctx)?;
             ctx.define(name.clone(), NameKind::AsyncFunction);
-            Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span }
+            Stmt::AsyncFnDef { name, params, body, kind, signature, span }
         }
 
         Stmt::Yield { value, span } => Stmt::Yield { value: resolve_expr(value, ctx)?, span },
@@ -1207,12 +1209,11 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
             Stmt::StructDef { name, fields: fields?, parents, members, span }
         }
 
-        Stmt::ExtendBlock { type_name, methods, decorators, outside, span } => {
+        Stmt::ExtendBlock { type_name, methods, outside, span } => {
             // Each method is a FnDef, which binds its own parameters, `self`
             // first, in a scope of its own.
             let methods = resolve_stmts(methods, ctx)?;
-            let decorators = resolve_decorators(decorators, ctx)?;
-            Stmt::ExtendBlock { type_name, methods, decorators, outside, span }
+            Stmt::ExtendBlock { type_name, methods, outside, span }
         }
 
         // ── Mutations ─────────────────────────────────────────────────────────
@@ -1305,20 +1306,6 @@ fn resolve_block(body: Vec<Stmt>, ctx: &mut Names) -> Result<Vec<Stmt>> {
     let out = resolve_stmts(body, ctx);
     ctx.pop_block_scope();
     out
-}
-
-/// Purpose: This function rewrites a definition's decorator arguments.
-fn resolve_decorators(decorators: DecoratorList, ctx: &mut Names) -> Result<DecoratorList> {
-    decorators
-        .into_iter()
-        .map(|(name, args)| {
-            let args = args
-                .into_iter()
-                .map(|(kw, a)| Ok((kw, resolve_expr(a, ctx)?)))
-                .collect::<Result<Vec<_>>>()?;
-            Ok((name, args))
-        })
-        .collect()
 }
 
 /// Purpose: This function checks a definition against the rules of its kind
@@ -1529,6 +1516,27 @@ fn expr_names(e: &Expr, n: &str) -> bool {
 pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {
+        ExprKind::Function(def) => {
+            if let Stmt::FnDef { params, body, .. } | Stmt::AsyncFnDef { params, body, .. } =
+                def.as_ref()
+            {
+                for (_, default) in params {
+                    if let Some(value) = default {
+                        visit_expr(value, f);
+                    }
+                }
+                for stmt in body {
+                    walk_stmt_exprs(stmt, &mut |value| visit_expr(value, f));
+                }
+            }
+        }
+        ExprKind::Decorator { callee, target, kwargs } => {
+            visit_expr(callee, f);
+            visit_expr(target, f);
+            for (_, v) in kwargs {
+                visit_expr(v, f);
+            }
+        }
         ExprKind::Is { value, .. } => visit_expr(value, f),
         ExprKind::Call { callee, args, kwargs } => {
             visit_expr(callee, f);
@@ -1700,6 +1708,15 @@ fn resolve_expr(expr: Expr, ctx: &mut Names) -> Result<Expr> {
             ExprKind::UnaryOp { op, operand: boxed(*operand, ctx)? }
         }
 
+        ExprKind::Function(def) => ExprKind::Function(Box::new(resolve_stmt(*def, ctx)?)),
+        ExprKind::Decorator { callee, target, kwargs } => ExprKind::Decorator {
+            callee: boxed(*callee, ctx)?,
+            target: boxed(*target, ctx)?,
+            kwargs: kwargs
+                .into_iter()
+                .map(|(k, v)| Ok((k, resolve_expr(v, ctx)?)))
+                .collect::<Result<_>>()?,
+        },
         // ── Calls ─────────────────────────────────────────────────────────────
         ExprKind::Call { callee, args, kwargs } => {
             return resolve_call(*callee, args, kwargs, span, ctx);
@@ -1848,7 +1865,7 @@ fn resolve_call(
     if let ExprKind::Identifier(name) = &callee.kind
         && ctx.struct_defs.contains_key(name)
     {
-        if args.len() == 1 && crate::ir::split_marker(&kwargs).0.is_empty() {
+        if args.len() == 1 && kwargs.is_empty() {
             let arg = args.into_iter().map(|a| resolve_expr(a, ctx)).collect::<Result<_>>()?;
             return Ok(Expr::new(
                 ExprKind::Call { callee: Box::new(callee), args: arg, kwargs: Vec::new() },

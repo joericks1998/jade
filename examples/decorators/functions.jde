@@ -1,0 +1,20 @@
+pub decorator fn identity(f) {
+    return f
+}
+
+decorator fn evaluate(f, x = 1) {
+    return f(x)
+}
+
+@identity
+pub fn increment(n) {
+    return n + 1
+}
+
+@evaluate(x = 4)
+@identity
+fn answer(n) {
+    return increment(n)
+}
+
+const result = answer + 1

@@ -302,10 +302,11 @@ impl<'a> Lowerer<'a> {
     /// Outputs: none.
     fn collect(&mut self, stmts: &'a [ir::Stmt]) {
         for s in stmts {
-            match s {
+            let declaration = s.definition();
+            match declaration {
                 ir::Stmt::FnDef { name, params, body, .. }
                 | ir::Stmt::AsyncFnDef { name, params, body, .. } => {
-                    let is_async = matches!(s, ir::Stmt::AsyncFnDef { .. });
+                    let is_async = matches!(declaration, ir::Stmt::AsyncFnDef { .. });
                     self.fns.insert(name, FnDef { params, body, is_async });
                 }
                 ir::Stmt::ExtendBlock { type_name, methods, .. } => {
@@ -1356,13 +1357,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 }
                 self.store(place, &pt, v, &vt, *span)
             }
-            ir::Stmt::FnDef { decorators, span, .. }
-            | ir::Stmt::AsyncFnDef { decorators, span, .. } => {
-                if !decorators.is_empty() {
-                    return Err(not_yet("decorators", *span));
-                }
-                Ok(())
-            }
+            ir::Stmt::FnDef { .. } | ir::Stmt::AsyncFnDef { .. } => Ok(()),
             ir::Stmt::StructDef { .. }
             | ir::Stmt::ExtendBlock { .. }
             | ir::Stmt::Use { .. }
@@ -1916,8 +1911,11 @@ impl<'a, 'l> Fx<'a, 'l> {
                     return Err(internal(format!("an unknown name '{name}'"), span));
                 }
             }
+            ExprKind::Function(_) => Operand::Const(Const::Static(et.clone())),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                return self.call(e, &et, callee, std::slice::from_ref(target.as_ref()), kwargs);
+            }
             ExprKind::Call { callee, args, kwargs } => {
-                let (kwargs, _) = crate::ir::split_marker(kwargs);
                 return self.call(e, &et, callee, args, kwargs);
             }
             ExprKind::BinOp { op, left, right } => self.binop(op, left, right, &et, span)?,

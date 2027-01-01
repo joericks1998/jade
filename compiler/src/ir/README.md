@@ -4,6 +4,8 @@
 
 The parser builds an `Ir` in source order. Expressions and bindings keep their source spans and an optional `typ3` field. Type inference fills missing types on declarations and expressions before MIR lowering reads the program.
 
+Each `ExprKind::Decorator` owns its callee, target and keyword arguments. For a decorated function the innermost target is an `ExprKind::Function` containing the original declaration. The outer binding holds the result. `Ir::functions()` includes the original declaration and `Ir::constants()` skips the function binding.
+
 ## Dependencies
 
 - [`frontend/`](../frontend/README.md) supplies source spans and diagnostics.

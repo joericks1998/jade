@@ -757,7 +757,7 @@ pub fn prepare_project_entry(
 
     let mut main = None;
     for stmt in program.stmts() {
-        match stmt {
+        match stmt.definition() {
             Stmt::FnDef { name, span, .. } if name == "main" => {
                 if main.replace((*span, false)).is_some() {
                     return Err("the project entry can define `main` only once".to_string());
