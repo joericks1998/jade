@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::frontend::ast::Program;
+use crate::ir::Program;
 use crate::mir::imports;
-use crate::typechecker::infer::native::NativeSig;
+use crate::type_inferer::infer::native::NativeSig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Emit {
@@ -59,31 +59,30 @@ pub(crate) fn merge(
 ) -> Result<Merged, imports::ResolveError> {
     let (mut program, rust, sigs) = match source_path {
         Some(src) => {
-            let r = imports::resolve_and_namespace(program.stmts, src)?;
-            (Program { stmts: r.stmts }, r.rust, r.native_sigs)
+            let r = imports::resolve_and_namespace(program.into_stmts(), src)?;
+            (Program::new(r.stmts), r.rust, r.native_sigs)
         }
         // A program with no file has no imports to resolve, but a std package
         // written in Jade that it uses is loaded all the same.
-        None if imports::uses_library(&program.stmts) => {
-            let stmts = imports::namespace_program(program.stmts)?;
-            (Program { stmts }, None, HashMap::new())
+        None if imports::uses_library(program.stmts()) => {
+            let stmts = imports::namespace_program(program.into_stmts())?;
+            (Program::new(stmts), None, HashMap::new())
         }
         None => (program, None, HashMap::new()),
     };
     // Class member rules read what literals wrote, so they run before the
-    // defaults are filled in. See `typechecker::infer::members`.
-    crate::typechecker::infer::check_members(&program)
+    // defaults are filled in. See `type_inferer::infer::members`.
+    crate::type_inferer::infer::check_members(&program)
         .map_err(|e| imports::ResolveError::Program(e.to_string()))?;
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut program)
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut program)
         .map_err(|e| imports::ResolveError::Program(e.to_string()))?;
     // Each `?p` becomes a call into the inference prelude, added here.
-    let injected = crate::infer::rewrite::inject_routed(program.stmts)
+    let injected = crate::infer::rewrite::inject_routed(program.into_stmts())
         .map_err(imports::ResolveError::Program)?;
-    program.stmts = injected.stmts;
     let (pinned, grammars) = (injected.pinned, injected.grammars);
     // The prelude's library modules, if it used one the program uses too,
     // are defined once.
-    program.stmts = crate::stdlib::dedupe(program.stmts);
+    let program = Program::new(crate::stdlib::dedupe(injected.stmts));
     Ok(Merged { program, rust, sigs, pinned, grammars })
 }
 
@@ -93,30 +92,13 @@ pub(crate) fn merge(
 /// Inputs:
 /// - `m`: the merged program.
 ///
-/// Outputs: the MIR, or the first error.
-pub(crate) fn lower(m: &Merged) -> Result<crate::mir::Program, String> {
-    let mut program = m.program.clone();
-    let mut typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
-        .map_err(|e| e.to_string())?;
-    // A program whose prompts name models sends each dereference to the
-    // prelude's copy for its prompt's model, which the types say, by node, and
-    // is checked again with the copies.
-    if !typed.models.is_empty() {
-        let mut by_node: HashMap<usize, Vec<crate::typechecker::infer::Ty>> = HashMap::new();
-        for ((_, a), t) in &typed.types {
-            by_node.entry(*a).or_default().push(t.clone());
-        }
-        if crate::infer::rewrite::route(&mut program.stmts, &by_node, &m.pinned)? {
-            typed = crate::typechecker::infer::check_program_with(&program, &m.sigs)
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    let program = &program;
-    crate::typechecker::movecheck::check(program, &typed).map_err(|e| e.to_string())?;
-    let mir = crate::mir::lower_program_with(program, &typed, m.rust.clone(), &m.sigs)
-        .map_err(|e| e.to_string())?;
+/// Outputs: the MIR and its grammars, or the first error.
+pub(crate) fn lower(m: Merged) -> Result<(crate::mir::Program, Vec<crate::gbnf::Dfa>), String> {
+    let typed = crate::type_inferer::infer::infer_routed(m.program, &m.sigs, &m.pinned)?;
+    crate::type_inferer::movecheck::check(&typed).map_err(|e| e.to_string())?;
+    let mir = crate::mir::lower_program_with(&typed, m.rust, &m.sigs).map_err(|e| e.to_string())?;
     crate::mir::taskcheck::check(&mir).map_err(|e| e.to_string())?;
-    Ok(mir)
+    Ok((mir, m.grammars))
 }
 
 /// Purpose: This function says whether a program would build, running every
@@ -135,7 +117,7 @@ pub fn would_build(program: &Program, source_path: Option<&Path>) -> Result<(), 
         Err(imports::ResolveError::Unresolved(_)) => return Ok(()),
         Err(imports::ResolveError::Program(m)) => return Err(m),
     };
-    lower(&merged).map(|_| ())
+    lower(merged).map(|_| ())
 }
 
 pub fn compile(
@@ -146,18 +128,13 @@ pub fn compile(
     lib_cache: Option<&Path>,
 ) -> Result<CompileOutcome, String> {
     let merged = merge(program, source_path).map_err(|e| e.to_string())?;
-    let mut mir = lower(&merged)?;
+    let (mut mir, grammars) = lower(merged)?;
     if emit != Emit::Mir && mir.runs_a_model() {
         let (mut plan, mut more) = model_plans(&mir, source_path)?;
         for p in std::iter::once(&mut plan).chain(more.iter_mut()) {
             let n_vocab = p.n_vocab as usize;
-            p.grammar = crate::infer::grammar::tables(
-                &merged.grammars,
-                &p.pieces,
-                &p.added,
-                &p.stops,
-                n_vocab,
-            );
+            p.grammar =
+                crate::infer::grammar::tables(&grammars, &p.pieces, &p.added, &p.stops, n_vocab);
         }
         mir.infer = Some(plan);
         mir.more = more;

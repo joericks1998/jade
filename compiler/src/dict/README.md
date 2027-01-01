@@ -14,7 +14,7 @@ dict holds the names of `std::dict` and of the methods a dict value has, and not
 
 ## Who uses it
 
-- [`src/builtins/`](../builtins/README.md): lists `DICT_PKG` in `PACKAGES`, which the per-file pass in `typechecker/resolve.rs` reads to bind the `dict` name and refuse a function the package does not have, and lists `DICT_METHODS` in `primitive_method_tables`.
-- `src/typechecker/infer/builtins.rs`: reads `DICT_METHODS` to know which methods a dict has, and types each call.
+- [`src/builtins/`](../builtins/README.md): lists `DICT_PKG` in `PACKAGES`, which the per-file pass in `type_inferer/resolve.rs` reads to bind the `dict` name and refuse a function the package does not have, and lists `DICT_METHODS` in `primitive_method_tables`.
+- `src/type_inferer/infer/builtins.rs`: reads `DICT_METHODS` to know which methods a dict has, and types each call.
 - `src/mir/lower/packages.rs` and `src/mir/lower/ops.rs`: lower each call to a MIR operation.
 - [`src/codegen/support/`](../codegen/support/README.md): emits the code, chiefly in `collections.rs`, into a program only when it uses it.

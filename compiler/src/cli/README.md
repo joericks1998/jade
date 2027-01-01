@@ -7,7 +7,7 @@ cli holds one module per `jade` subcommand; `src/main.rs` is only the clap defin
 ## Dependencies
 
 - [`build/`](../build/README.md): `build`, for every compile, and `would_build`, for `jade check`.
-- [`frontend/`](../frontend/README.md) and [`typechecker/`](../typechecker/README.md): lexing, parsing and the per-file pass before the driver takes over.
+- [`frontend/`](../frontend/README.md) and [`type_inferer/`](../type_inferer/README.md): lexing, parsing and the per-file pass before the driver takes over.
 - [`project/`](../project/README.md): the project root, `jade.toml`, the entry file, scripts and `walk_imports`.
 - [`pkg/`](../pkg/README.md): `ensure_ready` before a build, and the manifest and lock behind `jade pkg`.
 - [`rustpkg/`](../rustpkg/README.md): builds a Rust package when `jade pkg add` adds one.

@@ -1,7 +1,7 @@
 //! Checking statements and expressions inside one instance.
 //!
 //! An instance is checked with its parameters bound to the argument types it
-//! was made for. Every `let` gets a slot, cached by the node's address so the
+//! was made for. Every `let` gets a slot, cached by the node's ID so the
 //! next pass reuses it. Reading a variable gives its slot's type, and assigning
 //! one joins into it, so a variable has one type for its whole life. The only
 //! way a variable's type differs from its slot's is narrowing: inside
@@ -10,16 +10,16 @@
 use std::collections::HashMap;
 
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
-use super::{Checker, FnKey, InstKey, StaticTest, Target, addr, is_nil_literal};
-use crate::frontend::ast::{
+use super::{FnKey, InstKey, StaticTest, Target, TypeInferer, is_nil_literal};
+use crate::frontend::error::Span;
+use crate::ir::{
     BinOpKind, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, UnaryOpKind, split_marker,
 };
-use crate::frontend::error::Span;
 
 /// Purpose: This struct holds the state of checking one instance's body.
 pub(super) struct Frame {
     pub key: InstKey,
-    /// Slots made in this instance, by node address.
+    /// Slots made in this instance, by node ID.
     pub slots: HashMap<usize, Ty>,
     /// Local variables, innermost scope last.
     pub scopes: Vec<HashMap<String, Ty>>,
@@ -30,7 +30,7 @@ pub(super) struct Frame {
     pub is_main: bool,
 }
 
-impl<'a> Checker<'a> {
+impl<'a> TypeInferer<'a> {
     /// Purpose: This function checks one instance's body.
     ///
     /// Inputs:
@@ -108,7 +108,7 @@ impl<'a> Checker<'a> {
     ///
     /// Inputs:
     /// - `f`: the frame.
-    /// - `node`: the node's address.
+    /// - `node`: the node's ID.
     ///
     /// Outputs: the slot.
     pub(super) fn slot(&mut self, f: &mut Frame, node: usize) -> Ty {
@@ -209,7 +209,7 @@ impl<'a> Checker<'a> {
                 let slot = if f.is_main && f.scopes.len() == 1 {
                     self.globals[name].clone()
                 } else {
-                    let slot = self.slot(f, addr(s));
+                    let slot = self.slot(f, s.binding_id());
                     f.scopes.last_mut().expect("scope").insert(name.clone(), slot.clone());
                     slot
                 };
@@ -221,7 +221,7 @@ impl<'a> Checker<'a> {
                 let slot = match self.lookup_var(f, name) {
                     Some(slot) => slot,
                     None => {
-                        let slot = self.slot(f, addr(s));
+                        let slot = self.slot(f, s.binding_id());
                         f.scopes.last_mut().expect("scope").insert(name.clone(), slot.clone());
                         slot
                     }
@@ -240,14 +240,14 @@ impl<'a> Checker<'a> {
                 let slot = if f.is_main && f.scopes.len() == 1 {
                     self.globals[name].clone()
                 } else {
-                    let slot = self.slot(f, addr(s));
+                    let slot = self.slot(f, s.binding_id());
                     f.scopes.last_mut().expect("scope").insert(name.clone(), slot.clone());
                     slot
                 };
                 self.unify(&slot, &pt, *span, &format!("'{name}'"));
             }
-            Stmt::FnDef { name, decorators, span, .. }
-            | Stmt::AsyncFnDef { name, decorators, span, .. } => {
+            Stmt::FnDef { name, decorators, signature, span, .. }
+            | Stmt::AsyncFnDef { name, decorators, signature, span, .. } => {
                 if !f.is_main || f.scopes.len() > 1 {
                     self.report(
                         *span,
@@ -278,7 +278,7 @@ impl<'a> Checker<'a> {
                             }
                             tys.push(self.check_expr(a, f));
                         }
-                        cur = self.call_name_with(dec, tys, *span, f, addr(s));
+                        cur = self.call_name_with(dec, tys, *span, f, signature.id);
                     }
                     let slot = self.globals[name].clone();
                     self.unify(&slot, &cur, *span, &format!("decorated '{name}'"));
@@ -362,10 +362,10 @@ impl<'a> Checker<'a> {
             }
             Stmt::For { var, iterable, body, span } => {
                 let it = self.check_expr(iterable, f);
-                let elem = self.element_of(&it, *span, f, addr(s));
+                let elem = self.element_of(&it, *span, f, s.binding_id());
                 f.scopes.push(HashMap::new());
                 f.narrowed.push(HashMap::new());
-                let slot = self.slot(f, addr(s) + 1);
+                let slot = self.slot(f, s.binding_id() + 1);
                 self.unify(&slot, &elem, *span, "the loop variable");
                 f.scopes.last_mut().expect("scope").insert(var.clone(), slot);
                 self.check_block(body, f, false);
@@ -645,7 +645,7 @@ impl<'a> Checker<'a> {
     /// - `it`: the iterated value's type.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the loop's address, for a slot when the type is not known yet.
+    /// - `node`: the loop's ID, for a slot when the type is not known yet.
     ///
     /// Outputs: the loop variable's type.
     fn element_of(&mut self, it: &Ty, span: Span, f: &mut Frame, node: usize) -> Ty {
@@ -696,7 +696,7 @@ impl<'a> Checker<'a> {
         let t = self.check_expr_inner(e, f);
         if self.final_pass {
             let r = self.store.resolve(&t);
-            self.out.types.insert((f.key.clone(), addr(e)), r);
+            self.out.types.insert((f.key.clone(), e.id), r);
         }
         t
     }
@@ -751,7 +751,7 @@ impl<'a> Checker<'a> {
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Str(_) => Ty::Str,
-            ExprKind::Identifier(name) => self.check_identifier(name, span, f, addr(e)),
+            ExprKind::Identifier(name) => self.check_identifier(name, span, f, e.id),
             ExprKind::Call { callee, args, kwargs } => self.check_call(e, callee, args, kwargs, f),
             ExprKind::BinOp { op, left, right } => self.check_binop(op, left, right, span, f),
             ExprKind::UnaryOp { op, operand } => {
@@ -784,11 +784,11 @@ impl<'a> Checker<'a> {
                 self.check_struct_literal(type_name, base.as_deref(), fields, span, f)
             }
             ExprKind::FieldAccess { object, field } => {
-                self.check_field(object, field, span, f, addr(e))
+                self.check_field(object, field, span, f, e.id)
             }
-            ExprKind::Index { object, index } => self.check_index(object, index, span, f, addr(e)),
+            ExprKind::Index { object, index } => self.check_index(object, index, span, f, e.id),
             ExprKind::Array { elements } => {
-                let elem = self.slot(f, addr(e));
+                let elem = self.slot(f, e.id);
                 // The other elements first, so a literal meets their type: in
                 // `[b, 1]` with `b` a byte, the 1 is a byte.
                 let (lits, rest): (Vec<_>, Vec<_>) =
@@ -808,7 +808,7 @@ impl<'a> Checker<'a> {
                 Ty::Array(Box::new(elem))
             }
             ExprKind::Dict { entries } => {
-                let val = self.slot(f, addr(e));
+                let val = self.slot(f, e.id);
                 for (k, v) in entries {
                     let kt = self.check_expr(k, f);
                     self.unify(&kt, &Ty::Str, k.span, "a dict key");
@@ -854,31 +854,31 @@ impl<'a> Checker<'a> {
             ExprKind::RawPipe { .. } => {
                 self.report(
                     span,
-                    "internal compiler error: a pipe reached the checker before the per-file \
+                    "internal compiler error: a pipe reached the inferer before the per-file \
                      pass flattened it"
                         .to_string(),
                 );
-                self.slot(f, addr(e))
+                self.slot(f, e.id)
             }
             // The inference rewrite joins every `?a, ?b |> f` into one source.
             ExprKind::Sources { .. } => {
                 self.report(
                     span,
-                    "internal compiler error: several pipe sources reached the checker before \
+                    "internal compiler error: several pipe sources reached the inferer before \
                      the inference rewrite joined them"
                         .to_string(),
                 );
-                self.slot(f, addr(e))
+                self.slot(f, e.id)
             }
             ExprKind::Await { expr } => {
                 let t = self.check_expr(expr, f);
                 match self.store.shallow(&t) {
                     Ty::Future(inner) => *inner,
-                    Ty::Var(_) => self.slot(f, addr(e)),
+                    Ty::Var(_) => self.slot(f, e.id),
                     other => {
                         let other = self.store.resolve(&other);
                         self.report(span, format!("'await' needs a future, got {other}"));
-                        self.slot(f, addr(e))
+                        self.slot(f, e.id)
                     }
                 }
             }
@@ -917,7 +917,7 @@ impl<'a> Checker<'a> {
     /// - `name`: the identifier.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: its address.
+    /// - `node`: its ID.
     ///
     /// Outputs: the name's type.
     fn check_identifier(&mut self, name: &str, span: Span, f: &mut Frame, node: usize) -> Ty {
@@ -1067,7 +1067,7 @@ impl<'a> Checker<'a> {
         f: &mut Frame,
     ) -> Ty {
         let span = e.span;
-        let node = addr(e);
+        let node = e.id;
         let (kwargs, decorating) = split_marker(kwargs);
         if decorating {
             self.check_decorator(callee, f);
@@ -1221,7 +1221,7 @@ impl<'a> Checker<'a> {
     /// - `arg`: the value.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the class type. The value must be the class or descend from it.
     fn class_view(
@@ -1264,7 +1264,7 @@ impl<'a> Checker<'a> {
     /// - `args`, `kwargs`: the arguments, `self` first.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the call's type.
     #[allow(clippy::too_many_arguments)]
@@ -1326,7 +1326,7 @@ impl<'a> Checker<'a> {
     ///
     /// Inputs:
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     /// - `t`: the target.
     ///
     /// Outputs: none.
@@ -1417,7 +1417,7 @@ impl<'a> Checker<'a> {
     /// - `tys`: the argument types.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the call's type.
     pub(super) fn call_value(
@@ -1490,13 +1490,13 @@ impl<'a> Checker<'a> {
                     self.check_expr(v, f);
                 }
             }
-            return self.slot(f, addr(e));
+            return self.slot(f, e.id);
         };
         let mut cur = Ty::Stream(Box::new(el));
         let n = stages.len();
         for (i, stage) in stages.iter().enumerate() {
             let last = i + 1 == n;
-            let node = addr(&stage.callee);
+            let node = stage.callee.id;
             if matches!(cur, Ty::Nil) {
                 self.report(
                     stage.span,
@@ -1536,7 +1536,7 @@ impl<'a> Checker<'a> {
                         stage.span,
                         "'|>' needs a pipe fn on its right, named directly".to_string(),
                     );
-                    return self.slot(f, addr(e));
+                    return self.slot(f, e.id);
                 }
             };
             if name == "print" && !self.fns.contains_key("print") {
@@ -1553,7 +1553,7 @@ impl<'a> Checker<'a> {
                         super::ty::display_name(&name)
                     ),
                 );
-                return self.slot(f, addr(e));
+                return self.slot(f, e.id);
             };
             let shown = super::ty::display_name(&name);
             if info.kind != FnKind::Pipe || info.is_async {
@@ -1568,7 +1568,7 @@ impl<'a> Checker<'a> {
                     )
                 };
                 self.report(stage.span, why);
-                return self.slot(f, addr(e));
+                return self.slot(f, e.id);
             }
             let required = info.params.iter().filter(|(_, d)| d.is_none()).count();
             if required != 1 || info.params[0].1.is_some() {
@@ -1579,7 +1579,7 @@ impl<'a> Checker<'a> {
                          in as its first parameter"
                     ),
                 );
-                return self.slot(f, addr(e));
+                return self.slot(f, e.id);
             }
             let mut tys: Vec<Option<Ty>> = vec![None; info.params.len()];
             tys[0] = Some(cur.clone());
@@ -1588,11 +1588,11 @@ impl<'a> Checker<'a> {
                 match info.params.iter().position(|(p, _)| p == k) {
                     Some(0) | None => {
                         self.report(v.span, format!("'{shown}' has no parameter named '{k}'"));
-                        return self.slot(f, addr(e));
+                        return self.slot(f, e.id);
                     }
                     Some(j) if tys[j].is_some() => {
                         self.report(v.span, format!("argument '{k}' given twice"));
-                        return self.slot(f, addr(e));
+                        return self.slot(f, e.id);
                     }
                     Some(j) => tys[j] = Some(t),
                 }
@@ -1606,7 +1606,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let Some(k) = self.instantiate(FnKey::Named(name.clone()), args, stage.span) else {
-                return self.slot(f, addr(e));
+                return self.slot(f, e.id);
             };
             self.record_target(f, node, Target::Instance(k.clone()));
             cur = if info.is_generator { self.instance_result(&k) } else { Ty::Nil };
@@ -1699,7 +1699,7 @@ impl<'a> Checker<'a> {
     /// - `r`: the function.
     /// - `tys`: the argument types.
     /// - `span`: where.
-    /// - `site`: the frame and call address, when the call is in a body.
+    /// - `site`: the frame and call ID, when the call is in a body.
     ///
     /// Outputs: the call's type, or `None` after reporting an error.
     pub(super) fn call_func_ref(
@@ -1783,7 +1783,7 @@ impl<'a> Checker<'a> {
     /// - `tys`: the argument types.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: an address for slots.
+    /// - `node`: an ID for slots.
     ///
     /// Outputs: the call's type.
     fn call_name_with(
@@ -1821,7 +1821,7 @@ impl<'a> Checker<'a> {
     ///
     /// A literal meeting a slot nothing has filled yet waits: the slot may turn
     /// out to be a `byte`, as in `if (c) { return 0 } return b`. If the passes
-    /// settle with the slot still empty, `Checker::run` gives it the literal's
+    /// settle with the slot still empty, `TypeInferer::run` gives it the literal's
     /// own type.
     ///
     /// Inputs:
@@ -2319,7 +2319,7 @@ impl<'a> Checker<'a> {
     /// - `field`: the field.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the access's address.
+    /// - `node`: the access's ID.
     ///
     /// Outputs: the field's type.
     fn check_field(
@@ -2347,7 +2347,7 @@ impl<'a> Checker<'a> {
     /// - `field`: the field.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: an address for slots.
+    /// - `node`: an ID for slots.
     ///
     /// Outputs: the field's type.
     pub(super) fn field_of(
@@ -2429,7 +2429,7 @@ impl<'a> Checker<'a> {
     /// - `object`, `index`: the parts.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the access's address.
+    /// - `node`: the access's ID.
     ///
     /// Outputs: the element's type.
     fn check_index(
@@ -2573,7 +2573,7 @@ impl<'a> Checker<'a> {
     /// - `args`: the argument expressions, when the call is written out.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the call's type.
     #[allow(clippy::too_many_arguments)]
@@ -2706,7 +2706,7 @@ impl<'a> Checker<'a> {
     /// - `args`, `kwargs`: the call's arguments.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: an array of the results.
     fn check_join(
@@ -2757,7 +2757,7 @@ impl<'a> Checker<'a> {
     /// - `args`: the call's arguments.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: `int`.
     fn check_wait(&mut self, args: &'a [Expr], span: Span, f: &mut Frame, node: usize) -> Ty {
@@ -2796,7 +2796,7 @@ impl<'a> Checker<'a> {
     /// - `args`, `tys`: the arguments and their types.
     /// - `span`: where.
     /// - `f`: the frame.
-    /// - `node`: the call's address.
+    /// - `node`: the call's ID.
     ///
     /// Outputs: the call's type, which the package's record declares (see
     /// `native.rs`). A number literal takes a sized parameter's type, as it does

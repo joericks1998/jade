@@ -29,9 +29,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::infer::{FnKey, InstKey, Target, Ty, Typed};
-use crate::frontend::ast::{Expr, ExprKind, FStrPart, Program, Stmt};
+use super::infer::{FnKey, InstKey, Target, Ty};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{Expr, ExprKind, FStrPart, Ir, Stmt, Typed};
 
 /// Purpose: This enum says what a prompt name holds at one point.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,20 +86,15 @@ fn join_all(states: impl IntoIterator<Item = Names>) -> Option<Names> {
 
 /// Purpose: This function checks a program's prompts for use after a move.
 ///
-/// Inputs:
-/// - `program`: the checked program, the very tree `typed` was made from, since
-///   the checker's answers are keyed by node address.
-/// - `typed`: the checker's answers.
-///
 /// Outputs: the first use of a moved prompt, in instance order, as an error.
-pub fn check(program: &Program, typed: &Typed) -> Result<(), JadeError> {
-    let globals_read = names_read_by_functions(&program.stmts);
-    for (key, params, _) in &typed.instances {
-        let Some((names, body)) = body_of(&program.stmts, &key.func) else {
+pub fn check(program: &Ir<Typed>) -> Result<(), JadeError> {
+    let globals_read = names_read_by_functions(program.stmts());
+    for (key, params, _) in &program.facts().instances {
+        let Some((names, body)) = body_of(program.stmts(), &key.func) else {
             continue;
         };
         let mut c = Checker {
-            typed,
+            program,
             key,
             top: key.func == FnKey::Main,
             globals_read: &globals_read,
@@ -342,7 +337,7 @@ fn each_subexpr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 
 /// Purpose: This struct holds one instance's walk.
 struct Checker<'a> {
-    typed: &'a Typed,
+    program: &'a Ir<Typed>,
     key: &'a InstKey,
     /// Whether this is the program's top level, whose names are globals.
     top: bool,
@@ -355,8 +350,7 @@ struct Checker<'a> {
 impl Checker<'_> {
     /// Purpose: This function says whether an expression is a prompt here.
     fn is_prompt(&self, e: &Expr) -> bool {
-        let addr = e as *const Expr as usize;
-        matches!(self.typed.types.get(&(self.key.clone(), addr)), Some(Ty::Prompt(_)))
+        matches!(self.program.type_of(self.key, e), Some(Ty::Prompt(_)))
     }
 
     /// Purpose: This function walks a block from a state.
@@ -541,11 +535,11 @@ impl Checker<'_> {
             }
             ExprKind::Call { callee, args, kwargs } => {
                 self.read(callee, s)?;
-                let addr = e as *const Expr as usize;
+
                 // `dovata::kv`'s functions read a prompt's conversation, to
                 // move its pages between tiers or say where they are: none
                 // keeps the prompt.
-                let builtin = match self.typed.targets.get(&(self.key.clone(), addr)) {
+                let builtin = match self.program.target(self.key, e) {
                     Some(Target::Builtin(_)) | None => true,
                     Some(Target::Instance(InstKey { func: FnKey::Named(n), .. })) => {
                         crate::stdlib::owner(n)

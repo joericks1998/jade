@@ -1,20 +1,20 @@
 //! Lowering calls to builtins and primitive methods into MIR operations.
 //!
-//! The checker resolves `len(x)`, `s.upper()` and `array.sort(a)` to a
+//! The inferer resolves `len(x)`, `s.upper()` and `array.sort(a)` to a
 //! `Target::Builtin` naming what was called: a bare builtin by its name, a
 //! method on a string, array or dict as `method:<name>`, and a std package
 //! function as `<pkg>.<name>`. This file turns each into the `Op` that does the
 //! work, using the argument types to pick the right one.
 
 use super::{Fx, internal, not_yet};
-use crate::frontend::ast::{self, Expr, ExprKind};
 use crate::frontend::error::{JadeError, Span};
+use crate::ir::{self, Expr, ExprKind};
 use crate::mir::*;
 
 type Result<T> = std::result::Result<T, JadeError>;
 
 impl<'a, 'l> Fx<'a, 'l> {
-    /// Purpose: This function lowers a call the checker resolved to a builtin.
+    /// Purpose: This function lowers a call the inferer resolved to a builtin.
     ///
     /// Inputs:
     /// - `e`: the call node.
@@ -52,7 +52,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let (v, t) = self.expr(a)?;
                 argv.push((v, t));
             }
-            return self.method(m, r, &rt, argv, et, span, addr_of(e));
+            return self.method(m, r, &rt, argv, et, span, e.id);
         }
         // A model's name may hold a dot, `__infer@qwen3-0.6b.data`; a
         // function's never does.
@@ -165,7 +165,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         span: Span,
     ) -> Result<(Operand, Ty)> {
         let nil = || (Operand::Const(Const::Nil(Ty::Nil)), Ty::Nil);
-        let name = crate::typechecker::infer::canonical(name);
+        let name = crate::type_inferer::infer::canonical(name);
         // A sized type function returns its argument, and a literal takes its
         // type; a sized converter converts, raising when the value does not fit.
         if let Some(s) = SizedNum::from_name(name) {
@@ -223,7 +223,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let (v, t) = one(argv, span)?;
                 Ok((self.text_of(v, &t), Ty::Str))
             }
-            // The reader is generated per dict type, so the checker's choice of
+            // The reader is generated per dict type, so the inferer's choice of
             // value type travels on the operation.
             "toDict" => {
                 let (v, _) = one(argv, span)?;
@@ -348,7 +348,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     }
 
     /// Purpose: This function says whether an expression names a std package
-    /// rather than a value, the way the checker decides it.
+    /// rather than a value, the way the inferer decides it.
     ///
     /// Inputs:
     /// - `e`: the expression.
@@ -359,7 +359,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             ExprKind::Identifier(n) => {
                 self.lookup(n).is_none()
                     && (self.l.packages.contains(n)
-                        || crate::typechecker::infer::check::is_model_infer(n))
+                        || crate::type_inferer::infer::check::is_model_infer(n))
             }
             _ => false,
         }
@@ -536,8 +536,8 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// - `argv`: the function value, then the extra arguments.
     /// - `et`: the result's type.
     /// - `span`: where.
-    /// - `node`: the call's address; the checker recorded the function's call
-    ///   at the next address.
+    /// - `node`: the call's ID; the inferer recorded the function's call
+    ///   at the next ID.
     ///
     /// Outputs: the new array.
     #[allow(clippy::too_many_arguments)]
@@ -612,7 +612,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     /// Inputs:
     /// - `fv`, `ft`: the function value and its type.
     /// - `args`: the arguments with their types.
-    /// - `call_node`: the address the checker recorded the call's target under.
+    /// - `call_node`: the ID the inferer recorded the call's target under.
     /// - `span`: where.
     ///
     /// Outputs: the result and its type.
@@ -633,12 +633,12 @@ impl<'a, 'l> Fx<'a, 'l> {
                 let rt = super::norm(&f.ret);
                 Ok((self.assign_temp(rt.clone(), Rvalue::CallIndirect(fv, argv)), rt))
             }
-            Ty::Func(crate::typechecker::infer::FuncRef::Builtin(name)) => {
+            Ty::Func(crate::type_inferer::infer::FuncRef::Builtin(name)) => {
                 let rt = builtin_result(name);
                 self.builtin_apply(name, args, &rt, span)
             }
             Ty::Func(_) => match self.targets.get(&call_node).cloned() {
-                Some(crate::typechecker::infer::Target::Instance(k)) => {
+                Some(crate::type_inferer::infer::Target::Instance(k)) => {
                     let def = self
                         .l
                         .def_of(&k.func)
@@ -683,11 +683,6 @@ fn builtin_result(name: &str) -> Ty {
     }
 }
 
-/// Purpose: This function gives a syntax node its identity, as the checker does.
-fn addr_of<T>(x: &T) -> usize {
-    x as *const T as usize
-}
-
 /// Purpose: This function takes a builtin's single argument.
 ///
 /// Inputs:
@@ -706,15 +701,15 @@ pub(super) fn one(argv: Vec<(Operand, Ty)>, span: Span) -> Result<(Operand, Ty)>
 /// - `body`: the statements.
 ///
 /// Outputs: true when the function is a generator.
-pub(super) fn body_yields(body: &[ast::Stmt]) -> bool {
+pub(super) fn body_yields(body: &[ir::Stmt]) -> bool {
     for s in body {
         let yields = match s {
-            ast::Stmt::Yield { .. } => true,
-            ast::Stmt::If { then_body, else_body, .. } => {
+            ir::Stmt::Yield { .. } => true,
+            ir::Stmt::If { then_body, else_body, .. } => {
                 body_yields(then_body) || else_body.as_deref().is_some_and(body_yields)
             }
-            ast::Stmt::While { body, .. } | ast::Stmt::For { body, .. } => body_yields(body),
-            ast::Stmt::TryCatch { body, arms, .. } => {
+            ir::Stmt::While { body, .. } | ir::Stmt::For { body, .. } => body_yields(body),
+            ir::Stmt::TryCatch { body, arms, .. } => {
                 body_yields(body) || arms.iter().any(|a| body_yields(&a.body))
             }
             _ => false,

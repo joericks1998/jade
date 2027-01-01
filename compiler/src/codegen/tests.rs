@@ -14,14 +14,17 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 fn mir_of(src: &str) -> mir::Program {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
     let program = crate::frontend::parser::parse(tokens).expect("parse");
-    let mut tree = crate::typechecker::resolve::resolve(program).expect("resolve");
+    let mut tree = crate::type_inferer::resolve::resolve(program).expect("resolve");
     // A std package written in Jade is loaded the way a build loads it.
-    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    tree = crate::ir::Program::new(
+        crate::mir::imports::namespace_program(tree.into_stmts()).expect("imports"),
+    );
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
     // `?s` on a deferred pipe is rewritten as a build rewrites it.
-    tree.stmts = crate::infer::rewrite::inject(tree.stmts).expect("rewrite");
-    let typed = crate::typechecker::infer::check_program(&tree).expect("check");
-    mir::lower_program(&tree, &typed).expect("lowers")
+    tree =
+        crate::ir::Program::new(crate::infer::rewrite::inject(tree.into_stmts()).expect("rewrite"));
+    let typed = crate::type_inferer::infer::infer_program(tree).expect("check");
+    mir::lower_program(&typed).expect("lowers")
 }
 
 /// Purpose: This function builds a program and runs it.
@@ -517,11 +520,14 @@ fn a_pipe_calls_its_stages_as_each_value_is_yielded() {
 fn check_err(src: &str) -> String {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
     let program = crate::frontend::parser::parse(tokens).expect("parse");
-    let mut tree = crate::typechecker::resolve::resolve(program).expect("resolve");
-    tree.stmts = crate::mir::imports::namespace_program(tree.stmts).expect("imports");
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
-    tree.stmts = crate::infer::rewrite::inject(tree.stmts).expect("rewrite");
-    match crate::typechecker::infer::check_program(&tree) {
+    let mut tree = crate::type_inferer::resolve::resolve(program).expect("resolve");
+    tree = crate::ir::Program::new(
+        crate::mir::imports::namespace_program(tree.into_stmts()).expect("imports"),
+    );
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut tree).expect("defaults");
+    tree =
+        crate::ir::Program::new(crate::infer::rewrite::inject(tree.into_stmts()).expect("rewrite"));
+    match crate::type_inferer::infer::infer_program(tree) {
         Ok(_) => panic!("the program checks"),
         Err(e) => e.to_string(),
     }

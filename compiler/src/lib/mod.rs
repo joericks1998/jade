@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use crate::frontend::ast::Stmt;
+use crate::ir::Stmt;
 
 /// The first namespace id the library's packages are mangled with, as
 /// `name$<id>`. Far above any id the import pass hands out, and below the
@@ -130,8 +130,8 @@ impl Library {
         };
         let tokens = crate::frontend::lexer::tokenize(self.source).map_err(fail)?;
         let ast = crate::frontend::parser::parse(tokens).map_err(fail)?;
-        let tree = crate::typechecker::resolve::resolve_library(ast).map_err(fail)?;
-        Ok(tree.stmts)
+        let tree = crate::type_inferer::resolve::resolve_library(ast).map_err(fail)?;
+        Ok(tree.into_stmts())
     }
 }
 
@@ -152,7 +152,7 @@ fn read_public_names(lib: &Library) -> Vec<String> {
 fn read_public(lib: &Library, values: bool) -> Vec<String> {
     let Ok(tokens) = crate::frontend::lexer::tokenize(lib.source) else { return Vec::new() };
     let Ok(ast) = crate::frontend::parser::parse(tokens) else { return Vec::new() };
-    ast.stmts
+    ast.into_stmts()
         .iter()
         .filter_map(|s| match s {
             Stmt::FnDef { name, signature, .. } | Stmt::AsyncFnDef { name, signature, .. }

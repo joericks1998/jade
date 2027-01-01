@@ -75,8 +75,8 @@ fn moved_packages_keep_their_functions_in_order() {
 fn only_library_code_reaches_a_modules_private_functions() {
     let tokens = crate::frontend::lexer::tokenize("use std::uhttp\n").expect("lexes");
     let ast = crate::frontend::parser::parse(tokens).expect("parses");
-    let tree = crate::typechecker::resolve::resolve(ast).expect("resolves");
-    let stmts = crate::mir::imports::namespace_program(tree.stmts).expect("namespaces");
+    let tree = crate::type_inferer::resolve::resolve(ast).expect("resolves");
+    let stmts = crate::mir::imports::namespace_program(tree.into_stmts()).expect("namespaces");
     let http = by_name("http").expect("http is written in Jade").id();
     let fetch = format!("_fetch${http}");
     assert!(stmts.iter().any(|s| matches!(s, Stmt::FnDef { name, .. } if *name == fetch)));
@@ -85,7 +85,7 @@ fn only_library_code_reaches_a_modules_private_functions() {
     let src = "use std::http\nfn main() { http._fetch(\"GET\", \"x\", nil, nil, false) }\n";
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let ast = crate::frontend::parser::parse(tokens).expect("parses");
-    let e = crate::typechecker::resolve::resolve(ast).map(|_| ()).expect_err("refused");
+    let e = crate::type_inferer::resolve::resolve(ast).map(|_| ()).expect_err("refused");
     assert!(e.to_string().contains("has no function '_fetch'"), "{e}");
 }
 
@@ -110,8 +110,8 @@ fn namespace_ids_are_distinct_and_map_back() {
 fn dedupe_keeps_one_copy_of_each_library_definition() {
     let tokens = crate::frontend::lexer::tokenize("use std::path\n").expect("lexes");
     let ast = crate::frontend::parser::parse(tokens).expect("parses");
-    let tree = crate::typechecker::resolve::resolve(ast).expect("resolves");
-    let one = crate::mir::imports::namespace_program(tree.stmts).expect("namespaces");
+    let tree = crate::type_inferer::resolve::resolve(ast).expect("resolves");
+    let one = crate::mir::imports::namespace_program(tree.into_stmts()).expect("namespaces");
     assert!(one.iter().any(|s| matches!(s, Stmt::FnDef { name, .. } if is_library_name(name))));
     let mut twice = one.clone();
     twice.extend(one.clone());
@@ -144,7 +144,7 @@ fn grammarkit_offers_its_grammars() {
 /// in 64 bits, and a char is one printable character.
 #[test]
 fn grammarkit_grammars_fit_their_converters() {
-    use crate::frontend::ast::{ExprKind, Stmt};
+    use crate::ir::{ExprKind, Stmt};
     let kit = by_name("grammarkit").unwrap();
     let mut dfas = std::collections::HashMap::new();
     for s in kit.statements().unwrap() {

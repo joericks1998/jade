@@ -9,16 +9,19 @@ use super::*;
 /// - `src`: a Jade program.
 ///
 /// Outputs: the checker's answer.
-fn check(src: &str) -> Result<Typed, JadeError> {
+fn check(src: &str) -> Result<crate::ir::Ir<Typed>, JadeError> {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let program = crate::frontend::parser::parse(tokens).expect("parses");
     let mut program =
-        crate::typechecker::resolve::resolve(program).expect("the per-file pass accepts it");
+        crate::type_inferer::resolve::resolve(program).expect("the per-file pass accepts it");
     // A std package written in Jade is loaded the way a build loads it.
-    program.stmts = crate::mir::imports::namespace_program(program.stmts).expect("imports");
+    program = crate::ir::Program::new(
+        crate::mir::imports::namespace_program(program.into_stmts()).expect("imports"),
+    );
     check_members(&program)?;
-    crate::typechecker::resolve::fill_struct_literal_defaults(&mut program).expect("defaults fill");
-    check_program(&program)
+    crate::type_inferer::resolve::fill_struct_literal_defaults(&mut program)
+        .expect("defaults fill");
+    infer_program(program)
 }
 
 /// Purpose: This function asserts a program checks.
@@ -27,7 +30,7 @@ fn check(src: &str) -> Result<Typed, JadeError> {
 /// - `src`: a Jade program.
 ///
 /// Outputs: the checker's answer.
-fn ok(src: &str) -> Typed {
+fn ok(src: &str) -> crate::ir::Ir<Typed> {
     match check(src) {
         Ok(t) => t,
         Err(e) => panic!("expected the program to check, got: {e}\n{src}"),
@@ -59,8 +62,8 @@ fn rejects(src: &str, want: &str) {
 /// - `name`: the global.
 ///
 /// Outputs: its type.
-fn global(t: &Typed, name: &str) -> Ty {
-    t.globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
+fn global(t: &crate::ir::Ir<Typed>, name: &str) -> Ty {
+    t.facts().globals.get(name).cloned().unwrap_or_else(|| panic!("no global {name}"))
 }
 
 #[test]
@@ -80,7 +83,8 @@ fn a_function_is_checked_once_per_argument_types() {
     assert_eq!(global(&t, "i"), Ty::Int);
     assert_eq!(global(&t, "f"), Ty::Float);
     assert_eq!(global(&t, "s"), Ty::Str);
-    let adds = t.instances.iter().filter(|(k, _, _)| k.func == FnKey::Named("add".into())).count();
+    let adds =
+        t.facts().instances.iter().filter(|(k, _, _)| k.func == FnKey::Named("add".into())).count();
     assert_eq!(adds, 3);
 }
 
@@ -541,10 +545,10 @@ fn refused(src: &str, want: &str) {
             return;
         }
     };
-    let result = crate::typechecker::resolve::resolve(program).and_then(|mut program| {
+    let result = crate::type_inferer::resolve::resolve(program).and_then(|mut program| {
         check_members(&program)?;
-        crate::typechecker::resolve::fill_struct_literal_defaults(&mut program)?;
-        check_program(&program).map(|_| ())
+        crate::type_inferer::resolve::fill_struct_literal_defaults(&mut program)?;
+        infer_program(program).map(|_| ())
     });
     match result {
         Ok(()) => panic!("expected an error containing '{want}', but it compiled:\n{src}"),
@@ -629,7 +633,7 @@ fn a_destructor_chain_is_recorded_for_each_class_and_never_called() {
     let src = "class R {\n    pub name\n    fn drop() { print(self.name) }\n}\nclass L(R) {\n    fn drop() { print(\"l\") }\n}\n\
                let a = R { name: \"a\" }\nlet b = L { name: \"b\" }\n";
     let t = ok(src);
-    let chain: Vec<String> = t.drops["L"].iter().map(|k| format!("{:?}", k.func)).collect();
+    let chain: Vec<String> = t.facts().drops["L"].iter().map(|k| format!("{:?}", k.func)).collect();
     assert_eq!(
         chain,
         vec!["Method(\"L\", \"drop\")".to_string(), "Method(\"R\", \"drop\")".to_string()]
@@ -676,4 +680,52 @@ fn declaration_types() {
     rejects("fn f(x: Missing) { x }", "unknown type");
     rejects("class C { let x: int = false }", "expects int");
     rejects("class C { pub x: int }\nconst c = C { x: true }", "type mismatch");
+}
+
+#[test]
+fn typed_ir_keeps_each_specialization_after_a_clone() {
+    let program =
+        ok("fn identity(x) { return x }\nconst a = identity(1)\nconst b = identity(\"b\")");
+    let copy = program.clone();
+    drop(program);
+    let Stmt::FnDef { body, .. } = &copy.stmts()[0] else { panic!() };
+    let Stmt::Return { value: Some(expr), .. } = &body[0] else { panic!() };
+    for ty in [Ty::Int, Ty::Str] {
+        let key = InstKey { func: FnKey::Named("identity".into()), args: vec![ty.clone()] };
+        assert_eq!(copy.type_of(&key, expr), Some(&ty));
+    }
+    let main = InstKey { func: FnKey::Main, args: vec![] };
+    let Stmt::Let { value, .. } = &copy.stmts()[1] else { panic!() };
+    assert!(matches!(copy.target(&main, value), Some(Target::Instance(_))));
+    crate::mir::lower_program(&copy).unwrap();
+}
+
+#[test]
+fn typed_ir_indexes_cached_and_duplicated_expressions() {
+    let source = "const a = 1\nconst b = 2";
+    let tokens = crate::frontend::lexer::tokenize(source).unwrap();
+    let parsed: Ir<crate::ir::Untyped> = crate::frontend::parser::parse(tokens).unwrap();
+    let bytes = bincode::serialize(&parsed).unwrap();
+    let mut cached: Program = bincode::deserialize(&bytes).unwrap();
+    let Stmt::Let { value, .. } = &cached.stmts()[0] else { panic!() };
+    let first = value.clone();
+    let Stmt::Let { value, .. } = &mut cached.stmts_mut()[1] else { panic!() };
+    *value = first;
+    let program: Ir<Typed> = infer_program(cached).unwrap();
+    let [Stmt::Let { value: a, .. }, Stmt::Let { value: b, .. }] = program.stmts() else {
+        panic!()
+    };
+    assert_ne!(a.id, b.id);
+    let main = InstKey { func: FnKey::Main, args: vec![] };
+    assert_eq!(program.type_of(&main, a), Some(&Ty::Int));
+    assert_eq!(program.type_of(&main, b), Some(&Ty::Int));
+}
+
+#[test]
+fn typed_ir_separates_loop_and_collection_slots() {
+    let program = ok(
+        "fn sum() {\nlet result = 0\nfor x in [1, 2] { result = result + x }\nreturn result\n}\nconst n = sum()",
+    );
+    assert_eq!(program.facts().globals["n"], Ty::Int);
+    crate::mir::lower_program(&program).unwrap();
 }

@@ -244,7 +244,7 @@ pub enum JadeError {
     /// whole replies back to the model as a new prompt.
     DoubleDeref { span: Span },
 
-    /// A prompt used after it moved: a prompt has one owner (`typechecker/movecheck.rs`).
+    /// A prompt used after it moved: a prompt has one owner (`type_inferer/movecheck.rs`).
     MovedPrompt { name: String, span: Span, detail: String },
 
     /// Dict lookup used a key that does not exist.

@@ -2,7 +2,7 @@ use std::{fs, path::Path, process};
 
 use crate::{
     frontend::{lexer, parser},
-    typechecker::resolve,
+    type_inferer::resolve,
 };
 
 /// Checks that run after the per-file pass, on both the cached and uncached paths.
@@ -17,7 +17,7 @@ use crate::{
 /// depends on. The import walk was missing until v1.1.33, and its absence made
 /// that claim false for any file with an import: `use totally_made_up_module`
 /// reported `ok` and then failed at run time.
-fn post_checks(program: &crate::frontend::ast::Program, path: &str) -> Result<(), String> {
+fn post_checks(program: &crate::ir::Program, path: &str) -> Result<(), String> {
     check_imports(program, path)?;
     crate::build::would_build(program, Some(Path::new(path)))
 }
@@ -34,11 +34,11 @@ fn post_checks(program: &crate::frontend::ast::Program, path: &str) -> Result<()
 /// has not been populated yet will therefore report its dependency imports as
 /// unresolved, which is accurate: they cannot be loaded until `jade pkg install`
 /// runs.
-fn check_imports(program: &crate::frontend::ast::Program, path: &str) -> Result<(), String> {
-    use crate::frontend::ast::Stmt;
+fn check_imports(program: &crate::ir::Program, path: &str) -> Result<(), String> {
+    use crate::ir::Stmt;
 
     let mut paths = Vec::new();
-    for s in &program.stmts {
+    for s in program.stmts() {
         if let Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } = s {
             paths.push((path.clone(), *span));
         }

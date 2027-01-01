@@ -30,7 +30,7 @@ cargo test rustpkg::
 ## Who uses it
 
 - `mir/imports.rs`: calls `build` the first time a `use` names a Rust package, turns each struct into a class and each function into a signature, and passes the `Link` on.
-- `typechecker/infer/native.rs`: turns each exported `Function` into a `NativeSig`.
+- `type_inferer/infer/native.rs`: turns each exported `Function` into a `NativeSig`.
 - `mir/` and [`link/`](../link/README.md): carry the `Link` to the linker, which links the staticlib and its system libraries.
 - `cli/pkg.rs`: builds a Rust package when `jade pkg add` adds one.
 - [`pkg/`](../pkg/README.md): `dependencies` lists a manifest's Rust packages.

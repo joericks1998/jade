@@ -28,10 +28,8 @@ use super::{
     ImportKind, LibraryEntry, ambiguous_bare_import, resolve_library_import,
     resolve_relative_import,
 };
-use crate::frontend::{
-    ast::{Program, Stmt},
-    error::{JadeError, Span},
-};
+use crate::frontend::error::{JadeError, Span};
+use crate::ir::{Program, Stmt};
 use std::collections::HashMap;
 
 /// What a `use` path names.
@@ -130,7 +128,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// nested one cannot exist to be missed.
 pub fn program_import_paths(program: &Program) -> Vec<(String, Span)> {
     let mut paths = Vec::new();
-    for s in &program.stmts {
+    for s in program.stmts() {
         if let Stmt::Use { path, span, .. } | Stmt::FromUse { path, span, .. } = s {
             paths.push((path.clone(), *span));
         }

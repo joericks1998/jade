@@ -10,7 +10,7 @@ use super::*;
 fn resolved(src: &str) -> Program {
     let tokens = crate::frontend::lexer::tokenize(src).expect("lex");
     let program = crate::frontend::parser::parse(tokens).expect("parse");
-    crate::typechecker::resolve::resolve(program).expect("resolve")
+    crate::type_inferer::resolve::resolve(program).expect("resolve")
 }
 
 #[test]

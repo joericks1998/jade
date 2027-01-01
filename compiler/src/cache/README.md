@@ -6,11 +6,11 @@ cache is a content-addressed store of each file's tree after the per-file pass, 
 
 ## Dependencies
 
-- [`frontend/`](../frontend/README.md): `frontend::ast::Program`, the serde-serializable tree the cache stores.
+- [`ir.rs`](../ir.rs) defines the cached `Ir<Untyped>`. Node IDs are skipped during serialization and assigned after imports are merged.
 - `sha2`: the hash of the file's raw bytes that keys each entry.
 - `bincode`: the tree in `ast.bin`.
 - `serde`, `serde_json`: each entry's `meta.json`, with its versions, source path and hash.
-- [`typechecker/`](../typechecker/README.md): the tests run `typechecker::resolve` to round-trip a tree that pass rewrote.
+- [`type_inferer/`](../type_inferer/README.md): the tests run `type_inferer::resolve` to round-trip a tree that pass rewrote.
 
 ## Files
 

@@ -2,14 +2,15 @@
 
 ## Purpose
 
-src is the source of the `jade` package: `lib.rs` is the `jade` library, which holds every stage of the compiler, and `main.rs` is the `jade` binary, a clap definition of the command line that hands each subcommand to a `run_*` function in `cli/`. Each stage, from `frontend/` through `typechecker/`, `mir/`, `codegen/` and `link/`, is one module folder that `lib.rs` declares, and each built-in package the checker knows, `array`, `bytes`, `core`, `dict`, `future` and `string`, is a top-level module beside them; `lib/` and `dovata/` hold packages written in Jade, which the compiler embeds with `include_str!`.
+src is the source of the `jade` package: `lib.rs` is the `jade` library, which holds every stage of the compiler, and `main.rs` is the `jade` binary, a clap definition of the command line that hands each subcommand to a `run_*` function in `cli/`. Each stage, from `frontend/` through `type_inferer/`, `mir/`, `codegen/` and `link/`, is one module folder that `lib.rs` declares, and each built-in package the checker knows, `array`, `bytes`, `core`, `dict`, `future` and `string`, is a top-level module beside them; `lib/` and `dovata/` hold packages written in Jade, which the compiler embeds with `include_str!`.
 
 ## Files
 
 - `lib.rs`: declares the library's modules, mounts `lib/` as `stdlib`, and refuses to compile on a non-Unix target.
 - `main.rs`: the `jade` command line; it installs `stdio`'s broken pipe hook, then runs the subcommand.
-- [`frontend/`](frontend/README.md): the lexer and parser, from source text to a `Program`.
-- [`typechecker/`](typechecker/README.md): the per-file pass and the type checker over the merged program.
+- [`frontend/`](frontend/README.md): the lexer and parser, from source text to `Ir<Untyped>`.
+- [`ir.rs`](ir.rs) defines the shared statements and expressions of `Ir<Untyped>` and `Ir<Typed>`.
+- [`type_inferer/`](type_inferer/README.md): the per-file pass and type inference over the merged program.
 - [`mir/`](mir/README.md): merges imports and lowers the checked program to MIR, the typed middle layer.
 - [`codegen/`](codegen/README.md): MIR to LLVM IR and object files.
 - [`link/`](link/README.md): joins the object files into a binary with LLD, run as its own program.

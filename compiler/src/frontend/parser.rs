@@ -1,10 +1,10 @@
 use super::{
-    ast::{
-        BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Program,
-        Signature, Stmt, StructFieldDef, UnaryOpKind,
-    },
     error::{JadeError, Result, Span},
     lexer::{RawFStrPart, Token, TokenKind, token_kind_desc},
+};
+use crate::ir::{
+    BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Ir, Signature,
+    Stmt, StructFieldDef, UnaryOpKind, Untyped,
 };
 
 /// The `@dec(a, k = v)` lines attached to one declaration, in source order.
@@ -40,8 +40,8 @@ struct Parser {
     struct_literal_allowed: bool,
 }
 
-/// Public entry point. Builds a Parser and drives it to produce a Program.
-pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+/// Parse directly into untyped IR.
+pub fn parse(tokens: Vec<Token>) -> Result<Ir<Untyped>> {
     if tokens.is_empty() {
         return Err(JadeError::UnexpectedEof { span: Span { line: 1, col: 1 } });
     }
@@ -150,7 +150,7 @@ impl Parser {
     /// inside a function, and file-scope bindings use `const`.
     /// Semicolons between top-level statements are skipped; they can appear
     /// after any closing `}` now that `RBrace` is a line-terminator.
-    fn parse_program(&mut self) -> Result<Program> {
+    fn parse_program(&mut self) -> Result<Ir<Untyped>> {
         let mut stmts = Vec::new();
         while self.peek().kind != TokenKind::Eof {
             while self.peek().kind == TokenKind::Semicolon {
@@ -187,7 +187,7 @@ impl Parser {
             }
             stmts.push(stmt);
         }
-        Ok(Program { stmts })
+        Ok(Ir::new(stmts))
     }
 
     /// Parse zero or more `@ident` decorator lines preceding a fn/struct definition.
@@ -425,7 +425,7 @@ impl Parser {
         let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
-        let value = super::ast::apply_decorators(value, decorators, span)?;
+        let value = crate::ir::apply_decorators(value, decorators, span)?;
         Ok(Stmt::Let { name, value, annotation, span })
     }
 
@@ -997,7 +997,7 @@ impl Parser {
         self.expect(&TokenKind::Equals)?;
         let body = self.parse_pipe()?;
         self.consume_semicolon()?;
-        let body = super::ast::apply_decorators(body, decorators, span)?;
+        let body = crate::ir::apply_decorators(body, decorators, span)?;
         Ok(Stmt::PromptDecl { name, body, span })
     }
 
@@ -1127,7 +1127,7 @@ impl Parser {
                     if has_let || self.peek().kind == TokenKind::Equals {
                         self.expect(&TokenKind::Equals)?;
                         let default =
-                            super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
+                            crate::ir::apply_type_decorators(&decorators, self.parse_pipe()?);
                         fields.push(StructFieldDef::Let { name: field_name.clone(), default });
                     } else {
                         fields.push(StructFieldDef::Required(field_name.clone()));
@@ -1138,8 +1138,7 @@ impl Parser {
                     self.advance(); // consume `prompt`
                     let field_name = self.expect_ident("field name after `prompt`")?;
                     self.expect(&TokenKind::Equals)?;
-                    let default =
-                        super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
+                    let default = crate::ir::apply_type_decorators(&decorators, self.parse_pipe()?);
                     fields.push(StructFieldDef::Prompt { name: field_name.clone(), default });
                     field_name
                 }
@@ -2139,7 +2138,7 @@ impl Parser {
                 // Field access is deliberately excluded: `?obj.field` reads as if
                 // the `?` applied to `obj`, when it actually applies to `field`.
                 // The postfix forms `obj.(?field)` / `obj~>field` say it properly.
-                if let Expr { kind: ExprKind::FieldAccess { field, .. }, span: fspan } = &expr {
+                if let Expr { kind: ExprKind::FieldAccess { field, .. }, span: fspan, .. } = &expr {
                     return Err(JadeError::PrefixDerefOnField {
                         field: field.clone(),
                         span: *fspan,
@@ -2151,7 +2150,7 @@ impl Parser {
                 // them back as a new prompt, which is no pipe. Combining
                 // replies is a pipe fn's job; a reply named first, `let r = ?p`,
                 // is text and may go into a prompt.
-                if let Some(inner) = super::ast::first_prompt_deref(&expr) {
+                if let Some(inner) = crate::ir::first_prompt_deref(&expr) {
                     return Err(JadeError::DoubleDeref { span: inner });
                 }
                 // A trailing `|> …` is left for `parse_pipe`, so `?p |> f`
