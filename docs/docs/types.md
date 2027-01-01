@@ -4,6 +4,36 @@ title: Types
 sidebar_label: Types
 ---
 
+You can give a file constant, class field or parameter a type after its name. Write the result type after `->`. Jade infers omitted types. Local bindings inside a function always use inference.
+
+```jade
+const step: int = 2
+
+class Counter {
+    @public const value: int = 0
+
+    @public fn plus(amount: int) -> int {
+        return self.value + amount
+    }
+}
+
+fn advance(counter: Counter) -> int {
+    return counter.plus(step)
+}
+
+const initial: Counter = Counter {}
+const next: int = advance(initial)
+
+fn main() {
+    let result = next
+    print(result)
+}
+```
+
+A required field can use `@public value: int`. A field with a default can use the same syntax as a file constant. The field follows Jade's usual visibility and assignment rules. For a method defined outside the class, put the types on the definition.
+
+Annotations accept numeric types, `bool`, `char`, `str`, `bytes`, `nil` and class names. Use a qualified name such as `shapes.Point` for an imported class. Jade checks values against the declared types without converting them.
+
 These are Jade's value types.
 
 | Type | Description |

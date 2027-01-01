@@ -16,7 +16,10 @@ mod lexer {
 
     #[test]
     fn test_integer_literal() {
-        assert_eq!(kinds("42"), vec![TokenKind::Integer("42".into()), TokenKind::Semicolon, TokenKind::Eof]);
+        assert_eq!(
+            kinds("42"),
+            vec![TokenKind::Integer("42".into()), TokenKind::Semicolon, TokenKind::Eof]
+        );
     }
 
     #[test]
@@ -29,7 +32,10 @@ mod lexer {
         assert_eq!(kinds("0x7fffffffffffffff")[0], TokenKind::Integer("0x7fffffffffffffff".into()));
         // The lexer preserves the literal text; the parser checks Jade's signed range.
         assert_eq!(kinds("0x8000000000000000")[0], TokenKind::Integer("0x8000000000000000".into()));
-        assert_eq!(kinds("0x10000000000000000")[0], TokenKind::Integer("0x10000000000000000".into()));
+        assert_eq!(
+            kinds("0x10000000000000000")[0],
+            TokenKind::Integer("0x10000000000000000".into())
+        );
     }
 
     #[test]
@@ -322,7 +328,10 @@ mod lexer {
     fn test_float_requires_digit_after_dot() {
         // `1.` tokenizes as Integer(1) followed by a standalone Dot — not a float literal.
         // Float literals require at least one digit after the decimal point: `1.0`.
-        assert_eq!(kinds("1."), vec![TokenKind::Integer("1".into()), TokenKind::Dot, TokenKind::Eof]);
+        assert_eq!(
+            kinds("1."),
+            vec![TokenKind::Integer("1".into()), TokenKind::Dot, TokenKind::Eof]
+        );
     }
 
     // ── struct / extend ───────────────────────────────────────────────────────
@@ -347,8 +356,7 @@ mod lexer {
 
     #[test]
     fn test_arrow_is_not_a_token() {
-        // Return type annotations were removed; `->` has no special meaning and
-        // lexes as the two characters it is made of.
+        // The parser reads the return arrow as two tokens.
         assert_eq!(kinds("->"), vec![TokenKind::Minus, TokenKind::Gt, TokenKind::Eof]);
     }
 
@@ -1415,13 +1423,13 @@ mod parser {
     }
 
     #[test]
-    fn test_fn_rejects_return_annotation() {
-        parse_src_err("fn greet(name) -> str {\n    return \"hi\"\n}");
+    fn test_fn_accepts_return_annotation() {
+        parse_src("fn greet(name) -> str {\n    return \"hi\"\n}");
     }
 
     #[test]
-    fn test_async_fn_rejects_return_annotation() {
-        parse_src_err("async fn greet(name) -> str {\n    return \"hi\"\n}");
+    fn test_async_fn_accepts_return_annotation() {
+        parse_src("async fn greet(name) -> str {\n    return \"hi\"\n}");
     }
 
     // ── LLM / prompt ────────────────────────────────────────────────────────
@@ -2192,6 +2200,7 @@ mod ast {
     #[test]
     fn test_span_carried_on_stmt() {
         let s = Stmt::Let {
+            annotation: None,
             name: "a".into(),
             value: Expr::new(ExprKind::Bool(true), span()),
             span: Span { line: 9, col: 2 },
@@ -2310,6 +2319,7 @@ mod ast {
     fn test_program_serde_roundtrip() {
         let p = Program {
             stmts: vec![Stmt::Let {
+                annotation: None,
                 name: "x".into(),
                 value: Expr::new(
                     ExprKind::BinOp {
@@ -2546,5 +2556,20 @@ mod error {
         let b = a; // copy, not move
         assert_eq!(a.line, b.line);
         assert_eq!(a.col, b.col);
+    }
+}
+
+#[test]
+fn declaration_types_stay_out_of_local_bindings() {
+    for src in [
+        "fn f() { let x: int = 1 }",
+        "fn f() { const x: int = 1 }",
+        "const x: = 1",
+        "fn f(x:) {}",
+        "fn f() -> {}",
+        "class A { x: }",
+    ] {
+        let tokens = super::lexer::tokenize(src).unwrap();
+        assert!(super::parser::parse(tokens).is_err(), "{src}");
     }
 }

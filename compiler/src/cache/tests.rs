@@ -152,7 +152,7 @@ fn ast_cache_miss_for_unknown_hash() {
 #[test]
 fn ast_cache_round_trips_a_resolved_tree() {
     let _home = temp_home();
-    let src = "pipe fn double(src) { for x in src { yield x * 2 } }\nlet n = 5 |> double";
+    let src = "pipe fn double(src) -> int { for x in src { yield x * 2 } }\nconst n = 5 |> double";
     let tokens = crate::frontend::lexer::tokenize(src).expect("lexes");
     let program = crate::frontend::parser::parse(tokens).expect("parses");
     let resolved = crate::typechecker::resolve::resolve(program).expect("resolves");
@@ -161,6 +161,8 @@ fn ast_cache_round_trips_a_resolved_tree() {
     write_ast_cache(&hash, "test.jde", &resolved);
     let loaded = read_ast_cache(&hash).expect("should hit after write");
     assert_eq!(loaded.stmts.len(), 2);
+    let Stmt::FnDef { signature, .. } = &loaded.stmts[0] else { panic!("expected FnDef") };
+    assert_eq!(signature.result.as_deref(), Some("int"));
     let Stmt::Let { value, .. } = &loaded.stmts[1] else { panic!("expected Let") };
     let ExprKind::Pipe { stages, .. } = &value.kind else {
         panic!("expected a Pipe, got {:?}", value.kind)
@@ -279,6 +281,6 @@ fn cache_format_version_is_stable() {
     // 23 in 2.0.25: `ExprKind::Sources`, the sources of `?a, ?b |> f`, is new.
     // 24 in 2.0.28: `Stmt::GrammarDecl` is new and `ExprKind::PromptDeref`
     // lost `grammar_expr`.
-    assert_eq!(CACHE_FORMAT_VERSION, 24);
+    assert_eq!(CACHE_FORMAT_VERSION, 25);
     assert!(!JADE_VERSION.is_empty());
 }

@@ -836,6 +836,7 @@ fn rust_class(s: &crate::rustpkg::Struct, classes: &HashMap<String, String>) -> 
         fields: s.fields.iter().map(|f| StructFieldDef::Required(f.name.clone())).collect(),
         parents: Vec::new(),
         members: ClassMembers {
+            field_types: Vec::new(),
             decorators: s
                 .fields
                 .iter()
@@ -1109,11 +1110,23 @@ impl Renamer {
 
     // ── Statements ────────────────────────────────────────────────────────────
 
-    /// `top` marks module-top-level statements, whose definition names are
-    /// globals (mangled). Inside bodies, definitions are locals (bound, not mangled).
+    fn rename_signature(&self, signature: &mut crate::frontend::ast::Signature) {
+        for ty in signature.params.iter_mut().map(|(_, ty)| ty).chain(&mut signature.result) {
+            if let Some(m) = self.ref_type(ty) {
+                *ty = m;
+            }
+        }
+    }
+
+    /// Only module level definitions get mangled names.
     fn rename_stmt(&mut self, s: &mut Stmt, top: bool) {
         match s {
-            Stmt::Let { name, value, .. } => {
+            Stmt::Let { name, value, annotation, .. } => {
+                if let Some(ty) = annotation
+                    && let Some(m) = self.ref_type(ty)
+                {
+                    *ty = m;
+                }
                 self.rename_expr(value);
                 if top {
                     if let Some(m) = self.def_value(name) {
@@ -1129,8 +1142,9 @@ impl Renamer {
                     *name = m;
                 }
             }
-            Stmt::FnDef { name, params, body, decorators, .. }
-            | Stmt::AsyncFnDef { name, params, body, decorators, .. } => {
+            Stmt::FnDef { name, params, body, decorators, signature, .. }
+            | Stmt::AsyncFnDef { name, params, body, decorators, signature, .. } => {
+                self.rename_signature(signature);
                 self.rename_decorators(decorators);
                 if top {
                     if let Some(m) = self.def_value(name) {
@@ -1160,6 +1174,11 @@ impl Renamer {
                         *parent = m;
                     }
                 }
+                for (_, ty) in &mut members.field_types {
+                    if let Some(m) = self.ref_type(ty) {
+                        *ty = m;
+                    }
+                }
                 // A member's type decorator names a class, which renames too.
                 for (_, decs) in members.decorators.iter_mut() {
                     for d in decs.iter_mut() {
@@ -1187,9 +1206,10 @@ impl Renamer {
                 // Methods are FnDefs; their names are NOT globals (they key as
                 // `Type$id__method` off the already-mangled type_name).
                 for meth in methods.iter_mut() {
-                    if let Stmt::FnDef { params, body, decorators, .. }
-                    | Stmt::AsyncFnDef { params, body, decorators, .. } = meth
+                    if let Stmt::FnDef { params, body, decorators, signature, .. }
+                    | Stmt::AsyncFnDef { params, body, decorators, signature, .. } = meth
                     {
+                        self.rename_signature(signature);
                         self.rename_decorators(decorators);
                         self.push_scope();
                         for (pname, default) in params.iter_mut() {

@@ -204,7 +204,7 @@ impl<'a> Checker<'a> {
         match s {
             // The merge step removes every grammar declaration before checking.
             Stmt::GrammarDecl { .. } => {}
-            Stmt::Let { name, value, span } => {
+            Stmt::Let { name, value, span, .. } => {
                 let t = self.check_expr(value, f);
                 let slot = if f.is_main && f.scopes.len() == 1 {
                     self.globals[name].clone()

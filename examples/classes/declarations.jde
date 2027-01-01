@@ -1,0 +1,21 @@
+const step: int = 2
+
+class Counter {
+    @public const value: int = 0
+
+    @public fn plus(amount: int) -> int {
+        return self.value + amount
+    }
+}
+
+fn advance(counter: Counter) -> int {
+    return counter.plus(step)
+}
+
+const initial: Counter = Counter {}
+const next: int = advance(initial)
+
+fn main() {
+    let result = next
+    print(result)
+}

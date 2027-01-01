@@ -1,7 +1,7 @@
 use super::{
     ast::{
         BinOpKind, CatchArm, ClassMembers, DerefStyle, Expr, ExprKind, FStrPart, FnKind, Program,
-        Stmt, StructFieldDef, UnaryOpKind,
+        Signature, Stmt, StructFieldDef, UnaryOpKind,
     },
     error::{JadeError, Result, Span},
     lexer::{RawFStrPart, Token, TokenKind, token_kind_desc},
@@ -16,11 +16,7 @@ type Decorators = Vec<(String, Vec<(Option<String>, Expr)>)>;
 
 fn integer_magnitude(literal: &str) -> Option<u64> {
     let hex = literal.strip_prefix("0x").or_else(|| literal.strip_prefix("0X"));
-    if let Some(hex) = hex {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        literal.parse().ok()
-    }
+    if let Some(hex) = hex { u64::from_str_radix(hex, 16).ok() } else { literal.parse().ok() }
 }
 
 struct Parser {
@@ -396,7 +392,8 @@ impl Parser {
     /// Parse `let` or `const`, followed by `<ident> = <expr> ;`.
     fn parse_let_with_decorators(&mut self, decorators: Decorators) -> Result<Stmt> {
         let span = self.peek().span;
-        self.advance(); // consume `let` or `const`
+        let global = self.fn_depth == 0 && self.peek().kind == TokenKind::Const;
+        self.advance();
 
         let name_token = self.peek().clone();
         let name = match &name_token.kind {
@@ -413,18 +410,39 @@ impl Parser {
                 });
             }
         };
-
+        let annotation = if global { self.annotation()? } else { None };
         self.expect(&TokenKind::Equals)?;
         let value = self.parse_sourced_pipe()?;
         self.consume_semicolon()?;
 
         let value = super::ast::apply_decorators(value, decorators, span)?;
-        Ok(Stmt::Let { name, value, span })
+        Ok(Stmt::Let { name, value, annotation, span })
+    }
+
+    fn annotation(&mut self) -> Result<Option<String>> {
+        if self.peek().kind != TokenKind::Colon {
+            return Ok(None);
+        }
+        self.advance();
+        self.type_name().map(Some)
+    }
+
+    fn type_name(&mut self) -> Result<String> {
+        let mut name = self.expect_ident("type name")?;
+        if self.peek().kind == TokenKind::Dot {
+            self.advance();
+            name.push('.');
+            name.push_str(&self.expect_ident("class name")?);
+        }
+        Ok(name)
     }
 
     /// Parse a parenthesised parameter list `( name, name = expr, ... )`.
     /// Returns `(name, default_expr)` pairs; required params have `None`.
-    fn parse_param_list(&mut self) -> Result<Vec<(String, Option<Expr>)>> {
+    fn parse_param_list(
+        &mut self,
+        signature: &mut Signature,
+    ) -> Result<Vec<(String, Option<Expr>)>> {
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
         if self.peek().kind != TokenKind::RParen {
@@ -444,6 +462,9 @@ impl Parser {
                         });
                     }
                 };
+                if let Some(ty) = self.annotation()? {
+                    signature.params.push((params.len(), ty));
+                }
                 let default = if self.peek().kind == TokenKind::Equals {
                     self.advance(); // consume `=`
                     Some(self.parse_pipe()?)
@@ -459,6 +480,11 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
+        if self.peek().kind == TokenKind::Minus {
+            self.advance();
+            self.expect(&TokenKind::Gt)?;
+            signature.result = Some(self.type_name()?);
+        }
         Ok(params)
     }
 
@@ -495,13 +521,14 @@ impl Parser {
         }
 
         // Parameter list
-        let params = self.parse_param_list()?;
+        let mut signature = Signature::default();
+        let params = self.parse_param_list(&mut signature)?;
 
         // Body block
         let body = self.parse_fn_body()?;
 
         let kind = std::mem::take(&mut self.fn_kind);
-        Ok(Stmt::FnDef { name, params, body, decorators, kind, span })
+        Ok(Stmt::FnDef { name, params, body, decorators, kind, signature, span })
     }
 
     /// Parse the rest of `fn Type::method(…) { … }`, a method defined outside
@@ -533,7 +560,8 @@ impl Parser {
         }
         self.expect(&TokenKind::ColonColon)?;
         let mname = self.expect_ident("method name after `::`")?;
-        let params = self.parse_param_list()?;
+        let mut signature = Signature::default();
+        let params = self.parse_param_list(&mut signature)?;
         if params.first().is_some_and(|(p, _)| p == "self") {
             return Err(JadeError::SelfIsImplicit { span });
         }
@@ -544,7 +572,7 @@ impl Parser {
             });
         }
         let body = self.parse_fn_body()?;
-        let def = Self::method_stmt(&class, &mname, params, body, false, span);
+        let def = Self::method_stmt(&class, &mname, params, signature, body, false, span);
         if mname == "new" {
             return Ok(def);
         }
@@ -611,7 +639,8 @@ impl Parser {
             }
         };
 
-        let params = self.parse_param_list()?;
+        let mut signature = Signature::default();
+        let params = self.parse_param_list(&mut signature)?;
 
         self.fn_depth += 1;
         let outer_loops = std::mem::take(&mut self.loop_depth);
@@ -620,7 +649,7 @@ impl Parser {
         self.fn_depth -= 1;
 
         let kind = std::mem::take(&mut self.fn_kind);
-        Ok(Stmt::AsyncFnDef { name, params, body, decorators, kind, span })
+        Ok(Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span })
     }
 
     /// Parse `return <expr> ;` or `return ;`
@@ -1064,18 +1093,31 @@ impl Parser {
                 });
             }
             let member = match self.peek().kind.clone() {
-                TokenKind::Identifier(_) => {
+                TokenKind::Identifier(_) | TokenKind::Let | TokenKind::Const => {
+                    let binding = self.peek().kind.clone();
+                    if matches!(binding, TokenKind::Let | TokenKind::Const) {
+                        self.advance();
+                    }
                     let field_name = self.expect_ident("field name")?;
-                    fields.push(StructFieldDef::Required(field_name.clone()));
-                    field_name
-                }
-                TokenKind::Let => {
-                    self.advance(); // consume `let`
-                    let field_name = self.expect_ident("field name after `let`")?;
-                    self.expect(&TokenKind::Equals)?;
-                    let default =
-                        super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
-                    fields.push(StructFieldDef::Let { name: field_name.clone(), default });
+                    let annotation = self.annotation()?;
+                    let typed = annotation.is_some();
+                    if let Some(ty) = annotation {
+                        members.field_types.push((field_name.clone(), ty));
+                    }
+                    if binding == TokenKind::Let || self.peek().kind == TokenKind::Equals {
+                        self.expect(&TokenKind::Equals)?;
+                        let default =
+                            super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
+                        fields.push(StructFieldDef::Let { name: field_name.clone(), default });
+                    } else {
+                        if binding == TokenKind::Const && !typed {
+                            return Err(JadeError::TypeError {
+                                message: "a const field needs a type or default".into(),
+                                span: dec_span,
+                            });
+                        }
+                        fields.push(StructFieldDef::Required(field_name.clone()));
+                    }
                     field_name
                 }
                 TokenKind::Prompt => {
@@ -1145,15 +1187,25 @@ impl Parser {
         }
         self.expect(&TokenKind::Fn)?;
         let mname = self.expect_ident("method name")?;
-        let params = self.parse_param_list()?;
+        let mut signature = Signature::default();
+        let params = self.parse_param_list(&mut signature)?;
         if params.first().is_some_and(|(p, _)| p == "self") {
             return Err(JadeError::SelfIsImplicit { span });
         }
         if self.peek().kind != TokenKind::LBrace {
+            if !signature.params.is_empty() || signature.result.is_some() {
+                return Err(JadeError::TypeError {
+                    message: "put the method types on its definition".into(),
+                    span,
+                });
+            }
             return Ok((mname, None));
         }
         let body = self.parse_fn_body()?;
-        Ok((mname.clone(), Some(Self::method_stmt(class, &mname, params, body, is_async, span))))
+        Ok((
+            mname.clone(),
+            Some(Self::method_stmt(class, &mname, params, signature, body, is_async, span)),
+        ))
     }
 
     /// Parse a function body, tracking the depths a body resets.
@@ -1182,6 +1234,7 @@ impl Parser {
         class: &str,
         mname: &str,
         params: Vec<(String, Option<Expr>)>,
+        mut signature: Signature,
         body: Vec<Stmt>,
         is_async: bool,
         span: Span,
@@ -1189,6 +1242,9 @@ impl Parser {
         let (name, params) = if mname == "new" {
             (format!("{class}::new"), params)
         } else {
+            for (index, _) in &mut signature.params {
+                *index += 1;
+            }
             let mut all = vec![("self".to_string(), None)];
             all.extend(params);
             (mname.to_string(), all)
@@ -1199,11 +1255,20 @@ impl Parser {
                 params,
                 body,
                 decorators: Vec::new(),
+                signature,
                 kind: FnKind::Plain,
                 span,
             }
         } else {
-            Stmt::FnDef { name, params, body, decorators: Vec::new(), kind: FnKind::Plain, span }
+            Stmt::FnDef {
+                name,
+                params,
+                body,
+                decorators: Vec::new(),
+                kind: FnKind::Plain,
+                signature,
+                span,
+            }
         }
     }
 

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-infer is Jade 2.0's type checker: it works out one concrete type for every value in the merged program, with no annotations, so the backend can compile values without type tags, and it reports every type error by the rules in [`design/v2-static-values.md`](../../../../design/v2-static-values.md). It checks each function once per set of argument types and repeats its pass until the types stop widening. It runs after the per-file pass, the import pass and the struct defaults, and its answer, `Typed`, is what [`mir/lower/`](../../mir/lower/README.md) lowers.
+infer is Jade 2.0's type checker: it works out one concrete type for every value in the merged program, checking optional annotations on file constants, class fields, parameters and results, so the backend can compile values without type tags, and it reports every type error by the rules in [`design/v2-static-values.md`](../../../../design/v2-static-values.md). It checks each function once per set of argument types and repeats its pass until the types stop widening. It runs after the per-file pass, the import pass and the struct defaults, and its answer, `Typed`, is what [`mir/lower/`](../../mir/lower/README.md) lowers.
 
 ## Dependencies
 

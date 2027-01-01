@@ -654,3 +654,32 @@ fn a_comparison_with_a_string_waits_for_the_call_that_settles_its_side() {
     // A side nothing else settles still becomes the other side's type.
     ok("let xs = []\nprint(len(xs) == 0)\nfn g(v) {\n    return v == \"q\"\n}\nprint(g(\"q\"))\n");
 }
+
+#[test]
+fn declaration_types() {
+    crate::cli::check::check_detached(include_str!(
+        "../../../../examples/classes/declarations.jde"
+    ))
+    .unwrap();
+    rejects("fn take(x: int) { x }\nfn main() { take(false) }", "expects int");
+    rejects(
+        "class A { @public fn f(x: bool) -> bool { x } }\nfn main() { A {}.f(2) }",
+        "expects bool",
+    );
+    rejects("async fn f() -> int { return true }", "expects int");
+    rejects("fn unused(x: int) -> bool { return x }", "expects bool");
+    rejects("fn unused() -> int {}", "expects int");
+    ok("const n: int = 2\nfn add(x: int, y: int = 1) -> int { x + y }\nconst sum: int = add(n)");
+    ok(
+        "class Box { @public value: int\n@public const extra: int = 1\n@public fn add(x: int) -> int { return self.value + x } }\nconst b: Box = Box { value: 4 }\nconst total: int = b.add(3)",
+    );
+    ok("fn identity(x) { x }\nconst a: int = identity(1)\nconst b: str = identity(\"a\")");
+    rejects("const n: int = true", "type mismatch");
+    rejects("const n: int = nil", "expects int");
+    rejects("fn f(x: int) { x }\nconst n = f(true)", "expects int");
+    rejects("fn f() -> str { 1 }\nconst n = f()", "expects str");
+    rejects("fn f(x: bool = 1) { x }", "expects bool");
+    rejects("fn f(x: Missing) { x }", "unknown type");
+    rejects("class C { const x: int = false }", "expects int");
+    rejects("class C { @public x: int }\nconst c = C { x: true }", "type mismatch");
+}

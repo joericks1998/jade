@@ -103,6 +103,12 @@ struct StructInfo {
     declared: Vec<String>,
 }
 
+struct DeclaredSignature {
+    params: Vec<(usize, String, Ty)>,
+    result: Option<Ty>,
+    span: Span,
+}
+
 /// Purpose: This struct holds one instance's state across passes.
 #[derive(Debug, Clone)]
 struct Instance {
@@ -172,6 +178,9 @@ pub struct StructType {
 
 /// Purpose: This struct holds the whole checker's state.
 pub struct Checker<'a> {
+    annotations: Vec<(String, Ty, Ty, Span)>,
+    signatures: HashMap<FnKey, DeclaredSignature>,
+    typed_definitions: Vec<InstKey>,
     store: Store,
     /// What each Rust package function takes and returns, by its
     /// `__native$<pkg>$<fn>` name. See `native.rs`.
@@ -276,6 +285,9 @@ impl<'a> Checker<'a> {
     /// Outputs: the checker.
     fn new(top: &'a [Stmt]) -> Self {
         Checker {
+            annotations: Vec::new(),
+            signatures: HashMap::new(),
+            typed_definitions: Vec::new(),
             store: Store::default(),
             natives: HashMap::new(),
             fns: HashMap::new(),
@@ -438,7 +450,162 @@ impl<'a> Checker<'a> {
             }
         }
         self.build_hierarchy();
-        self.apply_member_decorators()
+        self.apply_member_decorators()?;
+        self.register_types(stmts, None)
+    }
+
+    fn declared_type(&self, name: &str, span: Span) -> Result<Ty, JadeError> {
+        if self.structs.contains_key(name) {
+            return Ok(Ty::Struct(name.to_string()));
+        }
+        if let Some(t) = SizedNum::from_name(name) {
+            return Ok(Ty::Sized(t));
+        }
+        match name {
+            "long" => Ok(Ty::Int),
+            "double" => Ok(Ty::Float),
+            _ => builtin_test_type(name).ok_or_else(|| JadeError::TypeError {
+                message: format!("unknown type '{name}'"),
+                span,
+            }),
+        }
+    }
+
+    // Resolve names after every class, including forward references, is registered.
+    fn register_types(&mut self, stmts: &[Stmt], owner: Option<&str>) -> Result<(), JadeError> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, annotation: Some(ty), span, .. } => {
+                    let slot = self.globals[name].clone();
+                    self.declare_slot(name.clone(), slot, ty, *span)?;
+                }
+                Stmt::StructDef { name, members, span, .. } => {
+                    for (field, ty) in &members.field_types {
+                        if let Some(slot) = self.field_slot(name, field) {
+                            self.declare_slot(format!("{name}.{field}"), slot, ty, *span)?;
+                        }
+                    }
+                }
+                Stmt::ExtendBlock { type_name, methods, .. } => {
+                    self.register_types(methods, Some(type_name))?;
+                }
+                Stmt::FnDef { name, params, signature, span, .. }
+                | Stmt::AsyncFnDef { name, params, signature, span, .. } => {
+                    let entry = owner.is_none() && name == "main" && params.is_empty();
+                    let inferred = signature.params.is_empty() && signature.result.is_none();
+                    if inferred && !entry {
+                        continue;
+                    }
+                    let key = match owner {
+                        Some(class) => FnKey::Method(class.into(), name.clone()),
+                        None => FnKey::Named(name.clone()),
+                    };
+                    if self.signatures.contains_key(&key) {
+                        return Err(JadeError::TypeError {
+                            message: format!("duplicate definition of '{name}'"),
+                            span: *span,
+                        });
+                    }
+                    let mut declared = Vec::new();
+                    for (index, ty) in &signature.params {
+                        let want = self.declared_type(ty, *span)?;
+                        let (param, default) = &params[*index];
+                        if let Some(have) = default.as_ref().and_then(default_type) {
+                            Self::verify_type(&mut self.store, param, &have, &want, *span)?;
+                        }
+                        declared.push((*index, param.clone(), want));
+                    }
+                    let result = signature
+                        .result
+                        .as_ref()
+                        .map(|ty| self.declared_type(ty, *span))
+                        .transpose()?;
+                    // A complete parameter list lets us check the body even without a caller.
+                    if declared.len() + usize::from(owner.is_some()) == params.len() {
+                        let mut args = Vec::with_capacity(params.len());
+                        if let Some(class) = owner {
+                            args.push(Ty::Struct(class.to_string()));
+                        }
+                        args.extend(declared.iter().map(|(_, _, ty)| ty.clone()));
+                        if let Some(instance) = self.instantiate(key.clone(), args, *span) {
+                            self.typed_definitions.push(instance);
+                        }
+                    }
+                    self.signatures
+                        .insert(key, DeclaredSignature { params: declared, result, span: *span });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn declare_slot(
+        &mut self,
+        name: String,
+        slot: Ty,
+        ty: &str,
+        span: Span,
+    ) -> Result<(), JadeError> {
+        let want = self.declared_type(ty, span)?;
+        if self.store.join(&slot, &want).is_err() {
+            return Self::verify_type(&mut self.store, &name, &slot, &want, span);
+        }
+        self.annotations.push((name, slot, want, span));
+        Ok(())
+    }
+
+    fn verify_type(
+        store: &mut Store,
+        name: &str,
+        slot: &Ty,
+        want: &Ty,
+        span: Span,
+    ) -> Result<(), JadeError> {
+        let have = store.resolve(slot);
+        if have == *want {
+            return Ok(());
+        }
+        if let (Ty::Struct(child), Ty::Struct(parent)) = (&have, want)
+            && store.ancestors.get(child).is_some_and(|parents| parents.contains(parent))
+        {
+            return Ok(());
+        }
+        Err(JadeError::TypeError { message: format!("{name} expects {want}, got {have}"), span })
+    }
+
+    fn check_annotations(&mut self) -> Result<(), JadeError> {
+        for (name, slot, want, span) in std::mem::take(&mut self.annotations) {
+            Self::verify_type(&mut self.store, &name, &slot, &want, span)?;
+        }
+        for (key, inst) in &self.instances {
+            if inst.checked_in != self.pass {
+                continue;
+            }
+            let Some(sig) = self.signatures.get(&key.func) else { continue };
+            let name = self.fn_display(&key.func);
+            for (i, param, want) in &sig.params {
+                let label = format!("parameter '{param}' of {name}");
+                let Some(actual) = inst.params.get(*i) else {
+                    return Err(JadeError::TypeError {
+                        message: format!("missing {label}"),
+                        span: sig.span,
+                    });
+                };
+                Self::verify_type(&mut self.store, &label, actual, want, sig.span)?;
+            }
+            if let Some(want) = &sig.result {
+                let result = inst.elem.as_ref().unwrap_or(&inst.ret);
+                Self::verify_type(
+                    &mut self.store,
+                    &format!("return value of {name}"),
+                    result,
+                    want,
+                    sig.span,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Purpose: This function applies the decorators on class members: a
@@ -640,6 +807,7 @@ impl<'a> Checker<'a> {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
+        self.check_annotations()?;
         self.finish();
         self.out.models = self.kit_models.iter().cloned().collect();
         Ok(self.out)
@@ -660,6 +828,7 @@ impl<'a> Checker<'a> {
                 Instance { params: vec![], ret, elem: None, slots: HashMap::new(), checked_in: 0 },
             );
         }
+        self.worklist.extend(self.typed_definitions.iter().cloned());
         self.worklist.push(main);
         self.instantiate_drops();
         loop {

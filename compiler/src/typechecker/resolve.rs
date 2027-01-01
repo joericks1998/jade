@@ -1117,10 +1117,10 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Variable bindings ─────────────────────────────────────────────────
-        Stmt::Let { name, value, span } => {
+        Stmt::Let { name, value, annotation, span } => {
             let value = resolve_expr(value, ctx)?;
             ctx.define(name.clone(), ctx.kind_of(&value));
-            Stmt::Let { name, value, span }
+            Stmt::Let { name, value, annotation, span }
         }
 
         Stmt::Assign { name, value, span } => {
@@ -1130,19 +1130,19 @@ fn resolve_stmt(stmt: Stmt, ctx: &mut Names) -> Result<Stmt> {
         }
 
         // ── Functions ─────────────────────────────────────────────────────────
-        Stmt::FnDef { name, params, body, decorators, kind, span } => {
+        Stmt::FnDef { name, params, body, decorators, kind, signature, span } => {
             check_fn_kind(&name, kind, false, &params, &body, span)?;
             let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
             let nk = if body_yields(&body) { NameKind::Generator } else { NameKind::Function };
             ctx.define(name.clone(), nk);
-            Stmt::FnDef { name, params, body, decorators, kind, span }
+            Stmt::FnDef { name, params, body, decorators, kind, signature, span }
         }
 
-        Stmt::AsyncFnDef { name, params, body, decorators, kind, span } => {
+        Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span } => {
             check_fn_kind(&name, kind, true, &params, &body, span)?;
             let (params, body, decorators) = resolve_function(params, body, decorators, ctx)?;
             ctx.define(name.clone(), NameKind::AsyncFunction);
-            Stmt::AsyncFnDef { name, params, body, decorators, kind, span }
+            Stmt::AsyncFnDef { name, params, body, decorators, kind, signature, span }
         }
 
         Stmt::Yield { value, span } => Stmt::Yield { value: resolve_expr(value, ctx)?, span },
