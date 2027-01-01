@@ -8,7 +8,7 @@ Lowering takes the inferred `Ir` and emits one MIR function per inferred instanc
 
 - [`mir/`](../README.md): MIR's types, which every file here builds.
 - [`type_inferer/infer/`](../../type_inferer/infer/README.md): `Target`, `InstKey`, `FnKey` and `Ty`.
-- [`frontend/`](../../frontend/README.md): `JadeError` and `Span`.
+- [`errors/`](../../errors/README.md): `JadeError` and `Span`.
 - [`builtins/`](../../builtins/README.md) and `stdlib::SYS`: the std package names a call may lower to.
 - [`rustpkg/`](../../rustpkg/README.md): `rustpkg::Link`, the staticlib `Program.rust` carries to the linker.
 

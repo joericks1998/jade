@@ -14,7 +14,7 @@
 use super::check::Frame;
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
 use super::{StructInfo, Target, TypeInferer};
-use crate::frontend::error::Span;
+use crate::errors::Span;
 use crate::ir::Expr;
 
 /// The structs every program has without declaring them, with their field types.

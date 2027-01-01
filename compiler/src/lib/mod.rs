@@ -125,7 +125,7 @@ impl Library {
     /// Outputs: its statements, not yet namespaced, or why it does not
     /// compile, which is a compiler bug.
     pub fn statements(&self) -> Result<Vec<Stmt>, String> {
-        let fail = |e: crate::frontend::error::JadeError| {
+        let fail = |e: crate::errors::JadeError| {
             format!("internal compiler error in {}::{}: {e}", self.root, self.name)
         };
         let tokens = crate::frontend::lexer::tokenize(self.source).map_err(fail)?;

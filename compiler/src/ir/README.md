@@ -8,7 +8,7 @@ Each `ExprKind::Decorator` owns its callee, target and keyword arguments. For a 
 
 ## Dependencies
 
-- [`frontend/`](../frontend/README.md) supplies source spans and diagnostics.
+- [`errors/`](../errors/README.md) supplies source spans and diagnostics.
 - [`type_inferer/infer/`](../type_inferer/infer/README.md) defines types, function instances, class layouts and call targets.
 - `serde` serializes declarations for the compiler cache. Tests use `serde_json` for round trips.
 

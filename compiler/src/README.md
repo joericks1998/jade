@@ -8,6 +8,7 @@ src is the source of the `jade` package: `lib.rs` is the `jade` library, which h
 
 - `lib.rs`: declares the library's modules, mounts `lib/` as `stdlib`, and refuses to compile on a non-Unix target.
 - `main.rs`: the `jade` command line; it installs `stdio`'s broken pipe hook, then runs the subcommand.
+- [`errors/`](errors/README.md) defines source locations and formats compiler diagnostics.
 - [`frontend/`](frontend/README.md): the lexer and parser, from source text to `Ir`.
 - [`ir/`](ir/README.md) defines one `Ir` for parsing and inference. Declarations stay in source order. The methods `functions()`, `classes()`, `constants()` and `imports()` select declarations without copying them.
 - [`type_inferer/`](type_inferer/README.md): the per-file pass and type inference over the merged program.

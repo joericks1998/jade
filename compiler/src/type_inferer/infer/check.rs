@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
 use super::{FnKey, InstKey, StaticTest, Target, TypeInferer, is_nil_literal};
-use crate::frontend::error::Span;
+use crate::errors::Span;
 use crate::ir::{BinOpKind, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, UnaryOpKind};
 
 /// Purpose: This struct holds the state of checking one instance's body.

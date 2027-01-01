@@ -1,5 +1,5 @@
 use super::*;
-use crate::frontend::error::Span;
+use crate::errors::Span;
 
 fn span() -> Span {
     Span { line: 1, col: 1 }

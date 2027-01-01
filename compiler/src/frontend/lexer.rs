@@ -1,4 +1,4 @@
-use super::error::{JadeError, Result, Span};
+use crate::errors::{JadeError, Result, Span};
 
 // ---------- String scanning ----------
 struct StrScan<'a> {

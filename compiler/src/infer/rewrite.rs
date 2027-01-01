@@ -30,7 +30,7 @@
 
 use std::collections::HashSet;
 
-use crate::frontend::error::Span;
+use crate::errors::Span;
 use crate::ir::{
     CatchArm, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, StructFieldDef, each_expr_mut,
     each_in_expr,
@@ -1133,7 +1133,7 @@ fn class_json_fields(stmts: &[Stmt]) -> ClassJson {
 /// Purpose: This function gives the error for a grammar used anywhere but
 /// as the first stage after a prompt's `?p`.
 fn grammar_misplaced(span: Span) -> String {
-    crate::frontend::error::JadeError::GrammarRule {
+    crate::errors::JadeError::GrammarRule {
         reason: "a grammar shapes how the model writes a reply, so it goes straight after a \
                  prompt's '?', as `?p |> G`, and nowhere else"
             .to_string(),

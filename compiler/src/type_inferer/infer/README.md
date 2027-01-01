@@ -6,7 +6,7 @@ The type inferer works out one concrete type for every value in the merged progr
 
 ## Dependencies
 
-- [`frontend/`](../../frontend/README.md): `JadeError`.
+- [`errors/`](../../errors/README.md): `JadeError`.
 - [`builtins/`](../../builtins/README.md): the std package list and each primitive method's arity.
 - [`string/`](../../string/README.md), [`array/`](../../array/README.md), [`dict/`](../../dict/README.md), [`bytes/`](../../bytes/README.md) and [`future/`](../../future/README.md): the method names of each value type.
 - `mir::SysFn`: the parameter and result types of each `__sys` hook.

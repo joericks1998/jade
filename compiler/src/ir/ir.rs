@@ -1,7 +1,7 @@
 //! Structured IR shared by parsing, name resolution and type inference.
 //! Only typed IR can be lowered to the backend's basic blocks.
 
-use crate::frontend::error::{JadeError, Result, Span};
+use crate::errors::{JadeError, Result, Span};
 pub use crate::type_inferer::infer::Ty;
 use crate::type_inferer::infer::{InstKey, StructType, Target};
 use serde::{Deserialize, Serialize};
