@@ -4,11 +4,11 @@
 
 The parser and type inferer share one `Ir`. The per-file pass resolves names. After imports and defaults are merged, inference checks explicit annotations and fills missing types on declarations and expressions. Model routing can add new declarations, so it runs before the final write to declaration types.
 
-A function body can serve several argument types. Each expression stores its common type in `Expr::ty`. When calls disagree, `Expr::type_in` selects the type for the current function instance. For example, the parameter in `identity(1)` has type `int` and the same parameter in `identity("a")` has type `str`. Unused generic bodies can stay unresolved. A local slot can be wider than its initializer, so inference records the two types separately.
+A function body can serve several argument types. Each expression stores its common type in `Expr::typ3`. When calls disagree, inference keeps those types in `Ir::instance_types`. The `Ir::type_of` method selects the type for the current function instance. For example, the parameter in `identity(1)` has type `int` and the same parameter in `identity("a")` has type `str`. Unused generic bodies can stay unresolved. A local slot can be wider than its initializer, so inference records the two types separately.
 
 ## Dependencies
 
-- [`frontend/`](../frontend/README.md): `JadeError`.
+- [`errors/`](../errors/README.md): `JadeError`.
 - [`builtins/`](../builtins/README.md): `register_core_names`, the globals every program has, and `std_global_name` and `is_std_package` for a std `use`.
 - `stdlib`: `SYS`, the hook package only library code may use, and which library module owns a name.
 

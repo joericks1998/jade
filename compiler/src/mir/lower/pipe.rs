@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 
 use super::{Fx, internal, is_heap};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{self, Expr, ExprKind, PipeStage};
 use crate::mir::*;
 use crate::type_inferer::infer::{InstKey, Target, display_type_name};
@@ -340,7 +340,6 @@ impl<'a, 'l> Fx<'a, 'l> {
             && super::ops::body_yields(def.body)
         {
             self.inlining_check(&k, span)?;
-            let (kwargs, _) = ir::split_marker(kwargs);
             let vals = self.instance_vals(&k, def, callee, args, kwargs, span)?;
             let argv = self.instance_args(&k, def, vals, span)?;
             let (_, ptys, _) = self.l.sig(&k, span)?;
@@ -365,7 +364,7 @@ impl<'a, 'l> Fx<'a, 'l> {
         let held = self.new_local(t.clone(), None);
         let v = self.consume(v);
         self.emit(Stmt::Assign(Place::Local(held), Rvalue::Use(v)));
-        let streamed = matches!(source.type_in(&self.key), Some(Ty::Stream(_)));
+        let streamed = matches!(self.l.program.type_of(&self.key, source), Some(Ty::Stream(_)));
         let what = match (&t, streamed) {
             (Ty::Handle(el), _) => {
                 // One consumer at a time: a second raises `PipeBusy`.

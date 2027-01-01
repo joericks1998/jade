@@ -2,7 +2,7 @@
 
 ## Purpose
 
-A project whose `rust_values.jde` calls the Rust package in [`values/`](values/README.md), one function for each kind of value that crosses between Rust and Jade, and prints what comes back, so every C form the compiler builds and reads is exercised at least once. It pins decisions 4 and 9 of `design/v2-rust-packages.md`, the types that cross and how errors and panics raise, and its `_error.jde` fixtures pin what the checker refuses in a call to a package.
+A project whose `rust_values.jde` calls the Rust package in [`values/`](values/README.md), one function for each kind of value that crosses between Rust and Jade, and prints what comes back, so every C form the compiler builds and reads is exercised at least once. The tests cover supported types, errors and panics. The `_error.jde` fixtures cover invalid package calls.
 
 ## Dependencies
 

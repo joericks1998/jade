@@ -564,10 +564,10 @@ const ANIMALS: &str = "class Animal {\n    pub name\n    pub fn speak() { return
 
 #[test]
 fn a_class_decorator_declares_a_parent_class() {
-    let t = ok(&format!("{ANIMALS}@Animal\nlet pet = Dog {{ name: \"rex\", breed: \"x\" }}\n"));
+    let t = ok(&format!("{ANIMALS}@Animal\nconst pet = Dog {{ name: \"rex\", breed: \"x\" }}\n"));
     assert_eq!(global(&t, "pet"), Ty::Struct("Animal".into()));
     refused(
-        &format!("{ANIMALS}@Cat\nlet pet = Dog {{ name: \"rex\", breed: \"x\" }}\n"),
+        &format!("{ANIMALS}@Cat\nconst pet = Dog {{ name: \"rex\", breed: \"x\" }}\n"),
         "views a value as a Cat",
     );
 }
@@ -689,9 +689,10 @@ fn typed_ir_keeps_each_specialization_after_a_clone() {
     drop(program);
     let Stmt::FnDef { body, .. } = &copy.stmts()[0] else { panic!() };
     let Stmt::Return { value: Some(expr), .. } = &body[0] else { panic!() };
+    assert_eq!(expr.typ3, None);
     for ty in [Ty::Int, Ty::Str] {
         let key = InstKey { func: FnKey::Named("identity".into()), args: vec![ty.clone()] };
-        assert_eq!(expr.type_in(&key), Some(&ty));
+        assert_eq!(copy.type_of(&key, expr), Some(&ty));
     }
     let main = InstKey { func: FnKey::Main, args: vec![] };
     let Stmt::Let { value, .. } = &copy.stmts()[1] else { panic!() };
@@ -715,9 +716,10 @@ fn typed_ir_indexes_cached_and_duplicated_expressions() {
         panic!()
     };
     assert_ne!(a.id, b.id);
+    assert!(program.instance_types.is_empty());
     let main = InstKey { func: FnKey::Main, args: vec![] };
-    assert_eq!(a.type_in(&main), Some(&Ty::Int));
-    assert_eq!(b.type_in(&main), Some(&Ty::Int));
+    assert_eq!(program.type_of(&main, a), Some(&Ty::Int));
+    assert_eq!(program.type_of(&main, b), Some(&Ty::Int));
 }
 
 #[test]
@@ -739,8 +741,8 @@ fn direct_ir_fills_only_missing_types() {
     assert_eq!(signature.params, [Some(Ty::Int), None]);
     assert_eq!(signature.result, Some(Ty::Int));
     let Stmt::Return { value: Some(sum), .. } = &body[0] else { panic!() };
-    assert_eq!(sum.ty, None);
-    assert!(matches!(parsed.constants().next(), Some(Stmt::Let { ty: None, .. })));
+    assert_eq!(sum.typ3, None);
+    assert!(matches!(parsed.constants().next(), Some(Stmt::Let { typ3: None, .. })));
     assert!(crate::mir::lower_program(&parsed).is_err());
 
     let resolved = crate::type_inferer::resolve::resolve(parsed).unwrap();
@@ -751,13 +753,13 @@ fn direct_ir_fills_only_missing_types() {
     assert_eq!(signature.params, [Some(Ty::Int), Some(Ty::Int)]);
     assert_eq!(signature.result, Some(Ty::Int));
     let Stmt::Return { value: Some(sum), .. } = &body[0] else { panic!() };
-    assert_eq!(sum.ty, Some(Ty::Int));
+    assert_eq!(sum.typ3, Some(Ty::Int));
     let ExprKind::BinOp { left, right, .. } = &sum.kind else { panic!() };
-    assert_eq!(left.ty, Some(Ty::Int));
-    assert_eq!(right.ty, Some(Ty::Int));
-    let Stmt::Let { ty, value, .. } = inferred.constants().next().unwrap() else { panic!() };
+    assert_eq!(left.typ3, Some(Ty::Int));
+    assert_eq!(right.typ3, Some(Ty::Int));
+    let Stmt::Let { typ3: ty, value, .. } = inferred.constants().next().unwrap() else { panic!() };
     assert_eq!(ty, &Some(Ty::Int));
-    assert_eq!(value.ty, Some(Ty::Int));
+    assert_eq!(value.typ3, Some(Ty::Int));
     crate::mir::lower_program(&inferred).unwrap();
 }
 
@@ -794,8 +796,47 @@ fn direct_ir_keeps_widened_local_separate_from_its_initializer() {
         "fn maybe(flag: bool) {\nlet x = nil\nif (flag) { x = 2 }\nreturn x\n}\nconst answer = maybe(true)",
     );
     let Stmt::FnDef { body, .. } = program.functions().next().unwrap() else { panic!() };
-    let Stmt::Let { ty, value, .. } = &body[0] else { panic!() };
+    let Stmt::Let { typ3: ty, value, .. } = &body[0] else { panic!() };
     assert_eq!(ty, &Some(Ty::opt(Ty::Int)));
-    assert_eq!(value.ty, Some(Ty::Nil));
+    assert_eq!(value.typ3, Some(Ty::Nil));
     crate::mir::lower_program(&program).unwrap();
+}
+
+#[test]
+fn decorator_function_chain_infers_and_lowers() {
+    let program = ok("decorator fn evaluate(f, x = 1) { return f(x) }
+decorator fn add(n, a = 2, b = 3) { return n + a + b }
+@add(b = 5)
+@evaluate(x = 4)
+pub fn inc(n) { return n + 1 }
+const result = inc + 1");
+    let Stmt::Let { value, .. } = &program.stmts()[2] else { panic!() };
+    let crate::ir::ExprKind::Decorator { target, .. } = &value.kind else { panic!() };
+    assert_eq!(value.typ3, Some(Ty::Int));
+    assert_eq!(target.typ3, Some(Ty::Int));
+    let crate::ir::ExprKind::Decorator { target: function, .. } = &target.kind else { panic!() };
+    assert!(matches!(function.typ3, Some(Ty::Func(_))));
+    let Stmt::FnDef { signature, .. } = program.stmts()[2].definition() else { panic!() };
+    assert_eq!(signature.result, Some(Ty::Int));
+    assert_ne!(target.id, value.id);
+    crate::mir::lower_program(&program).unwrap();
+}
+
+#[test]
+fn decorator_can_return_original_function() {
+    let program = ok("decorator fn identity(f) { return f }
+@identity
+fn inc(n) { return n + 1 }
+const result = inc(1)");
+    crate::mir::lower_program(&program).unwrap();
+}
+
+#[test]
+fn decorator_rejects_plain_function() {
+    rejects(
+        "fn identity(f) { return f }
+@identity
+fn inc(n) { return n + 1 }",
+        "needs a decorator fn",
+    );
 }

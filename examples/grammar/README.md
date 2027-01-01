@@ -2,7 +2,7 @@
 
 ## Purpose
 
-These fixtures pin grammars: `grammar Name = gbnf.compile("...")` declares one, and `?p |> Name` keeps the model's reply inside it, token by token, as the model writes it. Each runs on the scripted model, whose replies wander off the grammar on purpose; where a reply's token is ruled out, the scripted model's logits leave the lowest allowed token id the pick, so each output is fixed. See `design/grammar-constraints.md`.
+These fixtures pin grammars: `grammar Name = gbnf.compile("...")` declares one, and `?p |> Name` keeps the model's reply inside it, token by token, as the model writes it. Each runs on the scripted model, whose replies wander off the grammar on purpose; where a reply's token is ruled out, the scripted model's logits leave the lowest allowed token id the pick, so each output is fixed.
 
 ## Dependencies
 

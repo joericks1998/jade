@@ -3,6 +3,6 @@ TOML parse error at line 8, column 7
   |
 8 | abi = "c"
   |       ^^^
-abi = "c" was removed in jade 2.0.5: a C library is reached through a Rust crate that wraps it, such as its -sys crate, named with abi = "rust" (see design/v2-rust-packages.md)
+abi = "c" was removed in jade 2.0.5: a C library is reached through a Rust crate that wraps it, such as its -sys crate, named with abi = "rust"
 
 Fix the line above, then re-run.

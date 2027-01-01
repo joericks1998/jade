@@ -53,12 +53,10 @@ pub struct ModelSection {
     pub name: Option<String>,
     /// What the program does when the KV cache's VRAM runs out: `"lru"`, the
     /// default, moves the sequence that ran least recently down a tier, and
-    /// `"none"` moves nothing and raises `kv.MEMORY`. See
-    /// design/dovata-paged-kv.md.
+    /// `"none"` moves nothing and raises `kv.MEMORY`.
     pub evict: Option<String>,
     /// Whether the program saves what it works out of its long prompts in a
-    /// folder beside it, so its next run does not read them again. See
-    /// design/dovata-saved-prompts.md.
+    /// folder beside it, so its next run does not read them again.
     pub save_prompts: Option<bool>,
 }
 
@@ -360,7 +358,7 @@ pub fn resolve_library_import(
                 return Err(format!(
                     "module '{f}' in [lib.{lib_name}] of jade.toml is a shared library; [lib] \
                      lists .jde files, and native code is a Rust package under [dependencies] \
-                     with abi = \"rust\" (see design/v2-rust-packages.md)"
+                     with abi = \"rust\""
                 ));
             }
         }
@@ -395,15 +393,12 @@ pub fn resolve_relative_import(dir: &Path, import_path: &str) -> ResolvedLib {
 
 /// What kind of package a dependency is.
 ///
-/// Written out in every entry, since neither kind is a sensible default. Until
-/// 2.0.5 there were two more, `jade` and `c`, for prebuilt shared libraries;
-/// `design/v2-rust-packages.md` says why Rust replaced both, and reading one
-/// stops with a message pointing there.
+/// Each dependency must declare its ABI explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Abi {
     /// Jade source: a directory, git repository or `.tar.gz` archive holding a
     /// project with a `[package]` section. Its files are compiled into each
-    /// program that uses it, the way design decision 11 settles.
+    /// program that uses it.
     Source,
     /// A Rust crate that marks what Jade may call with `#[jade::export]`,
     /// built by cargo into the program (see `rustpkg`).
@@ -432,13 +427,11 @@ impl<'de> Deserialize<'de> for Abi {
             "rust" => Ok(Abi::Rust),
             "c" => Err(serde::de::Error::custom(
                 "abi = \"c\" was removed in jade 2.0.5: a C library is reached through a Rust \
-                 crate that wraps it, such as its -sys crate, named with abi = \"rust\" (see \
-                 design/v2-rust-packages.md)",
+                 crate that wraps it, such as its -sys crate, named with abi = \"rust\"",
             )),
             "jade" => Err(serde::de::Error::custom(
                 "abi = \"jade\" was removed in jade 2.0.5: a Jade package is shared as source \
-                 with abi = \"source\", and native code is a Rust crate with abi = \"rust\" \
-                 (see design/v2-rust-packages.md)",
+                 with abi = \"source\", and native code is a Rust crate with abi = \"rust\"",
             )),
             other => Err(serde::de::Error::custom(format!(
                 "abi = \"{other}\" is not a kind of package; write abi = \"source\" for Jade \
@@ -757,7 +750,7 @@ pub fn prepare_project_entry(
 
     let mut main = None;
     for stmt in program.stmts() {
-        match stmt {
+        match stmt.definition() {
             Stmt::FnDef { name, span, .. } if name == "main" => {
                 if main.replace((*span, false)).is_some() {
                     return Err("the project entry can define `main` only once".to_string());

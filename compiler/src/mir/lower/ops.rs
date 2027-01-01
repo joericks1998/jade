@@ -7,7 +7,7 @@
 //! work, using the argument types to pick the right one.
 
 use super::{Fx, internal, not_yet};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{self, Expr, ExprKind};
 use crate::mir::*;
 

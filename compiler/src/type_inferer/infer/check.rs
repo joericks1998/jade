@@ -11,10 +11,8 @@ use std::collections::HashMap;
 
 use super::ty::{FuncRef, SizedNum, Ty, with_article};
 use super::{FnKey, InstKey, StaticTest, Target, TypeInferer, is_nil_literal};
-use crate::frontend::error::Span;
-use crate::ir::{
-    BinOpKind, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, UnaryOpKind, split_marker,
-};
+use crate::errors::Span;
+use crate::ir::{BinOpKind, Expr, ExprKind, FStrPart, FnKind, PipeStage, Stmt, UnaryOpKind};
 
 /// Purpose: This struct holds the state of checking one instance's body.
 pub(super) struct Frame {
@@ -246,8 +244,7 @@ impl<'a> TypeInferer<'a> {
                 };
                 self.unify(&slot, &pt, *span, &format!("'{name}'"));
             }
-            Stmt::FnDef { name, decorators, signature, span, .. }
-            | Stmt::AsyncFnDef { name, decorators, signature, span, .. } => {
+            Stmt::FnDef { name, span, .. } | Stmt::AsyncFnDef { name, span, .. } => {
                 if !f.is_main || f.scopes.len() > 1 {
                     self.report(
                         *span,
@@ -256,32 +253,6 @@ impl<'a> TypeInferer<'a> {
                              of a file"
                         ),
                     );
-                    return;
-                }
-                if !decorators.is_empty() {
-                    // `@d fn g` makes `g` mean `d(g)`: the global holds what the
-                    // decorators return, applied in the order they are written.
-                    let mut cur = Ty::Func(FuncRef::Named(name.clone()));
-                    for (dec, args) in decorators.iter().rev() {
-                        self.check_decorator_name(dec, *span, f);
-                        let mut tys = vec![cur];
-                        for (k, a) in args {
-                            if k.is_none() {
-                                self.report(
-                                    a.span,
-                                    format!(
-                                        "a decorator's own arguments are keyword arguments: write \
-                                         `@{}(name = ...)`",
-                                        dec.replace('.', "::")
-                                    ),
-                                );
-                            }
-                            tys.push(self.check_expr(a, f));
-                        }
-                        cur = self.call_name_with(dec, tys, *span, f, signature.id);
-                    }
-                    let slot = self.globals[name].clone();
-                    self.unify(&slot, &cur, *span, &format!("decorated '{name}'"));
                 }
             }
             Stmt::Return { value, span } => {
@@ -696,7 +667,7 @@ impl<'a> TypeInferer<'a> {
         let t = self.check_expr_inner(e, f);
         if self.final_pass {
             let r = self.store.resolve(&t);
-            self.expression_types.entry(e.id).or_default().insert(f.key.clone(), r);
+            self.out.instance_types.entry(e.id).or_default().insert(f.key.clone(), r);
         }
         t
     }
@@ -752,6 +723,16 @@ impl<'a> TypeInferer<'a> {
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Str(_) => Ty::Str,
             ExprKind::Identifier(name) => self.check_identifier(name, span, f, e.id),
+            ExprKind::Function(def) => match def.as_ref() {
+                Stmt::FnDef { name, .. } | Stmt::AsyncFnDef { name, .. } => {
+                    Ty::Func(FuncRef::Named(name.clone()))
+                }
+                _ => unreachable!("function expression contains a function declaration"),
+            },
+            ExprKind::Decorator { callee, target, kwargs } => {
+                self.check_decorator(callee, f);
+                self.check_call(e, callee, std::slice::from_ref(target.as_ref()), kwargs, f)
+            }
             ExprKind::Call { callee, args, kwargs } => self.check_call(e, callee, args, kwargs, f),
             ExprKind::BinOp { op, left, right } => self.check_binop(op, left, right, span, f),
             ExprKind::UnaryOp { op, operand } => {
@@ -1068,10 +1049,6 @@ impl<'a> TypeInferer<'a> {
     ) -> Ty {
         let span = e.span;
         let node = e.id;
-        let (kwargs, decorating) = split_marker(kwargs);
-        if decorating {
-            self.check_decorator(callee, f);
-        }
         // A package function: `math.floor(x)`.
         if let ExprKind::FieldAccess { object, field } = &callee.kind
             && let ExprKind::Identifier(pkg) = &object.kind
@@ -1104,15 +1081,6 @@ impl<'a> TypeInferer<'a> {
                 return self.check_wait(args, span, f, node);
             }
             if let Some(info) = self.fns.get(name).cloned() {
-                if self.decorated.contains_key(name) {
-                    // A decorated name means what its decorators returned.
-                    let slot = self.globals[name].clone();
-                    let mut tys = Vec::new();
-                    for a in args {
-                        tys.push(self.check_expr(a, f));
-                    }
-                    return self.call_value(&slot, tys, span, f, node);
-                }
                 let tys = self.bind_args(&info.name, info.params, args, kwargs, span, f);
                 let Some(tys) = tys else { return self.slot(f, node) };
                 let kit = self.promptkit_call(name, &tys, args, kwargs, span);
@@ -1177,7 +1145,7 @@ impl<'a> TypeInferer<'a> {
                 return self.builtin_call(name, tys, args, span, f, node);
             }
             if self.structs.contains_key(name) {
-                if args.len() == 1 && split_marker(kwargs).0.is_empty() {
+                if args.len() == 1 && kwargs.is_empty() {
                     return self.class_view(name, &args[0], span, f, node);
                 }
                 self.report(
@@ -1773,38 +1741,6 @@ impl<'a> TypeInferer<'a> {
             }
         }
         Some(tys)
-    }
-
-    /// Purpose: This function calls a top-level function or builtin by name
-    /// with types already worked out, as a decorator is applied.
-    ///
-    /// Inputs:
-    /// - `name`: the function.
-    /// - `tys`: the argument types.
-    /// - `span`: where.
-    /// - `f`: the frame.
-    /// - `node`: an ID for slots.
-    ///
-    /// Outputs: the call's type.
-    fn call_name_with(
-        &mut self,
-        name: &str,
-        tys: Vec<Ty>,
-        span: Span,
-        f: &mut Frame,
-        node: usize,
-    ) -> Ty {
-        if let Some(t) = self.read_var(f, name) {
-            return self.call_value(&t, tys, span, f, node);
-        }
-        if self.fns.contains_key(name) {
-            return match self.call_func_ref(&FuncRef::Named(name.to_string()), tys, span, None) {
-                Some(t) => t,
-                None => self.slot(f, node),
-            };
-        }
-        self.report(span, format!("undefined decorator '{}'", super::ty::display_name(name)));
-        self.slot(f, node)
     }
 
     /// Purpose: This function types a binary operator.

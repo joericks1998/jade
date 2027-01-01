@@ -11,7 +11,7 @@ mod pipe;
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{self, Expr, ExprKind, FStrPart};
 use crate::ir::{BinOpKind, UnaryOpKind};
 use crate::type_inferer::infer::{FnKey, InstKey, StaticTest, Target};
@@ -28,7 +28,7 @@ pub(super) struct FnDef<'a> {
 
 /// Purpose: This struct holds what every function's lowering shares.
 pub(super) struct Lowerer<'a> {
-    top: &'a [ir::Stmt],
+    program: &'a ir::Ir,
     /// What each Rust package function takes and returns, by
     /// `__native$<pkg>$<fn>`.
     native_sigs: HashMap<String, crate::type_inferer::infer::native::NativeSig>,
@@ -240,8 +240,6 @@ fn cmp_op(o: &BinOpKind) -> Option<CmpOp> {
 
 impl<'a> Lowerer<'a> {
     fn new(program: &'a ir::Ir) -> Self {
-        let top = program.stmts();
-
         let mut targets: HashMap<InstKey, HashMap<usize, Target>> = HashMap::new();
         for ((k, a), t) in &program.targets {
             targets.entry(k.clone()).or_default().insert(*a, t.clone());
@@ -273,7 +271,7 @@ impl<'a> Lowerer<'a> {
             .collect();
 
         Lowerer {
-            top,
+            program,
             native_sigs: HashMap::new(),
             fns: HashMap::new(),
             methods: HashMap::new(),
@@ -304,10 +302,11 @@ impl<'a> Lowerer<'a> {
     /// Outputs: none.
     fn collect(&mut self, stmts: &'a [ir::Stmt]) {
         for s in stmts {
-            match s {
+            let declaration = s.definition();
+            match declaration {
                 ir::Stmt::FnDef { name, params, body, .. }
                 | ir::Stmt::AsyncFnDef { name, params, body, .. } => {
-                    let is_async = matches!(s, ir::Stmt::AsyncFnDef { .. });
+                    let is_async = matches!(declaration, ir::Stmt::AsyncFnDef { .. });
                     self.fns.insert(name, FnDef { params, body, is_async });
                 }
                 ir::Stmt::ExtendBlock { type_name, methods, .. } => {
@@ -459,7 +458,7 @@ impl<'a> Lowerer<'a> {
     /// Outputs: their ids, first set first.
     pub(super) fn global_order(&self) -> Vec<GlobalId> {
         let mut out = Vec::new();
-        for s in self.top {
+        for s in self.program.stmts() {
             let name = match s {
                 ir::Stmt::Let { name, .. }
                 | ir::Stmt::Assign { name, .. }
@@ -631,7 +630,7 @@ impl<'a> Lowerer<'a> {
         let (params, ret) = self.sigs[k].clone();
         let mut fx = self.new_fx(k, ret);
         let (name, body) = match &k.func {
-            FnKey::Main => ("main".to_string(), self.top),
+            FnKey::Main => ("main".to_string(), self.program.stmts()),
             other => {
                 let Some(def) = self.def_of(other) else {
                     return Err(internal(
@@ -987,7 +986,11 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its type.
     pub(super) fn ty(&self, e: &Expr) -> Result<Ty> {
-        e.type_in(&self.key).map(norm).ok_or_else(|| internal("an expression with no type", e.span))
+        self.l
+            .program
+            .type_of(&self.key, e)
+            .map(norm)
+            .ok_or_else(|| internal("an expression with no type", e.span))
     }
 
     /// Purpose: This function answers a condition made of built-in type
@@ -1343,7 +1346,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 };
                 // A prompt variable keeps its KV cache sequence through every
                 // assignment: `p = p + reply` extends its conversation in place.
-                if matches!(value.type_in(&self.key), Some(Ty::Prompt(_))) {
+                if matches!(self.l.program.type_of(&self.key, value), Some(Ty::Prompt(_))) {
                     let new = match &v {
                         Operand::Move(l) => Operand::Copy(Place::Local(*l)),
                         o => o.clone(),
@@ -1354,13 +1357,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 }
                 self.store(place, &pt, v, &vt, *span)
             }
-            ir::Stmt::FnDef { decorators, span, .. }
-            | ir::Stmt::AsyncFnDef { decorators, span, .. } => {
-                if !decorators.is_empty() {
-                    return Err(not_yet("decorators", *span));
-                }
-                Ok(())
-            }
+            ir::Stmt::FnDef { .. } | ir::Stmt::AsyncFnDef { .. } => Ok(()),
             ir::Stmt::StructDef { .. }
             | ir::Stmt::ExtendBlock { .. }
             | ir::Stmt::Use { .. }
@@ -1914,8 +1911,11 @@ impl<'a, 'l> Fx<'a, 'l> {
                     return Err(internal(format!("an unknown name '{name}'"), span));
                 }
             }
+            ExprKind::Function(_) => Operand::Const(Const::Static(et.clone())),
+            ExprKind::Decorator { callee, target, kwargs } => {
+                return self.call(e, &et, callee, std::slice::from_ref(target.as_ref()), kwargs);
+            }
             ExprKind::Call { callee, args, kwargs } => {
-                let (kwargs, _) = crate::ir::split_marker(kwargs);
                 return self.call(e, &et, callee, args, kwargs);
             }
             ExprKind::BinOp { op, left, right } => self.binop(op, left, right, &et, span)?,
@@ -2628,7 +2628,7 @@ impl<'a, 'l> Fx<'a, 'l> {
     ///
     /// Outputs: its value and type.
     fn default_arg(&mut self, d: &'a Expr) -> Result<(Operand, Ty)> {
-        if d.type_in(&self.key).is_some() {
+        if self.l.program.type_of(&self.key, d).is_some() {
             return self.expr(d);
         }
         Ok(match &d.kind {

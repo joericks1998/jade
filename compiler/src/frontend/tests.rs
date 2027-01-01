@@ -1,11 +1,7 @@
-//! Unit tests for the `frontend` module.
-//!
-//! One inline submodule per source file (`lexer`, `parser`, `ir`, `error`).
-//! Because `tests.rs` is a sibling of those source submodules, each block reaches
-//! its target through the public crate path (`crate::frontend::<sub>::*`).
+//! Lexer and parser tests.
 
 mod lexer {
-    use crate::frontend::error::JadeError;
+    use crate::errors::JadeError;
     use crate::frontend::lexer::*;
 
     fn kinds(src: &str) -> Vec<TokenKind> {
@@ -522,6 +518,35 @@ mod lexer {
     }
 
     #[test]
+    fn only_fstrings_accept_escaped_braces() {
+        assert_eq!(
+            kinds(r"f'\{x\}'")[0],
+            TokenKind::FStr(vec![RawFStrPart::Literal("{x}".into())])
+        );
+        assert!(matches!(tokenize(r"'\{x\}'"), Err(JadeError::UnexpectedChar { ch: '{', .. })));
+    }
+
+    #[test]
+    fn multiline_strings_track_the_next_token() {
+        for source in ["'a\nb' next", "f'{a\nb}' next"] {
+            let tokens = tokenize(source).unwrap();
+            let span = tokens[1].span;
+            assert_eq!(span.line, 2);
+            assert_eq!(span.col, source.lines().last().unwrap().find("next").unwrap() + 1);
+        }
+    }
+
+    #[test]
+    fn unfinished_strings_report_the_opening_position() {
+        for source in ["  'abc\\", "  f'abc\\", "  f'{abc"] {
+            let Err(JadeError::UnterminatedString { span }) = tokenize(source) else {
+                panic!("expected an unterminated string for {source:?}");
+            };
+            assert_eq!((span.line, span.col), (1, 3));
+        }
+    }
+
+    #[test]
     fn test_str_unterminated() {
         let err = tokenize(r#""hello"#).unwrap_err();
         assert!(matches!(err, JadeError::UnterminatedString { .. }));
@@ -634,8 +659,9 @@ mod lexer {
 }
 
 mod parser {
+    use crate::errors::JadeError;
+    use crate::frontend::lexer;
     use crate::frontend::parser::*;
-    use crate::frontend::{error::JadeError, lexer};
     use crate::ir::{
         BinOpKind, DerefStyle, Expr, ExprKind, Program, Stmt, StructFieldDef, UnaryOpKind,
     };
@@ -1083,12 +1109,12 @@ mod parser {
     #[test]
     fn the_message_shows_the_fix_and_names_jade_fmt() {
         let msg = parse_src_err("if x > 0 {\n}").to_string();
-        assert!(msg.contains("an if condition goes in parentheses"), "{msg}");
-        assert!(msg.contains("write 'if (x > 0) {'"), "{msg}");
+        assert!(msg.contains("wrap the entire 'if' condition in parentheses"), "{msg}");
+        assert!(msg.contains("Write 'if (x > 0) {'"), "{msg}");
         assert!(msg.contains("jade fmt"), "{msg}");
         let msg = parse_src_err("while running {\n}").to_string();
-        assert!(msg.contains("a while condition goes in parentheses"), "{msg}");
-        assert!(msg.contains("write 'while (running) {'"), "{msg}");
+        assert!(msg.contains("wrap the entire 'while' condition in parentheses"), "{msg}");
+        assert!(msg.contains("Write 'while (running) {'"), "{msg}");
     }
 
     /// Parentheses that close before the condition does are refused the same
@@ -1249,7 +1275,7 @@ mod parser {
             "@trace\npub fn f() {}",
         ] {
             let program = parse_src(src);
-            match &program.stmts()[0] {
+            match program.functions().next().unwrap() {
                 Stmt::FnDef { signature, .. } | Stmt::AsyncFnDef { signature, .. } => {
                     assert!(signature.public)
                 }
@@ -1901,150 +1927,72 @@ mod parser {
         assert!(matches!(params[1].1, Some(Expr { kind: ExprKind::Integer(0), .. })));
     }
 
-    // ── decorator argument parsing ────────────────────────────────────────────
-
     #[test]
-    fn test_parse_decorator_no_args() {
-        let p = parse_src("@tag\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(decorators.len(), 1);
-        assert_eq!(decorators[0].0, "tag");
-        assert!(decorators[0].1.is_empty());
-    }
-
-    #[test]
-    fn test_parse_decorator_positional_str_arg() {
-        let p = parse_src("@tag(\"hello\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let (kw, expr) = &decorators[0].1[0];
-        assert!(kw.is_none());
-        assert!(matches!(expr, Expr { kind: ExprKind::Str(value), .. } if value == "hello"));
-    }
-
-    #[test]
-    fn test_parse_decorator_positional_int_arg() {
-        let p = parse_src("@retry(3)\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let (kw, expr) = &decorators[0].1[0];
-        assert!(kw.is_none());
-        assert!(matches!(expr, Expr { kind: ExprKind::Integer(3), .. }));
-    }
-
-    #[test]
-    fn test_parse_decorator_kwarg() {
-        let p = parse_src("@route(on = \"action\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let (kw, expr) = &decorators[0].1[0];
-        assert_eq!(kw.as_deref(), Some("on"));
-        assert!(matches!(expr, Expr { kind: ExprKind::Str(value), .. } if value == "action"));
-    }
-
-    #[test]
-    fn test_parse_decorator_multiple_args_mixed() {
-        let p = parse_src("@dec(\"pos\", key = \"val\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        let args = &decorators[0].1;
-        assert_eq!(args.len(), 2);
-        assert!(args[0].0.is_none());
-        assert_eq!(args[1].0.as_deref(), Some("key"));
-    }
-
-    #[test]
-    fn test_parse_decorator_multiple_decorators() {
-        let p = parse_src("@a\n@b(\"x\")\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(decorators.len(), 2);
-        assert_eq!(decorators[0].0, "a");
-        assert_eq!(decorators[1].0, "b");
-    }
-
-    // ── decorators on declarations ────────────────────────────────────────────
-    //
-    // These desugar in the parser: `@f let x = v` becomes `let x = f(v)` and
-    // nothing downstream sees a decorator at all. So the assertions are about
-    // the *call* the parser built, not about a `decorators` field — there isn't
-    // one on `Stmt::Let`, and adding one would push this syntax through every
-    // later stage for no gain.
-
-    #[test]
-    fn a_decorated_let_desugars_to_a_call() {
-        let p = parse_src("@shout\nlet x = \"hi\"");
-        let Stmt::Let { name, value, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(name, "x");
-        let Expr { kind: ExprKind::Call { callee, args, kwargs, .. }, .. } = value else {
-            panic!("not a call")
-        };
+    fn stacked_decorators_own_the_public_function() {
+        let p = parse_src("@outer\n@tools::tag(key = 2)\npub fn f(x) { return x }");
+        assert_eq!(p.constants().count(), 0);
+        assert_eq!(p.functions().count(), 1);
+        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
+        assert!(value.typ3.is_none());
+        let ExprKind::Decorator { callee, target, kwargs } = &value.kind else { panic!() };
+        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "outer"));
+        assert!(kwargs.is_empty());
+        assert_eq!(value.span.line, 1);
+        assert_eq!(target.span.line, 2);
+        let ExprKind::Decorator { callee, target, kwargs } = &target.kind else { panic!() };
         assert!(
-            matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "shout")
+            matches!(&callee.kind, ExprKind::FieldAccess { object, field } if field == "tag" && matches!(&object.kind, ExprKind::Identifier(n) if n == "tools"))
         );
-        assert_eq!(args.len(), 1);
-        assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        // Only the marker that says it was written after `@`.
-        let (rest, marked) = crate::ir::split_marker(kwargs);
-        assert!(rest.is_empty() && marked);
+        assert_eq!(kwargs.len(), 1);
+        assert_eq!(kwargs[0].0, "key");
+        assert!(matches!(kwargs[0].1.kind, ExprKind::Integer(2)));
+        let ExprKind::Function(def) = &target.kind else { panic!() };
+        let Stmt::FnDef { name, signature, body, .. } = def.as_ref() else { panic!() };
+        assert!(signature.public);
+        assert_eq!(name, "f");
+        assert_eq!(body.len(), 1);
+    }
+
+    #[test]
+    fn decorator_depth_is_bounded() {
+        let src = format!("{}fn f() {{}}", "@identity\n".repeat(10000));
+        assert!(matches!(parse_src_err(&src), JadeError::MisplacedDecorator { .. }));
+    }
+
+    #[test]
+    fn decorator_owns_async_function() {
+        let p = parse_src("@tag\nasync fn f() {}");
+        assert!(matches!(p.functions().next(), Some(Stmt::AsyncFnDef { .. })));
+    }
+
+    #[test]
+    fn value_decorators_apply_in_source_order() {
+        let p = parse_src("@a\n@b(key = 2)\nconst n = 1");
+        let Stmt::Let { value, .. } = p.constants().next().unwrap() else { panic!() };
+        let ExprKind::Decorator { callee, target, kwargs } = &value.kind else { panic!() };
+        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "b"));
+        assert_eq!(kwargs.len(), 1);
+        let ExprKind::Decorator { callee, target, .. } = &target.kind else { panic!() };
+        assert!(matches!(&callee.kind, ExprKind::Identifier(n) if n == "a"));
+        assert!(matches!(target.kind, ExprKind::Integer(1)));
     }
 
     #[test]
     fn a_decorated_prompt_wraps_its_text() {
-        let p = parse_src("@tagged\nprompt p = \"ask\"");
-        let Stmt::PromptDecl { name, body, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(name, "p");
-        let Expr { kind: ExprKind::Call { callee, args, .. }, .. } = body else {
-            panic!("not a call")
-        };
-        assert!(
-            matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "tagged")
-        );
-        assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "ask"));
-    }
-
-    #[test]
-    fn decorator_arguments_are_keywords_after_the_decorated_value() {
-        let p = parse_src("@fence(tag = \"p\", cls = \"lead\")\nlet x = \"hi\"");
-        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
-        let Expr { kind: ExprKind::Call { args, kwargs, .. }, .. } = value else { panic!() };
-        // The decorated value is the one positional argument; the decorator's
-        // own arguments are keywords.
-        assert_eq!(args.len(), 1);
-        assert!(matches!(&args[0], Expr { kind: ExprKind::Str(value), .. } if value == "hi"));
-        let (rest, marked) = crate::ir::split_marker(kwargs);
-        assert!(marked);
-        assert_eq!(rest.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["tag", "cls"]);
+        let p = parse_src("fn f() {\n@tagged\nprompt p = \"ask\"\n}");
+        let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
+        let Stmt::PromptDecl { body, .. } = &body[0] else { panic!() };
+        let ExprKind::Decorator { target, .. } = &body.kind else { panic!() };
+        assert!(matches!(&target.kind, ExprKind::Str(v) if v == "ask"));
     }
 
     #[test]
     fn a_positional_decorator_argument_is_refused() {
-        let err = parse_src_err("@fence(\"p\")\nlet x = \"hi\"");
-        assert!(matches!(err, JadeError::FnKindRule { .. }), "got {err}");
-    }
-
-    #[test]
-    fn the_first_decorator_written_is_applied_first() {
-        // Matching `fn`, whose decorators emit in source order. The reverse of
-        // Python's rule, and the two forms have to agree with each other before
-        // they agree with anything else.
-        let p = parse_src("@a\n@b\nlet x = 1");
-        let Stmt::Let { value, .. } = &p.stmts()[0] else { panic!() };
-        let Expr { kind: ExprKind::Call { callee, args, .. }, .. } = value else { panic!() };
-        assert!(matches!(&**callee, Expr { kind: ExprKind::Identifier(name), .. } if name == "b"));
-        let Expr { kind: ExprKind::Call { callee: inner, .. }, .. } = &args[0] else {
-            panic!("b's arg is not a call")
-        };
-        assert!(matches!(&**inner, Expr { kind: ExprKind::Identifier(name), .. } if name == "a"));
-    }
-
-    #[test]
-    fn a_namespaced_decorator_becomes_a_field_access() {
-        let p = parse_src("@style::tagged\nprompt p = \"ask\"");
-        let Stmt::PromptDecl { body, .. } = &p.stmts()[0] else { panic!() };
-        let Expr { kind: ExprKind::Call { callee, .. }, .. } = body else { panic!() };
-        let Expr { kind: ExprKind::FieldAccess { object, field, .. }, .. } = &**callee else {
-            panic!("not a field access")
-        };
-        assert_eq!(field, "tagged");
-        assert!(
-            matches!(&**object, Expr { kind: ExprKind::Identifier(name), .. } if name == "style")
-        );
+        for src in
+            ["@fence(1)\nfn f() {}", "@fence(\"p\")\nconst x = 1", "@fence(k = 1, 2)\nfn f() {}"]
+        {
+            assert!(matches!(parse_src_err(src), JadeError::FnKindRule { .. }));
+        }
     }
 
     #[test]
@@ -2059,14 +2007,10 @@ mod parser {
 
     #[test]
     fn a_decorated_let_works_inside_a_function() {
-        // The decorator branch lives in `parse_stmt`, which is also the block
-        // parser, so this comes free — but a `fn` decorator on a nested
-        // definition is silently dropped at emit time, and that trap should not
-        // quietly extend to declarations.
         let p = parse_src("fn f() {\n    @shout\n    let x = \"hi\"\n    return x\n}");
         let Stmt::FnDef { body, .. } = &p.stmts()[0] else { panic!() };
         let Stmt::Let { value, .. } = &body[0] else { panic!("not a let") };
-        assert!(matches!(value, Expr { kind: ExprKind::Call { .. }, .. }));
+        assert!(matches!(value.kind, ExprKind::Decorator { .. }));
     }
 
     /// `struct` and `extend` were replaced by `class` in 2.0.1, and a class takes
@@ -2105,13 +2049,6 @@ mod parser {
             e.to_string().contains("`pub` marks a top-level function or class member"),
             "got: {e}"
         );
-    }
-
-    /// A decorator on a `let` still works; only the class target is refused.
-    #[test]
-    fn a_decorator_on_a_let_still_parses() {
-        let p = parse_src("@shout\nlet greeting = \"hi\"");
-        assert!(!p.stmts().is_empty());
     }
 
     #[test]
@@ -2164,20 +2101,12 @@ mod parser {
         let _ = parse_src_err("use std.math");
     }
 
-    #[test]
-    fn test_parse_decorator_namespaced_colon_colon() {
-        // `@tools::register` normalizes to the dot-joined internal name `tools.register`.
-        let p = parse_src("@tools::register\nfn f() {}");
-        let Stmt::FnDef { decorators, .. } = &p.stmts()[0] else { panic!() };
-        assert_eq!(decorators[0].0, "tools.register");
-    }
-
     /// A hundred nested expressions parse on a compiler-sized stack.
     #[test]
     fn ordinary_nesting_is_still_accepted() {
         let ok = format!("let x = {}1{}", "(".repeat(100), ")".repeat(100));
         let n = std::thread::Builder::new()
-            .stack_size(crate::frontend::error::COMPILER_STACK_SIZE)
+            .stack_size(crate::errors::COMPILER_STACK_SIZE)
             .spawn(move || parse_src(&ok).stmts().len())
             .expect("spawn")
             .join()
@@ -2208,408 +2137,6 @@ mod parser {
             parse_src_err("let x = 9223372036854775809"),
             JadeError::LiteralOverflow { .. }
         ));
-    }
-}
-
-mod ir {
-    use crate::frontend::error::Span;
-    use crate::ir::*;
-
-    fn span() -> Span {
-        Span { line: 1, col: 1 }
-    }
-
-    // ── StructFieldDef::name() helper ────────────────────────────────────────
-
-    #[test]
-    fn test_struct_field_def_name_required() {
-        let f = StructFieldDef::Required("x".into());
-        assert_eq!(f.name(), "x");
-    }
-
-    #[test]
-    fn test_struct_field_def_name_let() {
-        let f = StructFieldDef::Let {
-            name: "count".into(),
-            default: Expr::new(ExprKind::Integer(0), span()),
-        };
-        assert_eq!(f.name(), "count");
-    }
-
-    #[test]
-    fn test_struct_field_def_name_prompt() {
-        let f = StructFieldDef::Prompt {
-            name: "system".into(),
-            default: Expr::new(ExprKind::Str("hi".into()), span()),
-        };
-        assert_eq!(f.name(), "system");
-    }
-
-    // ── Span carriage through nodes ──────────────────────────────────────────
-
-    #[test]
-    fn test_span_carried_on_expr() {
-        let e = Expr::new(ExprKind::Integer(7), Span { line: 12, col: 4 });
-        let Expr { kind: ExprKind::Integer(_), span, .. } = e else { panic!() };
-        assert_eq!(span.line, 12);
-        assert_eq!(span.col, 4);
-    }
-
-    #[test]
-    fn test_span_carried_on_stmt() {
-        let s = Stmt::Let {
-            ty: None,
-            name: "a".into(),
-            value: Expr::new(ExprKind::Bool(true), span()),
-            span: Span { line: 9, col: 2 },
-        };
-        let Stmt::Let { span, .. } = s else { panic!() };
-        assert_eq!(span.line, 9);
-        assert_eq!(span.col, 2);
-    }
-
-    // ── construction / nesting ───────────────────────────────────────────────
-
-    #[test]
-    fn test_binop_construction_nesting() {
-        // Build `1 + (2 * 3)` by hand and read it back through the shape.
-        let inner = Expr::new(
-            ExprKind::BinOp {
-                op: BinOpKind::Mul,
-                left: Box::new(Expr::new(ExprKind::Integer(2), span())),
-                right: Box::new(Expr::new(ExprKind::Integer(3), span())),
-            },
-            span(),
-        );
-        let outer = Expr::new(
-            ExprKind::BinOp {
-                op: BinOpKind::Add,
-                left: Box::new(Expr::new(ExprKind::Integer(1), span())),
-                right: Box::new(inner),
-            },
-            span(),
-        );
-        let Expr { kind: ExprKind::BinOp { op: BinOpKind::Add, right, .. }, .. } = outer else {
-            panic!()
-        };
-        assert!(matches!(
-            right.as_ref(),
-            Expr { kind: ExprKind::BinOp { op: BinOpKind::Mul, .. }, .. }
-        ));
-    }
-
-    #[test]
-    fn test_unaryop_construction() {
-        let e = Expr::new(
-            ExprKind::UnaryOp {
-                op: UnaryOpKind::Neg,
-                operand: Box::new(Expr::new(ExprKind::Integer(5), span())),
-            },
-            span(),
-        );
-        let Expr { kind: ExprKind::UnaryOp { op: UnaryOpKind::Neg, operand, .. }, .. } = e else {
-            panic!()
-        };
-        assert!(matches!(operand.as_ref(), Expr { kind: ExprKind::Integer(5), .. }));
-    }
-
-    #[test]
-    fn test_program_holds_stmts() {
-        let p = Program::new(vec![
-            Stmt::Expr(Expr::new(ExprKind::Integer(1), span())),
-            Stmt::Expr(Expr::new(ExprKind::Integer(2), span())),
-        ]);
-        assert_eq!(p.stmts().len(), 2);
-    }
-
-    #[test]
-    fn test_fstr_part_variants() {
-        let lit = FStrPart::Literal("hi ".into());
-        let ex = FStrPart::Expr(Expr::new(ExprKind::Identifier("name".into()), span()));
-        assert!(matches!(lit, FStrPart::Literal(s) if s == "hi "));
-        assert!(
-            matches!(ex, FStrPart::Expr(Expr { kind: ExprKind::Identifier(name), .. }) if name == "name")
-        );
-    }
-
-    #[test]
-    fn test_catch_arm_catch_all() {
-        let arm = CatchArm { catch_type: None, binding: "e".into(), body: vec![] };
-        assert!(arm.catch_type.is_none());
-        assert_eq!(arm.binding, "e");
-        assert!(arm.body.is_empty());
-    }
-
-    #[test]
-    fn test_catch_arm_typed() {
-        let arm = CatchArm {
-            catch_type: Some("MyError".into()),
-            binding: "err".into(),
-            body: vec![Stmt::Return { value: None, span: span() }],
-        };
-        assert_eq!(arm.catch_type.as_deref(), Some("MyError"));
-        assert_eq!(arm.body.len(), 1);
-    }
-
-    // ── Clone / Debug derives ────────────────────────────────────────────────
-
-    #[test]
-    fn test_expr_clone_is_independent() {
-        let orig = Expr::new(ExprKind::Str("keep".into()), span());
-        let cloned = orig.clone();
-        let Expr { kind: ExprKind::Str(value), .. } = cloned else { panic!() };
-        assert_eq!(value, "keep");
-        // original still usable
-        assert!(matches!(orig, Expr { kind: ExprKind::Str(_), .. }));
-    }
-
-    #[test]
-    fn test_binopkind_debug_format() {
-        assert_eq!(format!("{:?}", BinOpKind::NotIn), "NotIn");
-        assert_eq!(format!("{:?}", UnaryOpKind::BitNot), "BitNot");
-    }
-
-    // ── serde round-trip (all IR nodes derive Serialize/Deserialize) ────────
-
-    #[test]
-    fn test_program_serde_roundtrip() {
-        let p = Program::new(vec![Stmt::Let {
-            ty: None,
-            name: "x".into(),
-            value: Expr::new(
-                ExprKind::BinOp {
-                    op: BinOpKind::Add,
-                    left: Box::new(Expr::new(ExprKind::Integer(1), span())),
-                    right: Box::new(Expr::new(ExprKind::Integer(2), span())),
-                },
-                span(),
-            ),
-            span: span(),
-        }]);
-        let json = serde_json::to_string(&p).unwrap();
-        let back: Program = serde_json::from_str(&json).unwrap();
-        let Stmt::Let { name, value, .. } = &back.stmts()[0] else { panic!() };
-        assert_eq!(name, "x");
-        assert!(matches!(value, Expr { kind: ExprKind::BinOp { op: BinOpKind::Add, .. }, .. }));
-    }
-
-    #[test]
-    fn test_call_kwargs_default_on_deserialize() {
-        // `kwargs` is `#[serde(default)]`, so a Call serialized without it
-        // (or an older payload lacking the field) decodes to an empty vec.
-        let call = Expr::new(
-            ExprKind::Call {
-                callee: Box::new(Expr::new(ExprKind::Identifier("f".into()), span())),
-                args: vec![],
-                kwargs: vec![],
-            },
-            span(),
-        );
-        let json = serde_json::to_string(&call).unwrap();
-        let back: Expr = serde_json::from_str(&json).unwrap();
-        let Expr { kind: ExprKind::Call { kwargs, .. }, .. } = back else { panic!() };
-        assert!(kwargs.is_empty());
-    }
-}
-
-mod error {
-    use crate::frontend::error::{JadeError, Result, Span};
-
-    fn span(line: usize, col: usize) -> Span {
-        Span { line, col }
-    }
-
-    // ── Span carriage across variants ────────────────────────────────────────
-
-    #[test]
-    fn test_span_carried_unexpected_char() {
-        let e = JadeError::UnexpectedChar { ch: '$', span: span(3, 7) };
-        let JadeError::UnexpectedChar { ch, span } = e else { panic!() };
-        assert_eq!(ch, '$');
-        assert_eq!(span.line, 3);
-        assert_eq!(span.col, 7);
-    }
-
-    #[test]
-    fn test_span_carried_arity_mismatch() {
-        let e = JadeError::ArityMismatch { expected: 2, got: 3, span: span(10, 1) };
-        let JadeError::ArityMismatch { expected, got, span } = e else { panic!() };
-        assert_eq!(expected, 2);
-        assert_eq!(got, 3);
-        assert_eq!(span.line, 10);
-    }
-
-    // ── Display / formatting output ──────────────────────────────────────────
-
-    #[test]
-    fn test_display_unexpected_char() {
-        let e = JadeError::UnexpectedChar { ch: '$', span: span(2, 5) };
-        assert_eq!(e.to_string(), "[2:5] syntax error: unexpected character '$'");
-    }
-
-    #[test]
-    fn test_display_unexpected_token() {
-        let e = JadeError::UnexpectedToken {
-            expected: "identifier".into(),
-            got: "integer".into(),
-            span: span(1, 4),
-        };
-        assert_eq!(e.to_string(), "[1:4] syntax error: expected identifier, found integer");
-    }
-
-    #[test]
-    fn test_display_division_by_zero() {
-        let e = JadeError::DivisionByZero { span: span(4, 9) };
-        assert_eq!(e.to_string(), "[4:9] division by zero");
-    }
-
-    #[test]
-    fn test_display_invalid_shift() {
-        let e = JadeError::InvalidShift { amount: 99, span: span(1, 1) };
-        assert_eq!(e.to_string(), "[1:1] invalid shift amount 99");
-    }
-
-    #[test]
-    fn test_display_type_error_includes_message() {
-        let e = JadeError::TypeError { message: "cannot add str and int".into(), span: span(6, 2) };
-        assert_eq!(e.to_string(), "[6:2] type error: cannot add str and int");
-    }
-
-    #[test]
-    fn test_display_arity_mismatch() {
-        let e = JadeError::ArityMismatch { expected: 1, got: 0, span: span(8, 3) };
-        assert_eq!(e.to_string(), "[8:3] wrong number of arguments: expected 1, got 0");
-    }
-
-    #[test]
-    fn test_display_undefined_field() {
-        let e = JadeError::UndefinedField {
-            type_name: "Point".into(),
-            field: "z".into(),
-            owner: crate::frontend::error::FieldOwner::Struct,
-            span: span(2, 2),
-        };
-        assert_eq!(e.to_string(), "[2:2] class 'Point' has no field 'z'");
-    }
-
-    /// The same variant reports a non-struct differently, because it used to
-    /// say "struct" for every one of them: a missing method on an array read
-    /// `struct 'array' has no field 'map'`, which is wrong three times over.
-    /// The owner is carried rather than guessed from the name — `struct array
-    /// {}` is a legal declaration, so the name cannot settle it.
-    #[test]
-    fn test_display_undefined_field_on_a_value() {
-        use crate::frontend::error::FieldOwner;
-        let arr = JadeError::UndefinedField {
-            type_name: "array".into(),
-            field: "map".into(),
-            owner: FieldOwner::Value,
-            span: span(2, 2),
-        };
-        assert_eq!(arr.to_string(), "[2:2] array has no method 'map'");
-
-        let d = JadeError::UndefinedField {
-            type_name: "dict".into(),
-            field: "k".into(),
-            owner: FieldOwner::Dict,
-            span: span(1, 1),
-        };
-        assert_eq!(d.to_string(), "[1:1] dict has no key or method 'k'");
-    }
-
-    /// A stdlib package names itself and lists what it has. The namespace is a
-    /// dict at run time, so this used to surface as `struct 'dict' has no field
-    /// 'round'` — naming neither the module nor a type the reader would know.
-    #[test]
-    fn test_display_unknown_package_fn() {
-        let e = JadeError::UnknownPackageFn {
-            package: "std::math".into(),
-            name: "round".into(),
-            available: vec!["floor".into(), "ceil".into()],
-            span: span(3, 7),
-        };
-        assert_eq!(
-            e.to_string(),
-            "[3:7] std::math has no function 'round'\n  It provides: floor, ceil."
-        );
-    }
-
-    #[test]
-    fn test_display_index_out_of_bounds() {
-        let e = JadeError::IndexOutOfBounds { index: 5, len: 3, span: span(1, 1) };
-        assert_eq!(e.to_string(), "[1:1] index 5 out of bounds (length 3)");
-    }
-
-    #[test]
-    fn test_display_inherited_field_clash() {
-        let e = JadeError::InheritedFieldClash {
-            field: "name".into(),
-            owner: "Animal".into(),
-            other: "Dog".into(),
-            span: span(3, 1),
-        };
-        let text = e.to_string();
-        assert!(text.contains("'name'"), "names the field: {text}");
-        assert!(text.contains("Animal") && text.contains("Dog"), "names both sides: {text}");
-    }
-
-    #[test]
-    fn test_display_quoted_import_suggests_colon_notation() {
-        // The Display impl strips `.jde` and rewrites `/` to `::` in the suggestion.
-        let e = JadeError::QuotedImport { path: "lib/helper.jde".into(), span: span(1, 1) };
-        assert!(e.to_string().starts_with(
-            "[1:1] quoted file imports were removed. Import by module name with `::` notation: `use lib::helper`"
-        ), "got: {}", e);
-    }
-
-    #[test]
-    fn test_display_import_alias_removed() {
-        let e = JadeError::ImportAlias { span: span(1, 1) };
-        assert!(e.to_string().starts_with("[1:1] the `as` import alias was removed"), "got: {}", e);
-    }
-
-    #[test]
-    fn test_display_infile_wraps_cause_and_omits_span() {
-        // `InFile` has no span of its own; it prefixes the wrapped cause's message.
-        let inner = JadeError::DivisionByZero { span: span(7, 3) };
-        let e = JadeError::InFile { file: "helpers.jde".into(), cause: Box::new(inner) };
-        assert_eq!(e.to_string(), "in \"helpers.jde\": [7:3] division by zero");
-    }
-
-    #[test]
-    fn test_display_infile_nested_twice() {
-        let inner = JadeError::UndefinedVariable { name: "x".into(), span: span(1, 1) };
-        let mid = JadeError::InFile { file: "b.jde".into(), cause: Box::new(inner) };
-        let outer = JadeError::InFile { file: "a.jde".into(), cause: Box::new(mid) };
-        assert_eq!(outer.to_string(), "in \"a.jde\": in \"b.jde\": [1:1] undefined variable 'x'");
-    }
-
-    // ── `Result` alias ───────────────────────────────────────────────────────
-
-    #[test]
-    fn test_result_alias_ok() {
-        fn ok() -> Result<i64> {
-            Ok(42)
-        }
-        assert_eq!(ok().unwrap(), 42);
-    }
-
-    #[test]
-    fn test_result_alias_err() {
-        fn boom() -> Result<i64> {
-            Err(JadeError::DivisionByZero { span: span(1, 1) })
-        }
-        assert!(matches!(boom(), Err(JadeError::DivisionByZero { .. })));
-    }
-
-    // ── Span is Copy ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_span_is_copy() {
-        let a = span(5, 6);
-        let b = a; // copy, not move
-        assert_eq!(a.line, b.line);
-        assert_eq!(a.col, b.col);
     }
 }
 

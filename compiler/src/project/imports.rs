@@ -28,7 +28,7 @@ use super::{
     ImportKind, LibraryEntry, ambiguous_bare_import, resolve_library_import,
     resolve_relative_import,
 };
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::{Program, Stmt};
 use std::collections::HashMap;
 

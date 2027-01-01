@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Lowering takes the inferred `Ir` and emits one MIR function per inferred instance. For example, `add(1, 2)` and `add(1.5, 2.0)` become `add(int, int)` and `add(float, float)`. Expressions supply their own types through `Expr::type_in`. The instance and node ID select the call target. Lowering makes conversions, argument order, control flow and ownership explicit before LLVM code generation.
+Lowering takes the inferred `Ir` and emits one MIR function per inferred instance. For example, `add(1, 2)` and `add(1.5, 2.0)` become `add(int, int)` and `add(float, float)`. Lowering uses `Ir::type_of` to read the expression type for each instance. The instance and node ID select the call target. Lowering makes conversions, argument order, control flow and ownership explicit before LLVM code generation.
 
 ## Dependencies
 
 - [`mir/`](../README.md): MIR's types, which every file here builds.
 - [`type_inferer/infer/`](../../type_inferer/infer/README.md): `Target`, `InstKey`, `FnKey` and `Ty`.
-- [`frontend/`](../../frontend/README.md): `JadeError` and `Span`.
+- [`errors/`](../../errors/README.md): `JadeError` and `Span`.
 - [`builtins/`](../../builtins/README.md) and `stdlib::SYS`: the std package names a call may lower to.
 - [`rustpkg/`](../../rustpkg/README.md): `rustpkg::Link`, the staticlib `Program.rust` carries to the linker.
 

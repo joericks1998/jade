@@ -10,7 +10,7 @@
 #![allow(clippy::all)]
 
 mod resolve {
-    use crate::frontend::error::{JadeError, Result};
+    use crate::errors::{JadeError, Result};
     use crate::frontend::{lexer, parser};
     use crate::ir::{Expr, ExprKind, Program, Stmt};
     use crate::type_inferer::resolve::resolve;
@@ -557,7 +557,7 @@ mod resolve {
 }
 
 mod types {
-    use crate::frontend::error::JadeError;
+    use crate::errors::JadeError;
     use crate::type_inferer::infer::{Ty, check_members, infer_program};
 
     /// Purpose: This function runs a program through the frontend, the
@@ -1028,7 +1028,7 @@ mod types {
 }
 
 mod tree {
-    use crate::frontend::error::Span;
+    use crate::errors::Span;
     use crate::ir::{Expr, ExprKind, Program, Stmt};
 
     fn sp() -> Span {
@@ -1039,7 +1039,7 @@ mod tree {
     fn a_program_round_trips_through_serde() {
         let expr = Expr::new(ExprKind::Integer(42), sp());
         let prog =
-            Program::new(vec![Stmt::Let { ty: None, name: "x".into(), value: expr, span: sp() }]);
+            Program::new(vec![Stmt::Let { typ3: None, name: "x".into(), value: expr, span: sp() }]);
         let json = serde_json::to_string(&prog).expect("serialize program");
         let back: Program = serde_json::from_str(&json).expect("deserialize program");
         assert_eq!(back.stmts().len(), 1);

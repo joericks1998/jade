@@ -38,7 +38,7 @@ experts (a mixture-of-experts model on an NVIDIA GPU):
                        first, as JSON with n_layers, n_experts and expert_order, such as
                        dovata::experts writes. By default it starts from id order
 
-KV cache tiers (design/dovata-paged-kv.md): a program keeps the conversations it is
+KV cache tiers: a program keeps the conversations it is
 running in VRAM, the ones it ran recently in RAM, and idle ones in a swap file:
   --kv-vram SIZE       on an NVIDIA GPU, the most VRAM each instance's KV cache may
                        take, such as 8G; the rest of it goes in RAM. Default 4G
@@ -316,7 +316,7 @@ pub(crate) fn parse(
     }
     o.model = model.ok_or("name the model to plan: a GGUF file or a Hugging Face link")?;
     // A program batches up to this many replies into one step
-    // (design/dovata-batching.md), and finds the outputs dimension by its
+    // and finds the outputs dimension by its
     // length, so it stays below the step's tokens.
     if o.step.n_outputs == 0 {
         o.step.n_outputs = DEFAULT_OUTPUTS.min(o.step.n_tokens / 2).max(1);

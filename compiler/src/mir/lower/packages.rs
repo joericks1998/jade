@@ -13,7 +13,7 @@
 //! does, as `Op::Sys`.
 
 use super::{Fx, internal, not_yet};
-use crate::frontend::error::{JadeError, Span};
+use crate::errors::{JadeError, Span};
 use crate::ir::Expr;
 use crate::mir::*;
 
@@ -72,7 +72,7 @@ impl<'a, 'l> Fx<'a, 'l> {
             }
             ("__infer", "kit") => {
                 let p = args.first().ok_or_else(|| internal("__infer.kit with no prompt", span))?;
-                let kit = match p.type_in(&self.key) {
+                let kit = match self.l.program.type_of(&self.key, p) {
                     Some(Ty::Prompt(Some(kit))) if kit.think => 2,
                     Some(Ty::Prompt(Some(_))) => 1,
                     _ => 0,
@@ -113,7 +113,7 @@ impl<'a, 'l> Fx<'a, 'l> {
                 };
                 if arity != usize::MAX && args.len() == arity + 1 {
                     let last = &args[arity];
-                    if let Some(Ty::Model(name)) = last.type_in(&self.key) {
+                    if let Some(Ty::Model(name)) = self.l.program.type_of(&self.key, last) {
                         model = Some(name.clone());
                     }
                     // The slides a handler asks for are the program's, kept

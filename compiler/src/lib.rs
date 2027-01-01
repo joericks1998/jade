@@ -27,6 +27,7 @@ pub mod cli;
 /// MIR → LLVM IR → object files, with no runtime library: the support code
 /// each program uses is written into it. LLVM turns the IR into machine code.
 pub mod codegen;
+pub mod errors;
 pub mod frontend;
 /// Prompts: the model's plan from dovata, the Jade tokenizer prelude, and the
 /// Metal kernels. Type inference is `type_inferer`, not this.
