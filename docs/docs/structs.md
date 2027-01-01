@@ -331,11 +331,10 @@ class Puppy(Dog, Trainable) {
 
 ### A field name may appear only once
 
-A field name has to be unique across a class and everything it inherits. Two parents declaring the same field is an error, and so is a child redeclaring a field it already has. Two fields with one name would mean two storage slots and nothing to say which one a literal meant.
+A class and its ancestors must use unique field names. Jade rejects a field declared by two parents or redeclared by a child.
 
 ```
-field 'name' comes from both 'Animal' and 'Dog'; a field name may appear
-once across a class and everything it inherits
+field 'name' is declared in both 'Animal' and 'Dog'. Keep only one declaration in the class hierarchy
 ```
 
 ### A child's method wins
@@ -456,7 +455,7 @@ Each of these is a compile error, reported by `jade check` before anything runs.
 | `field 'balance' is private to Account` | Code outside the class and its descendants uses a private member | `a.balance` with `balance` not `pub` |
 | `'add' takes 2 arguments, got 3` | A method called with the wrong number of arguments | `fn add(n)` in the class body, then `c.add(1, 2)` |
 | `a method is called, not passed` | A method read without calling it | `let bump = c.bump` |
-| `` `self` is implicit in 2.0.1 `` | A method lists `self` among its parameters | `fn add(self, n) { … }` |
+| `` `self` is implicit in methods `` | A method lists `self` among its parameters | `fn add(self, n) { … }` |
 
 :::note
 The argument counts in a method-call error *include* `self`, even though you never write it. Calling `c.add(1, 2)` on `fn add(n)` reports `takes 2 arguments, got 3`.

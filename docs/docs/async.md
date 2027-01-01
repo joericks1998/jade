@@ -149,8 +149,8 @@ That program does not compile. The error names the task, the offending line, and
 
 ```
 compile error: [3:5] async function 'bump' writes to the global `counter`
-  tasks run concurrently on a shared heap, so this is a data race
-  help: pass the value in as a parameter and return the result instead
+  concurrent reads and writes to shared data can cause a data race
+  help: pass the value as a parameter and return the result
 ```
 
 Take the help line literally, because it describes the whole design. Values go in as parameters and results come back through the future. The answer then no longer depends on which task happened to run first.
