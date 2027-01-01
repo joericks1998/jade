@@ -52,7 +52,7 @@ const _handlers = [_stop, _stop]
 
 // Purpose: This function installs a handler for a signal, as `signal(2)`
 // does. The handler takes a `Signal` and returns `kv.RESUME` or `kv.STOP`.
-fn handle(signal, handler) {
+pub fn handle(signal, handler) {
     if (signal != FULL and signal != MEMORY) {
         raise f"kv.handle: {signal} is not a signal; give kv.FULL or kv.MEMORY"
     }
@@ -60,7 +60,7 @@ fn handle(signal, handler) {
 }
 
 // Purpose: This function gives the tokens the cache holds now.
-fn held(model = "") {
+pub fn held(model = "") {
     return __infer.kv(0, 0, 0, 0, model)
 }
 
@@ -68,7 +68,7 @@ fn held(model = "") {
 // program started. A prompt's cache keeps what it read, and a new prompt
 // starts from whole pages another holds with the same tokens, so those are not
 // read again: this shows how much was.
-fn tokens_read(model = "") {
+pub fn tokens_read(model = "") {
     return __infer.kv(15, 0, 0, 0, model)
 }
 
@@ -76,14 +76,14 @@ fn tokens_read(model = "") {
 // steps it shared among more than one reply. Replies running at once, such as
 // prompts dereferenced in several async functions, take a step together, so
 // the model reads its weights once for all of them.
-fn batched(model = "") {
+pub fn batched(model = "") {
     return __infer.kv(21, 0, 0, 0, model)
 }
 
 // Purpose: This function gives the most tokens one conversation can hold,
 // or, given a tier, the tokens that tier holds across every conversation:
 // `kv.VRAM`, `kv.RAM` or `kv.DISK`, 0 for a tier the model's cache has not.
-fn capacity(model = "", tier = -1) {
+pub fn capacity(model = "", tier = -1) {
     if (tier == -1) {
         return __infer.kv(1, 0, 0, 0, model)
     }
@@ -117,12 +117,12 @@ fn _tier_check(what, tier) {
 // pages there where room can be made, until `kv.release`: for a prompt the
 // program knows it will run again soon, such as a chat's history. It gives
 // the slowest tier the prompt has a page in, -1 for none yet.
-fn resident(p, model = "") {
+pub fn resident(p, model = "") {
     return __infer.kv(16, 0, 0, __infer.seq(__infer.text(p), model), model)
 }
 
 // Purpose: This function lets a prompt `kv.resident` kept move down again.
-fn release(p, model = "") {
+pub fn release(p, model = "") {
     return __infer.kv(17, 0, 0, __infer.seq(__infer.text(p), model), model)
 }
 
@@ -131,7 +131,7 @@ fn release(p, model = "") {
 // program knows it is done with for a while. Pages it shares with other
 // prompts, such as the pinned prefix, stay. It gives the slowest tier the
 // prompt has a page in.
-fn demote(p, tier, model = "") {
+pub fn demote(p, tier, model = "") {
     if (tier != RAM and tier != DISK) {
         raise f"kv.demote: {tier} is not a tier below VRAM; give kv.RAM or kv.DISK"
     }
@@ -141,20 +141,20 @@ fn demote(p, tier, model = "") {
 // Purpose: This function says where a prompt's conversation is: the slowest
 // tier it has a page in, `kv.VRAM`, `kv.RAM` or `kv.DISK`, or -1 when it
 // holds none. A prompt about to run comes back to VRAM first.
-fn tier(p, model = "") {
+pub fn tier(p, model = "") {
     return __infer.kv(19, 0, 0, __infer.seq(__infer.text(p), model), model)
 }
 
 // Purpose: This function gives the tokens pinned at the start of the cache:
 // the text every prompt of the program starts with, which the compiler found
 // and the program read in when it set the model up. A slide never drops them.
-fn pinned(model = "") {
+pub fn pinned(model = "") {
     return __infer.kv(9, 0, 0, 0, model)
 }
 
 // Purpose: This function empties the cache but for the pinned tokens. The
 // next dereference reads its prompt again from there.
-fn clear(model = "") {
+pub fn clear(model = "") {
     __infer.kv(2, 0, 0, 0, model)
 }
 
@@ -165,7 +165,7 @@ fn clear(model = "") {
 // model forgets what was dropped. Call it from a handler, then return
 // `kv.RESUME`. It returns how many tokens it asked to drop: the cache drops
 // whole pages, so up to a page more may go.
-fn slide(keep, drop) {
+pub fn slide(keep, drop) {
     if (keep < 0 or drop < 1) {
         raise f"kv.slide: keep ({keep}) must be at least 0 and drop ({drop}) at least 1"
     }

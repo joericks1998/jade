@@ -16,7 +16,7 @@
 use std::__sys
 
 // Purpose: This function rounds down to an int.
-fn floor(x) {
+pub fn floor(x) {
     if (x is int) {
         return x
     } else {
@@ -25,7 +25,7 @@ fn floor(x) {
 }
 
 // Purpose: This function rounds up to an int.
-fn ceil(x) {
+pub fn ceil(x) {
     if (x is int) {
         return x
     } else {
@@ -35,7 +35,7 @@ fn ceil(x) {
 
 // Purpose: This function gives a number's size, of the same kind. The most
 // negative int has no positive twin, so it raises.
-fn abs(x) {
+pub fn abs(x) {
     if (x is int) {
         if (x < 0) {
             return -x
@@ -47,13 +47,13 @@ fn abs(x) {
 }
 
 // Purpose: This function returns the square root, NaN for a negative.
-fn sqrt(x) {
+pub fn sqrt(x) {
     return __sys.sqrt(float(x))
 }
 
 // Purpose: This function returns the smaller of two numbers: an int when
 // both are, and otherwise a float, where a NaN gives way to the other.
-fn min(a, b) {
+pub fn min(a, b) {
     if (a is int and b is int) {
         if (a < b) {
             return a
@@ -66,7 +66,7 @@ fn min(a, b) {
 
 // Purpose: This function returns the larger of two numbers, the way `min`
 // returns the smaller.
-fn max(a, b) {
+pub fn max(a, b) {
     if (a is int and b is int) {
         if (a > b) {
             return a
@@ -81,7 +81,7 @@ fn max(a, b) {
 // by squaring and multiplying, and raise on overflow or on a negative
 // exponent; a float base with an int exponent multiplies; anything else is
 // C's `pow`.
-fn pow(base, exp) {
+pub fn pow(base, exp) {
     if (base is int and exp is int) {
         return _pow_int(base, exp)
     } elif (exp is int) {
@@ -92,7 +92,7 @@ fn pow(base, exp) {
 }
 
 // Purpose: This function rounds to the nearest int, halves away from zero.
-fn round(x) {
+pub fn round(x) {
     if (x is int) {
         return x
     } else {
@@ -101,7 +101,7 @@ fn round(x) {
 }
 
 // Purpose: This function rounds toward zero to an int.
-fn trunc(x) {
+pub fn trunc(x) {
     if (x is int) {
         return x
     } else {
@@ -111,7 +111,7 @@ fn trunc(x) {
 
 // Purpose: This function gives -1, 0 or 1 by a number's sign, of the same
 // kind. A float zero of either sign gives 0.0, and NaN gives NaN.
-fn sign(x) {
+pub fn sign(x) {
     if (x is int) {
         if (x > 0) {
             return 1
@@ -133,70 +133,70 @@ fn sign(x) {
 }
 
 // Purpose: This function returns the natural logarithm.
-fn ln(x) {
+pub fn ln(x) {
     return __sys.ln(float(x))
 }
 
 // Purpose: This function returns the base-2 logarithm.
-fn log2(x) {
+pub fn log2(x) {
     return __sys.log2(float(x))
 }
 
 // Purpose: This function returns the base-10 logarithm.
-fn log10(x) {
+pub fn log10(x) {
     return __sys.log10(float(x))
 }
 
 // Purpose: This function returns e to a power.
-fn exp(x) {
+pub fn exp(x) {
     return __sys.exp(float(x))
 }
 
 // Purpose: This function returns the sine of an angle in radians.
-fn sin(x) {
+pub fn sin(x) {
     return __sys.sin(float(x))
 }
 
 // Purpose: This function returns the cosine of an angle in radians.
-fn cos(x) {
+pub fn cos(x) {
     return __sys.cos(float(x))
 }
 
 // Purpose: This function returns the tangent of an angle in radians.
-fn tan(x) {
+pub fn tan(x) {
     return __sys.tan(float(x))
 }
 
 // Purpose: This function returns the arcsine, in radians.
-fn asin(x) {
+pub fn asin(x) {
     return __sys.asin(float(x))
 }
 
 // Purpose: This function returns the arccosine, in radians.
-fn acos(x) {
+pub fn acos(x) {
     return __sys.acos(float(x))
 }
 
 // Purpose: This function returns the arctangent, in radians.
-fn atan(x) {
+pub fn atan(x) {
     return __sys.atan(float(x))
 }
 
 // Purpose: This function returns the angle of the point (x, y), in radians.
 // It takes y first, as C does.
-fn atan2(y, x) {
+pub fn atan2(y, x) {
     return __sys.atan2(float(y), float(x))
 }
 
 // Purpose: This function returns the length of the hypotenuse.
-fn hypot(a, b) {
+pub fn hypot(a, b) {
     return __sys.hypot(float(a), float(b))
 }
 
 // Purpose: This function keeps a number within a range: `max(x, lo)`, then
 // `min` of that and `hi`, so a reversed range gives `hi`. An int when all
 // three are.
-fn clamp(x, lo, hi) {
+pub fn clamp(x, lo, hi) {
     if (x is int and lo is int and hi is int) {
         return min(max(x, lo), hi)
     } else {
@@ -205,7 +205,7 @@ fn clamp(x, lo, hi) {
 }
 
 // Purpose: This function says whether a number is NaN. An int never is.
-fn is_nan(x) {
+pub fn is_nan(x) {
     if (x is int) {
         return false
     } else {
@@ -215,7 +215,7 @@ fn is_nan(x) {
 }
 
 // Purpose: This function says whether a number is infinite. An int never is.
-fn is_inf(x) {
+pub fn is_inf(x) {
     if (x is int) {
         return false
     } else {
@@ -224,28 +224,28 @@ fn is_inf(x) {
 }
 
 // Purpose: This function returns pi.
-fn pi() {
+pub fn pi() {
     return 3.141592653589793
 }
 
 // Purpose: This function returns e.
-fn e() {
+pub fn e() {
     return 2.718281828459045
 }
 
 // Purpose: This function returns tau, two pi.
-fn tau() {
+pub fn tau() {
     return 6.283185307179586
 }
 
 // Purpose: This function returns positive infinity, which no literal can
 // write.
-fn inf() {
+pub fn inf() {
     return __sys.float_bits(0x7FF0000000000000)
 }
 
 // Purpose: This function returns NaN, which no literal can write.
-fn nan() {
+pub fn nan() {
     return __sys.float_bits(0x7FF8000000000000)
 }
 

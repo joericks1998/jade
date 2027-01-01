@@ -17,7 +17,7 @@ mir defines MIR, the typed middle layer between the checker in [`typechecker/inf
 ## Files
 
 - `mod.rs`: MIR itself, `Program`, `Func`, `Block`, `Stmt`, `Rvalue`, `Operand`, `Term`, `NumTy`, and `Op`, the support operations every builtin, method, hook (`SysFn`) and inference request (`InferFn`) lowers to; its header states the ownership rules.
-- `imports.rs`: resolves imports and mangles each imported module's names by a per-module id, so two modules that both define `greet` stay distinct; loads a std library module once per program; and refuses a name a Rust package does not export, suggesting the closest one.
+- `imports.rs`: limits imported Jade functions to those marked `pub`, resolves imports and mangles each imported module's names by a per-module id, so two modules that both define `greet` stay distinct; loads a std library module once per program; and refuses a name a Rust package does not export, suggesting the closest one.
 - [`lower/`](lower/README.md): lowers the tree and the checker's answer into MIR.
 - `taskcheck.rs`: refuses a task that writes a global, writes through something it was handed, or calls a function that does, and a spawner that changes a global or a collection while a task it started still uses it.
 - [`taskcheck/`](taskcheck/README.md): the task check's tests.

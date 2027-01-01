@@ -62,7 +62,7 @@ pub const JADE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v24: `Stmt::GrammarDecl` was added and `ExprKind::PromptDeref` lost its
 ///     `grammar_expr` field (2.0.28), when `grammar G = gbnf.compile(...)`
 ///     replaced `Grammar.new` and `?p |> G` replaced `g(?p)`.
-pub const CACHE_FORMAT_VERSION: u32 = 26;
+pub const CACHE_FORMAT_VERSION: u32 = 27;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 

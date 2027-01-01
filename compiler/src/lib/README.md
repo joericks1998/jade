@@ -15,7 +15,7 @@ lib is the std library written in Jade: each `.jde` file is a std package, embed
 
 ## Files
 
-- `mod.rs`: `Library` and the `LIBRARIES` table, whose order gives each package its namespace id, and the lookups `find`, `by_name`, `by_id`, `owner`, `display`, `folds`, `public_fns`, `public_names` (the functions, top-level values and grammars a program reaches, such as `dovata::grammarkit`'s `int`), `statements` and `dedupe`.
+- `mod.rs`: `Library` and the `LIBRARIES` table, whose order gives each package its namespace id, and the lookups `find`, `by_name`, `by_id`, `owner`, `display`, `folds`, `public_fns`, `public_names` (the `pub` functions, top-level values and grammars a program reaches, such as `dovata::grammarkit`'s `int`), `statements` and `dedupe`.
 - `path.jde`: `std::path`, a path as text, following Rust's `std::path::Path` on Unix; only `abs` asks the system for the working directory.
 - `time.jde`: `std::time` and its `TimeParts` class: the two clocks, `sleep`, `after`, `local`, and calendar arithmetic with `days_from_civil` and `civil_from_days`.
 - `math.jde`: `std::math`; a one-instruction function calls its hook, and `pow` of two ints, `clamp`, `sign`, `min`, `max`, `abs` and the rounding functions are written out.

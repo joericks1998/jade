@@ -15,21 +15,21 @@ use std::__sys
 use std::io
 
 // Purpose: This function reads all of standard input, tainted.
-fn read_stdin_bytes() {
+pub fn read_stdin_bytes() {
     let data = __sys.read_all(0)
     _check("read_stdin_bytes", "<stdin>")
     return data
 }
 
 // Purpose: This function writes bytes to standard output, as they are.
-fn write_stdout_bytes(data) {
+pub fn write_stdout_bytes(data) {
     __sys.write_fd(1, data)
     _check("write_stdout_bytes", "<stdout>")
 }
 
 // Purpose: This function reads a file as octets, tainted unless `trust` is
 // true. A tainted path is refused unless `trust` is true.
-fn read_bytes(path, trust = false) {
+pub fn read_bytes(path, trust = false) {
     let p = str(path)
     let data = __sys.read_file(p, bool(trust), "fs.read_bytes")
     _check("read_bytes", p)
@@ -37,7 +37,7 @@ fn read_bytes(path, trust = false) {
 }
 
 // Purpose: This function writes octets to a file, replacing what it held.
-fn write_bytes(path, data) {
+pub fn write_bytes(path, data) {
     let p = str(path)
     __sys.write_file(p, data, false)
     _check("write_bytes", p)
@@ -45,7 +45,7 @@ fn write_bytes(path, data) {
 
 // Purpose: This function adds octets to the end of a file, making it first
 // when it is not there.
-fn append_bytes(path, data) {
+pub fn append_bytes(path, data) {
     let p = str(path)
     __sys.write_file(p, data, true)
     _check("append_bytes", p)
@@ -53,7 +53,7 @@ fn append_bytes(path, data) {
 
 // Purpose: This function reads a file as UTF-8 text, tainted unless `trust`
 // is true. A tainted path is refused unless `trust` is true.
-fn read(path, trust = false) {
+pub fn read(path, trust = false) {
     let p = str(path)
     let text = __sys.read_text(p, bool(trust), "fs.read")
     _check("read", p)
@@ -67,7 +67,7 @@ fn read(path, trust = false) {
 // Purpose: This function opens a file for `print(x, to = f)`: made when it is
 // not there, and emptied first unless `append` is true. A tainted path is
 // refused, as a write's always was.
-fn open(path, append = false) {
+pub fn open(path, append = false) {
     let p = str(path)
     let fd = __sys.open_file(p, bool(append), "fs.open")
     _check("open", p)
@@ -75,13 +75,13 @@ fn open(path, append = false) {
 }
 
 // Purpose: This function says whether anything is at a path. It never raises.
-fn exists(path) {
+pub fn exists(path) {
     __sys.stat(str(path))
     return __sys.os_error() == 0
 }
 
 // Purpose: This function removes a file.
-fn delete(path) {
+pub fn delete(path) {
     let p = str(path)
     __sys.unlink(p)
     _check("delete", p)
@@ -89,7 +89,7 @@ fn delete(path) {
 
 // Purpose: This function lists a directory's entry names, without `.` and
 // `..`, in the order the file system gives them.
-fn list_dir(path) {
+pub fn list_dir(path) {
     let names = __sys.read_dir(str(path))
     if (__sys.os_error() != 0) {
         raise "list_dir: could not read directory"
@@ -105,7 +105,7 @@ fn list_dir(path) {
 
 // Purpose: This function makes a directory, and every missing directory above
 // it. One that is already there is fine.
-fn mkdir(path) {
+pub fn mkdir(path) {
     let p = str(path)
     // Each parent in turn: the path cut at each slash after the first
     // character. One that cannot be made is left for the last call to report.
@@ -133,20 +133,20 @@ fn mkdir(path) {
 
 // Purpose: This function says whether a path is a regular file. It never
 // raises.
-fn is_file(path) {
+pub fn is_file(path) {
     let st = __sys.stat(str(path))
     return __sys.os_error() == 0 and _kind(st[0]) == 0x8000
 }
 
 // Purpose: This function says whether a path is a directory. It never raises.
-fn is_dir(path) {
+pub fn is_dir(path) {
     let st = __sys.stat(str(path))
     return __sys.os_error() == 0 and _kind(st[0]) == 0x4000
 }
 
 // Purpose: This function copies a file's octets to another path, replacing
 // what it held. A failure names the source, as v1's did.
-fn copy(src, dst) {
+pub fn copy(src, dst) {
     let source = str(src)
     __sys.copy_file(source, str(dst))
     _check("copy", source)
@@ -154,21 +154,21 @@ fn copy(src, dst) {
 
 // Purpose: This function moves a file or directory to another path. A failure
 // names the source, as v1's did.
-fn rename(src, dst) {
+pub fn rename(src, dst) {
     let source = str(src)
     __sys.rename(source, str(dst))
     _check("rename", source)
 }
 
 // Purpose: This function removes a directory, which must be empty.
-fn rmdir(path) {
+pub fn rmdir(path) {
     let p = str(path)
     __sys.rmdir(p)
     _check("rmdir", p)
 }
 
 // Purpose: This function returns a file's size in bytes.
-fn size(path) {
+pub fn size(path) {
     let p = str(path)
     let st = __sys.stat(p)
     _check("size", p)

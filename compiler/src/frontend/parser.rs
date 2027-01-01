@@ -269,15 +269,24 @@ impl Parser {
     /// Parse a single statement.
     fn parse_stmt(&mut self) -> Result<Stmt> {
         let decorators = self.parse_decorators()?;
+        let span = self.peek().span;
+        let public = self.peek().kind == TokenKind::Pub;
+        if public {
+            if self.fn_depth != 0 {
+                return Err(JadeError::MisplacedPub { span });
+            }
+            self.advance();
+        }
         self.take_fn_kind();
-        if self.peek().kind == TokenKind::Pub {
-            return Err(JadeError::MisplacedPub { span: self.peek().span });
+        match self.peek().kind {
+            TokenKind::Fn => return self.parse_fn_with_decorators(decorators, public),
+            TokenKind::Async => return self.parse_async_fn_with_decorators(decorators, public),
+            _ if public => return Err(JadeError::MisplacedPub { span }),
+            _ => {}
         }
         if !decorators.is_empty() {
             // Decorators are valid on fn, async fn, bindings, and prompt.
             return match self.peek().kind {
-                TokenKind::Fn => self.parse_fn_with_decorators(decorators),
-                TokenKind::Async => self.parse_async_fn_with_decorators(decorators),
                 TokenKind::Struct => Err(JadeError::StructRemoved { span: self.peek().span }),
                 TokenKind::Extend => Err(JadeError::ExtendRemoved { span: self.peek().span }),
                 TokenKind::Class => Err(JadeError::MisplacedDecorator {
@@ -300,8 +309,6 @@ impl Parser {
         }
         match self.peek().kind {
             TokenKind::Let | TokenKind::Const => self.parse_let_with_decorators(vec![]),
-            TokenKind::Fn => self.parse_fn_with_decorators(vec![]),
-            TokenKind::Async => self.parse_async_fn_with_decorators(vec![]),
             TokenKind::Return => self.parse_return(),
             TokenKind::Yield => self.parse_yield(),
             TokenKind::If => self.parse_if(),
@@ -492,7 +499,7 @@ impl Parser {
     }
 
     /// Parse `fn <ident> ( <params> ) { <body> }` with pre-collected decorators.
-    fn parse_fn_with_decorators(&mut self, decorators: Decorators) -> Result<Stmt> {
+    fn parse_fn_with_decorators(&mut self, decorators: Decorators, public: bool) -> Result<Stmt> {
         if self.fn_depth > 0 {
             let span = self.peek().span;
             return Err(JadeError::NestedFunction { span });
@@ -520,11 +527,14 @@ impl Parser {
         // `fn Type::method(…)` or `fn shapes.Type::method(…)`: a method defined
         // outside its class body.
         if matches!(self.peek().kind, TokenKind::ColonColon | TokenKind::Dot) {
+            if public {
+                return Err(JadeError::MisplacedPub { span });
+            }
             return self.parse_outside_method(name, decorators, span);
         }
 
         // Parameter list
-        let mut signature = Signature::default();
+        let mut signature = Signature { public, ..Signature::default() };
         let params = self.parse_param_list(&mut signature)?;
 
         // Body block
@@ -589,7 +599,11 @@ impl Parser {
     }
 
     /// Parse `async fn <ident> ( <params> ) { <body> }` with pre-collected decorators.
-    fn parse_async_fn_with_decorators(&mut self, decorators: Decorators) -> Result<Stmt> {
+    fn parse_async_fn_with_decorators(
+        &mut self,
+        decorators: Decorators,
+        public: bool,
+    ) -> Result<Stmt> {
         // Same rule as `fn`, which had this guard and `async fn` did not — an
         // omission rather than a decision, since the body below increments
         // `fn_depth` exactly as the plain form does. A nested `async fn` used to
@@ -642,7 +656,7 @@ impl Parser {
             }
         };
 
-        let mut signature = Signature::default();
+        let mut signature = Signature { public, ..Signature::default() };
         let params = self.parse_param_list(&mut signature)?;
 
         self.fn_depth += 1;

@@ -12,11 +12,11 @@
 // from the repo root as from its own directory, and `jade run` agrees with
 // `jade build`.
 
-use shared::units;
+use shared::units
 
 fn main() {
 
-    let d = units.Distance { meters: 4 };
-    print(d.meters);
-    print(units.feet(d));
+    let d = units.Distance { meters: 4 }
+    print(d.meters)
+    print(units.feet(d))
 }

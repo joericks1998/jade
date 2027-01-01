@@ -25,7 +25,7 @@ class ShOutput {
 // Purpose: This function runs a command and returns what it printed, without
 // trailing newlines. A command that fails raises, with its standard error in
 // the message.
-fn exec(cmd) {
+pub fn exec(cmd) {
     let p = _start(str(cmd), "sh.exec", true)
     let out = __sys.drain(p[1], p[2])
     __sys.close(p[1])
@@ -47,14 +47,14 @@ fn exec(cmd) {
 
 // Purpose: This function runs a command with the program's own output and
 // returns its exit code.
-fn run(cmd) {
+pub fn run(cmd) {
     let p = _start(str(cmd), "sh.run", false)
     return __sys.wait(p[0])
 }
 
 // Purpose: This function runs a command and returns its standard output, its
 // standard error and its exit code. A failing command does not raise.
-fn output(cmd) {
+pub fn output(cmd) {
     let p = _start(str(cmd), "sh.output", true)
     let out = __sys.drain(p[1], p[2])
     __sys.close(p[1])
@@ -77,7 +77,7 @@ class ProcessFailed {
 // `ProcessFailed` after its last line, and `proc.stop()` sends it SIGTERM,
 // then SIGKILL a second later. On Linux it also gets SIGTERM if the program
 // ends first.
-async pipe fn spawn(cmd) {
+pub async pipe fn spawn(cmd) {
     let p = __sys.shell_stream(str(cmd), "sh.spawn")
     let code = __sys.os_error()
     if (code != 0) {
@@ -135,7 +135,7 @@ async pipe fn spawn(cmd) {
 // The signals are routed before this returns, not when the handle's task first
 // runs: a signal sent straight after, as `kill` from a child, would otherwise
 // find its default action still in place and end the program.
-fn signals(names) {
+pub fn signals(names) {
     let nums = _signal_numbers(names)
     let fds = _signal_route(nums)
     return _signal_stream(fds, nums)

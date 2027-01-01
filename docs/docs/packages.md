@@ -73,10 +73,10 @@ A source package is a project with a `[package]` section:
 [package]
 name    = "geometry"
 entry   = "geometry.jde"                      # optional; defaults to <name>.jde
-exports = ["area", "Rect"]                    # optional; defaults to every top-level name
+exports = ["area", "Rect"]                    # optional, limits the public names
 ```
 
-A program that imports it can use what `exports` lists and nothing else. A source package's own dependencies are added to the project that adds it, so a package with a Rust dependency brings that dependency along.
+Declare a function with `pub fn` in the entry file to make it available to importers. If you specify `exports`, the function must also appear in the list. Listing a private function leaves it private. A source package's own dependencies are added to the project that adds it, so a package with a Rust dependency brings that dependency along.
 
 ### Local `path` dependencies
 

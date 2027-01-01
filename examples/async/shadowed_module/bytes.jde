@@ -6,8 +6,8 @@
 // checker mistook it for `std::bytes`, it would treat the result as freshly
 // allocated storage and let a task write through it into the caller's value.
 
-fn concat(a, b) {
-    return a;
+pub fn concat(a, b) {
+    return a
 }
 
 fn main() {

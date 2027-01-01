@@ -18,7 +18,7 @@ use std::__sys
 // Purpose: This function joins two paths: `b` after `a`, with one slash
 // between them, unless `b` is absolute, which replaces `a`. A call with more
 // paths folds left, so `join(a, b, c)` is `join(join(a, b), c)`.
-fn join(a, b) {
+pub fn join(a, b) {
     let head = _text(a)
     let tail = _text(b)
     if (tail.starts_with("/")) {
@@ -32,13 +32,13 @@ fn join(a, b) {
 
 // Purpose: This function returns a path's last component, or "" when it
 // ends in the root, `.` or `..`, or is empty.
-fn basename(p) {
+pub fn basename(p) {
     return _name(_text(p))
 }
 
 // Purpose: This function returns everything before a path's last component,
 // or "." when nothing is.
-fn dirname(p) {
+pub fn dirname(p) {
     let s = _trim(_text(p))
     if (s == "" or s == "/") {
         return "."
@@ -53,7 +53,7 @@ fn dirname(p) {
 // Purpose: This function returns the last component's extension, with its
 // dot, or nil when it has none. A dot that starts the name, as in
 // `.hidden`, is not one.
-fn ext(p) {
+pub fn ext(p) {
     let name = _name(_text(p))
     let dot = name.last_index_of(".")
     if (dot <= 0) {
@@ -63,7 +63,7 @@ fn ext(p) {
 }
 
 // Purpose: This function returns the last component without its extension.
-fn stem(p) {
+pub fn stem(p) {
     let name = _name(_text(p))
     let dot = name.last_index_of(".")
     if (dot <= 0) {
@@ -75,7 +75,7 @@ fn stem(p) {
 // Purpose: This function makes a path absolute against the working
 // directory, dropping empty and `.` components, without resolving links or
 // `..`. An empty path stays empty.
-fn abs(p) {
+pub fn abs(p) {
     let s = _text(p)
     if (s == "") {
         return s
@@ -96,7 +96,7 @@ fn abs(p) {
 }
 
 // Purpose: This function says whether a path starts at the root.
-fn is_abs(p) {
+pub fn is_abs(p) {
     return _text(p).starts_with("/")
 }
 

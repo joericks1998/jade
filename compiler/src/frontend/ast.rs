@@ -252,6 +252,7 @@ pub struct Program {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Signature {
+    pub public: bool,
     pub params: Vec<(usize, String)>,
     pub result: Option<String>,
 }

@@ -8,4 +8,4 @@ abi = "source"
 
 [package.artifacts.any]
 file = "geometry.jde"
-sha256 = "0821836daf6dd72880de9dac387394730d471927daeeaf2a8dce92b886452bd1"
+sha256 = "ce54022a1f9a1aa224b92b7e7e026e3a3f96ee3219f66e1592f8686e6ffeaf33"
