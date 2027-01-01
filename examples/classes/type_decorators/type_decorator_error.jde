@@ -9,6 +9,6 @@ fn main() {
     // This file is a fixture: `jade check` must REJECT it.
 
     @int
-    const n = "42";
+    let n = "42";
     print(n + 1);
 }

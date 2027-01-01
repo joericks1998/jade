@@ -6,15 +6,15 @@
 // filling it with nil.
 
 class City {
-    @public name;
-    @public let population = 7;
-    @public let country = "unknown";
+    pub name;
+    pub let population = 7;
+    pub let country = "unknown";
 }
 
 fn main() {
 
     prompt p = "Describe a city as JSON.";
-    const c = City(?p);
+    let c = City(?p);
 
     print(c.name);
     print(c.population);

@@ -7,14 +7,14 @@
 use std::random;
 
 class Card {
-    @public n;
+    pub n;
 }
 
 fn main() {
 
     random.seed(42);
-    const ints = [];
-    const i = [ 0];
+    let ints = [];
+    let i = [ 0];
     while (i[0] < 12) {
         ints.push(random.int(1, 100));
         i[0] = i[0] + 1;
@@ -31,7 +31,7 @@ fn main() {
     print(random.int(-3, 9223372036854775807));
     print(random.int(1, 6148914691236517206));
 
-    const floats = [];
+    let floats = [];
     i[0] = 0;
     while (i[0] < 6) {
         floats.push(random.float());
@@ -43,19 +43,19 @@ fn main() {
     print(random.choice([1]));
     print(random.choice([1.5, 2.5, 3.5]));
 
-    const deck = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let deck = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     random.shuffle(deck);
     print(deck);
-    const names = ["ann", "bob", "cy", "dee"];
+    let names = ["ann", "bob", "cy", "dee"];
     random.shuffle(names);
     print(names);
-    const cards = [Card { n: 1 }, Card { n: 2 }, Card { n: 3 }, Card { n: 4 }];
+    let cards = [Card { n: 1 }, Card { n: 2 }, Card { n: 3 }, Card { n: 4 }];
     random.shuffle(cards);
     for c in cards {
         print(c.n);
     }
     print(random.choice(cards).n);
-    const one = [5];
+    let one = [5];
     random.shuffle(one);
     print(one);
 
@@ -75,7 +75,7 @@ fn main() {
     } catch e {
         print(e.message);
     }
-    const empty = [1];
+    let empty = [1];
     empty.pop();
     try {
         random.choice(empty);

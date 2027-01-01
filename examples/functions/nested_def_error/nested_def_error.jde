@@ -7,5 +7,5 @@ fn outer(x) {
 
 fn main() {
 
-    const result = outer(5);
+    let result = outer(5);
 }

@@ -45,14 +45,14 @@ fn main() {
     print(set_max_tasks(0));
 
     print(set_max_tasks(4));
-    const t0 = time.monotonic();
-    const fs = [];
-    const i = [ 0];
+    let t0 = time.monotonic();
+    let fs = [];
+    let i = [ 0];
     while (i[0] < 8) {
         fs.push(nap());
         i[0] = i[0] + 1;
     }
-    const done = [ 0];
+    let done = [ 0];
     for f in fs {
         done[0] = done[0] + (await f);
     }
@@ -65,14 +65,14 @@ fn main() {
 
     // Raise it and the same eight finish in one wave.
     print(set_max_tasks(16));
-    const t1 = time.monotonic();
-    const gs = [];
-    const j = [ 0];
+    let t1 = time.monotonic();
+    let gs = [];
+    let j = [ 0];
     while (j[0] < 8) {
         gs.push(nap());
         j[0] = j[0] + 1;
     }
-    const done2 = [ 0];
+    let done2 = [ 0];
     for g in gs {
         done2[0] = done2[0] + (await g);
     }

@@ -34,7 +34,7 @@ fn main() {
 
     // A built-in is a value too. There was no value for one at all before: the name
     // read as nil, so printing it said `nil` and calling it crashed.
-    const count = len;
+    let count = len;
     print(count([1, 2, 3]));
     // Lengths, so the mapped strings are visibly strings: an array of them renders
     // its values unquoted, and `[1, 22]` would look the same either way.

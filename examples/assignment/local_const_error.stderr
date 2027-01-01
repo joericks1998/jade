@@ -1,0 +1,1 @@
+examples/assignment/local_const_error.jde: parse error: [2:5] syntax error: `const` is only allowed at file scope. Use `let` here

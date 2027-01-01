@@ -17,11 +17,11 @@ use std::fs;
 
 fn main() {
 
-    const dir = "/tmp/jade_eval_metadata";
-    const file = "/tmp/jade_eval_metadata/a.txt";
-    const copied = "/tmp/jade_eval_metadata/b.txt";
-    const moved = "/tmp/jade_eval_metadata/c.txt";
-    const absent = "/tmp/jade_eval_metadata_absent";
+    let dir = "/tmp/jade_eval_metadata";
+    let file = "/tmp/jade_eval_metadata/a.txt";
+    let copied = "/tmp/jade_eval_metadata/b.txt";
+    let moved = "/tmp/jade_eval_metadata/c.txt";
+    let absent = "/tmp/jade_eval_metadata_absent";
 
     fs.mkdir(dir);
     fs.write_bytes(file, "hello".encode());

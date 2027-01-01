@@ -96,7 +96,7 @@ struct StructInfo {
     prompt_fields: HashSet<String>,
     /// Direct parents, as written.
     parents: Vec<String>,
-    /// Members marked `@public`, or `None` for a built-in struct, whose
+    /// Members marked `pub`, or `None` for a built-in struct, whose
     /// members are all public.
     public: Option<HashSet<String>>,
     /// Methods the body declares without defining.
@@ -393,14 +393,7 @@ impl<'a> Checker<'a> {
                             .map(|f| f.name().to_string())
                             .collect(),
                         parents: parents.clone(),
-                        public: Some(
-                            members
-                                .decorators
-                                .iter()
-                                .filter(|(_, ds)| ds.iter().any(|d| d == "public"))
-                                .map(|(m, _)| m.clone())
-                                .collect(),
-                        ),
+                        public: Some(members.public.iter().cloned().collect()),
                         declared: members.declared.clone(),
                     };
                     self.structs.insert(name.clone(), info);
@@ -609,7 +602,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Purpose: This function applies the decorators on class members: a
-    /// type decorator gives a field its type, and `@public` was already read.
+    /// type decorator gives a field its type, and `pub` was already read.
     ///
     /// Inputs: none.
     ///
@@ -617,7 +610,7 @@ impl<'a> Checker<'a> {
     fn apply_member_decorators(&mut self) -> Result<(), JadeError> {
         for (class, member, decs, is_field, span) in std::mem::take(&mut self.member_decorators) {
             let c = ty::display_name(&class).to_string();
-            for d in decs.iter().filter(|d| *d != "public") {
+            for d in &decs {
                 let t = match d.as_str() {
                     "int" | "long" => Ty::Int,
                     "float" | "double" => Ty::Float,
@@ -641,8 +634,7 @@ impl<'a> Checker<'a> {
                     other => {
                         return Err(JadeError::TypeError {
                             message: format!(
-                                "@{other} on {c}.{member} is not @public or a type; a member takes \
-                                 @public, and a field also takes a type such as @int or a class name"
+                                "@{other} on {c}.{member} is not a field type. Use a type such as @int or a class name"
                             ),
                             span,
                         });
@@ -652,7 +644,7 @@ impl<'a> Checker<'a> {
                     return Err(JadeError::TypeError {
                         message: format!(
                             "@{d} on the method {c}.{member}: a type decorator goes on a field or a \
-                             `let`, and a method takes only @public"
+                             `let`, and a method takes only pub"
                         ),
                         span,
                     });

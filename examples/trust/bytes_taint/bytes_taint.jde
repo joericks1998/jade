@@ -17,7 +17,7 @@ fn main() {
     fs.write_bytes("/tmp/jade_taint_fixture.bin", "echo pwned".encode());
 
     // Tainted, because it came from a file.
-    const cmd = fs.read_bytes("/tmp/jade_taint_fixture.bin").decode();
+    let cmd = fs.read_bytes("/tmp/jade_taint_fixture.bin").decode();
 
     // The refusal is a raise, so it is catchable — and catching it is what lets
     // this be an ordinary parity fixture rather than a program that dies.
@@ -30,7 +30,7 @@ fn main() {
 
     // A char taken from the decoded string is tainted too, so rebuilding the
     // command one character at a time does not launder it either.
-    const rebuilt = "" + cmd[0] + cmd[1];
+    let rebuilt = "" + cmd[0] + cmd[1];
     try {
         sh.exec(rebuilt);
         print("LAUNDERED via chars");

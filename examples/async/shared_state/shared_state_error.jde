@@ -19,7 +19,7 @@ async fn bump() {
 
 fn main() {
 
-    const f = bump();
+    let f = bump();
     await f;
     print(counter[0]);
 }

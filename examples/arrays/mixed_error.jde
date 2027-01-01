@@ -3,6 +3,6 @@ fn main() {
     // An array holds one kind of value, so a literal that mixes kinds is refused.
     // To keep several kinds of record together, give them a shared parent class;
     // see mixed/mixed.jde.
-    const mixed = [1, "two", true];
+    let mixed = [1, "two", true];
     print(mixed);
 }

@@ -12,7 +12,7 @@ use std::sh;
 
 fn main() {
 
-    const untrusted = sh.exec("echo id");
+    let untrusted = sh.exec("echo id");
 
     try {
         sh.exec(untrusted);

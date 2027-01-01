@@ -14,8 +14,8 @@ fn main() {
 
     // A blob with the two things that break a string: a NUL, and a byte sequence
     // that is not valid UTF-8.
-    const text = "ab";
-    const raw = text.encode();
+    let text = "ab";
+    let raw = text.encode();
     print(raw);
     print(len(raw));
 
@@ -26,13 +26,13 @@ fn main() {
 
     // Round trip through the filesystem.
     fs.write_bytes("/tmp/jade_bytes_fixture.bin", raw);
-    const back = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
+    let back = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
     print(len(back));
     print(back.decode());
 
     // Appending extends the file rather than replacing it.
     fs.append_bytes("/tmp/jade_bytes_fixture.bin", "cd".encode());
-    const grown = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
+    let grown = fs.read_bytes("/tmp/jade_bytes_fixture.bin");
     print(len(grown));
     print(grown.decode());
 

@@ -836,13 +836,12 @@ fn rust_class(s: &crate::rustpkg::Struct, classes: &HashMap<String, String>) -> 
         fields: s.fields.iter().map(|f| StructFieldDef::Required(f.name.clone())).collect(),
         parents: Vec::new(),
         members: ClassMembers {
+            public: s.fields.iter().map(|f| f.name.clone()).collect(),
             field_types: Vec::new(),
             decorators: s
                 .fields
                 .iter()
-                .map(|f| {
-                    (f.name.clone(), vec!["public".to_string(), class_type_text(&f.ty, classes)])
-                })
+                .map(|f| (f.name.clone(), vec![class_type_text(&f.ty, classes)]))
                 .collect(),
             declared: Vec::new(),
         },
@@ -1749,7 +1748,7 @@ mod rust_symbol_tests {
         assert!(fields.iter().all(|f| matches!(f, StructFieldDef::Required(_))));
         assert!(members.is_public("x") && members.is_public("near"));
         let near = members.decorators.iter().find(|(f, _)| f == "near").map(|(_, d)| d.clone());
-        assert_eq!(near, Some(vec!["public".to_string(), "[Point$rgeo]?".to_string()]));
+        assert_eq!(near, Some(vec!["[Point$rgeo]?".to_string()]));
     }
 
     #[test]

@@ -10,7 +10,7 @@ This lists every construct in Jade 2.0.2 and the scope `syntaxes/jade.tmLanguage
 |---|---|---|
 | line comment, the only kind | `// note` | `comment.line.double-slash.jade` |
 | control keywords | `if elif else while for in return break continue yield try catch raise await` | `keyword.control.jade` |
-| declaration keywords | `let fn class use from async grammar` | `keyword.declaration.jade` |
+| declaration keywords | `const let fn class use from async grammar` | `keyword.declaration.jade` |
 | word operators, read as `&& \|\| !`, and the class test | `and or not is` | `keyword.operator.word.jade` |
 | `self` | `self.count` | `keyword.other.jade` |
 | booleans | `true false` | `constant.language.boolean.jade` |
@@ -39,8 +39,8 @@ Every string may span lines, in single or double quotes, and the triple-quoted f
 | method defined outside its class | `fn Dog::speak()`, `fn shapes.Point::area()` | class `entity.name.type.jade`, method `entity.name.function.jade` |
 | class, with parents | `class Dog(Animal, shapes.Pet)` | name `entity.name.type.jade`, parents `entity.other.inherited-class.jade` |
 | class members | `name`, `let legs = 4`, `prompt system = "…"`, `fn speak()` | fields plain, methods as functions |
-| visibility | `@public name` | `storage.modifier.visibility.jade` |
-| type decorator | `@int let n = "42"`, `@Animal let a = d`, `@public @int count` | `storage.type.jade` or `entity.name.type.jade` |
+| visibility | `pub name` | `storage.modifier.visibility.jade` |
+| type decorator | `@int let n = "42"`, `@Animal let a = d`, `pub @int count` | `storage.type.jade` or `entity.name.type.jade` |
 | other decorators | `@tools::register`, `@retry(3)`, `@route(on = "x")` | `entity.name.function.decorator.jade`, with `punctuation.decorator.jade` on `@` |
 | imports | `use std::math`, `use sub::helper`, `from mod use a, b` | keywords, with `::` as `keyword.operator.path.jade` |
 
@@ -76,7 +76,7 @@ All of these are jade green, `keyword.other.prompt.jade`, and the name after `?`
 | dereference | `?p`, `?(a + b)`, `?items[0]` |
 | typed read | `?p \|> int` |
 | member dereference | `obj~>verdict`, `obj.(?verdict)` |
-| prompt field | `@public prompt system = "…"` in a class |
+| prompt field | `pub prompt system = "…"` in a class |
 
 ## Removed syntax
 

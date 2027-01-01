@@ -1,9 +1,9 @@
 
 fn main() {
     // Sum 1 + 2 + ... + 10
-    const n = 10;
-    const sum = [ 0];
-    const i = [ 1];
+    let n = 10;
+    let sum = [ 0];
+    let i = [ 1];
     while (i <= n) {
         sum[0] = sum[0] + i[0];
         i[0] = i[0] + 1;
@@ -11,8 +11,8 @@ fn main() {
     // sum == 55
 
     // Product: 5! = 120
-    const result = [ 1];
-    const k = [ 1];
+    let result = [ 1];
+    let k = [ 1];
     while (k <= 5) {
         result[0] = result[0] * k[0];
         k[0] = k[0] + 1;
@@ -20,8 +20,8 @@ fn main() {
     // result == 120
 
     // Count multiples of 3 up to 30
-    const count = [ 0];
-    const x = [ 3];
+    let count = [ 0];
+    let x = [ 3];
     while (x <= 30) {
         count[0] = count[0] + 1;
         x[0] = x[0] + 3;
@@ -29,7 +29,7 @@ fn main() {
     // count == 10
 
     // Geometric: double until >= 100
-    const val = [ 1];
+    let val = [ 1];
     while (val[0] < 100) {
         val[0] = val[0] * 2;
     }

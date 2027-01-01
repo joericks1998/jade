@@ -12,8 +12,8 @@ use dovata::kv;
 
 fn main() {
 
-    const qwen = promptkit.model("qwen3-0.6b");
-    const smol = promptkit.model("smollm2-360m");
+    let qwen = promptkit.model("qwen3-0.6b");
+    let smol = promptkit.model("smollm2-360m");
 
     @promptkit.system_prompt(model = qwen)
     prompt rules = "Be brief.";

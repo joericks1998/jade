@@ -26,7 +26,7 @@ fn main() {
     // Nested while loops
 
     // 3x3 grid: count total iterations
-    const total = [ 0];
+    let total = [ 0];
     while (i[0] < 3) {
         let j = 0;
         while (j < 3) {
@@ -36,11 +36,11 @@ fn main() {
         i[0] = i[0] + 1;
     }
 
-    const dp = dot3(1, 2, 3, 4, 5, 6);   // 4 + 10 + 18 = 32
+    let dp = dot3(1, 2, 3, 4, 5, 6);   // 4 + 10 + 18 = 32
 
     // Outer loop accumulates inner loop results
-    const outer_sum = [ 0];
-    const a = [ 1];
+    let outer_sum = [ 0];
+    let a = [ 1];
     while (a <= 3) {
         let inner_sum = 0;
         let b = 1;
@@ -52,7 +52,7 @@ fn main() {
         a[0] = a[0] + 1;
     }
 
-    const m1 = mul_by_add(6, 7);    // 42
-    const m2 = mul_by_add(0, 5);    // 0
-    const m3 = mul_by_add(3, 0);    // 0
+    let m1 = mul_by_add(6, 7);    // 42
+    let m2 = mul_by_add(0, 5);    // 0
+    let m3 = mul_by_add(3, 0);    // 0
 }

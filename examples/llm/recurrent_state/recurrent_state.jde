@@ -27,24 +27,24 @@ const before = [ kv.tokens_read()];
 fn main() {
 
     // The same prompt again reads less than a page of it.
-    const first = ask("What is tea brewed from?");
-    const again = ask("What is tea brewed from?");
+    let first = ask("What is tea brewed from?");
+    let again = ask("What is tea brewed from?");
     print(first > 80 and again < 40);
 
     // A conversation that goes on starts from where it ended.
-    const more = ask("What is tea brewed from?Camellia And linen?");
+    let more = ask("What is tea brewed from?Camellia And linen?");
     print(more < 40);
 
     // A prompt that parts from another part way starts from a page before that.
-    const other = ask("What is tea served in, as a rule, when guests come?");
+    let other = ask("What is tea served in, as a rule, when guests come?");
     print(other < first + 40);
-    const tasks = [];
-    const i = [ 10];
+    let tasks = [];
+    let i = [ 10];
     while (i[0] < 40) {
         tasks.push(plant(i[0]));
         i[0] = i[0] + 1;
     }
-    const right = [ 0];
+    let right = [ 0];
     for t in tasks {
         if (await t == "Fern") {
             right[0] = right[0] + 1;

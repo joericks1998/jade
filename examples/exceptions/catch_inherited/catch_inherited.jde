@@ -12,15 +12,15 @@
 // arm. catch_parent_reads_child_error.jde pins the refusal.
 
 class Failure {
-    @public reason;
+    pub reason;
 }
 
 class NotFound(Failure) {
-    @public path;
+    pub path;
 }
 
 class Timeout(Failure) {
-    @public let seconds = 30;
+    pub let seconds = 30;
 }
 
 fn main() {

@@ -12,14 +12,14 @@ use std::__sys
 // What `parts` returns: a timestamp's UTC calendar fields. Weekday counts
 // from Sunday as 0, and yearday from January 1st as 1.
 class TimeParts {
-    @public year
-    @public month
-    @public day
-    @public hour
-    @public minute
-    @public second
-    @public weekday
-    @public yearday
+    pub year
+    pub month
+    pub day
+    pub hour
+    pub minute
+    pub second
+    pub weekday
+    pub yearday
 }
 
 // Purpose: This function reads the wall clock in whole seconds since 1970.

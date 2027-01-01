@@ -10,8 +10,8 @@ fn main() {
     // 2^62 until the tagged backend, whose ints are 63-bit, is removed. For the same
     // reason this example runs only on the static backend.
 
-    const hi = 4611686018427387903 * 2 + 1;
-    const lo = -hi - 1;
+    let hi = 4611686018427387903 * 2 + 1;
+    let lo = -hi - 1;
 
     print(lo);
     print(hi);

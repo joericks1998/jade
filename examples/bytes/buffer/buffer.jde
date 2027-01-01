@@ -25,7 +25,7 @@ fn fill(dst, value) {
 fn main() {
 
     // The module-level path.
-    const buf = bytes.zeros(4);
+    let buf = bytes.zeros(4);
     buf[0] = 255;
     buf[3] = 1;
     print(buf);
@@ -36,22 +36,22 @@ fn main() {
 
     // A blob is reference-semantic, the same as an array, so a function that writes
     // into its argument changes what the caller still holds.
-    const shared = bytes.zeros(3);
+    let shared = bytes.zeros(3);
     fill(shared, 2);
     print(shared);
 
     // Two names for one buffer see the same write.
-    const alias = shared;
+    let alias = shared;
     shared[1] = 9;
     print(alias);
 
     // Writing into a blob that came from `from_ints` works the same way.
-    const px = bytes.from_ints([1, 2, 3]);
+    let px = bytes.from_ints([1, 2, 3]);
     px[1] = 200;
     print(px);
 
     // Build a buffer octet by octet, then read it back as text.
-    const word = bytes.zeros(4);
+    let word = bytes.zeros(4);
     word[0] = 106;
     word[1] = 97;
     word[2] = 100;
@@ -59,7 +59,7 @@ fn main() {
     print(word.decode());
 
     // A slice copies, so writing into the copy leaves the original alone.
-    const copy = word.slice(0, 2);
+    let copy = word.slice(0, 2);
     copy[0] = 74;
     print(copy.decode());
     print(word.decode());

@@ -11,7 +11,7 @@
 // is measured by `jade-heap` and pinned by a codegen test.
 
 class Halt {
-    @public message;
+    pub message;
 }
 
 fn innermost() {
@@ -65,8 +65,8 @@ fn wrong_arm() {
 
 fn main() {
 
-    const caught = [ 0];
-    const i = [ 0];
+    let caught = [ 0];
+    let i = [ 0];
     while (i[0] < 50) {
         try {
             outer();

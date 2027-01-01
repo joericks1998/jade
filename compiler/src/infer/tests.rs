@@ -145,10 +145,10 @@ fn grammarkit_json_builds_a_class_s_object_once_per_class() {
     let src = r#"
 use dovata::grammarkit
 class City {
-    @public name,
-    @public @int population,
-    @public @float area,
-    @public let coastal = false,
+    pub name,
+    pub @int population,
+    pub @float area,
+    pub let coastal = false,
     prompt hint = "a big one"
 }
 grammar CityJson = grammarkit.json(City)
@@ -200,7 +200,7 @@ fn an_unused_grammar_as_a_value_is_still_misplaced() {
 #[test]
 fn grammarkit_json_outside_a_stage_is_misplaced() {
     let src =
-        "use dovata::grammarkit\nclass City {\n    @public name\n}\nprint(grammarkit.json(City))\n";
+        "use dovata::grammarkit\nclass City {\n    pub name\n}\nprint(grammarkit.json(City))\n";
     let err = grammars_of(src).expect_err("refused");
     assert!(err.contains("goes straight after a prompt's '?'"), "{err}");
 }

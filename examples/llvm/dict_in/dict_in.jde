@@ -1,8 +1,8 @@
 
 fn main() {
-    const d = {"x": 1, "y": 2};
-    const r = "x" in d;
+    let d = {"x": 1, "y": 2};
+    let r = "x" in d;
     print(r);
-    const s = "z" in d;
+    let s = "z" in d;
     print(s);
 }

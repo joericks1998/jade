@@ -10,7 +10,7 @@ fn main() {
     // It is a *scalar*, not a byte. Indexing walks characters, so a multi-byte
     // character counts once and comes back whole.
 
-    const s = "café";
+    let s = "café";
 
     // Indexing yields a char.
     print(s[0]);

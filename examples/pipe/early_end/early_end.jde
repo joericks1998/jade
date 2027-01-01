@@ -2,7 +2,7 @@
 // there and then, before the next statement, rather than when the function returns.
 
 class Held {
-    @public name;
+    pub name;
     fn drop() { print(f"freed {self.name}") ;}
 }
 

@@ -24,7 +24,7 @@ fn main() {
         }
     }
 
-    const a = count(1, 2);
-    const b = count(3, 4);
+    let a = count(1, 2);
+    let b = count(3, 4);
     ?a, ?b |> one |> lines;
 }

@@ -6,7 +6,7 @@ fn main() {
     // compiled runtime — so every non-ASCII string differed. `len("café")` was 4
     // interpreted and 5 compiled; `.upper()` left accented letters alone.
 
-    const s = "café";
+    let s = "café";
     print(len(s));
     print(s.upper());
     // → 4

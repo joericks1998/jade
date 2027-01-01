@@ -4,6 +4,6 @@ use geometry;
 
 fn main() {
 
-    const r = geometry.Rect { w: 3, h: 4, label: "rect" };
+    let r = geometry.Rect { w: 3, h: 4, label: "rect" };
     print(geometry.scale(r, 2));
 }

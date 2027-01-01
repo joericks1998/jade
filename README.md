@@ -19,7 +19,7 @@ Prompts live wherever values live, including inside classes. You dereference the
 
 ```jade
 class Agent {
-    @public prompt system = "You are a careful code reviewer."
+    pub prompt system = "You are a careful code reviewer."
 }
 
 let a = Agent {}

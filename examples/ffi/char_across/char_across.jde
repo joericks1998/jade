@@ -8,7 +8,7 @@ fn main() {
     // `toInt(c)` is how a program finds that itself, and `toChar(n)` builds one from
     // a number for the write direction.
 
-    const c = toChar("j");
+    let c = toChar("j");
     print(c);
     print(toInt(c));
     print(toChar(106));
@@ -19,8 +19,8 @@ fn main() {
     print(toChar(20013));
 
     // Reading a fixed-size field the way C does: stop at the first NUL.
-    const field = [toChar("p"), toChar("u"), toChar("s"), toChar("h"), toChar(0), toChar(0), toChar(0)];
-    const text = [ ""];
+    let field = [toChar("p"), toChar("u"), toChar("s"), toChar("h"), toChar(0), toChar(0), toChar(0)];
+    let text = [ ""];
     for ch in field {
         if (toInt(ch) == 0) {
             break;

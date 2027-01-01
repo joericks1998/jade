@@ -9,12 +9,11 @@ use std::__sys
 
 // Where `print` writes: a descriptor, and the name a message shows it by.
 class File {
-    @public fd
-    @public path
+    pub fd
+    pub path
     // Purpose: This function closes the file. Standard output and error stay
     // open.
-    @public
-    fn close() {
+    pub fn close() {
         if (.fd > 2) {
             __sys.close(.fd)
         }
@@ -22,6 +21,6 @@ class File {
 }
 
 // The program's standard output, where `print` writes by default.
-let stdout = File { fd: 1, path: "<stdout>" }
+const stdout = File { fd: 1, path: "<stdout>" }
 // The program's standard error.
-let stderr = File { fd: 2, path: "<stderr>" }
+const stderr = File { fd: 2, path: "<stderr>" }

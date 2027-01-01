@@ -9,10 +9,10 @@
 // many fields come across.
 
 class Config {
-    @public host;
-    @public let port = 80;
-    @public let tls = false;
-    @public let retries = 3;
+    pub host;
+    pub let port = 80;
+    pub let tls = false;
+    pub let retries = 3;
 }
 
 const base = Config { host: "a", port: 1234, tls: true };
@@ -28,10 +28,10 @@ fn source() {
 // itself. `self` has no static type here, which is the reason the copy happens
 // when the program runs rather than when it is compiled.
 class Counter {
-    @public let count = 0;
-    @public let label = "hits";
+    pub let count = 0;
+    pub let label = "hits";
 
-    @public fn bump() {
+    pub fn bump() {
         return Counter { ...self, count: self.count + 1 };
     }
 }
@@ -41,73 +41,73 @@ class Counter {
 // the one worth having here: with no base it is filled in while the program
 // compiles, and only a copy asks either engine to produce one while it runs.
 class Bare {
-    @public name;
+    pub name;
 }
 
 class Full {
-    @public name;
-    @public let tags = [];
-    @public let seen = {};
-    @public let rank = 7;
+    pub name;
+    pub let tags = [];
+    pub let seen = {};
+    pub let rank = 7;
 }
 
 // Inherited fields come across the same way, because by the time the copy runs
 // they are the child's own fields.
 class Animal {
-    @public name;
-    @public let legs = 4;
+    pub name;
+    pub let legs = 4;
 }
 
 class Dog(Animal) {
-    @public breed;
+    pub breed;
 }
 
 fn main() {
 
     // One field changes; the other three come across, including the two whose
     // values differ from their defaults.
-    const staging = Config { ...base, host: "b" };
+    let staging = Config { ...base, host: "b" };
     print(staging.host);
     print(staging.port);
     print(staging.tls);
     print(staging.retries);
 
     // Copying nothing but the base is allowed, and gives an equal value.
-    const same = Config { ...base };
+    let same = Config { ...base };
     print(same.host);
     print(same.port);
 
     // A class is still reference-semantic, and a copy is a genuinely new one:
     // changing the copy leaves the original alone.
-    const moved = Config { ...base, port: 9090 };
+    let moved = Config { ...base, port: 9090 };
     print(base.port);
     print(moved.port);
-    const once = Config { ...source(), host: "c" };
+    let once = Config { ...source(), host: "c" };
     print(len(calls));
     print(once.port);
 
-    const c = [ Counter { label: "clicks" }];
+    let c = [ Counter { label: "clicks" }];
     c[0] = c[0].bump();
     c[0] = c[0].bump();
     print(c[0].count);
     print(c[0].label);
 
-    const bare = Bare { name: "n" };
-    const full = Full { ...bare };
+    let bare = Bare { name: "n" };
+    let full = Full { ...bare };
     print(full.name);
     print(full.tags);
     print(full.seen);
     print(full.rank);
 
     // Each copy gets its own collection rather than sharing one.
-    const one = Full { ...bare };
-    const two = Full { ...bare };
+    let one = Full { ...bare };
+    let two = Full { ...bare };
     one.tags.push("x");
     print(len(one.tags));
     print(len(two.tags));
 
-    const rex = Dog { name: "rex", breed: "corgi", legs: 3 };
-    const pug = Dog { ...rex, breed: "pug" };
+    let rex = Dog { name: "rex", breed: "corgi", legs: 3 };
+    let pug = Dog { ...rex, breed: "pug" };
     print(pug.name);
     print(pug.legs);
     print(pug.breed);

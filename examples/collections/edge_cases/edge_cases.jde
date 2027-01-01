@@ -1,8 +1,8 @@
 
 // ── classes render opaquely on both engines ──────────────────────────────────
 class P {
-    @public x;
-    @public y;
+    pub x;
+    pub y;
 }
 
 fn main() {
@@ -13,22 +13,22 @@ fn main() {
     // This fixture is what turns "should" into "does".
 
     // ── empty collections ────────────────────────────────────────────────────────
-    const empty_a = [];
-    const empty_d = {};
+    let empty_a = [];
+    let empty_d = {};
     print(len(empty_a));
     print(len(empty_d));
     print(empty_a);
     print(empty_d);
 
     // ── arrays ───────────────────────────────────────────────────────────────────
-    const a = [1, 2, 3];
+    let a = [1, 2, 3];
     print(len(a));
     print(a[0]);
     print(a[2]);
     print(a);
 
     // mutation is visible through every alias — arrays are references
-    const alias = a;
+    let alias = a;
     alias[0] = 99;
     print(a[0]);
 
@@ -36,14 +36,14 @@ fn main() {
     // nothing to compare there.)
 
     // nested
-    const nested = [[1, 2], [3]];
+    let nested = [[1, 2], [3]];
     print(len(nested));
     print(len(nested[0]));
     print(nested[1][0]);
     print(nested);
 
     // ── dicts ────────────────────────────────────────────────────────────────────
-    const d = {"a": 1, "b": 2};
+    let d = {"a": 1, "b": 2};
     print(len(d));
     print(d["a"]);
     print(d);
@@ -51,12 +51,12 @@ fn main() {
     // Rendering sorts keys — it is not insertion order. Both engines do this, so
     // it is a property of the language rather than a divergence, but it is worth
     // pinning: it means dict output is stable regardless of how it was built.
-    const ordered = {"z": 1, "m": 2, "a": 3};
+    let ordered = {"z": 1, "m": 2, "a": 3};
     print(ordered);
 
     // Overwriting a key updates in place; adding one grows the dict. Neither
     // changes the rendered order, since that is sorted.
-    const over = {"x": 1, "y": 2};
+    let over = {"x": 1, "y": 2};
     over["x"] = 100;
     print(over);
     print(len(over));
@@ -65,23 +65,23 @@ fn main() {
 
     // nested values: a dict of dicts is one kind. A dict holds one kind of value,
     // so a record whose fields differ in kind is a class instead.
-    const deep = {"map": {"inner": "v"}, "other": {"k": "w"}};
+    let deep = {"map": {"inner": "v"}, "other": {"k": "w"}};
     print(deep["map"]["inner"]);
     print(deep);
 
     // Note string *values* render unquoted while *keys* are quoted, so a dict of
     // strings reads as {"k": v}. Both engines agree; pinned here so a change to
     // either one is caught.
-    const strvals = {"k": "a string"};
+    let strvals = {"k": "a string"};
     print(strvals);
     print(["a", "b"]);
 
     // ── empty-string and unicode keys ────────────────────────────────────────────
-    const odd = {"": 1, "é": 2};
+    let odd = {"": 1, "é": 2};
     print(odd[""]);
     print(odd["é"]);
     print(odd);
-    const p = P { x: 1, y: 2 };
+    let p = P { x: 1, y: 2 };
     print(p);
     print(p.x);
 }

@@ -10,34 +10,34 @@
 // method wins over a parent's, which is the whole point of inheriting one.
 
 class Animal {
-    @public name;
-    @public let legs = 4;
+    pub name;
+    pub let legs = 4;
 
-    @public fn speak();
-    @public fn describe();
+    pub fn speak();
+    pub fn describe();
 }
 
 class Trainable {
-    @public let tricks = [];
+    pub let tricks = [];
 }
 
 // One parent.
 class Cat(Animal) {
-    @public indoor;
+    pub indoor;
 }
 
 // Two parents. Neither declares a field the other does.
 class Dog(Animal, Trainable) {
-    @public breed;
+    pub breed;
 
-    @public fn speak();
+    pub fn speak();
 }
 
 // Inheritance is transitive: a grandparent's fields arrive too.
 class Puppy(Dog) {
-    @public let weeks = 0;
+    pub let weeks = 0;
 
-    @public fn speak();
+    pub fn speak();
 }
 
 // Methods are inherited the same way. A method declared in its class and defined
@@ -66,12 +66,12 @@ fn Puppy::speak() {
 
 fn main() {
 
-    const c = Cat { name: "mog", indoor: true };
+    let c = Cat { name: "mog", indoor: true };
     print(c.name);
     print(c.legs);
     print(c.indoor);
 
-    const d = Dog { name: "rex", breed: "corgi" };
+    let d = Dog { name: "rex", breed: "corgi" };
     print(d.name);
     print(d.legs);
     print(d.tricks);
@@ -80,7 +80,7 @@ fn main() {
     // A parent's default is inherited, and can still be given a value.
     print(Dog { name: "ace", breed: "mutt", legs: 3 }.legs);
 
-    const p = Puppy { name: "bit", breed: "corgi", weeks: 6 };
+    let p = Puppy { name: "bit", breed: "corgi", weeks: 6 };
     print(p.name);
     print(p.legs);
     print(p.breed);

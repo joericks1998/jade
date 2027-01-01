@@ -5,12 +5,12 @@ fn main() {
     // A dict maps string keys to one kind of value. A record whose fields differ in
     // kind is a class; see examples/classes.
 
-    const d = {"name": "jade", "version": "1"};
+    let d = {"name": "jade", "version": "1"};
     print(d["name"]);      // jade
     print(d["version"]);   // 1
 
     // empty dict
-    const empty = {};
+    let empty = {};
     print(len(empty));     // 0
 
     // mutation
@@ -25,18 +25,18 @@ fn main() {
     print(len(d));         // 3
 
     // value semantics: assigning copies the dict
-    const d2 = d;
+    let d2 = d;
     d2["name"] = "copy";
     print(d["name"]);      // jade  (original unchanged)
     print(d2["name"]);     // copy
 
     // nested dict
-    const outer = {"inner": {"x": 42}};
-    const inner = outer["inner"];
+    let outer = {"inner": {"x": 42}};
+    let inner = outer["inner"];
     print(inner["x"]);     // 42
 
     // dict with expression keys
-    const key = "hello";
-    const greet = {key: "world"};
+    let key = "hello";
+    let greet = {key: "world"};
     print(greet["hello"]);  // world
 }

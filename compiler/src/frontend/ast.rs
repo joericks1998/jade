@@ -260,10 +260,10 @@ pub struct Signature {
 /// beyond their definitions.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClassMembers {
+    pub public: Vec<String>,
     pub field_types: Vec<(String, String)>,
     /// Each decorated member, by name, with the names of its decorators in
-    /// written order. `public` makes a member visible outside the class; a type
-    /// name gives a field its type.
+    /// written order. A type name gives a field its type.
     pub decorators: Vec<(String, Vec<String>)>,
     /// Methods the body declares without a body, defined as `fn Name::m(…)`
     /// elsewhere. A declared constructor appears as `new`.
@@ -271,19 +271,14 @@ pub struct ClassMembers {
 }
 
 impl ClassMembers {
-    /// Purpose: This function says whether a member is marked `@public`.
+    /// Purpose: This function says whether a member is marked `pub`.
     ///
     /// Inputs:
     /// - `name`: the member.
     ///
-    /// Outputs: true when one of its decorators is `public`.
+    /// Outputs: true for a member declared with `pub`.
     pub fn is_public(&self, name: &str) -> bool {
-        for (m, ds) in &self.decorators {
-            if m == name && ds.iter().any(|d| d == "public") {
-                return true;
-            }
-        }
-        false
+        self.public.iter().any(|member| member == name)
     }
 }
 

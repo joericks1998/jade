@@ -13,7 +13,7 @@ use std::sh;
 
 fn main() {
 
-    const args = env.args();
+    let args = env.args();
     if (len(args) > 1) {
         if (args[1] == "args") {
             print(len(args));

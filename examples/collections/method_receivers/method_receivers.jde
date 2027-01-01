@@ -15,10 +15,10 @@ fn main() {
     // when the program is checked now, so a receiver either takes the method or the
     // program does not build.
 
-    const s = "hello";
-    const a = [1, 2, 3];
-    const d = { "k": 1 };
-    const b = "xy".encode();
+    let s = "hello";
+    let a = [1, 2, 3];
+    let d = { "k": 1 };
+    let b = "xy".encode();
 
     print(s.len());
     print(a.len());

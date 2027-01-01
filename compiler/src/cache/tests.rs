@@ -281,6 +281,6 @@ fn cache_format_version_is_stable() {
     // 23 in 2.0.25: `ExprKind::Sources`, the sources of `?a, ?b |> f`, is new.
     // 24 in 2.0.28: `Stmt::GrammarDecl` is new and `ExprKind::PromptDeref`
     // lost `grammar_expr`.
-    assert_eq!(CACHE_FORMAT_VERSION, 25);
+    assert_eq!(CACHE_FORMAT_VERSION, 26);
     assert!(!JADE_VERSION.is_empty());
 }

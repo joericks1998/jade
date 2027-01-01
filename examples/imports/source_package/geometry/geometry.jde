@@ -4,8 +4,8 @@
 use shapes;
 
 class Rect(shapes.Shape) {
-    @public w;
-    @public h;
+    pub w;
+    pub h;
 }
 
 fn area(r) {

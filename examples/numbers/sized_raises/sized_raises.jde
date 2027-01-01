@@ -8,15 +8,15 @@ fn main() {
     // bits says so, as toByte(n & 0xff).
 
     @byte
-    const b = 250;
+    let b = 250;
     try { print(b + 10) ;} catch e { print(e.message) ;}
 
     @byte
-    const small = 3;
+    let small = 3;
     try { print(small - 5) ;} catch e { print(e.message) ;}
 
     @short
-    const s = -32768;
+    let s = -32768;
     try { print(-s) ;} catch e { print(e.message) ;}
     try { print(b / toByte(0)) ;} catch e { print(e.message) ;}
     try { print(toByte(300)) ;} catch e { print(e.message) ;}

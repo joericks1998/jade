@@ -6,11 +6,11 @@ use shapes;
 
 fn main() {
 
-    const p = shapes.Point { x: 3, y: 4 };
+    let p = shapes.Point { x: 3, y: 4 };
     print(p.to_str());
 
     // `y` is omitted, so the default declared in shapes_lib applies.
-    const q = shapes.Point { x: 1 };
+    let q = shapes.Point { x: 1 };
     print(q.y);
     print(q.to_str());
 }

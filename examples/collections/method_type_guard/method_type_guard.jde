@@ -14,10 +14,10 @@ fn main() {
     //
     // What is left here is the other half of the old guard: the real methods still
     // work on the kinds that have them.
-    const d = {"k": "v"};
+    let d = {"k": "v"};
     print(d.keys());      // [k]
     print(d.values());    // [v]
-    const a = [3, 1, 2];
+    let a = [3, 1, 2];
     a.push(4);
     a.sort();
     print(a);             // [1, 2, 3, 4]

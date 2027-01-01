@@ -278,6 +278,7 @@ pub enum TokenKind {
     Identifier(String),
     Let,
     Const,
+    Pub,
     Fn,
     Return,
     If,
@@ -384,6 +385,7 @@ pub fn token_kind_desc(kind: &TokenKind) -> String {
         TokenKind::FStr(_) => "f-string".to_string(),
         TokenKind::Identifier(s) => format!("`{}`", s),
         TokenKind::Let => "`let`".to_string(),
+        TokenKind::Pub => "`pub`".to_string(),
         TokenKind::Const => "`const`".to_string(),
         TokenKind::Fn => "`fn`".to_string(),
         TokenKind::Return => "`return`".to_string(),
@@ -624,6 +626,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>> {
                 }
                 let kind = match name.as_str() {
                     "let" => TokenKind::Let,
+                    "pub" => TokenKind::Pub,
                     "const" => TokenKind::Const,
                     "fn" => TokenKind::Fn,
                     "return" => TokenKind::Return,

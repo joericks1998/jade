@@ -77,9 +77,9 @@ fn a_user_method_mutating_its_receiver_is_rejected() {
     let e = rejection(
         r#"
         class Box {
-@public items
+pub items
 
-            @public fn grow() {
+            pub fn grow() {
                 self.items.push(9)
             }
         
@@ -161,7 +161,7 @@ fn task_mutating_a_collection_it_wrapped_in_a_struct_is_rejected() {
     let e = rejection(
         r#"
         class Box {
-@public let items = []
+pub let items = []
 }
         let shared = [1, 2]
         async fn worker() {
@@ -184,7 +184,7 @@ fn task_mutating_a_collection_reached_through_a_copy_with_base_is_rejected() {
     let e = rejection(
         r#"
         class Box {
-@public let items = []
+pub let items = []
 }
         let shared = Box { items: [1, 2] }
         async fn worker() {
@@ -205,7 +205,7 @@ fn task_mutating_a_collection_in_a_struct_it_built_is_allowed() {
     compile(
         r#"
         class Box {
-@public let items = []
+pub let items = []
 }
         let shared = Box { items: [1, 2] }
         async fn worker() {
@@ -351,7 +351,7 @@ fn task_assigning_a_field_of_a_passed_struct_is_rejected() {
     let e = rejection(
         r#"
         class Counter {
-@public n
+pub n
 }
         async fn bump(c) { c.n = c.n + 1 }
         let c = Counter { n: 0 }
@@ -399,7 +399,7 @@ fn task_mutating_its_own_struct_is_allowed() {
     compile(
         r#"
         class P {
-@public x
+pub x
 }
         async fn make(n) {
             let p = P { x: 0 }

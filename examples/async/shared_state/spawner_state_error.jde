@@ -20,7 +20,7 @@ async fn read() {
 
 fn main() {
 
-    const f = read();
+    let f = read();
     limit[0] = 10;
     print(await f);
 }

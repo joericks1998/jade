@@ -24,14 +24,14 @@ fn kept() {
 
 fn main() {
 
-    const raw = "";
-    const clean = "";
+    let raw = "";
+    let clean = "";
     words() |> ?raw |> hide |> ?clean |> print(end = ";\n");
     print(raw);
     print(clean);
 
     // A File as the tap: the raw stream goes to disk.
-    const log = fs.open("taps.log");
+    let log = fs.open("taps.log");
     words() |> ?log |> hide |> print;
     log.close();
     print(fs.read("taps.log"));

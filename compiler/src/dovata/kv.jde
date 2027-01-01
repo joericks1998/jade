@@ -17,30 +17,30 @@ use std::__infer
 // What a handler is given.
 class Signal {
     // Tokens the conversation needs.
-    @public held
+    pub held
     // Tokens the cache can hold.
-    @public capacity
+    pub capacity
     // The reply so far, "" for a prompt that did not fit.
-    @public partial
+    pub partial
 }
 
 // ── signals ─────────────────────────────────────────────────────────────────
 
 // The conversation reached the model's trained length, or the `--ctx` the model
 // was added with.
-let FULL = 0
+const FULL = 0
 // The cache could not get memory to grow: every tier is full, or on an NVIDIA
 // GPU the host memory behind the RAM tier ran out, or the program said
 // `evict = "none"` in jade.toml and VRAM has no free page.
-let MEMORY = 1
+const MEMORY = 1
 
 // ── what a handler returns ──────────────────────────────────────────────────
 
 // Stop the dereference: it raises `ContextFull` for `kv.FULL` and `OutOfMemory`
 // for `kv.MEMORY`.
-let STOP = 0
+const STOP = 0
 // Carry on with the dereference, over the cache as the handler left it.
-let RESUME = 1
+const RESUME = 1
 
 // Purpose: This function is every signal's handler until the program
 // installs one: stop.
@@ -48,7 +48,7 @@ fn _stop(sig) {
     return STOP
 }
 
-let _handlers = [_stop, _stop]
+const _handlers = [_stop, _stop]
 
 // Purpose: This function installs a handler for a signal, as `signal(2)`
 // does. The handler takes a `Signal` and returns `kv.RESUME` or `kv.STOP`.
@@ -102,9 +102,9 @@ fn capacity(model = "", tier = -1) {
 // whole design.
 
 // The tiers, fastest first.
-let VRAM = 0
-let RAM = 1
-let DISK = 2
+const VRAM = 0
+const RAM = 1
+const DISK = 2
 
 // Purpose: This function refuses a number that is not a tier.
 fn _tier_check(what, tier) {

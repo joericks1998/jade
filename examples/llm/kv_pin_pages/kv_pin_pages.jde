@@ -13,9 +13,9 @@ fn ask(question) {
 fn main() {
 
     // The first reply also reads the pinned pages, once.
-    const first = ask("What is tea brewed from?");
+    let first = ask("What is tea brewed from?");
     print(first[0] == first[1]);
-    const second = ask("Linen is woven from what?");
+    let second = ask("Linen is woven from what?");
     print(second[1] - second[0] == kv.pinned());
     print(kv.pinned() > 0);
 }

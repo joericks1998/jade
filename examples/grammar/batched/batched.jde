@@ -19,7 +19,7 @@ async fn numbers(topic) {
 
 fn main() {
 
-    const replies = join(words("amber"), numbers("up"), words("birch"), numbers("down"));
+    let replies = join(words("amber"), numbers("up"), words("birch"), numbers("down"));
     for r in replies {
         let parts = r.split(" ");
         print(f"{parts[0]} ... {parts[len(parts) - 1]}, {len(parts)} in all");

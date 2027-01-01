@@ -19,7 +19,7 @@ fn main() {
 
     // Overflow is an error, not a wrapped value. `try`/`catch` sees it like any
     // other runtime error.
-    const big = 3037000500;
+    let big = 3037000500;
 
     try {
         let square = big * big;

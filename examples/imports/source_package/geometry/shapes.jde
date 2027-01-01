@@ -1,6 +1,6 @@
 // A module inside the package, reached only through its entry module.
 class Shape {
-    @public let label = "shape";
+    pub let label = "shape";
 }
 
 fn kind(s) {

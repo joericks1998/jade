@@ -16,7 +16,7 @@ use shared::units;
 
 fn main() {
 
-    const d = units.Distance { meters: 4 };
+    let d = units.Distance { meters: 4 };
     print(d.meters);
     print(units.feet(d));
 }

@@ -46,7 +46,7 @@ fn heap_writes_then_raises() {
 // the value, so the handler has to take its own reference rather than sharing
 // that one — otherwise both release it and the second release frees twice.
 class Payload {
-    @public items;
+    pub items;
 }
 
 // And a raise from deeper in, caught after several frames have been skipped.
@@ -72,8 +72,8 @@ fn main() {
 
     print(heap_writes_then_raises());
 
-    const round = [ 0];
-    const seen = [ 0];
+    let round = [ 0];
+    let seen = [ 0];
     while (round[0] < 200) {
         try {
             raise Payload { items: [round[0], round[0]] };
@@ -84,8 +84,8 @@ fn main() {
     }
     print(seen[0]);
 
-    const deep = [ 0];
-    const k = [ 0];
+    let deep = [ 0];
+    let k = [ 0];
     while (k[0] < 200) {
         try {
             level1(k[0]);

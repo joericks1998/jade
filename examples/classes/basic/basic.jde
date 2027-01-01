@@ -2,15 +2,15 @@
 // methods, and method calls.
 
 class Point {
-    @public x;
-    @public y;
+    pub x;
+    pub y;
 }
 
 class Counter {
-    @public count;
+    pub count;
 
-    @public fn increment();
-    @public fn value();
+    pub fn increment();
+    pub fn value();
 }
 // updated_x == 99
 
@@ -27,19 +27,19 @@ fn Counter::value() {
 fn main() {
 
     // Instantiation and field access
-    const p = Point { x: 10, y: 20 };
-    const px = p.x;
+    let p = Point { x: 10, y: 20 };
+    let px = p.x;
     // px == 10
-    const py = p.y;
+    let py = p.y;
     // py == 20
 
     // Field mutation
     p.x = 99;
-    const updated_x = p.x;
+    let updated_x = p.x;
 
-    const c = Counter { count: 0 };
+    let c = Counter { count: 0 };
     c.increment();
     c.increment();
-    const v = c.value();
+    let v = c.value();
     // v == 2
 }

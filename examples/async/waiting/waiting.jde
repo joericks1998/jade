@@ -43,8 +43,8 @@ fn main() {
     // anything. The gap is therefore how long this thread has to reach the `wait`,
     // not how much later one task finishes than the other, and a machine under
     // load can lose a few hundred milliseconds between two statements.
-    const a = slow(5.0, "slow");
-    const b = slow(0.05, "fast");
+    let a = slow(5.0, "slow");
+    let b = slow(0.05, "fast");
     print(wait([a, b]));
     print(await b);
     // → 1
@@ -58,7 +58,7 @@ fn main() {
 
 
     // A timeout is just another future.
-    const hangs = slow(5.0, "never");
+    let hangs = slow(5.0, "never");
     print(wait([hangs, time.after(0.05)]));
     // → 1
 
@@ -73,7 +73,7 @@ fn main() {
         print(e.message.contains("awaiting a cancelled task"));
     }
 
-    const p = polite();
+    let p = polite();
     time.sleep(0.05);
     p.cancel();
     print("cancelled a task that was checking");

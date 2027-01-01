@@ -3,8 +3,8 @@ use dovata::promptkit;
 
 fn main() {
 
-    const name = "qwen3-0.6b";
-    const qwen = promptkit.model(name);
+    let name = "qwen3-0.6b";
+    let qwen = promptkit.model(name);
 
     @promptkit.user(model = qwen)
     prompt ask = "Hi";

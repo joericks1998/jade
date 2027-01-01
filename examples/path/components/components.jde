@@ -30,7 +30,7 @@ fn main() {
     // An empty path, the root, doubled and trailing slashes, a leading `./`, and
     // the `.` and `..` components. Each line is the path, then its basename,
     // dirname, extension and stem.
-    const cases = ["", "/", "//", "a//b/", "./x", "x/.", ".", "..", "a/..", "/a/b/", "a/b/c.tar.gz", ".hidden", "a.b/", "café/naïve.txt"];
+    let cases = ["", "/", "//", "a//b/", "./x", "x/.", ".", "..", "a/..", "/a/b/", "a/b/c.tar.gz", ".hidden", "a.b/", "café/naïve.txt"];
     for c in cases {
         print(f"[{c}] [{path.basename(c)}] [{path.dirname(c)}] [{path.ext(c)}] [{path.stem(c)}] {path.is_abs(c)}");
     }
@@ -58,7 +58,7 @@ fn main() {
     print(path.abs(""));
     print(path.abs("x/./y") == path.join(env.cwd(), "x/y"));
 
-    const outside = sh.exec("echo /etc/x.conf");
+    let outside = sh.exec("echo /etc/x.conf");
     print(trusted(path.basename(outside)));
     print(trusted(path.dirname(outside)));
     print(trusted(path.join(outside, "y")));
@@ -67,7 +67,7 @@ fn main() {
     print(trusted(path.basename("/etc/x.conf")));
 
     // A `str?`, such as what env.get gives, is read as the str it holds.
-    const home = env.get("PATH");
+    let home = env.get("PATH");
     if (home != nil) {
         print(path.is_abs(home.split(":")[0]));
     }

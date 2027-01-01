@@ -1,35 +1,35 @@
 // Class fields with let defaults — optional fields with type-inferrable default values
 
 class Config {
-    @public let host = "localhost";
-    @public let port = 8080;
+    pub let host = "localhost";
+    pub let port = 8080;
 }
 // p2 == 8080 (default used)
 
 class Mixed {
-    @public x;
-    @public y;
-    @public let label = "origin";
+    pub x;
+    pub y;
+    pub let label = "origin";
 }
 
 fn main() {
 
-    const c = Config {};
-    const h = c.host;
+    let c = Config {};
+    let h = c.host;
     // h == "localhost"
-    const p = c.port;
+    let p = c.port;
     // p == 8080
 
-    const c2 = Config { host: "example.com" };
-    const h2 = c2.host;
+    let c2 = Config { host: "example.com" };
+    let h2 = c2.host;
     // h2 == "example.com"
-    const p2 = c2.port;
+    let p2 = c2.port;
 
-    const m = Mixed { x: 1, y: 2 };
-    const lbl = m.label;
+    let m = Mixed { x: 1, y: 2 };
+    let lbl = m.label;
     // lbl == "origin" (default)
 
-    const m2 = Mixed { x: 3, y: 4, label: "custom" };
-    const lbl2 = m2.label;
+    let m2 = Mixed { x: 3, y: 4, label: "custom" };
+    let lbl2 = m2.label;
     // lbl2 == "custom" (override)
 }

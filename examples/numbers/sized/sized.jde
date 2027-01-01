@@ -7,7 +7,7 @@ fn pick(c, x) {
 }
 
 class Counter {
-    @public @uint32 count;
+    pub @uint32 count;
 }
 const c = Counter { count: 4 };
 
@@ -23,35 +23,35 @@ fn main() {
     // has the rules.
 
     @byte
-    const b = 200;
+    let b = 200;
     print(b + 55);
 
     @short
-    const s = -5;
+    let s = -5;
     print(s * 2);
     print(-s);
 
     @uint32
-    const u = 4000000000;
+    let u = 4000000000;
     print(u);
 
     // A ulong reaches past the int's range.
     @ulong
-    const top = 9223372036854775807;
+    let top = 9223372036854775807;
     print(top * toUlong(2) + toUlong(1));
 
     // A float32 computes in single precision and prints its own shortest digits.
     @float32
-    const f = 1.1;
+    let f = 1.1;
     print(f);
     print(f * 3);
     print(toFloat(f));
 
     // long and double are int and float.
     @long
-    const l = 7;
+    let l = 7;
     @double
-    const d = 2;
+    let d = 2;
     print(l + 1);
     print(d);
 

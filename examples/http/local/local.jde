@@ -24,8 +24,8 @@ fn args() {
 
 fn main() {
 
-    const root = "/tmp/jade_http_local";
-    const fake = [
+    let root = "/tmp/jade_http_local";
+    let fake = [
         "#!/bin/sh",
         "dir=/tmp/jade_http_local",
         ": > $dir/args",
@@ -64,7 +64,7 @@ fn main() {
     // ── Each method's command line ───────────────────────────────────────────────
 
     mode("text");
-    const r = [ http.get("http://example.test/a")];
+    let r = [ http.get("http://example.test/a")];
     print(f"{r[0].status} {r[0].body}");
     args();
 
@@ -96,14 +96,14 @@ fn main() {
     // A text body stops at its first NUL; a bytes body keeps every octet.
     mode("nul");
     print(http.get("http://example.test/n").body);
-    const b = http.get_bytes("http://example.test/n");
+    let b = http.get_bytes("http://example.test/n");
     print(b.status);
     print(len(b.body));
     print(b.body[2]);
     args();
 
     mode("echo");
-    const sent = http.post_bytes("http://example.test/pb", bytes.from_ints([120, 0, 121]), {"A": "b"});
+    let sent = http.post_bytes("http://example.test/pb", bytes.from_ints([120, 0, 121]), {"A": "b"});
     print(f"{sent.status} {sent.body}");
     print(len(fs.read_bytes("/tmp/jade_http_local/stdin")));
     args();

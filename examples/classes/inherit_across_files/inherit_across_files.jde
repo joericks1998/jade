@@ -10,9 +10,9 @@
 use creatures;
 
 class Dog(creatures.Animal, creatures.Trainable) {
-    @public breed;
+    pub breed;
 
-    @public fn speak();
+    pub fn speak();
 }
 
 // A parent's methods come too, and a local child still overrides one. A
@@ -24,7 +24,7 @@ fn Dog::speak() {
 
 fn main() {
 
-    const d = Dog { name: "rex", breed: "corgi" };
+    let d = Dog { name: "rex", breed: "corgi" };
     print(d.name);
     print(d.legs);
     print(d.tricks);

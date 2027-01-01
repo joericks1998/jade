@@ -4,12 +4,15 @@ title: Variables
 sidebar_label: Variables
 ---
 
-Variables are declared with the `let` keyword. Every variable must be initialized at declaration.
+Use `const` at file scope and `let` inside functions. A class field with a default can use `let`. Writing `const` inside a class or function is a syntax error.
 
 ```jade
-let x = 42
-let y = x + 1
-let z = x * y - 10
+const x = 42
+
+fn main() {
+    let y = x + 1
+    let z = x * y - 10
+}
 ```
 
 Variable names must start with a letter or underscore and may contain letters, digits, and underscores.

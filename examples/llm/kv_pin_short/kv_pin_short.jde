@@ -5,7 +5,7 @@ use dovata::kv;
 fn main() {
 
     prompt p = "Name a tea.";
-    const r = ?p;
+    let r = ?p;
     print(r);
     // Every token the model read, the conversation still holds.
     print(kv.tokens_read() == kv.held());

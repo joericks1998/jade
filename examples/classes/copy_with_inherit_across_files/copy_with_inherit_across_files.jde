@@ -10,16 +10,16 @@
 use creatures;
 
 class Dog(creatures.Animal) {
-    @public breed;
+    pub breed;
 }
 
 fn main() {
 
-    const rex = Dog { name: "rex", breed: "corgi", legs: 3 };
+    let rex = Dog { name: "rex", breed: "corgi", legs: 3 };
 
     // `name` and `legs` come from the imported parent, and `legs` keeps the value
     // it was given rather than falling back to the parent's default of 4.
-    const pug = Dog { ...rex, breed: "pug" };
+    let pug = Dog { ...rex, breed: "pug" };
     print(pug.name);
     print(pug.legs);
     print(pug.breed);

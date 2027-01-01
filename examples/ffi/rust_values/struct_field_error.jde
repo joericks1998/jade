@@ -5,6 +5,6 @@ use values;
 
 fn main() {
 
-    const p = values.Point { x: 1.0 };
+    let p = values.Point { x: 1.0 };
     print(p.x);
 }

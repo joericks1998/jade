@@ -5,8 +5,8 @@ fn main() {
     //
     // This file is a fixture: `jade check` must REJECT it.
 
-    const n = 5;
+    let n = 5;
     @uint32
-    const y = n;
+    let y = n;
     print(y);
 }

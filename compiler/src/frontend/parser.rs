@@ -194,7 +194,7 @@ impl Parser {
     fn parse_decorators(&mut self) -> Result<Decorators> {
         let mut decorators = Vec::new();
         while self.peek().kind == TokenKind::At {
-            self.advance(); // consume `@`
+            let span = self.advance().span; // consume `@`
             let mut name = self.expect_ident("decorator name")?;
             // Support namespaced decorator names: @tools::register and
             // @promptkit.user → "tools.register", "promptkit.user".
@@ -204,6 +204,12 @@ impl Parser {
                 self.advance();
                 let part = self.expect_ident("decorator field")?;
                 name = format!("{}.{}", name, part);
+            }
+            if name == "public" {
+                return Err(JadeError::MisplacedDecorator {
+                    reason: "syntax error: replace `@public` with `pub` on class members".into(),
+                    span,
+                });
             }
             // Optional argument list: @dec(pos, key = val, ...)
             let args = if self.peek().kind == TokenKind::LParen {
@@ -262,16 +268,10 @@ impl Parser {
 
     /// Parse a single statement.
     fn parse_stmt(&mut self) -> Result<Stmt> {
-        let dec_span = self.peek().span;
         let decorators = self.parse_decorators()?;
         self.take_fn_kind();
-        if decorators.iter().any(|(n, _)| n == "public") {
-            return Err(JadeError::MisplacedDecorator {
-                reason: "@public marks a class member; a top-level name is already visible to \
-                         files that import it"
-                    .to_string(),
-                span: dec_span,
-            });
+        if self.peek().kind == TokenKind::Pub {
+            return Err(JadeError::MisplacedPub { span: self.peek().span });
         }
         if !decorators.is_empty() {
             // Decorators are valid on fn, async fn, bindings, and prompt.
@@ -281,7 +281,7 @@ impl Parser {
                 TokenKind::Struct => Err(JadeError::StructRemoved { span: self.peek().span }),
                 TokenKind::Extend => Err(JadeError::ExtendRemoved { span: self.peek().span }),
                 TokenKind::Class => Err(JadeError::MisplacedDecorator {
-                    reason: "a class takes no decorators; decorate its members instead, such as `@public name`".to_string(),
+                    reason: "a class takes no decorators; decorate its members instead, such as `pub name`".to_string(),
                     span: self.peek().span,
                 }),
                 TokenKind::Let | TokenKind::Const => {
@@ -392,7 +392,10 @@ impl Parser {
     /// Parse `let` or `const`, followed by `<ident> = <expr> ;`.
     fn parse_let_with_decorators(&mut self, decorators: Decorators) -> Result<Stmt> {
         let span = self.peek().span;
-        let global = self.fn_depth == 0 && self.peek().kind == TokenKind::Const;
+        let global = self.peek().kind == TokenKind::Const;
+        if global && self.fn_depth != 0 {
+            return Err(JadeError::LocalConst { span });
+        }
         self.advance();
 
         let name_token = self.peek().clone();
@@ -1058,7 +1061,7 @@ impl Parser {
     /// later stages already understand.
     ///
     /// A class body holds fields, methods with bodies, and methods declared
-    /// with no body, each optionally preceded by decorators such as `@public`.
+    /// with no body, each optionally marked `pub`.
     /// It becomes:
     ///
     /// - a `StructDef` with the fields, the parents, and a `ClassMembers`
@@ -1085,6 +1088,10 @@ impl Parser {
                 break;
             }
             let dec_span = self.peek().span;
+            let public = self.peek().kind == TokenKind::Pub;
+            if public {
+                self.advance();
+            }
             let decorators = self.parse_decorators()?;
             if decorators.iter().any(|(_, args)| !args.is_empty()) {
                 return Err(JadeError::MisplacedDecorator {
@@ -1093,29 +1100,22 @@ impl Parser {
                 });
             }
             let member = match self.peek().kind.clone() {
-                TokenKind::Identifier(_) | TokenKind::Let | TokenKind::Const => {
-                    let binding = self.peek().kind.clone();
-                    if matches!(binding, TokenKind::Let | TokenKind::Const) {
+                TokenKind::Const => return Err(JadeError::LocalConst { span: self.peek().span }),
+                TokenKind::Identifier(_) | TokenKind::Let => {
+                    let has_let = self.peek().kind == TokenKind::Let;
+                    if has_let {
                         self.advance();
                     }
                     let field_name = self.expect_ident("field name")?;
-                    let annotation = self.annotation()?;
-                    let typed = annotation.is_some();
-                    if let Some(ty) = annotation {
+                    if let Some(ty) = self.annotation()? {
                         members.field_types.push((field_name.clone(), ty));
                     }
-                    if binding == TokenKind::Let || self.peek().kind == TokenKind::Equals {
+                    if has_let || self.peek().kind == TokenKind::Equals {
                         self.expect(&TokenKind::Equals)?;
                         let default =
                             super::ast::apply_type_decorators(&decorators, self.parse_pipe()?);
                         fields.push(StructFieldDef::Let { name: field_name.clone(), default });
                     } else {
-                        if binding == TokenKind::Const && !typed {
-                            return Err(JadeError::TypeError {
-                                message: "a const field needs a type or default".into(),
-                                span: dec_span,
-                            });
-                        }
                         fields.push(StructFieldDef::Required(field_name.clone()));
                     }
                     field_name
@@ -1147,6 +1147,9 @@ impl Parser {
                     });
                 }
             };
+            if public {
+                members.public.push(member.clone());
+            }
             if !decorators.is_empty() {
                 members.decorators.push((member, decorators.into_iter().map(|(n, _)| n).collect()));
             }

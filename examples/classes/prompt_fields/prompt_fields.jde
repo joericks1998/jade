@@ -11,29 +11,29 @@
 // reason until v1.1.32.
 
 class Agent {
-    @public let name = "Assistant";
-    @public prompt system = "You are a helpful assistant";
+    pub let name = "Assistant";
+    pub prompt system = "You are a helpful assistant";
 }
 
 fn main() {
 
-    const a = Agent {};
-    const n = a.name;
+    let a = Agent {};
+    let n = a.name;
     print(n);          // Assistant
-    const s = a.system;
+    let s = a.system;
     print(s);          // <prompt>
 
-    const a2 = Agent { name: "Claude" };
+    let a2 = Agent { name: "Claude" };
     print(a2.name);    // Claude
     print(a2.system);  // <prompt> — the default, since only `name` was given
 
     // Override the prompt field with a custom string (it is wrapped as a prompt).
-    const a3 = Agent { system: "You are a coding assistant" };
+    let a3 = Agent { system: "You are a coding assistant" };
     print(a3.system);  // <prompt>
 
     // A prompt is a value like any other: it goes in a collection, comes back out,
     // and keeps its type.
-    const held = [a.system, a3.system];
+    let held = [a.system, a3.system];
     print(len(held));
     print(held);       // [<prompt>, <prompt>]
 

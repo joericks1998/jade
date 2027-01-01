@@ -2,12 +2,12 @@
 // without defining them; the importing file defines both.
 
 class Rect {
-    @public width;
-    @public height;
+    pub width;
+    pub height;
 
-    @public fn area();
-    @public fn scale(by);
-    @public fn describe() { return f"{self.width} by {self.height}" ;}
+    pub fn area();
+    pub fn scale(by);
+    pub fn describe() { return f"{self.width} by {self.height}" ;}
 }
 
 fn main() {

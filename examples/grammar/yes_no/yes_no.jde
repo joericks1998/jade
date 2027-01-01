@@ -17,7 +17,7 @@ fn main() {
     ?sky |> YesNo |> print;
 
     // "Maybe, it depends." is ruled out from its first letter.
-    const answer = "";
+    let answer = "";
     ?grass |> YesNo |> ?answer |> print;
     print(answer == "no");
 }

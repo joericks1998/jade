@@ -55,7 +55,7 @@ async fn slow_add(a, b) {
 // catchable with the normal try/catch mechanism.
 
 class TaskError {
-    @public message;
+    pub message;
 }
 
 async fn risky(n) {
@@ -75,22 +75,22 @@ async fn fail() { raise TaskError { message: "task failed" ;} }
 
 fn main() {
 
-    const f = double(21);
+    let f = double(21);
     // f is a Future — double() is already running
-    const result = await f;
+    let result = await f;
     print(result);
 
     print(await add(10, 32));
 
-    const squares = join(square(2), square(3), square(4));
+    let squares = join(square(2), square(3), square(4));
     print(squares[0]);
     print(squares[1]);
     print(squares[2]);
 
     print(await double_then_increment(5));
 
-    const fa = slow_add(3, 4);
-    const fb = slow_add(100, 200);
+    let fa = slow_add(3, 4);
+    let fb = slow_add(100, 200);
     // Both tasks are in flight here
     print(await fa);
     print(await fb);

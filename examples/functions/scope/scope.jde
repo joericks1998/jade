@@ -29,15 +29,15 @@ fn bump(x) {
 
 fn main() {
 
-    const a = set_value();
+    let a = set_value();
     // a == 42
     // x is NOT visible here — it was local to set_value
 
-    const b = double_param(7);
+    let b = double_param(7);
 
-    const c = read_outer();
+    let c = read_outer();
 
-    const d = bump(5);
+    let d = bump(5);
     // outer == 105
     // d == 105
 }

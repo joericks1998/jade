@@ -7,7 +7,7 @@ grammar YesNo = gbnf.compile("\"yes\" | \"no\"");
 
 fn main() {
 
-    const m = promptkit.model("scripted");
+    let m = promptkit.model("scripted");
 
     @promptkit.user(model = m, think = true)
     prompt q = "Is the grass red?";

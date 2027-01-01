@@ -2365,7 +2365,7 @@ fn uncallable_stage(stage: &Expr, ctx: &Names) -> Option<String> {
 /// - `field`: the field.
 ///
 /// Outputs: true when the declaring class is in this file and does not mark
-/// the field `@public`.
+/// the field `pub`.
 fn field_is_private(ctx: &Names, class: &str, field: &str) -> bool {
     let has =
         |c: &str| ctx.struct_defs.get(c).is_some_and(|fs| fs.iter().any(|f| f.name() == field));

@@ -66,7 +66,7 @@ try {
 
 ```jade
 class ValueError {
-    @public message
+    pub message
 }
 
 fn parse_age(n) {
@@ -103,7 +103,7 @@ You can name `RuntimeError` in a typed arm. That lets a single `try` handle the 
 
 ```jade
 class MyError {
-    @public message
+    pub message
 }
 
 try {
@@ -128,11 +128,11 @@ Two things follow from how the wrapping works:
 
 ```jade
 class NetworkError {
-    @public code
-    @public message
+    pub code
+    pub message
 }
 class ValueError {
-    @public message
+    pub message
 }
 
 try {
@@ -153,7 +153,7 @@ Jade checks the three arms in order. The raised value is a `NetworkError`, so th
 
 ```jade
 class ValueError {
-    @public message
+    pub message
 }
 
 fn inner() {
@@ -177,11 +177,11 @@ When `inner` raises, the program unwinds through `outer`, and neither function h
 
 ```jade
 class ValueError {
-    @public message
+    pub message
 }
 class NetworkError {
-    @public code
-    @public message
+    pub code
+    pub message
 }
 
 try {
@@ -230,11 +230,11 @@ An arm naming a parent catches its children, so one arm can handle a whole famil
 
 ```jade
 class Failure {
-    @public reason
+    pub reason
 }
 
 class NotFound(Failure) {
-    @public path
+    pub path
 }
 
 try {

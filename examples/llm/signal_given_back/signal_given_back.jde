@@ -16,7 +16,7 @@ fn main() {
 
     prompt p = "Say exactly: ready";
     print(?p);
-    const sigs = sh.signals(["USR1"]);
+    let sigs = sh.signals(["USR1"]);
     sh.run("kill -USR1 $PPID");
     ?sigs |> first |> print;
     sigs.stop();

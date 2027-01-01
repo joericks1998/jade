@@ -45,13 +45,13 @@ mod resolve {
 
     #[test]
     fn a_literal_missing_a_required_field_is_an_error() {
-        let err = resolve_err("class P {\n @public x,\n @public y\n}\nlet p = P { x: 1 }");
+        let err = resolve_err("class P {\n pub x,\n pub y\n}\nlet p = P { x: 1 }");
         assert!(matches!(err, JadeError::MissingField { .. }));
     }
 
     #[test]
     fn a_literal_naming_a_field_the_class_lacks_is_an_error() {
-        let err = resolve_err("class P {\n @public x\n}\nlet p = P { x: 1, z: 2 }");
+        let err = resolve_err("class P {\n pub x\n}\nlet p = P { x: 1, z: 2 }");
         assert!(matches!(err, JadeError::UndefinedField { .. }));
         let err = resolve_err("class Unit {}\nlet u = Unit { x: 1 }");
         assert!(matches!(err, JadeError::UndefinedField { .. }));
@@ -59,7 +59,7 @@ mod resolve {
 
     #[test]
     fn a_literal_naming_a_field_twice_is_an_error() {
-        let err = resolve_err("class P {\n @public x\n}\nlet p = P { x: 1, x: 2 }");
+        let err = resolve_err("class P {\n pub x\n}\nlet p = P { x: 1, x: 2 }");
         assert!(matches!(err, JadeError::DuplicateField { .. }));
     }
 
@@ -69,7 +69,7 @@ mod resolve {
     #[test]
     fn a_literal_is_completed_in_definition_order() {
         let p = resolve_ok(
-            "class A {\n @public b,\n @public let a = 1,\n @public prompt q = \"hi\"\n}\nlet x = A { b: 2 }",
+            "class A {\n pub b,\n pub let a = 1,\n pub prompt q = \"hi\"\n}\nlet x = A { b: 2 }",
         );
         let ExprKind::StructLiteral { fields, given, base, .. } = &let_value(&p, 1).kind else {
             panic!("expected a class literal")
@@ -86,7 +86,7 @@ mod resolve {
     #[test]
     fn a_literal_with_a_base_holds_only_what_it_names() {
         let p = resolve_ok(
-            "class A {\n @public b,\n @public let a = 1\n}\nlet x = A { b: 2 }\nlet y = A { ...x, b: 3 }",
+            "class A {\n pub b,\n pub let a = 1\n}\nlet x = A { b: 2 }\nlet y = A { ...x, b: 3 }",
         );
         let ExprKind::StructLiteral { fields, base, .. } = &let_value(&p, 2).kind else {
             panic!("expected a class literal")
@@ -100,7 +100,7 @@ mod resolve {
     /// first.
     #[test]
     fn a_child_class_carries_its_parents_fields() {
-        let p = resolve_ok("class A {\n @public a\n}\nclass B(A) {\n @public b\n}");
+        let p = resolve_ok("class A {\n pub a\n}\nclass B(A) {\n pub b\n}");
         let Stmt::StructDef { fields, .. } = &p.stmts[1] else { panic!("expected StructDef") };
         let names: Vec<&str> = fields.iter().map(|f| f.name()).collect();
         assert_eq!(names, vec!["a", "b"]);
@@ -110,7 +110,7 @@ mod resolve {
     /// is refused with the fix.
     #[test]
     fn a_default_that_builds_its_own_class_is_refused() {
-        let err = resolve_err("class Node {\n @public let next = Node {}\n}\nlet n = Node {}");
+        let err = resolve_err("class Node {\n pub let next = Node {}\n}\nlet n = Node {}");
         let m = err.to_string();
         assert!(m.contains("builds another Node"), "got {m}");
         assert!(m.contains("such as nil"), "the message names the fix: {m}");
@@ -308,7 +308,7 @@ mod resolve {
     /// call; around a dereference it is a type, not a class view.
     #[test]
     fn a_class_around_a_deref_is_a_type() {
-        let p = resolve_ok("class City {\n    @public name\n}\nprompt p = \"x\"\nlet c = City(?p)");
+        let p = resolve_ok("class City {\n    pub name\n}\nprompt p = \"x\"\nlet c = City(?p)");
         let ExprKind::PromptDeref { output_type, .. } = &let_value(&p, 2).kind else {
             panic!("expected PromptDeref, got {:?}", let_value(&p, 2).kind)
         };
@@ -375,7 +375,7 @@ mod resolve {
             ("prompt p = \"x\"\nlet c = ?p |> toChar", "toChar(?p)"),
             ("prompt p = \"x\"\nlet n = ?p |> byte", "toByte(?p)"),
             ("prompt p = \"x\"\nlet d = ?p |> toDict", "toDict(?p)"),
-            ("class City {\n    @public name\n}\nprompt p = \"x\"\nlet c = ?p |> City", "City(?p)"),
+            ("class City {\n    pub name\n}\nprompt p = \"x\"\nlet c = ?p |> City", "City(?p)"),
         ] {
             let err = resolve_err(src);
             let JadeError::WholeReplyStage { fix: got, .. } = &err else {
@@ -534,7 +534,7 @@ mod resolve {
         let p = resolve_ok(
             "fn double(x) { return x * 2 }\n\
              fn f(n) { return n |> double |> double }\n\
-             class A {\n @public let d = 2 |> double\n}\n\
+             class A {\n pub let d = 2 |> double\n}\n\
              let a = A {}\n\
              let xs = [1 |> double, f(3 |> double)]\n\
              print((4 |> double) + 1)",
@@ -812,7 +812,7 @@ mod types {
 
     #[test]
     fn a_literal_has_its_class() {
-        let t = ok("class Point {\n @public x,\n @public y\n}\nlet p = Point { x: 1, y: 2 }");
+        let t = ok("class Point {\n pub x,\n pub y\n}\nlet p = Point { x: 1, y: 2 }");
         assert_eq!(global(&t, "p"), Ty::Struct("Point".to_string()));
         let t = ok("class Unit {}\nlet u = Unit {}");
         assert_eq!(global(&t, "u"), Ty::Struct("Unit".to_string()));
@@ -822,7 +822,7 @@ mod types {
     /// class is known.
     #[test]
     fn a_field_the_class_lacks_is_an_error() {
-        let class = "class P {\n @public x\n}\nlet p = P { x: 1 }\n";
+        let class = "class P {\n pub x\n}\nlet p = P { x: 1 }\n";
         rejects(&format!("{class}print(p.z)"), "class 'P' has no field 'z'");
         rejects(&format!("{class}p.z = 3"), "class 'P' has no field 'z'");
     }
@@ -830,7 +830,7 @@ mod types {
     /// A prompt field holds text.
     #[test]
     fn a_prompt_field_must_be_a_str() {
-        let class = "class A {\n @public prompt q = \"x\"\n}\n";
+        let class = "class A {\n pub prompt q = \"x\"\n}\n";
         rejects(&format!("{class}let a = A {{ q: 5 }}"), "a prompt field must be a str");
     }
 
@@ -839,13 +839,13 @@ mod types {
     /// not, wherever the base comes from.
     #[test]
     fn a_copy_takes_a_default_its_base_lacks() {
-        let classes = "class Bare {\n @public name\n}\n\
-                       class Full {\n @public name,\n @public let rank = 7\n}\n\
+        let classes = "class Bare {\n pub name\n}\n\
+                       class Full {\n pub name,\n pub let rank = 7\n}\n\
                        fn make() { return Bare { name: \"n\" } }\n";
         ok(&format!("{classes}let a = Full {{ ...Bare {{ name: \"n\" }} }}\nprint(a.rank)"));
         ok(&format!("{classes}let b = Full {{ ...make() }}\nprint(b.rank)"));
         rejects(
-            "class Bare {\n @public name\n}\nclass Full {\n @public name,\n @public id\n}\n\
+            "class Bare {\n pub name\n}\nclass Full {\n pub name,\n pub id\n}\n\
              let f = Full { ...Bare { name: \"n\" } }",
             "set it in the literal",
         );

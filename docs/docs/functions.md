@@ -357,7 +357,7 @@ print(para)                           // <p>hello</p>
 print(tagged("called", tag = "b"))    // <b>called</b>
 ```
 
-- Only a `decorator fn` goes after `@`. The built-in decorators are the type names and converters, `@int`, `@float`, `@toInt` and the rest, and `@public` on class members.
+- Only a `decorator fn` goes after `@`. The built-in decorators are the type names and converters, `@int`, `@float`, `@toInt` and the rest. Use `pub` to make a class member public.
 - A decorator's own arguments are keyword arguments. `@tagged("p")` is refused with the fix, `@tagged(tag = "p")`.
 - A decorator can't be `async` and can't yield.
 

@@ -3,11 +3,11 @@
 // counting of short-lived instances.
 
 class Vec {
-    @public x,
-    @public y
+    pub x,
+    pub y
 
-    @public fn add(other)
-    @public fn dot(other)
+    pub fn add(other)
+    pub fn dot(other)
 }
 
 fn Vec::add(other) {

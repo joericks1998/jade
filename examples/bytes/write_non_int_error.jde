@@ -4,6 +4,6 @@ use std::bytes;
 
 fn main() {
 
-    const buf = bytes.zeros(3);
+    let buf = bytes.zeros(3);
     buf[0] = "x";
 }

@@ -8,8 +8,8 @@ use std::math;
 
 fn main() {
 
-    const nan = math.nan();
-    const inf = math.inf();
+    let nan = math.nan();
+    let inf = math.inf();
 
     // ── NaN ──────────────────────────────────────────────────────────────────────
 

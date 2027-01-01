@@ -8,9 +8,9 @@
 // This file is a fixture: `jade check` must REJECT it.
 
 class Batch {
-    @public items;
+    pub items;
 
-    @public fn grow() {
+    pub fn grow() {
         self.items.push(3);
     }
 }
@@ -22,7 +22,7 @@ async fn absorb(b) {
 
 fn main() {
 
-    const readings = [1, 2];
+    let readings = [1, 2];
 
     print(await absorb(Batch { items: readings }));
 }
