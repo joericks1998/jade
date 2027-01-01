@@ -165,12 +165,11 @@ pub fn run_add(
         (Some(p), None, None) => fail(format!(
             "{p} is not a directory. A dependency is a Jade source package, a directory with a \
              jade.toml, or a Rust package, a directory with a Cargo.toml. A prebuilt .dylib or \
-             .so is no longer one: reach a C library through a Rust crate that wraps it (see \
-             design/v2-rust-packages.md)"
+             .so is no longer one: reach a C library through a Rust crate that wraps it"
         )),
         (None, Some(u), None) => fail(format!(
             "{u} is not a .tar.gz archive of a Jade source package; a prebuilt library is no \
-             longer a dependency (see design/v2-rust-packages.md)"
+             longer a dependency"
         )),
         _ => fail(format!(
             "`jade pkg add {name}` needs a source: --path <dir>, --git <url> or --url \
